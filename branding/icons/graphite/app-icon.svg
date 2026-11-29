@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024" role="img">
+<title>AV — Graphite</title>
+<defs>
+<path id="tile" d="M318 104H706C853 104 923 174 923 321V703C923 850 853 920 706 920H318C171 920 101 850 101 703V321C101 174 171 104 318 104Z"/>
+<path id="av" fill-rule="evenodd" clip-rule="evenodd" d="M314 0 H479 L532 279 L691 0 H883 L561 493 H409 L392 395 H225 L170 493 H0 Z M281 291.5 H374.5 L352 163 Z"/>
+<clipPath id="in-tile"><use xlink:href="#tile"/></clipPath>
+<linearGradient id="ground" x1=".13" y1="0" x2=".70" y2="1">
+  <stop stop-color="#453f50"/><stop offset=".43" stop-color="#302b3e"/><stop offset="1" stop-color="#211d2c"/>
+</linearGradient>
+<radialGradient id="softbox" cx=".02" cy="0" r=".82">
+  <stop stop-color="#d1ced7" stop-opacity=".29"/><stop offset=".33" stop-color="#d1ced7" stop-opacity=".12"/>
+  <stop offset=".72" stop-color="#d1ced7" stop-opacity=".018"/><stop offset="1" stop-color="#d1ced7" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="satin" gradientUnits="userSpaceOnUse" x1="220" y1="5" x2="620" y2="570">
+  <stop stop-color="#d3d3d5"/><stop offset=".40" stop-color="#c0c0c0"/><stop offset="1" stop-color="#98989f"/>
+</linearGradient>
+<filter id="cast-shadow" x="-.1" y="-.1" width="1.2" height="1.25">
+  <feGaussianBlur stdDeviation="4.5"/>
+</filter>
+<filter id="lit-edge" x="-.02" y="-.02" width="1.04" height="1.04">
+  <feOffset in="SourceAlpha" dx="1" dy="2.3" result="offset"/>
+  <feComposite in="SourceAlpha" in2="offset" operator="out" result="edge"/>
+  <feFlood flood-color="#f4f2f5" flood-opacity=".77"/>
+  <feComposite in2="edge" operator="in"/>
+</filter>
+<radialGradient id="rim-light" cx=".15" cy=".045" r=".61"><stop stop-color="#faf8f4" stop-opacity=".95"/><stop offset=".39" stop-color="#827d8b" stop-opacity=".5"/><stop offset="1" stop-color="#827d8b" stop-opacity="0"/></radialGradient>
+<linearGradient id="lip" x1=".05" y1=".02" x2=".86" y2="1"><stop stop-color="#827d8b"/><stop offset=".19" stop-color="#504b5c"/><stop offset=".52" stop-color="#272330"/><stop offset=".78" stop-color="#34303f"/><stop offset="1" stop-color="#827d8b" stop-opacity=".58"/></linearGradient>
+<filter id="grain" x="0" y="0" width="1" height="1"><feTurbulence type="fractalNoise" baseFrequency=".64" numOctaves="2" seed="8" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter>
+</defs>
+<use xlink:href="#tile" transform="translate(0 1.5)" fill="#090a0d" opacity=".42"/><use xlink:href="#tile" fill="url(#ground)"/>
+<g clip-path="url(#in-tile)"><use xlink:href="#tile" fill="url(#softbox)"/><rect x="98" y="102" width="828" height="821" filter="url(#grain)" opacity=".015"/><use xlink:href="#tile" fill="none" stroke="#0b0b12" stroke-opacity=".33" stroke-width="13"/><use xlink:href="#tile" fill="none" stroke="url(#lip)" stroke-width="9"/><use xlink:href="#tile" fill="none" stroke="url(#rim-light)" stroke-width="3.8"/><g transform="translate(512 512) scale(.982) translate(-512 -512)" fill="none"><use xlink:href="#tile" stroke="#55565c" stroke-width="11" opacity=".32"/><use xlink:href="#tile" stroke="#595a60" stroke-width="4" opacity=".72"/><use xlink:href="#tile" stroke="url(#rim-light)" stroke-width="4"/></g></g>
+<g transform="translate(176 329) scale(.761)">
+<use xlink:href="#av" transform="translate(2 8)" fill="#100e18" opacity=".63" filter="url(#cast-shadow)"/>
+<use xlink:href="#av" transform="translate(.7 2.8)" fill="#64646d"/>
+<use xlink:href="#av" fill="url(#satin)"/>
+<use xlink:href="#av" filter="url(#lit-edge)"/>
+</g></svg>

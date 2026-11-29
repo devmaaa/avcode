@@ -1,0 +1,6 @@
+[toolchain]
+# One exact stable release, moved on purpose in its own change. The GPUI
+# snapshot that gpui-kit pins follows Zed, which builds with a recent stable.
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

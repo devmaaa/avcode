@@ -1,0 +1,19 @@
+[package]
+name = "avcode-engine"
+description = "avcode without its interface: threads, thread logs and drivers, reached through commands and engine events."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avcode-events.workspace = true
+log.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+env_logger.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

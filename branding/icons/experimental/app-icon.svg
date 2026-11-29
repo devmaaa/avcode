@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024" role="img">
+<title>AV — Experimental</title>
+<defs>
+<path id="tile" d="M318 104H706C853 104 923 174 923 321V703C923 850 853 920 706 920H318C171 920 101 850 101 703V321C101 174 171 104 318 104Z"/>
+<path id="av" fill-rule="evenodd" clip-rule="evenodd" d="M314 0 H479 L532 279 L691 0 H883 L561 493 H409 L392 395 H225 L170 493 H0 Z M281 291.5 H374.5 L352 163 Z"/>
+<clipPath id="in-tile"><use xlink:href="#tile"/></clipPath>
+<linearGradient id="ground" x1=".13" y1="0" x2=".83" y2="1"><stop stop-color="#e2cafa"/><stop offset=".31" stop-color="#c5a6e7"/><stop offset=".72" stop-color="#b08ed6"/><stop offset="1" stop-color="#9474ba"/></linearGradient>
+<radialGradient id="softbox" cx="0" cy=".03" r=".92"><stop stop-color="#f0dfff" stop-opacity=".23"/><stop offset=".58" stop-color="#f0dfff" stop-opacity="0"/></radialGradient>
+<radialGradient id="rim-light" cx=".15" cy=".045" r=".61"><stop stop-color="#faf8f4" stop-opacity=".95"/><stop offset=".39" stop-color="#f0dfff" stop-opacity=".5"/><stop offset="1" stop-color="#f0dfff" stop-opacity="0"/></radialGradient>
+<linearGradient id="lip" x1=".05" y1=".02" x2=".86" y2="1"><stop stop-color="#f0dfff"/><stop offset=".19" stop-color="#c5a6e7"/><stop offset=".52" stop-color="#9474ba"/><stop offset=".78" stop-color="#b08ed6"/><stop offset="1" stop-color="#f0dfff" stop-opacity=".58"/></linearGradient>
+<filter id="grain" x="0" y="0" width="1" height="1"><feTurbulence type="fractalNoise" baseFrequency=".64" numOctaves="2" seed="8" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter>
+</defs>
+<use xlink:href="#tile" transform="translate(0 1.5)" fill="#090a0d" opacity=".42"/><use xlink:href="#tile" fill="url(#ground)"/>
+<g clip-path="url(#in-tile)"><use xlink:href="#tile" fill="url(#softbox)"/><rect x="98" y="102" width="828" height="821" filter="url(#grain)" opacity=".042"/><use xlink:href="#tile" fill="none" stroke="#0b0b12" stroke-opacity=".33" stroke-width="13"/><use xlink:href="#tile" fill="none" stroke="url(#lip)" stroke-width="9"/><use xlink:href="#tile" fill="none" stroke="url(#rim-light)" stroke-width="3.8"/></g>
+<g transform="translate(176 329) scale(.761)">
+<use xlink:href="#av" fill="#2e293f"/>
+</g><g transform="translate(700 245)">
+    <rect width="147" height="66" rx="21.12" fill="#e4d5f4" stroke="#f2e9fa" stroke-width="0.99"/>
+    <g transform="translate(23.604 15.18) scale(0.5091428571428571)"><defs>
+<g>
+<g id="glyph-0-0">
+<path stroke="#3b2750" stroke-width="1.8" stroke-linejoin="round" d="M 4.199219 -70 L 55 -70 L 55 -59.199219 L 16.5 -59.199219 L 16.5 -41 L 50.800781 -41 L 50.800781 -30.101562 L 16.5 -30.101562 L 16.5 -10.898438 L 56.699219 -10.898438 L 56.699219 0 L 4.199219 0 Z M 4.199219 -70 "/>
+</g>
+<g id="glyph-0-1">
+<path stroke="#3b2750" stroke-width="1.8" stroke-linejoin="round" d="M 4.199219 -70 L 18.898438 -70 L 37.800781 -44.800781 L 56.699219 -70 L 71.398438 -70 L 45.5 -35.699219 L 72.800781 0 L 57.398438 0 L 37.800781 -26.601562 L 18.199219 0 L 4.199219 0 L 30.101562 -35.699219 Z M 4.199219 -70 "/>
+</g>
+<g id="glyph-0-2">
+<path stroke="#3b2750" stroke-width="1.8" stroke-linejoin="round" d="M 4.199219 -70 L 32.199219 -70 C 38.535156 -70 43.882812 -69.082031 48.25 -67.25 C 52.617188 -65.417969 55.933594 -62.734375 58.199219 -59.199219 C 60.464844 -55.667969 61.601562 -51.332031 61.601562 -46.199219 C 61.601562 -41.066406 60.464844 -36.734375 58.199219 -33.199219 C 55.933594 -29.667969 52.617188 -26.984375 48.25 -25.148438 C 43.882812 -23.316406 38.535156 -22.398438 32.199219 -22.398438 L 16.5 -22.398438 L 16.5 0 L 4.199219 0 Z M 16.5 -59.199219 L 16.5 -33.300781 L 32.199219 -33.300781 C 43.398438 -33.300781 49 -37.617188 49 -46.25 C 49 -54.882812 43.398438 -59.199219 32.199219 -59.199219 Z M 16.5 -59.199219 "/>
+</g>
+</g>
+</defs>
+<g fill="rgb(23.137255%, 15.294118%, 31.372549%)" fill-opacity="1">
+<use xlink:href="#glyph-0-0" x="-4" y="70"/>
+<use xlink:href="#glyph-0-1" x="56.90625" y="70"/>
+<use xlink:href="#glyph-0-2" x="133.90625" y="70"/>
+</g>
+</g>
+  </g></svg>

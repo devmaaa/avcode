@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>AV Code Dev — чертёжная сетка</title>
+  <defs>
+    <!-- Four squares span cap to baseline. Center each rule in its tile. -->
+    <pattern id="grid" patternUnits="userSpaceOnUse" x="183" y="328" width="94" height="94">
+      <path d="M1 0V94 M0 1H94" fill="none" stroke="#a1cbea" stroke-width="1.5" opacity=".25"/>
+    </pattern>
+    <clipPath id="inset">
+      <path d="M319 116H705Q911 116 911 322V702Q911 908 705 908H319Q113 908 113 702V322Q113 116 319 116Z"/>
+    </clipPath>
+    <linearGradient id="guide" gradientUnits="userSpaceOnUse" x1="0" y1="116" x2="0" y2="753">
+      <stop stop-color="#afdaf1" stop-opacity=".16"/>
+      <stop offset=".32" stop-color="#afdaf1" stop-opacity=".48"/>
+      <stop offset=".85" stop-color="#afdaf1" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#afdaf1" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#inset)">
+    <rect width="1024" height="1024" fill="url(#grid)"/>
+    <!-- The two guides follow the outer tangents of the glass A and V. -->
+    <path d="M540.2 116L147.8 753 M988.9 116L579.5 753" fill="none" stroke="url(#guide)" stroke-width="2.2"/>
+  </g>
+</svg>

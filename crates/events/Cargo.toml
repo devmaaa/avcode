@@ -1,0 +1,16 @@
+[package]
+name = "avcode-events"
+description = "Commands, thread events and engine events: the data that crosses the boundary between avcode's app and engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
