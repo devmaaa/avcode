@@ -15,7 +15,7 @@ Use the terms in `CONTEXT.md` in code, docs and commit messages. When a discussi
 - **The engine has no UI.** Engine crates take commands and emit engine events. GPUI appears only in `crates/app`; dependencies point one way, `app` → `engine` → `events`.
 - **One event model.** A driver translates its harness's protocol into thread events. The app renders thread events and never sees a harness protocol.
 - **Unknown input is normal.** Harness CLIs change weekly. A driver that meets an event or field it does not know logs it and keeps the turn alive.
-- **References are for reading.** `references/` holds other projects' code. Borrow from MIT and Apache-2.0 sources with attribution; from GPL sources learn the approach and write our own. Licence of each repo: `references/README.md`.
+- When borrowing MIT or Apache-2.0 code, keep its attribution. Use GPL sources only to study the approach and write an independent implementation.
 - **Scope is fixed per phase.** A feature outside the current phase in `docs/direction.md` goes into that file's later phases, not into the code.
 
 ## Git
@@ -23,7 +23,7 @@ Use the terms in `CONTEXT.md` in code, docs and commit messages. When a discussi
 - Commit messages: `type(scope): summary`, imperative, at most 72 characters, one logical change per commit. Types, scopes and examples: `CONTRIBUTING.md`.
 - No AI or tool attribution in commits or pull requests: no `Co-Authored-By` for an agent or model, no "Generated with" line.
 - Work in the one checkout of this repository. Never create a git worktree for it, and start every agent or delegate in that same checkout.
-- Keep machine-specific paths, secrets and anything under `references/` except its `README.md` out of commits.
+- Keep machine-specific paths and secrets out of commits.
 
 ## Docs (open when the task needs them)
 

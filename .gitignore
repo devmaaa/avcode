@@ -1,4 +1,3 @@
-/references/*
-!/references/README.md
+/references/
 /target/
 .DS_Store

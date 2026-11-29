@@ -1,8 +1,8 @@
 //! Thread events: what happened in a thread, in avcode's own form.
 //!
-//! The shape follows ACP session updates (`references/agent-client-protocol`,
-//! `schema/v1/schema.json`), so that a harness speaking ACP needs almost no
-//! translation. The names are avcode's own; see `CONTEXT.md`.
+//! The shape follows session updates in the Agent Client Protocol schema
+//! (`schema/v1/schema.json`), so an ACP harness needs almost no translation.
+//! See `CONTEXT.md` for avcode's terminology.
 
 use serde::{Deserialize, Serialize};
 
