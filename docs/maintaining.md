@@ -58,7 +58,6 @@ Never add a server of our own to the update path, and never count requests there
 
 - Harness CLIs change weekly. When one breaks a driver, the fix comes with a new recorded session.
 - Move the pinned GPUI revision deliberately, in its own pull request, never as part of a feature.
-- Refresh `references/` when studying a project again; note in `references/README.md` when a reference changes direction or licence.
 
 ## Security reports
 

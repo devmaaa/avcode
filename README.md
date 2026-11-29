@@ -24,7 +24,6 @@ Early development. The workspace skeleton exists; no harness is connected yet. T
 - [Architecture](docs/architecture.md): how it is meant to be built.
 - [Decisions](docs/adr/): why the main choices were made.
 - [Vocabulary](CONTEXT.md): the project's terms.
-- [References](references/README.md): the projects avcode learns from.
 - [Branding](branding/README.md) includes the logo, typeface and app icons.
 
 ## Taking part

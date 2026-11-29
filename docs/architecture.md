@@ -77,8 +77,6 @@ App: applies the event  <--- engine event --------- numbered, appended to the th
 
 The Claude command line is the one pandacode documents; the Codex and Antigravity handshakes were confirmed on 2026-11-29 with `codex` 0.171 and the Antigravity ACP server 1.5.12. All three are subject to change by their owners.
 
-Reference implementations to read: `references/pandacode/src-tauri/src/providers`, `references/zeron/crates/harness`, and for ACP `references/acp-rust-sdk`.
-
 ## Thread events
 
 **Proposed:** avcode's own event model follows the shape of ACP session updates, because ACP already names what a chat needs and ACP harnesses then need almost no translation.
