@@ -77,6 +77,10 @@ avcode sends no usage data, crash reports or identifiers to anyone ([decision](d
 - A decision that is hard to reverse, surprising without context, and the result of a real trade-off gets a short record in `docs/adr/`.
 - A change to how the parts fit together updates [architecture](docs/architecture.md).
 
+## Code
+
+How code is shaped, the limits the checks enforce and the steps of a change are in [docs/engineering.md](docs/engineering.md). Run `scripts/check.sh` before pushing; CI runs the same script.
+
 ## Tests
 
 For changes to a harness driver, include a recorded session that reproduces the behaviour. Tests run locally with recorded or scripted events.

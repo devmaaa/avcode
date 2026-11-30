@@ -20,18 +20,11 @@ avcode is not a harness. It has no agent loop, no models and no accounts of its 
 
 Each phase ships before the next one starts. A feature that belongs to a later phase waits for it.
 
-### Phase 0: skeleton and spike
+One exception, decided by the owner on 2026-11-30: the first two parts of phase 2, child timelines and delegated threads, plus native charts on prepared data (ADR 0009), are built now, on the scripted driver and the replay harness, before step 3 of phase 1. The bar for the conversation, the thread list and orchestration is the level of T3 Code, pandacode and Zeron or better, and all of it can be built and judged on prepared data. Running against real harnesses stays the last step.
 
-First the skeleton: the workspace from `architecture.md`, with a command travelling from the app to the engine and thread events coming back from the scripted driver into a window. It proves the boundary before any harness is involved.
+### Phase 0: skeleton (done)
 
-Then the spike, built on the skeleton: one harness (Claude Code, driven directly) and one streamed answer. Its purpose is to decide whether GPUI is workable for this app before the first version is built. Spike code that turns out well stays; the rest is rewritten.
-
-It must answer four questions:
-
-- Does a long streamed answer with several code blocks render without flicker or stalls?
-- Does a thread of a thousand messages scroll smoothly?
-- Is selecting and copying text acceptable as GPUI gives it?
-- How long does one interface change take from saving the file to seeing it?
+The workspace from `architecture.md`, with a command travelling from the app to the engine and thread events coming back from the scripted driver into a window. It proved the boundary before any harness was involved.
 
 ### Phase 1: first version
 
@@ -41,22 +34,42 @@ It must answer four questions:
 - One thread at a time on screen: streamed markdown, tool call cards, permission requests, permission modes.
 - Threads are saved and resumed.
 
+It is built in this order, and no step needs a subscription until the last:
+
+1. **The interface, on the scripted driver.** Scripts cover every kind of thread event, so the whole conversation view is built and judged on prepared data.
+2. **The drivers, on recorded sessions.** Each translator is tested against recorded protocol messages, and each transport against a replay harness.
+3. **Real harnesses.** Only when the interface and the drivers are in place is avcode run against Claude Code, Codex and Antigravity themselves.
+
+Step 1 also had to answer four questions about GPUI, since the stack is the riskiest choice (ADR 0001). Measured on scripted data, off screen, on an M4 Pro:
+
+| Question | Answer |
+|---|---|
+| Does a long streamed answer with several code blocks render without flicker or stalls? | Yes, with little room to spare. About 2,100 chunks in under two seconds, with code highlighted as it streams, cost 11.6 ms of frame time at the 95th percentile and 15.5 ms at worst, against a budget of 16 ms |
+| Does a thread of a thousand messages scroll smoothly? | Yes. 3.7 ms at the 95th percentile, 4.2 ms at worst; the list draws only the rows on screen |
+| Is selecting and copying text acceptable as GPUI gives it? | Partly. Selection works inside an answer and across the rows on screen. It does not reach rows that are scrolled out of view, so the app has its own commands to copy a message or a whole thread as markdown |
+| How long does one interface change take from saving the file to seeing it? | About four seconds |
+
+Not yet judged by a person on a real display: how the motion looks, and the system clipboard.
+
 ### Phase 2: subagents
 
-- Native subagents shown as child timelines.
-- Delegated threads through the engine's MCP server, with any harness and model per child.
-- Isolation of children in git worktrees.
+- Native subagents shown as child timelines. (Started, on prepared data.)
+- Delegated threads on prepared data. The engine handles launch permissions, cross-harness target selection, limits, cancellation, waiting, wakes and restart recovery.
+- Connect the delegation service to the harness drivers through the local MCP transport in ADR 0010. Replay coverage uses prepared children. Confirm real-harness registration and installed target selection after the phase 1 gate.
 
 ### Later, in this order
 
+- Rich output follow-ons: telling real harnesses about the `chart` fence (waits for step 3 and `docs/provider-policies.md` since it touches how a harness is launched), an engine MCP tool publishing the same chart description, additional chart kinds, offline Mermaid diagrams, raster image attachments, PNG export, and a sandboxed web view only if real demand for custom HTML pages appears.
 - Browser panel for the person, then browser tools for harnesses.
 - Windows and Linux.
 - More harnesses through the generic ACP driver.
+- Isolation of delegated children in git worktrees.
+- Remote access to delegation tools, subject to a separate decision.
 - Shopify integration as a visible strength: one-switch Shopify MCP for every harness, theme and app preview in the browser panel, Liquid highlighting.
 
 ## Not planned for now
 
-Mobile clients, remote and cloud execution, voice input, automatic switching between accounts, a plugin system. Automatic account switching is excluded on purpose; see `provider-policies.md`.
+Mobile clients, remote and cloud execution, voice input, automatic switching between accounts, a plugin system. Automatic account switching is excluded on purpose. See `provider-policies.md`.
 
 ## Open decisions
 
