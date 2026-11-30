@@ -1,0 +1,219 @@
+//! Opens the local store after the window exists and keeps startup retry in that window.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use avcode_engine::{Engine, EngineEvents};
+use gpui_kit::*;
+
+use crate::data;
+use crate::theme;
+use crate::view::WorkspaceView;
+
+actions!(avcode, [QuitAvcode]);
+
+mod screen;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Locked,
+    Damaged,
+    Newer,
+    Unavailable,
+}
+
+impl Failure {
+    fn from_io(error: &io::Error) -> Self {
+        use avcode_engine::{DatabaseOpenError, DatabaseOpenFailure};
+
+        match error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<DatabaseOpenError>())
+            .map(|error| error.kind)
+        {
+            Some(DatabaseOpenFailure::AlreadyRunning | DatabaseOpenFailure::Locked) => Self::Locked,
+            Some(DatabaseOpenFailure::NewerSchema { .. }) => Self::Newer,
+            Some(DatabaseOpenFailure::Damaged) => Self::Damaged,
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Locked => (
+                "Another app is using the thread database",
+                "Close the app using this database, then try again.",
+            ),
+            Self::Damaged => (
+                "The thread database could be damaged",
+                "Keep a copy of the data folder before restoring a backup.",
+            ),
+            Self::Newer => (
+                "Your threads need a newer version of avcode",
+                "Open them in the version of avcode that last saved them, or in a newer version.",
+            ),
+            Self::Unavailable => (
+                "Couldn’t open your threads",
+                "Check that the data folder is available and you can write to it, then try again.",
+            ),
+        }
+    }
+}
+
+struct Started {
+    engine: Engine,
+    events: EngineEvents,
+    preferences: data::PreferenceFile,
+    drafts: crate::composer::drafts::DraftFile,
+}
+
+fn open(directory: &Path, harnesses: bool) -> Result<Started, Failure> {
+    let open = || {
+        let data = data::local_config(directory, harnesses)?;
+        let (engine, events) = avcode_engine::start(data.engine)?;
+        Ok(Started {
+            engine,
+            events,
+            preferences: data.preferences,
+            drafts: data.drafts,
+        })
+    };
+    open().map_err(|error| {
+        log::error!("could not start the engine: {error}");
+        Failure::from_io(&error)
+    })
+}
+
+enum State {
+    Opening,
+    Failed(Failure),
+    Ready(Entity<WorkspaceView>),
+}
+
+pub(crate) struct StartupView {
+    directory: Option<PathBuf>,
+    harnesses: bool,
+    state: State,
+    attempt: Option<Task<()>>,
+}
+
+impl StartupView {
+    pub(crate) fn mount(harnesses: bool, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        let directory = data::application_directory()
+            .inspect_err(|error| log::error!("could not locate application data: {error}"))
+            .ok();
+        theme::apply_appearance(crate::preferences::Appearance::System, window, cx);
+        Self::mount_at(directory, harnesses, window, cx)
+    }
+
+    pub(crate) fn mount_at(
+        directory: Option<PathBuf>,
+        harnesses: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let view = cx.new(|_| Self::new(directory, harnesses));
+        view.update(cx, |view, cx| view.start(window, cx));
+        let handle = window.window_handle();
+        let menu_view = view.downgrade();
+        cx.bind_keys([KeyBinding::new("cmd-q", QuitAvcode, None)]);
+        cx.set_menus([Menu::new("avcode").items([MenuItem::action("Quit avcode", QuitAvcode)])]);
+        cx.on_action(move |_: &QuitAvcode, cx| {
+            let view = menu_view.clone();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let allow_quit = view.update(cx, |view, cx| view.may_quit(window, cx));
+                    if allow_quit.unwrap_or(true) {
+                        cx.quit();
+                    }
+                });
+            });
+        });
+        let closing_view = view.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing_view
+                .update(cx, |view, cx| view.may_quit(window, cx))
+                .unwrap_or(true)
+        });
+        view
+    }
+
+    fn may_quit(&self, window: &mut Window, cx: &mut App) -> bool {
+        let State::Ready(view) = &self.state else {
+            return true;
+        };
+        if view.read(cx).allow_quit() {
+            view.update(cx, |view, cx| view.quit_after_saving(cx));
+        } else {
+            view.update(cx, |view, cx| view.confirm_quit(window, cx));
+        }
+        false
+    }
+
+    fn new(directory: Option<PathBuf>, harnesses: bool) -> Self {
+        Self {
+            directory,
+            harnesses,
+            state: State::Opening,
+            attempt: None,
+        }
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn failure_scene(failure: Failure, directory: PathBuf) -> Self {
+        let mut view = Self::new(Some(directory), false);
+        view.state = State::Failed(failure);
+        view
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attempt.is_some() {
+            return;
+        }
+        self.state = State::Opening;
+        let directory = self.directory.clone();
+        let harnesses = self.harnesses;
+        let opening = cx.background_spawn(async move {
+            let directory = directory.ok_or(Failure::Unavailable)?;
+            open(&directory, harnesses)
+        });
+        self.attempt = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = opening.await;
+            let _ = cx
+                .update(|window, cx| this.update(cx, |view, cx| view.finished(result, window, cx)));
+        }));
+        cx.notify();
+    }
+
+    fn finished(
+        &mut self,
+        result: Result<Started, Failure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attempt = None;
+        self.state = match result {
+            Ok(started) => {
+                theme::apply_appearance(started.preferences.value.appearance, window, cx);
+                let view = cx.new(|cx| {
+                    let mut view = WorkspaceView::new(
+                        started.engine,
+                        started.events,
+                        self.harnesses,
+                        started.preferences,
+                        window,
+                        cx,
+                    );
+                    view.use_drafts(started.drafts, cx);
+                    view
+                });
+                WorkspaceView::observe_appearance(&view, window);
+                State::Ready(view)
+            }
+            Err(failure) => State::Failed(failure),
+        };
+        cx.notify();
+    }
+}

@@ -10,12 +10,41 @@ publish.workspace = true
 name = "avcode"
 path = "src/main.rs"
 
+[features]
+default = ["highlighting"]
+highlighting = [
+    "dep:tree-sitter",
+    "gpui-kit/tree-sitter-bash",
+    "gpui-kit/tree-sitter-css",
+    "gpui-kit/tree-sitter-go",
+    "gpui-kit/tree-sitter-html",
+    "gpui-kit/tree-sitter-javascript",
+    "gpui-kit/tree-sitter-markdown",
+    "gpui-kit/tree-sitter-markdown-inline",
+    "gpui-kit/tree-sitter-python",
+    "gpui-kit/tree-sitter-rust",
+    "gpui-kit/tree-sitter-toml",
+    "gpui-kit/tree-sitter-tsx",
+    "gpui-kit/tree-sitter-typescript",
+    "gpui-kit/tree-sitter-yaml",
+]
+installed = []
+snapshots = ["gpui-kit/test-support"]
+
 [dependencies]
 avcode-engine.workspace = true
 avcode-events.workspace = true
+avcode-mcp-bridge.workspace = true
 env_logger.workspace = true
 gpui-kit.workspace = true
 log.workspace = true
+serde_json.workspace = true
+tree-sitter = { workspace = true, optional = true }
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

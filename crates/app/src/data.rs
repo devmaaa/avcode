@@ -1,0 +1,209 @@
+//! Local database and preferences locations.
+
+use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+use avcode_engine::{DiscoveryEnvironment, EngineConfig};
+
+use crate::preferences::Preferences;
+
+const MAX_PREFERENCE_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) struct LocalData {
+    pub(crate) engine: EngineConfig,
+    pub(crate) preferences: PreferenceFile,
+    pub(crate) drafts: crate::composer::drafts::DraftFile,
+}
+
+pub(crate) fn local_config(directory: &Path, harnesses: bool) -> io::Result<LocalData> {
+    let mut engine = config_at(directory)?;
+    if harnesses {
+        engine = engine.discovery(DiscoveryEnvironment::from_process()?);
+    }
+    Ok(LocalData {
+        engine,
+        preferences: PreferenceFile::open(directory.join("preferences")),
+        drafts: crate::composer::drafts::DraftFile::open(directory.join("drafts")),
+    })
+}
+
+pub(crate) fn application_directory() -> io::Result<PathBuf> {
+    let (root, development) = data_root()?;
+    Ok(root.join(folder(development)))
+}
+
+fn data_root() -> io::Result<(PathBuf, bool)> {
+    let home = std::env::home_dir().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "could not find the home directory")
+    })?;
+    // An optimized local build still uses development data.
+    let installed = cfg!(all(feature = "installed", not(debug_assertions)));
+    Ok((home.join("Library").join("Application Support"), !installed))
+}
+
+#[cfg(feature = "snapshots")]
+pub(crate) fn config(data_root: &Path, development: bool) -> io::Result<EngineConfig> {
+    config_at(&data_root.join(folder(development)))
+}
+
+fn config_at(directory: &Path) -> io::Result<EngineConfig> {
+    fs::create_dir_all(directory)?;
+    Ok(EngineConfig::default().database_path(database_path(directory)))
+}
+
+pub(crate) fn database_path(directory: &Path) -> PathBuf {
+    directory.join("threads.sqlite3")
+}
+
+fn folder(development: bool) -> &'static str {
+    if development { "avcode-dev" } else { "avcode" }
+}
+
+#[derive(Default)]
+pub(crate) struct PreferenceFile {
+    pub(crate) value: Preferences,
+    writable_path: Option<PathBuf>,
+}
+
+impl PreferenceFile {
+    pub(crate) fn open(path: PathBuf) -> Self {
+        let text = (|| {
+            let mut text = String::new();
+            fs::File::open(&path)?
+                .take(MAX_PREFERENCE_BYTES + 1)
+                .read_to_string(&mut text)?;
+            if text.len() as u64 > MAX_PREFERENCE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "preferences file is too large",
+                ));
+            }
+            Ok::<_, io::Error>(text)
+        })();
+        match text {
+            Ok(text) => match Preferences::decode(&text) {
+                Some(value) => Self {
+                    value,
+                    writable_path: Some(path),
+                },
+                None => {
+                    log::warn!(
+                        "application preferences are incomplete or use an unsupported version"
+                    );
+                    Self::default()
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
+                writable_path: Some(path),
+                ..Self::default()
+            },
+            Err(error) => {
+                log::warn!("could not read application preferences: {error}");
+                Self::default()
+            }
+        }
+    }
+
+    pub(crate) fn save(&self) {
+        if let Some(path) = &self.writable_path
+            && let Err(error) = write_atomically(path, &self.value.encode())
+        {
+            log::warn!("could not save application preferences: {error}");
+        }
+    }
+}
+
+fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let staging = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&staging)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&staging, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn development_and_installed_copies_have_separate_databases() {
+        let root = Path::new("Application Support");
+        assert_eq!(
+            database_path(&root.join(folder(true))),
+            root.join("avcode-dev/threads.sqlite3")
+        );
+        assert_eq!(
+            database_path(&root.join(folder(false))),
+            root.join("avcode/threads.sqlite3")
+        );
+    }
+
+    #[test]
+    fn preferences_reopen_and_incompatible_versions_are_preserved() -> io::Result<()> {
+        use crate::preferences::Change;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("preferences");
+        let mut prefs = PreferenceFile::open(path.clone());
+        prefs.value.apply(Change::SidebarWidth(350));
+        prefs.save();
+        assert_eq!(PreferenceFile::open(path.clone()).value, prefs.value);
+        let future =
+            prefs
+                .value
+                .encode()
+                .replacen("avcode preferences 1", "avcode preferences 90", 1);
+        fs::write(&path, &future)?;
+        let mut prefs = PreferenceFile::open(path.clone());
+        assert_eq!(prefs.value, Preferences::default());
+        prefs.value.apply(Change::ToggleSidebar);
+        prefs.save();
+        assert_eq!(fs::read_to_string(&path)?, future);
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_preferences_file_opens_with_defaults_and_keeps_its_bytes() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("preferences");
+        let torn = "avcode preferences 1\nwidth\t350\nvisible\tfalse\ngrouping\tflat\nsort\tact";
+        fs::write(&path, torn)?;
+        let mut file = PreferenceFile::open(path.clone());
+        assert_eq!(file.value, Preferences::default());
+        file.value.apply(crate::preferences::Change::ToggleSidebar);
+        file.save();
+        assert_eq!(fs::read_to_string(path)?, torn);
+        Ok(())
+    }
+
+    #[test]
+    fn two_immediate_changes_persist_in_application_order() -> io::Result<()> {
+        use crate::preferences::{Appearance, Change};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("preferences");
+        let mut file = PreferenceFile::open(path.clone());
+        file.value.apply(Change::Appearance(Appearance::Light));
+        file.save();
+        file.value.apply(Change::Appearance(Appearance::Dark));
+        file.save();
+        assert_eq!(
+            PreferenceFile::open(path).value.appearance,
+            Appearance::Dark
+        );
+        Ok(())
+    }
+}

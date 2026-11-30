@@ -1,0 +1,80 @@
+use std::fs;
+
+use rusqlite::Connection;
+
+use super::{Failure, data, open};
+
+#[test]
+fn damaged_and_newer_databases_keep_their_original_bytes() {
+    let damaged = tempfile::tempdir().unwrap();
+    let database = data::database_path(damaged.path());
+    let original = b"this is a damaged thread database";
+    fs::write(&database, original).unwrap();
+    let error = open(damaged.path(), false).err().unwrap();
+    assert_eq!(error, Failure::Damaged);
+    assert_eq!(fs::read(&database).unwrap(), original);
+
+    let newer = tempfile::tempdir().unwrap();
+    drop(open(newer.path(), false).ok().unwrap());
+    let database = data::database_path(newer.path());
+    let connection = Connection::open(&database).unwrap();
+    connection.pragma_update(None, "user_version", 999).unwrap();
+    drop(connection);
+    let original = fs::read(&database).unwrap();
+    let error = open(newer.path(), false).err().unwrap();
+    assert_eq!(error, Failure::Newer);
+    assert_eq!(fs::read(&database).unwrap(), original);
+}
+
+#[test]
+fn a_locked_database_can_be_retried_after_the_lock_is_released() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = data::database_path(directory.path());
+    drop(open(directory.path(), false).ok().unwrap());
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let original = fs::read(&database).unwrap();
+    assert_eq!(open(directory.path(), false).err(), Some(Failure::Locked));
+    assert_eq!(fs::read(&database).unwrap(), original);
+    connection.execute_batch("ROLLBACK;").unwrap();
+    drop(connection);
+    assert!(open(directory.path(), false).is_ok());
+}
+
+#[test]
+fn another_avcode_engine_leaves_the_database_untouched_and_retryable() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = data::database_path(directory.path());
+    let first = open(directory.path(), false).ok().unwrap();
+    let original = fs::read(&database).unwrap();
+    assert_eq!(open(directory.path(), false).err(), Some(Failure::Locked));
+    assert_eq!(fs::read(database).unwrap(), original);
+    drop(first);
+    assert!(open(directory.path(), false).is_ok());
+}
+
+#[test]
+fn a_file_in_place_of_the_data_folder_is_left_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let blocked = directory.path().join("app-data");
+    fs::write(&blocked, b"existing file").unwrap();
+    assert_eq!(open(&blocked, false).err(), Some(Failure::Unavailable));
+    assert_eq!(fs::read(blocked).unwrap(), b"existing file");
+}
+
+#[test]
+fn unreadable_preferences_and_drafts_do_not_block_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let preferences = directory.path().join("preferences");
+    let drafts = directory.path().join("drafts");
+    fs::write(&preferences, b"avcode preferences 77\nwidth\t").unwrap();
+    fs::write(&drafts, [0xff, 0x00]).unwrap();
+    assert!(open(directory.path(), false).is_ok());
+    assert_eq!(
+        fs::read(preferences).unwrap(),
+        b"avcode preferences 77\nwidth\t"
+    );
+    assert_eq!(fs::read(drafts).unwrap(), [0xff, 0x00]);
+}

@@ -1,0 +1,121 @@
+//! The two shell-wide messages: list failure and the dismissible notice.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
+use gpui_kit::*;
+
+use super::super::WorkspaceView;
+use crate::surface::{IconButton, TextureCard, banner};
+use crate::theme;
+use crate::theme::scale::{border, control, icon, radius, space, typography};
+use crate::theme::tokens::{Palette, StateKind, SurfaceRole};
+
+impl WorkspaceView {
+    pub(super) fn shell_notice(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let notice = self.shell.notice.as_ref()?;
+        let palette = Palette::of(cx);
+        let failure = palette.state.tone(StateKind::Failure);
+        let dismiss = IconButton::new("dismiss-notice", "icons/close.svg", "Dismiss")
+            .on_click(cx.listener(|this, _, _, cx| this.dismiss_shell_notice(cx)));
+        Some(
+            div()
+                .absolute()
+                .bottom(space::LG)
+                .right(space::LG)
+                .left(self.visible_sidebar_width(window) + space::LG)
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .id("shell-notice")
+                        .role(Role::Alert)
+                        .max_w(theme::SWITCHER_WIDTH)
+                        .min_w_0()
+                        .child(
+                            TextureCard::new(SurfaceRole::Overlay)
+                                .rounded(radius::LG)
+                                .state_border(StateKind::Failure)
+                                .child(
+                                    banner(
+                                        message(
+                                            notice.clone(),
+                                            failure.mark.into(),
+                                            palette.text.primary.into(),
+                                        ),
+                                        [dismiss.into_any_element()],
+                                    )
+                                    .pl(space::MD)
+                                    .pr(space::XS)
+                                    .py(space::XS),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    pub(super) fn list_failure(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !self.list_failed {
+            return None;
+        }
+        let failure = Palette::of(cx).state.tone(StateKind::Failure);
+        let retrying = self.pending_list.is_some();
+        let retry = Button::new("retry-list")
+            .small()
+            .secondary()
+            .label(if retrying { "Retrying…" } else { "Retry" })
+            .disabled(retrying)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.refresh_threads();
+                cx.notify();
+            }));
+        Some(
+            banner(
+                message(
+                    "Couldn’t load the thread list.".into(),
+                    failure.mark.into(),
+                    failure.foreground.into(),
+                ),
+                [retry.into_any_element()],
+            )
+            .id("thread-list-failure")
+            .test_support()
+            .role(Role::Alert)
+            .flex_none()
+            .min_h(control::LIST_ROW + space::SM)
+            .px(space::MD)
+            .py(space::XXS)
+            .bg(failure.background)
+            .border_b(border::hairline(window.scale_factor()))
+            .border_color(failure.border),
+        )
+    }
+}
+
+fn message(text: SharedString, mark: Hsla, color: Hsla) -> Div {
+    h_flex()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            svg()
+                .path("icons/circle-x.svg")
+                .size(icon::XS)
+                .flex_none()
+                .text_color(mark),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .text_size(typography::LABEL.size)
+                .line_height(typography::LABEL.line_height)
+                .text_color(color)
+                .child(text),
+        )
+}
