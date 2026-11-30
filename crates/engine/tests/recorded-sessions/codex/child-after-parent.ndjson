@@ -1,0 +1,5 @@
+# Codex app-server v2, 0.171 shape. Written by hand from native subagent approval frames.
+# Guesses: ids and delivery of parent completion and a late child request before the reply.
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}
+{"method":"item/commandExecution/requestApproval","id":17,"params":{"kind":"command","threadId":"child-thread","turnId":"child-turn","itemId":"after-parent","startedAtMs":1,"environmentId":"local","command":"printf hello","cwd":"{{cwd}}","availableDecisions":["accept","cancel"]}}
+{"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress"}}}

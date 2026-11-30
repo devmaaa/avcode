@@ -1,0 +1,2 @@
+# Codex app-server v2, 0.171 shape. Written by hand using the MCP tool-call elicitation.
+{"method":"mcpServer/elicitation/request","id":"own","params":{"threadId":"codex-thread","turnId":null,"serverName":"{{mcp_server}}","environmentId":null,"mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"avcode_delegate"},"message":"Allow this tool call?","requestedSchema":{"type":"object","properties":{}}}}

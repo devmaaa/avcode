@@ -1,0 +1,8 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the server request lifecycle docs.
+# Guesses: a request withdrawn before the person answers, and reused spellings for string and numeric ids.
+{"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress"}}}
+{"id":"7","method":"item/commandExecution/requestApproval","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"shell","command":"printf hello","cwd":"{{cwd}}"}}
+{"method":"serverRequest/resolved","params":{"threadId":"codex-thread","requestId":7}}
+{"method":"serverRequest/resolved","params":{"threadId":"codex-thread","requestId":"7"}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"commandExecution","id":"shell","command":"printf hello","status":"declined"}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"interrupted"}}}

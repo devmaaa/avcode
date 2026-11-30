@@ -1,0 +1,11 @@
+# Hand-written from Codex app-server 0.171.0 text and reasoning notification schemas.
+# Synthetic timing, content, and failed completion snapshot.
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"comment","delta":""}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"comment","type":"agentMessage","phase":"commentary","text":"Checking."}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"answer","delta":"One "}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":"One two."}}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"r","summaryIndex":0,"delta":"Summary 0"}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"r","contentIndex":0,"delta":"Thought 0"}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"r","contentIndex":1,"delta":"Thought 1"}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"r","type":"reasoning","summary":["Summary 0","Summary 1"],"content":["Thought 0","Thought 1"]}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"failed","error":{"codexErrorInfo":"unauthorized","message":"PRIVATE"},"items":[{"id":"answer","type":"agentMessage","text":"One two."},{"id":"partial","type":"agentMessage","text":"Partial answer."}]}}}

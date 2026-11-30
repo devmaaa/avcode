@@ -1,0 +1,4 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the thread resume docs.
+# Guesses: ids, chosen sandbox settings and omitted non-permission metadata from the resume response.
+{"id":2,"result":{"thread":{"id":"codex-thread","turns":[]},"approvalPolicy":"untrusted","approvalsReviewer":"user","cwd":"{{cwd}}","sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}}
+{"method":"thread/started","params":{"thread":{"id":"codex-thread","turns":[]}}}

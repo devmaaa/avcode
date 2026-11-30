@@ -1,0 +1,4 @@
+# Written by hand from app-server v2 native ancestry and user input request types.
+{"method":"thread/started","params":{"thread":{"id":"child-thread","parentThreadId":"codex-thread"}}}
+{"method":"turn/started","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"inProgress"}}}
+{"id":29,"method":"item/tool/requestUserInput","params":{"threadId":"child-thread","turnId":"child-turn","itemId":"label","questions":[{"id":"label","header":"Label","question":"What label should I use?","options":null,"isSecret":false,"isOther":true}],"isBlocking":false,"autoResolutionMs":1}}

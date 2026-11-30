@@ -1,0 +1,6 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the app-server docs.
+# Guesses: the future method, item type and extra fields are invented for forward compatibility.
+{"method":"item/newThing/updated","params":{"threadId":"codex-thread","turnId":"turn-1","data":"unknown"}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"future","type":"toolNotYetKnown"}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"answer","type":"agentMessage","text":"Still working.","additionalField":true}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}},"extraEnvelopeField":true}

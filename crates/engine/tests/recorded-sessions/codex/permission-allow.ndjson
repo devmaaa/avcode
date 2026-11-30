@@ -1,0 +1,8 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the approval docs.
+# Guesses: command text, string request id and abbreviated items.
+{"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"commandExecution","id":"shell","command":"printf hello","status":"inProgress"}}}
+{"id":"permission","method":"item/commandExecution/requestApproval","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"shell","command":"printf hello","cwd":"{{cwd}}","kind":"command","startedAtMs":1,"environmentId":"local","availableDecisions":["accept","cancel"]}}
+{"method":"serverRequest/resolved","params":{"threadId":"codex-thread","requestId":"permission"}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"commandExecution","id":"shell","command":"printf hello","status":"completed","aggregatedOutput":"hello","exitCode":0}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}

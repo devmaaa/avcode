@@ -1,0 +1,24 @@
+# Codex app-server v2 0.171-shaped. Written by hand from the app-server types and Codex ACP's routing.
+# Guesses: order of notifications, failed and interrupted child turns before the parent finishes, and sample IDs.
+{"method":"item/agentMessage/delta","params":{"threadId":"alpha","turnId":"a","itemId":"message","delta":"Child "}}
+{"method":"thread/started","params":{"thread":{"id":"nested","parentThreadId":"alpha","agentNickname":"Nested"}}}
+{"method":"item/completed","params":{"threadId":"nested","turnId":"n","item":{"type":"agentMessage","id":"message","text":"Nested answer."}}}
+{"method":"thread/started","params":{"thread":{"id":"unrelated","parentThreadId":"somewhere-else"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"unrelated","turnId":"u","itemId":"message","delta":"Unrelated."}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent","status":"inProgress","senderThreadId":"codex-thread","receiverThreadIds":[]}}}
+{"method":"thread/started","params":{"thread":{"id":"beta","parentThreadId":"codex-thread","agentNickname":"Reader"}}}
+{"method":"item/completed","params":{"threadId":"beta","turnId":"b","item":{"type":"agentMessage","id":"message","text":"Other child."}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"message","delta":"Parent answer."}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent","status":"completed","senderThreadId":"codex-thread","receiverThreadIds":["alpha"],"agentsStates":{"alpha":{"status":"running","message":null}}}}}
+{"method":"item/completed","params":{"threadId":"alpha","turnId":"a","item":{"type":"agentMessage","id":"message","text":"Child "}}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"alpha","turnId":"a","itemId":"reasoning","delta":"Check build.","contentIndex":0}}
+{"method":"item/started","params":{"threadId":"alpha","turnId":"a","item":{"type":"commandExecution","id":"cmd","status":"inProgress","command":"printf hello","cwd":"{{cwd}}"}}}
+{"method":"item/commandExecution/requestApproval","id":31,"params":{"threadId":"alpha","turnId":"a","itemId":"cmd","command":"printf hello","cwd":"{{cwd}}"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"alpha","turnId":"a","itemId":"cmd","delta":"hello"}}
+{"method":"item/completed","params":{"threadId":"alpha","turnId":"a","item":{"type":"commandExecution","id":"cmd","status":"completed","command":"printf hello","aggregatedOutput":"hello","exitCode":0}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"alpha","turnId":"a","itemId":"malformed","delta":false}}
+{"method":"turn/completed","params":{"threadId":"beta","turn":{"id":"b","status":"failed","items":[{"type":"plan","id":"final-plan","text":"Check build configuration."}]}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"wait","tool":"wait","status":"completed","senderThreadId":"codex-thread","receiverThreadIds":["beta"],"agentsStates":{"beta":{"status":"running","message":null}}}}}
+{"method":"turn/completed","params":{"threadId":"nested","turn":{"id":"n","status":"interrupted"}}}
+{"method":"turn/completed","params":{"threadId":"alpha","turn":{"id":"a","status":"completed"}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}

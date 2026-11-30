@@ -1,0 +1,6 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the tagged turn processor.
+# Guesses: ids, timing, abbreviated fields and a root turn started by the harness just before the reply.
+{"method":"turn/started","params":{"threadId":"codex-thread","turn":{"id":"background","rootTurnId":"background","status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"background","itemId":"answer","delta":"Earlier output."}}
+{"id":3,"result":{"turn":{"id":"background","rootTurnId":"background","status":"inProgress"}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"background","rootTurnId":"background","status":"completed"}}}

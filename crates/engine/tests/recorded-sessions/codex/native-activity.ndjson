@@ -1,0 +1,7 @@
+# Hand-written from the Codex app-server 0.156.1 native activity notifications.
+# Synthetic ids and reply. The parent reports completion using a different item id.
+{"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"subAgentActivity","id":"spawn-reader","kind":"started","agentThreadId":"reader","agentPath":"/root/reader"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"reader","turnId":"child-turn","itemId":"answer","delta":"Found it."}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"subAgentActivity","id":"stop-reader","kind":"completed","agentThreadId":"reader","agentPath":"/root/reader"}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}

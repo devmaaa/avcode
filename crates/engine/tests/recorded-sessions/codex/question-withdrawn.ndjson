@@ -1,0 +1,2 @@
+# Written by hand from app-server's server request resolution notification.
+{"method":"serverRequest/resolved","params":{"threadId":"codex-thread","requestId":"typed-form"}}

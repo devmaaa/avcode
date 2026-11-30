@@ -1,0 +1,11 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the turn and item schemas.
+# Guesses: a late old delta after a new turn starts, a new delta before the turn/start response,
+# and a notification with no owner. These deliberately exercise out-of-order input.
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"answer","delta":"old output"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-2","itemId":"answer","delta":"Second "}}
+{"id":4,"result":{"turn":{"id":"turn-2","rootTurnId":"{{root-4}}","status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"answer","delta":"more old output"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"other-thread","turnId":"turn-2","itemId":"answer","delta":"other thread"}}
+{"method":"item/agentMessage/delta","params":{"itemId":"answer","delta":"unowned"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-2","itemId":"answer","delta":"turn."}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-2","status":"completed"}}}
