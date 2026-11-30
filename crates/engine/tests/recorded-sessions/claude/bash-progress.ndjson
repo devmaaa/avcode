@@ -1,0 +1,6 @@
+# Written by hand from Claude Agent SDK tool_progress frames and Claude Code 2.1.301 stream-json tool results.
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"running-bash","name":"Bash","input":{"command":"printf finished"}}]}}
+{"type":"tool_progress","tool_use_id":"running-bash","tool_name":"Bash","elapsed_time_seconds":3}
+{"type":"user","tool_use_result":{"stdout":"finished","stderr":"","interrupted":false},"message":{"content":[{"type":"tool_result","tool_use_id":"running-bash","content":"finished"}]}}
+{"type":"tool_progress","tool_use_id":"running-bash","tool_name":"Bash","elapsed_time_seconds":4}
+{"type":"result","subtype":"success","user_message_uuid":"{{prompt}}"}

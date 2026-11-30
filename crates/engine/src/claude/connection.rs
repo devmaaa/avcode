@@ -1,0 +1,354 @@
+//! Runs Claude's stdout router for the lifetime of the process, even when the
+//! thread task is not running a turn.
+
+mod routing;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use super::Mode;
+use super::correlation::Correlation;
+use super::error::Error;
+use super::mode::StartupMode;
+use super::protocol;
+use crate::harness_process::{Input, Process, ProcessError, Reader};
+use routing::{RouteStatus, Router};
+
+const CONTROL_WAIT: Duration = Duration::from_secs(5);
+const QUEUE: usize = 16;
+
+#[derive(Debug)]
+pub(super) struct Connection {
+    mode: watch::Sender<Mode>,
+    process: Process,
+    task: JoinHandle<()>,
+    attach: mpsc::Sender<(Route, oneshot::Sender<()>)>,
+    terminal: watch::Receiver<Option<Arc<ProcessError>>>,
+    initialized: oneshot::Receiver<bool>,
+    mode_reply: watch::Receiver<Option<ModeReply>>,
+    pub(super) late: crate::late_frames::Receiver<Value>,
+}
+
+#[derive(Clone, Debug)]
+struct ModeReply {
+    id: String,
+    accepted: bool,
+    mode: Option<String>,
+}
+
+#[derive(Debug)]
+struct Route {
+    correlation: Correlation,
+    interrupt_id: String,
+    bytes: usize,
+    frames: mpsc::Sender<Frame>,
+}
+
+pub(super) enum Frame {
+    Output(Box<[u8]>),
+    BudgetExceeded,
+    InterruptAck(bool),
+    DidNotStart,
+    Started,
+    SessionChanged(String),
+    InitialMode(StartupMode),
+    ReportedMode(Mode),
+}
+
+impl Connection {
+    pub(super) fn new(
+        process: Process,
+        mut reader: Reader,
+        mode: Mode,
+        session_id: String,
+    ) -> Self {
+        let (attach, mut attachments) = mpsc::channel::<(Route, oneshot::Sender<()>)>(1);
+        let (failed, terminal) = watch::channel(None);
+        let (initialize, initialized) = oneshot::channel();
+        let (mode_replies, mode_reply) = watch::channel(None);
+        let (mode, expected_mode) = watch::channel(mode);
+        let (late_sender, late) = crate::late_frames::channel();
+        let mut router = Router::new(
+            process.input.clone(),
+            initialize,
+            mode_replies,
+            session_id,
+            expected_mode,
+            late_sender,
+        );
+        let task = tokio::spawn(async move {
+            loop {
+                let result = tokio::select! {
+                    biased;
+                    line = reader.receive() => match line {
+                        Ok(line) => router.line(&line).await,
+                        Err(error) => Err(error),
+                    },
+                    route = attachments.recv() => {
+                        let Some((route, ready)) = route else { return };
+                        router.attach(route).await;
+                        let _ = ready.send(());
+                        Ok(RouteStatus::Continue)
+                    }
+                };
+                if matches!(result, Ok(RouteStatus::Stop)) {
+                    reader.stop().await;
+                    return;
+                }
+                if let Err(error) = result {
+                    if let ProcessError::Exit { stderr, .. } = &error {
+                        // Stderr can contain file contents or login data; retain only
+                        // its diagnostic category and size in the local log.
+                        log::debug!(
+                            "Claude Code exited with {} bytes of retained stderr",
+                            stderr.text().len()
+                        );
+                    } else {
+                        reader.stop().await;
+                    }
+                    failed.send_replace(Some(Arc::new(error)));
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        Self {
+            mode,
+            process,
+            task,
+            attach,
+            terminal,
+            initialized,
+            mode_reply,
+            late,
+        }
+    }
+
+    pub(super) async fn initialize(&mut self) -> Result<(), Error> {
+        self.send(protocol::initialize()).await?;
+        match tokio::time::timeout(CONTROL_WAIT, &mut self.initialized).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(Error::InitializeRejected),
+            Ok(Err(_)) => Err(self.reader_error()),
+            Err(_) => Err(Error::InitializeTimeout),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.attach.is_closed() || self.terminal.borrow().is_some()
+    }
+
+    pub(super) fn mode(&self) -> Mode {
+        *self.mode.borrow()
+    }
+
+    pub(super) fn remember_mode(&self, mode: Mode) {
+        self.mode.send_replace(mode);
+    }
+
+    pub(super) async fn ensure_mode(&self, mode: Mode) -> Result<(), Error> {
+        if self.mode() != mode {
+            self.set_mode(mode).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn set_mode(&self, mode: Mode) -> Result<(), Error> {
+        let previous = self.mode.send_replace(mode);
+        let result = self.confirm_mode(mode).await;
+        match result {
+            Err(Error::ModeNarrower(reported)) => self.remember_mode(reported),
+            Err(_) => self.remember_mode(previous),
+            Ok(()) => {}
+        }
+        result
+    }
+
+    async fn confirm_mode(&self, mode: Mode) -> Result<(), Error> {
+        let id = format!("{}{}", protocol::MODE_ID_PREFIX, Uuid::new_v4());
+        let mut replies = self.mode_reply.clone();
+        self.send(protocol::set_permission_mode(&id, mode)).await?;
+        let reply = tokio::time::timeout(
+            CONTROL_WAIT,
+            replies.wait_for(|reply| reply.as_ref().is_some_and(|reply| reply.id == id)),
+        )
+        .await
+        .map_err(|_| Error::ModeTimeout)?
+        .map_err(|_| self.reader_error())?;
+        let reply = reply.as_ref().ok_or(Error::ModeTimeout)?;
+        if !reply.accepted {
+            return Err(Error::ModeRejected);
+        }
+        if let Some(reported) = &reply.mode {
+            match Mode::reported(reported) {
+                Some(reported) if reported == mode => {}
+                Some(reported) if reported.0 < mode.0 => return Err(Error::ModeNarrower(reported)),
+                _ => return Err(Error::ModeMismatch),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn route(&self, id: String) -> Result<mpsc::Receiver<Frame>, Error> {
+        let (send, receive) = mpsc::channel(QUEUE);
+        let route = Route {
+            interrupt_id: protocol::interrupt_id(&id),
+            correlation: Correlation::new(id),
+            bytes: 0,
+            frames: send,
+        };
+        let (ready, attached) = oneshot::channel();
+        self.attach
+            .send((route, ready))
+            .await
+            .map_err(|_| self.reader_error())?;
+        attached.await.map_err(|_| self.reader_error())?;
+        Ok(receive)
+    }
+
+    pub(super) fn reader_error(&self) -> Error {
+        self.terminal
+            .borrow()
+            .clone()
+            .map_or(Error::ReaderStopped, Error::Process)
+    }
+
+    pub(super) async fn send(&self, value: Value) -> Result<(), Error> {
+        match send(&self.process.input, &value).await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.explain_write(error).await),
+        }
+    }
+
+    pub(super) async fn send_prompt(&self, value: Value) -> Result<(), Error> {
+        match send(&self.process.input, &value).await {
+            Ok(()) => Ok(()),
+            Err(error @ ProcessError::Write(_)) => {
+                let unsent = matches!(&error, ProcessError::Write(write)
+                    if !write.line_sent && write.source.kind() == std::io::ErrorKind::BrokenPipe);
+                let error = self.explain_write(error).await;
+                Err(if unsent {
+                    Error::PromptNotSent(Box::new(error))
+                } else {
+                    error
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn explain_write(&self, error: ProcessError) -> Error {
+        if matches!(&error, ProcessError::Write(write)
+            if write.source.kind() == std::io::ErrorKind::BrokenPipe)
+        {
+            // A startup exit can close stdin before its diagnostic reaches
+            // the reader. Let the reader collect it through EOF.
+            let mut terminal = self.terminal.clone();
+            let exit = tokio::time::timeout(CONTROL_WAIT, terminal.wait_for(Option::is_some)).await;
+            if let Ok(Ok(error)) = exit {
+                return error.clone().map_or(Error::ReaderStopped, Error::Process);
+            }
+        }
+        error.into()
+    }
+
+    pub(super) async fn stop(&self) {
+        self.process.stop().await;
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.process.stop_blocking();
+        self.task.abort();
+    }
+}
+
+async fn send(input: &Input, value: &Value) -> Result<(), ProcessError> {
+    let line = serde_json::to_vec(value).map_err(|error| ProcessError::Encode(error.into()))?;
+    tokio::time::timeout(CONTROL_WAIT, input.send_line(line))
+        .await
+        .map_err(|_| ProcessError::WriteTimeout)?
+        .map_err(ProcessError::Write)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::process::Command;
+
+    use super::*;
+    use crate::driver::{Turn, TurnOutput};
+    use crate::harness_process::ProcessGroups;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn a_running_turn_stays_alive_through_an_entirely_silent_foreground_tool() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r#"
+            read -r initialize
+            printf '%s\n' '{"type":"control_response","response":{"request_id":"avcode-initialize","subtype":"success","response":{"permissionMode":"default"}}}'
+            read -r prompt
+            printf '%s\n' '{"type":"command_lifecycle","command_uuid":"prompt-id","state":"started"}'
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Running tool."}]}}'
+            read -r release
+            printf '%s\n' '{"type":"result","subtype":"success"}'
+        "#]);
+        let (process, reader) = Process::spawn(&ProcessGroups::default(), &mut command).unwrap();
+        let release = process.input.clone();
+        let mode = avcode_events::PermissionMode::Ask;
+        let mut connection = Connection::new(process, reader, Mode(mode), "session-id".into());
+        connection.initialize().await.unwrap();
+        let frames = connection.route("prompt-id".into()).await.unwrap();
+        let (output, mut events) = mpsc::unbounded_channel();
+        let (_cancel, cancel) = watch::channel(false);
+        let turn = Turn::new(output, cancel, watch::channel(mode).1).with_wake_receipt(true);
+
+        let running = tokio::spawn(async move {
+            super::super::Exchange::new(
+                &connection,
+                &turn,
+                frames,
+                crate::claude::translate::History::default(),
+                "prompt-id",
+                &mut "session-id".into(),
+            )
+            .run(protocol::prompt("Start", "prompt-id"), true)
+            .await
+        });
+        assert!(matches!(
+            tokio::time::timeout(TEST_TIMEOUT, events.recv())
+                .await
+                .unwrap(),
+            Some(TurnOutput::PromptAccepted)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(TEST_TIMEOUT, events.recv())
+                .await
+                .unwrap(),
+            Some(TurnOutput::Event(
+                avcode_events::ThreadEvent::MessageChunk { .. }
+            ))
+        ));
+
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(240)).await;
+        assert!(!running.is_finished());
+        tokio::time::resume();
+        release.send_line(b"release".to_vec()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(TEST_TIMEOUT, running)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            avcode_events::StopReason::Completed
+        );
+    }
+}

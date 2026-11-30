@@ -1,0 +1,10 @@
+# Claude Code 2.1.332 base shape. Written by hand.
+# Guess: malformed JSON and new message types can be interspersed with normal frames.
+# The unknown message and extra fields are intentionally invented. The malformed line is intentional.
+{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"{{session}}","permissionMode":"default"}
+{"type":"new_message_kind","session_id":"{{session}}"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"message-1"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Still ","new_delta_field":"example"}}}
+{"type":"malformed"
+{"type":"assistant","future_field":{"opaque":true},"message":{"id":"message-1","content":[{"type":"text","text":"Still here."}]}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"{{session}}"}

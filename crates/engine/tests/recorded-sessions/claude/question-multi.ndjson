@@ -1,0 +1,2 @@
+# Written by hand from Claude's AskUserQuestion input and stdio control envelope.
+{"type":"control_request","request_id":"check-choices","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"choose-checks","input":{"questions":[{"question":"Which checks?","header":"Checks","multiSelect":true,"options":[{"label":"Tests"},{"label":"Lint"}]},{"question":"Which scope?","header":"Scope","multiSelect":false,"options":[{"label":"Workspace"}]}]}}}

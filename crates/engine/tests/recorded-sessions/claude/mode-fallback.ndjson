@@ -1,0 +1,3 @@
+# Claude Code 2.1.332 shape. Written by hand. The init follows the captured read session.
+# Replay covers an Auto review launch reporting the mode it could actually use.
+{"type":"system","subtype":"init","permissionMode":"default"}

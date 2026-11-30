@@ -1,0 +1,4 @@
+# Claude Code 2.1.332 shape. Written by hand from SDK search result and server tool content block types.
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","name":"web_search","id":"srvsearch","input":{"query":"Rust"}}}}
+{"type":"assistant","message":{"content":[{"type":"server_tool_use","name":"web_search","id":"srvsearch","input":{"query":"Rust"}},{"type":"web_search_tool_result","tool_use_id":"srvsearch","content":[{"type":"web_search_result","title":"Rust language","url":"https://www.rust-lang.org/","encrypted_content":"opaque-private-data"}]},{"type":"text","text":"Rust search answer."}]}}
+{"type":"result","subtype":"success"}

@@ -1,0 +1,9 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: a full assistant envelope can carry multiple blocks and omit a previously streamed block, shifting the array positions.
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"sparse"}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Already "}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}}
+{"type":"assistant","message":{"id":"sparse","content":[{"type":"text","text":"Already streamed."},{"type":"text","text":" Extra block."}]}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":" Extra block."}}}
+{"type":"result","subtype":"success"}

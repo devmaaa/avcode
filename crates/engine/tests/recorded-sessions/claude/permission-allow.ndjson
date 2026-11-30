@@ -1,0 +1,12 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guesses: can_use_tool carries tool_use_id; Claude can keep streaming text while waiting for our answer.
+# can_use_tool and its allow reply follow Zeron's stdio control messages, not the captured Read.
+# The progress while waiting and the answer are illustrative. The transport test specifies the stdin reply.
+{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"{{session}}","permissionMode":"default"}
+{"type":"assistant","message":{"id":"message-1","role":"assistant","content":[{"type":"tool_use","id":"tool-print","name":"Bash","input":{"command":"printf done"}}]}}
+{"type":"control_request","request_id":"request-permission","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-print","input":{"command":"printf done"}}}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"message-wait"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Waiting for permission. "}}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-print","content":"done"}]}}
+{"type":"assistant","message":{"id":"message-2","content":[{"type":"text","text":"The command ran."}]}}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"{{session}}"}

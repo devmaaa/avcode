@@ -1,0 +1,3 @@
+# Claude Code 2.1.332 shape. Written by hand to exercise an unexpected replacement on resume.
+{"type":"system","subtype":"init","session_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","permissionMode":"default"}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}

@@ -1,0 +1,28 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: full assistant envelopes can contain multiple tool blocks.
+# Thinking follows Anthropic's Messages streaming schema. Tool envelopes follow captured Read and Zeron.
+# Edit inputs and Bash output are representative. Diff snippets are inferred from a successful Edit.
+{"type":"system","subtype":"init","session_id":"{{session}}","claude_code_version":"2.1.332","permissionMode":"default"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"message-1","role":"assistant","model":"test-model"}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Check first."}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"example"}}}
+{"type":"assistant","uuid":"frame-1","message":{"id":"message-1","content":[{"type":"thinking","thinking":"Check first.","signature":"example"}]}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0}}
+{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool-edit","name":"Edit","input":{}}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"greeting.txt\","}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"old_string\":\"hello\",\"new_string\":\"hello again\"}"}}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":1}}
+{"type":"assistant","uuid":"frame-2","message":{"id":"message-1","content":[{"type":"tool_use","id":"tool-edit","name":"Edit","input":{"file_path":"greeting.txt","old_string":"hello","new_string":"hello again"}}]}}
+{"type":"assistant","message":{"id":"message-1","content":[{"type":"tool_use","id":"tool-shell","name":"Bash","input":{"command":"printf 'hello again\\n'","description":"Print the greeting"}},{"type":"tool_use","id":"tool-missing","name":"Read","input":{"file_path":"missing.txt","offset":3}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-shell","content":"hello again\n"},{"type":"tool_result","tool_use_id":"tool-missing","is_error":true,"content":"File does not exist."},{"type":"tool_result","tool_use_id":"tool-edit","content":[{"type":"text","text":"File updated."}]}]}}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"message-2"}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hel"}}}
+{"type":"assistant","uuid":"frame-3","message":{"id":"message-2","content":[{"type":"text","text":"Hello 🦀"}]}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo 🦀"}}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0}}
+{"type":"assistant","uuid":"frame-4","message":{"id":"message-2","content":[{"type":"text","text":" and goodbye."}]}}
+{"type":"assistant","uuid":"frame-4","message":{"id":"message-2","content":[{"type":"text","text":" and goodbye."}]}}
+{"type":"assistant","message":{"id":"message-3","content":[{"type":"text","text":" Again."},{"type":"text","text":" Again."}]}}
+{"type":"assistant","message":{"id":"message-3","content":[{"type":"text","text":" Again."},{"type":"text","text":" Again."}]}}
+{"type":"result","subtype":"success","session_id":"{{session}}","is_error":false,"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":12}}

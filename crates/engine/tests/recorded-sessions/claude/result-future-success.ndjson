@@ -1,0 +1,2 @@
+# Claude Code 2.1.332 shape. Written by hand to simulate a new result subtype.
+{"type":"result","subtype":"future_success","is_error":false,"stop_reason":"end_turn"}

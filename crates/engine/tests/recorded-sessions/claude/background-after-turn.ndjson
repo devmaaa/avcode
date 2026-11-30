@@ -1,0 +1,11 @@
+# Written by hand from Claude Code 2.1.228 stream-json and Claude Agent SDK 0.2.111 observations.
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"agent-old","name":"Agent","input":{"description":"Check the notes","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","task_id":"task-old","tool_use_id":"agent-old","task_type":"local_agent","is_backgrounded":true}
+{"type":"user","tool_use_result":{"status":"async_launched","agentId":"task-old"},"message":{"content":[{"type":"tool_result","tool_use_id":"agent-old","content":"Async agent launched."}]}}
+{"type":"result","subtype":"success","user_message_uuid":"{{prompt}}"}
+{"type":"assistant","parent_tool_use_id":"agent-old","message":{"id":"late-child","content":[{"type":"text","text":"Late answer."}]}}
+{"type":"system","subtype":"task_notification","task_id":"task-other","tool_use_id":"agent-other","status":"completed"}
+{"type":"system","subtype":"task_updated","task_id":"task-old","patch":{"status":"completed"}}
+{"type":"system","subtype":"task_notification","task_id":"task-old","tool_use_id":"agent-old","status":"completed"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Unsolicited parent text."}]}}
+{"type":"result","subtype":"success","origin":{"kind":"task-notification"}}

@@ -1,0 +1,6 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: a background wake may write init, assistant and result after another prompt is queued but before it starts.
+# The frame shapes follow Zeron's lifecycle notes and T3 Code's wake recordings. Exact ordering is illustrative.
+{"type":"system","subtype":"init","permissionMode":"default"}
+{"type":"assistant","message":{"id":"wake","content":[{"type":"text","text":"Text from a background wake."}]}}
+{"type":"result","subtype":"success"}

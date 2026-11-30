@@ -1,0 +1,2 @@
+# Claude Code 2.1.301 shape. Independently written using OpenCode’s Claude stream-json recordings as protocol evidence.
+{"type":"control_response","response":{"subtype":"success","request_id":"avcode-initialize","response":{"current_permission_mode":"default","account":{"apiProvider":"firstParty"}}}}

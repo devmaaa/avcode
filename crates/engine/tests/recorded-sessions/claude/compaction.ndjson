@@ -1,0 +1,8 @@
+# Claude Code 2.1.301 and Claude Agent SDK 0.3.276 shapes. Written by hand from compaction frames and stream-json results.
+{"type":"system","subtype":"status","status":"compacting"}
+{"type":"system","subtype":"compact_boundary","uuid":"first-boundary","compact_metadata":{"trigger":"manual","pre_tokens":500,"post_tokens":50}}
+{"type":"user","isReplay":false,"isMeta":true,"message":{"content":[{"type":"text","text":"Private compacted summary."}]}}
+{"type":"system","subtype":"compact_boundary","uuid":"first-boundary","compact_metadata":{"trigger":"manual","pre_tokens":500,"post_tokens":50}}
+{"type":"system","subtype":"compact_boundary","uuid":"second-boundary","compact_metadata":{"trigger":"auto","pre_tokens":600,"post_tokens":60}}
+{"type":"system","subtype":"status","status":"compacting"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["private failure detail"]}
