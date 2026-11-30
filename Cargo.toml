@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/events", "crates/engine", "crates/app"]
+members = ["crates/events", "crates/engine", "crates/app", "crates/replay-harness", "crates/storage", "crates/discovery", "crates/mcp-bridge"]
 default-members = ["crates/app"]
 
 [workspace.package]
@@ -10,22 +10,36 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+avcode-discovery = { path = "crates/discovery" }
 avcode-events = { path = "crates/events" }
 avcode-engine = { path = "crates/engine" }
+avcode-mcp-bridge = { path = "crates/mcp-bridge" }
+avcode-storage = { path = "crates/storage" }
 
 # GPUI and gpui-component arrive through gpui-kit, which pins one snapshot of
 # Zed's GPUI. Pinned exactly and moved on purpose, in its own change.
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+# Match GPUI Component's Tree-sitter dependency for incremental edit positions.
+tree-sitter = "=0.26.13"
+unicode-segmentation = "1"
 
 # The 1.53 line is a Tokio LTS release (fixes backported until September 2027).
 tokio = { version = "~1.53", default-features = false }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1"
+getrandom = "0.4"
+libc = "0.2"
+sha2 = "0.10"
+subtle = "2"
+uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 unused_qualifications = "warn"
@@ -45,6 +59,12 @@ uninlined_format_args = "warn"
 manual_let_else = "warn"
 explicit_iter_loop = "warn"
 large_futures = "warn"
+# Size and failure rules from docs/engineering.md; thresholds are in clippy.toml.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
 
 [profile.dev]
 # Dependencies are compiled once and optimised, so that GPUI draws at a usable
