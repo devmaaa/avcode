@@ -1,0 +1,287 @@
+//! Asynchronous access to thread records and logs on the storage thread.
+
+mod backend;
+mod delegation;
+pub(crate) mod opening;
+mod updates;
+mod writer;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use avcode_events::{EngineEvent, ReplayPage, RequestId, Seq, ThreadId, ThreadLogEntry};
+use avcode_storage::{ThreadChange, ThreadRecord};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::event_delivery::EventSender;
+use crate::thread_log::{LogError, LogStore};
+use crate::turn_stop::TurnEndCommit;
+
+use self::backend::Backend;
+pub(crate) use self::writer::StorageThread;
+
+const QUEUE_CAPACITY: usize = 64;
+pub(crate) const MAX_APPEND_BATCH: usize = 64;
+
+#[derive(Debug)]
+pub(crate) enum StorageConfig {
+    Memory(Arc<dyn LogStore>),
+    Disk(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadStore {
+    sender: mpsc::Sender<Work>,
+    durable: bool,
+}
+
+enum Work {
+    Operation(Box<dyn FnOnce(&mut Backend) + Send>),
+    Append(Append),
+    Shutdown,
+}
+
+struct Append {
+    thread: ThreadId,
+    entries: Vec<ThreadLogEntry>,
+    live: bool,
+    end: Option<TurnEndCommit>,
+    ack: oneshot::Sender<Result<(), LogError>>,
+}
+
+impl ThreadStore {
+    pub(crate) fn start(
+        config: StorageConfig,
+        events: EventSender,
+    ) -> std::io::Result<(Self, Vec<ThreadId>, Option<StorageThread>)> {
+        let (sender, inbox) = mpsc::channel(QUEUE_CAPACITY);
+        let durable = matches!(config, StorageConfig::Disk(_));
+        let (worker, ids) = StorageThread::start(config, sender.clone(), inbox, events)?;
+        Ok((Self { sender, durable }, ids, Some(worker)))
+    }
+
+    async fn ask<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Backend) -> Result<T, LogError> + Send + 'static,
+    ) -> Result<T, LogError> {
+        let (ack, reply) = oneshot::channel();
+        self.send(
+            Work::Operation(Box::new(move |backend| {
+                let _ = ack.send(operation(backend));
+            })),
+            reply,
+        )
+        .await
+    }
+
+    async fn send<T>(
+        &self,
+        work: Work,
+        reply: oneshot::Receiver<Result<T, LogError>>,
+    ) -> Result<T, LogError> {
+        self.sender.send(work).await.map_err(|_| unavailable())?;
+        reply.await.map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn create(
+        &self,
+        record: ThreadRecord,
+        entries: Vec<ThreadLogEntry>,
+        request: Option<RequestId>,
+    ) -> Result<(), LogError> {
+        self.ask(move |store| {
+            let summary = store.create(record, &entries)?;
+            store
+                .events
+                .publish_from_writer(EngineEvent::ThreadStarted {
+                    request,
+                    thread: summary.info.clone(),
+                });
+            store.publish_entries(&summary.info.id, &entries, true);
+            store
+                .events
+                .publish_from_writer(EngineEvent::ThreadSummaryChanged { summary });
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn thread(&self, thread: &ThreadId) -> Result<ThreadRecord, LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| store.thread(&thread)).await
+    }
+
+    pub(crate) async fn used_thread_id(&self, thread: &ThreadId) -> Result<bool, LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| store.used_thread_id(&thread)).await
+    }
+
+    pub(crate) async fn list(
+        &self,
+        request: RequestId,
+        include_archived: bool,
+    ) -> Result<(), LogError> {
+        self.ask(move |store| {
+            let threads = store.summaries(include_archived)?;
+            store
+                .events
+                .publish_from_writer(EngineEvent::ThreadList { request, threads });
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn change(
+        &self,
+        thread: &ThreadId,
+        change: ThreadChange,
+        time_ms: u64,
+    ) -> Result<(), LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| store.change(&thread, &change, time_ms))
+            .await
+    }
+
+    pub(crate) async fn subtree(&self, thread: &ThreadId) -> Result<Vec<ThreadId>, LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| store.subtree(&thread)).await
+    }
+
+    pub(crate) async fn delete(&self, thread: &ThreadId) -> Result<Vec<ThreadId>, LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| store.delete(&thread)).await
+    }
+
+    pub(crate) async fn save_failed(
+        &self,
+        thread: &ThreadId,
+        reason: String,
+    ) -> Result<(), LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| {
+            store.save_failed(&thread, reason);
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn set_harness_session_id(
+        &self,
+        thread: &ThreadId,
+        id: String,
+        time_ms: u64,
+    ) -> Result<(), LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| store.set_harness_session_id(&thread, &id, time_ms))
+            .await
+    }
+
+    pub(crate) fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    pub(crate) async fn replace_harness_session(
+        &self,
+        thread: ThreadId,
+        id: String,
+        notice: ThreadLogEntry,
+    ) -> Result<(), LogError> {
+        self.ask(move |store| store.replace_harness_session(&thread, &id, &notice))
+            .await
+    }
+
+    pub(crate) async fn append_batch(
+        &self,
+        thread: &ThreadId,
+        entries: &[ThreadLogEntry],
+        live: bool,
+    ) -> Result<(), LogError> {
+        self.append(thread, entries, live, None).await
+    }
+
+    pub(crate) async fn append_end(
+        &self,
+        thread: &ThreadId,
+        entry: &ThreadLogEntry,
+        live: bool,
+        end: TurnEndCommit,
+    ) -> Result<(), LogError> {
+        self.append(thread, std::slice::from_ref(entry), live, Some(end))
+            .await
+    }
+
+    async fn append(
+        &self,
+        thread: &ThreadId,
+        entries: &[ThreadLogEntry],
+        live: bool,
+        end: Option<TurnEndCommit>,
+    ) -> Result<(), LogError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if !self.durable {
+            let (thread, entries) = (thread.clone(), entries.to_vec());
+            return self
+                .ask(move |store| {
+                    let before = store.before_append(entries.iter().map(|entry| (&thread, entry)));
+                    store.append_memory(&thread, &entries)?;
+                    if let Some(end) = end {
+                        end.saved();
+                    }
+                    store.publish_entries(&thread, &entries, live);
+                    store.publish_changes(before);
+                    Ok(())
+                })
+                .await;
+        }
+        let (ack, reply) = oneshot::channel();
+        self.send(
+            Work::Append(Append {
+                thread: thread.clone(),
+                entries: entries.to_vec(),
+                live,
+                end,
+                ack,
+            }),
+            reply,
+        )
+        .await
+    }
+
+    pub(crate) async fn replay_page(
+        &self,
+        thread: &ThreadId,
+        after: Option<Seq>,
+        range: ReplayPage,
+        request: Option<RequestId>,
+    ) -> Result<(), LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| {
+            let page = store.read_page(&thread, after, range)?;
+            store
+                .events
+                .publish_from_writer(EngineEvent::ThreadReplayPage {
+                    thread,
+                    request,
+                    page,
+                });
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn read_after(
+        &self,
+        thread: &ThreadId,
+        after: Option<Seq>,
+    ) -> Result<Vec<ThreadLogEntry>, LogError> {
+        let thread = thread.clone();
+        self.ask(move |store| store.read_after(&thread, after))
+            .await
+    }
+}
+
+fn unavailable() -> LogError {
+    LogError::new("the thread store has stopped")
+}

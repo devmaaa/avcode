@@ -1,24 +1,42 @@
 //! The engine as the app sees it: commands in through [`Engine::send`], engine
 //! events out through [`EngineEvents`], scripted threads in between.
 
+// Helpers in a test file fail the test by panicking; that is their job.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+#[path = "handle/management.rs"]
+mod management;
+#[path = "handle/modes.rs"]
+mod modes;
+#[path = "handle/rejections.rs"]
+mod rejections;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
 use avcode_engine::{EngineConfig, EngineEvents, MARKDOWN_TOUR, Script, start};
 use avcode_events::{
-    Command, DriverSpec, EngineEvent, PermissionOption, PermissionOptionId, PermissionOptionKind,
-    PermissionOutcome, RequestId, Seq, StopReason, ThreadEvent, ThreadId, ThreadLogEntry,
-    ToolCall, ToolCallId, ToolCallUpdate, ToolKind, ToolStatus,
+    Command, DriverSpec, EngineEvent, PermissionMode, PermissionModeCause, PermissionOption,
+    PermissionOptionId, PermissionOptionKind, PermissionOutcome, PermissionResolver, RejectionKind,
+    RequestId, Seq, StopReason, ThreadEvent, ThreadId, ThreadLogEntry, ToolCall, ToolCallId,
+    ToolCallUpdate, ToolKind, ToolStatus,
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(1);
 
 async fn next(events: &mut EngineEvents) -> EngineEvent {
-    tokio::time::timeout(PATIENCE, events.recv())
-        .await
-        .expect("an engine event in time")
-        .expect("the engine is running")
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let event = events.recv().await;
+            if !matches!(event, Some(EngineEvent::ThreadSummaryChanged { .. })) {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("an engine event in time")
+    .expect("the engine is running")
 }
 
 fn scripted(script: &str) -> DriverSpec {
@@ -32,19 +50,46 @@ async fn start_thread(
     events: &mut EngineEvents,
     script: &str,
     request: u64,
-) -> ThreadId {
-    engine.send(Command::StartThread {
+) -> (ThreadId, ThreadLogEntry) {
+    let _ = engine.send(Command::StartThread {
+        initial_prompt: None,
         request: RequestId(request),
         driver: scripted(script),
         parent: None,
+        working_directory: None,
+        permission_mode: PermissionMode::default(),
     });
-    match next(events).await {
+    let id = match next(events).await {
         EngineEvent::ThreadStarted {
             request: Some(RequestId(answered)),
             thread,
         } if answered == request => thread.id,
         other => panic!("expected the thread to start, got {other:?}"),
-    }
+    };
+    let initial = assert_started_mode(events, &id, PermissionMode::Ask, PermissionMode::Ask).await;
+    (id, initial)
+}
+
+async fn assert_started_mode(
+    events: &mut EngineEvents,
+    thread: &ThreadId,
+    requested: PermissionMode,
+    effective: PermissionMode,
+) -> ThreadLogEntry {
+    let EngineEvent::Thread { thread: of, entry } = next(events).await else {
+        panic!("expected the first log entry");
+    };
+    assert_eq!(&of, thread);
+    assert_eq!(entry.seq, Seq::FIRST);
+    assert_eq!(
+        entry.event,
+        ThreadEvent::PermissionModeChanged {
+            requested,
+            effective,
+            cause: PermissionModeCause::Person
+        }
+    );
+    entry
 }
 
 /// Collects the live entries of `thread` until its turn ends.
@@ -103,41 +148,45 @@ fn short_script() -> (Script, Vec<ThreadEvent>) {
 async fn a_prompt_yields_events_in_order_with_gap_free_sequence_numbers() {
     let (script, played) = short_script();
     let (engine, mut events) = start(EngineConfig::default().script("short", script)).unwrap();
-    let thread = start_thread(&engine, &mut events, "short", 1).await;
+    let (thread, _) = start_thread(&engine, &mut events, "short", 1).await;
 
-    engine.send(Command::SendPrompt {
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "hi".into(),
     });
     let entries = until_turn_end(&mut events, &thread).await;
 
-    assert_gap_free(&entries, 1);
+    assert_gap_free(&entries, 2);
     let mut expected = vec![ThreadEvent::UserMessage { text: "hi".into() }];
     expected.extend(played.iter().cloned());
     expected.push(ThreadEvent::TurnEnd {
+        stop_origin: None,
         reason: StopReason::Completed,
         detail: None,
     });
     assert_eq!(events_of(&entries), expected);
 
     // A second turn continues the numbering.
-    engine.send(Command::SendPrompt {
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "again".into(),
     });
     let second = until_turn_end(&mut events, &thread).await;
-    assert_gap_free(&second, entries.len() as u64 + 1);
+    assert_gap_free(&second, entries.len() as u64 + 2);
 }
 
 #[tokio::test]
 async fn replaying_the_log_gives_what_was_published_live() {
     let (script, _) = short_script();
     let (engine, mut events) = start(EngineConfig::default().script("short", script)).unwrap();
-    let thread = start_thread(&engine, &mut events, "short", 1).await;
+    let (thread, initial) = start_thread(&engine, &mut events, "short", 1).await;
 
-    let mut live = Vec::new();
+    let mut live = vec![initial];
     for text in ["one", "two"] {
-        engine.send(Command::SendPrompt {
+        let _ = engine.send(Command::SendPrompt {
+            request: None,
             thread: thread.clone(),
             text: text.into(),
         });
@@ -145,7 +194,9 @@ async fn replaying_the_log_gives_what_was_published_live() {
     }
 
     for after in [None, Some(Seq(3))] {
-        engine.send(Command::ReplayThread {
+        let _ = engine.send(Command::ReplayThread {
+            page: None,
+            request: None,
             thread: thread.clone(),
             after,
         });
@@ -165,9 +216,10 @@ async fn replaying_the_log_gives_what_was_published_live() {
 #[tokio::test]
 async fn cancelling_a_turn_ends_it() {
     let (engine, mut events) = start(EngineConfig::default()).unwrap();
-    let thread = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
+    let (thread, _) = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
 
-    engine.send(Command::SendPrompt {
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "show me".into(),
     });
@@ -181,15 +233,17 @@ async fn cancelling_a_turn_ends_it() {
             entries.push(entry);
         }
     }
-    engine.send(Command::CancelTurn {
+    let _ = engine.send(Command::CancelTurn {
+        request: None,
         thread: thread.clone(),
     });
     entries.extend(until_turn_end(&mut events, &thread).await);
 
-    assert_gap_free(&entries, 1);
+    assert_gap_free(&entries, 2);
     assert_eq!(
         entries.last().map(|entry| &entry.event),
         Some(&ThreadEvent::TurnEnd {
+            stop_origin: None,
             reason: StopReason::Cancelled,
             detail: None,
         })
@@ -208,12 +262,16 @@ async fn cancelling_a_turn_ends_it() {
 
     // The thread is ready for the next turn, and a cancel with no turn
     // running is refused.
-    engine.send(Command::CancelTurn {
+    let _ = engine.send(Command::CancelTurn {
+        request: None,
         thread: thread.clone(),
     });
     assert!(matches!(
         next(&mut events).await,
-        EngineEvent::CommandRejected { .. }
+        EngineEvent::CommandRejected {
+            kind: RejectionKind::NoTurnRunning,
+            ..
+        }
     ));
 }
 
@@ -221,19 +279,20 @@ async fn cancelling_a_turn_ends_it() {
 async fn two_threads_streaming_at_once_do_not_mix() {
     let words = |tag: &str| -> Vec<String> { (0..50).map(|n| format!("{tag}{n} ")).collect() };
     let script = |tag: &str| {
-        words(tag)
-            .into_iter()
-            .fold(Script::new(), |script, word| script.emit(TICK, chunk(&word)))
+        words(tag).into_iter().fold(Script::new(), |script, word| {
+            script.emit(TICK, chunk(&word))
+        })
     };
     let config = EngineConfig::default()
         .script("alpha", script("a"))
         .script("beta", script("b"));
     let (engine, mut events) = start(config).unwrap();
-    let alpha = start_thread(&engine, &mut events, "alpha", 1).await;
-    let beta = start_thread(&engine, &mut events, "beta", 2).await;
+    let (alpha, _) = start_thread(&engine, &mut events, "alpha", 1).await;
+    let (beta, _) = start_thread(&engine, &mut events, "beta", 2).await;
 
     for thread in [&alpha, &beta] {
-        engine.send(Command::SendPrompt {
+        let _ = engine.send(Command::SendPrompt {
+            request: None,
             thread: thread.clone(),
             text: "go".into(),
         });
@@ -248,7 +307,10 @@ async fn two_threads_streaming_at_once_do_not_mix() {
             if matches!(entry.event, ThreadEvent::TurnEnd { .. }) {
                 ended += 1;
             }
-            if previous.as_ref().is_some_and(|previous| *previous != thread) {
+            if previous
+                .as_ref()
+                .is_some_and(|previous| *previous != thread)
+            {
                 switches += 1;
             }
             previous = Some(thread.clone());
@@ -258,7 +320,7 @@ async fn two_threads_streaming_at_once_do_not_mix() {
 
     for (thread, tag) in [(&alpha, "a"), (&beta, "b")] {
         let entries = &by_thread[thread];
-        assert_gap_free(entries, 1);
+        assert_gap_free(entries, 2);
         let streamed: Vec<String> = entries
             .iter()
             .filter_map(|entry| match &entry.event {
@@ -266,7 +328,11 @@ async fn two_threads_streaming_at_once_do_not_mix() {
                 _ => None,
             })
             .collect();
-        assert_eq!(streamed, words(tag), "thread {thread} has only its own words, in order");
+        assert_eq!(
+            streamed,
+            words(tag),
+            "thread {thread} has only its own words, in order"
+        );
     }
     assert!(switches > 1, "the two threads streamed at the same time");
 }
@@ -295,10 +361,11 @@ async fn a_permission_request_waits_for_its_answer() {
         .ask_permission(TICK, tool.clone(), options)
         .emit(TICK, chunk("edited"));
     let (engine, mut events) = start(EngineConfig::default().script("ask", script)).unwrap();
-    let thread = start_thread(&engine, &mut events, "ask", 1).await;
+    let (thread, _) = start_thread(&engine, &mut events, "ask", 1).await;
 
     // Answered: the script goes on.
-    engine.send(Command::SendPrompt {
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "edit it".into(),
     });
@@ -310,18 +377,8 @@ async fn a_permission_request_waits_for_its_answer() {
             break id;
         }
     };
-    engine.send(Command::AnswerPermission {
-        thread: thread.clone(),
-        id: id.clone(),
-        outcome: PermissionOutcome::Selected {
-            option: PermissionOptionId::new("not offered"),
-        },
-    });
-    assert!(matches!(
-        next(&mut events).await,
-        EngineEvent::CommandRejected { .. }
-    ));
-    engine.send(Command::AnswerPermission {
+    let _ = engine.send(Command::AnswerPermission {
+        request: None,
         thread: thread.clone(),
         id: id.clone(),
         outcome: PermissionOutcome::Selected {
@@ -335,9 +392,11 @@ async fn a_permission_request_waits_for_its_answer() {
             ThreadEvent::PermissionResolved {
                 id,
                 outcome: PermissionOutcome::Selected { option: allow },
+                by: PermissionResolver::Person,
             },
             chunk("edited"),
             ThreadEvent::TurnEnd {
+                stop_origin: None,
                 reason: StopReason::Completed,
                 detail: None,
             },
@@ -345,7 +404,8 @@ async fn a_permission_request_waits_for_its_answer() {
     );
 
     // Cancelled while waiting: the request is resolved before the turn ends.
-    engine.send(Command::SendPrompt {
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "edit it again".into(),
     });
@@ -356,7 +416,8 @@ async fn a_permission_request_waits_for_its_answer() {
             break id;
         }
     };
-    engine.send(Command::CancelTurn {
+    let _ = engine.send(Command::CancelTurn {
+        request: None,
         thread: thread.clone(),
     });
     let rest = until_turn_end(&mut events, &thread).await;
@@ -366,8 +427,10 @@ async fn a_permission_request_waits_for_its_answer() {
             ThreadEvent::PermissionResolved {
                 id,
                 outcome: PermissionOutcome::Cancelled,
+                by: PermissionResolver::Person,
             },
             ThreadEvent::TurnEnd {
+                stop_origin: None,
                 reason: StopReason::Cancelled,
                 detail: None,
             },
@@ -379,20 +442,25 @@ async fn a_permission_request_waits_for_its_answer() {
 async fn commands_that_cannot_be_carried_out_are_rejected() {
     let (engine, mut events) = start(EngineConfig::default()).unwrap();
 
-    engine.send(Command::StartThread {
+    let _ = engine.send(Command::StartThread {
+        initial_prompt: None,
         request: RequestId(9),
         driver: scripted("no such script"),
         parent: None,
+        working_directory: None,
+        permission_mode: PermissionMode::default(),
     });
     assert!(matches!(
         next(&mut events).await,
         EngineEvent::CommandRejected {
             request: Some(RequestId(9)),
+            kind: RejectionKind::Other,
             ..
         }
     ));
 
-    engine.send(Command::SendPrompt {
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: ThreadId::new("nobody"),
         text: "hello?".into(),
     });
@@ -400,22 +468,29 @@ async fn commands_that_cannot_be_carried_out_are_rejected() {
         next(&mut events).await,
         EngineEvent::CommandRejected {
             thread: Some(_),
+            kind: RejectionKind::ThreadNotFound,
             ..
         }
     ));
 
-    let thread = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
-    engine.send(Command::SendPrompt {
+    let (thread, _) = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "first".into(),
     });
-    engine.send(Command::SendPrompt {
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "second, too soon".into(),
     });
     loop {
         match next(&mut events).await {
-            EngineEvent::CommandRejected { thread: of, .. } => {
+            EngineEvent::CommandRejected {
+                thread: of,
+                kind: RejectionKind::TurnRunning,
+                ..
+            } => {
                 assert_eq!(of, Some(thread));
                 break;
             }
@@ -430,28 +505,42 @@ async fn commands_that_cannot_be_carried_out_are_rejected() {
 #[tokio::test]
 async fn child_threads_name_their_parent() {
     let (engine, mut events) = start(EngineConfig::default()).unwrap();
-    let parent = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
+    let (parent, _) = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
 
-    engine.send(Command::StartThread {
+    let _ = engine.send(Command::StartThread {
+        initial_prompt: None,
         request: RequestId(2),
         driver: scripted(MARKDOWN_TOUR),
         parent: Some(parent.clone()),
+        working_directory: None,
+        permission_mode: PermissionMode::default(),
     });
     let EngineEvent::ThreadStarted { thread, .. } = next(&mut events).await else {
         panic!("expected the child to start");
     };
     assert_eq!(thread.parent, Some(parent));
     assert_ne!(thread.id, thread.parent.clone().unwrap());
+    assert_started_mode(
+        &mut events,
+        &thread.id,
+        PermissionMode::Ask,
+        PermissionMode::Ask,
+    )
+    .await;
 
-    engine.send(Command::StartThread {
+    let _ = engine.send(Command::StartThread {
+        initial_prompt: None,
         request: RequestId(3),
         driver: scripted(MARKDOWN_TOUR),
         parent: Some(ThreadId::new("nobody")),
+        working_directory: None,
+        permission_mode: PermissionMode::default(),
     });
     assert!(matches!(
         next(&mut events).await,
         EngineEvent::CommandRejected {
             request: Some(RequestId(3)),
+            kind: RejectionKind::ThreadNotFound,
             ..
         }
     ));
@@ -460,13 +549,14 @@ async fn child_threads_name_their_parent() {
 #[tokio::test]
 async fn the_markdown_tour_plays_to_the_end() {
     let (engine, mut events) = start(EngineConfig::default().script_delay_factor(0.0)).unwrap();
-    let thread = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
-    engine.send(Command::SendPrompt {
+    let (thread, _) = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
         thread: thread.clone(),
         text: "tour".into(),
     });
     let entries = until_turn_end(&mut events, &thread).await;
-    assert_gap_free(&entries, 1);
+    assert_gap_free(&entries, 2);
     assert!(matches!(
         entries.last().map(|entry| &entry.event),
         Some(ThreadEvent::TurnEnd {
@@ -476,13 +566,50 @@ async fn the_markdown_tour_plays_to_the_end() {
     ));
 }
 
+#[tokio::test]
+async fn batches_limit_redraw_work_and_keep_the_turn_in_order() {
+    let (engine, mut events) = start(EngineConfig::default().script_delay_factor(0.0)).unwrap();
+    let (thread, _) = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
+    let _ = engine.send(Command::SendPrompt {
+        request: None,
+        thread: thread.clone(),
+        text: "tour".into(),
+    });
+    let mut entries = Vec::new();
+    loop {
+        let batch = tokio::time::timeout(PATIENCE, events.recv_batch())
+            .await
+            .expect("a batch in time")
+            .expect("the engine is running");
+        assert!(batch.len() <= 128);
+        for event in batch {
+            match event {
+                EngineEvent::Thread { entry, .. } => entries.push(entry),
+                EngineEvent::ThreadSummaryChanged { .. } => {}
+                event => panic!("unexpected {event:?}"),
+            }
+        }
+        if matches!(
+            entries.last().map(|entry| &entry.event),
+            Some(ThreadEvent::TurnEnd { .. })
+        ) {
+            break;
+        }
+    }
+    assert!(entries.len() > 128);
+    assert_gap_free(&entries, 2);
+}
+
 #[test]
 fn events_can_be_awaited_without_a_tokio_runtime() {
     let (engine, mut events) = start(EngineConfig::default()).unwrap();
-    engine.send(Command::StartThread {
+    let _ = engine.send(Command::StartThread {
+        initial_prompt: None,
         request: RequestId(1),
         driver: scripted(MARKDOWN_TOUR),
         parent: None,
+        working_directory: None,
+        permission_mode: PermissionMode::default(),
     });
     let batch = block_on(events.recv_batch()).expect("the engine is running");
     assert!(matches!(batch[0], EngineEvent::ThreadStarted { .. }));

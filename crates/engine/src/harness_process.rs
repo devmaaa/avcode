@@ -1,0 +1,312 @@
+//! Process-group ownership and bounded stdio for harness drivers.
+//! A driver keeps the Process and gives the Reader to its lifetime read task.
+
+#[cfg(any(target_os = "linux", test))]
+mod detached;
+#[cfg(target_os = "linux")]
+pub(crate) use detached::process_parent_and_start;
+mod groups;
+mod input;
+mod launch;
+mod leader;
+mod lines;
+mod stderr;
+mod utf8;
+
+#[cfg(all(test, unix))]
+mod tests;
+
+use std::io;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use avcode_discovery::{LaunchFailure, inherited_variables};
+
+use tokio::process::{Child, Command};
+use tokio::time::Instant;
+
+use self::groups::Group;
+pub(crate) use self::groups::ProcessGroups;
+pub(crate) use self::input::{Input, WriteError};
+pub(crate) use self::launch::{LaunchGuard, LaunchPlan};
+use self::lines::{Lines, Stdout};
+use self::stderr::{ErrorTail, Stderr};
+
+pub(crate) const MAX_TURN_BYTES: usize = 32 * 1024 * 1024;
+const EXIT_DRAIN: Duration = Duration::from_millis(150);
+
+#[derive(Debug)]
+pub(crate) struct Process {
+    group: Group,
+    pub(crate) input: Input,
+    #[cfg(unix)]
+    pub(crate) tool_identity: Option<crate::tool_server::process::Identity>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Reader {
+    child: Child,
+    group: Group,
+    stdout: Lines<Stdout>,
+    stderr: Stderr,
+    drain: ExitDrain,
+    utf8_notices: Utf8Notices,
+}
+
+#[derive(Debug)]
+enum ExitDrain {
+    Running,
+    Draining,
+    Waiting(Instant),
+}
+
+#[derive(Debug)]
+pub(crate) enum ProcessError {
+    Spawn(io::Error),
+    Launch(LaunchFailure),
+    MissingPipes,
+    Read(io::Error),
+    Wait(io::Error),
+    LineLimit,
+    Exit {
+        status: Option<ExitStatus>,
+        stderr: ErrorTail,
+    },
+    Encode(io::Error),
+    Write(WriteError),
+    WriteTimeout,
+}
+
+impl Process {
+    pub(crate) fn launch(
+        groups: &ProcessGroups,
+        guard: Option<&LaunchGuard>,
+        selected: &std::path::Path,
+        command_for: impl FnOnce(Option<&LaunchPlan>) -> Command,
+    ) -> Result<(Self, Reader), ProcessError> {
+        match guard {
+            Some(guard) => guard
+                .with_current(selected, |plan| {
+                    Self::spawn_prepared(groups, &mut command_for(Some(plan)), Some(plan))
+                })
+                .map_err(ProcessError::Launch)?,
+            None => {
+                let mut command = command_for(None);
+                inherit_launch_settings(&mut command);
+                Self::spawn(groups, &mut command)
+            }
+        }
+    }
+
+    pub(crate) fn spawn(
+        groups: &ProcessGroups,
+        command: &mut Command,
+    ) -> Result<(Self, Reader), ProcessError> {
+        Self::spawn_prepared(groups, command, None)
+    }
+
+    fn spawn_prepared(
+        groups: &ProcessGroups,
+        command: &mut Command,
+        plan: Option<&LaunchPlan>,
+    ) -> Result<(Self, Reader), ProcessError> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, group) = groups.spawn(command, plan)?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            group.stop_blocking();
+            return Err(ProcessError::MissingPipes);
+        };
+        let reader = Reader {
+            child,
+            group: group.clone(),
+            stdout: Lines::new(Stdout::new(stdout)),
+            stderr: Stderr::new(stderr),
+            drain: ExitDrain::Running,
+            utf8_notices: Utf8Notices::default(),
+        };
+        Ok((
+            Self {
+                #[cfg(unix)]
+                tool_identity: crate::tool_server::process::identity(group.pid()),
+                group,
+                input: Input::new(stdin),
+            },
+            reader,
+        ))
+    }
+
+    pub(crate) async fn stop(&self) {
+        self.group.stop().await;
+    }
+
+    pub(crate) fn stop_blocking(&self) {
+        self.group.stop_blocking();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.group.stop_blocking();
+    }
+}
+
+impl Reader {
+    pub(crate) async fn receive(&mut self) -> Result<Vec<u8>, ProcessError> {
+        loop {
+            if !matches!(self.drain, ExitDrain::Running) {
+                return self.drain_stdout().await;
+            }
+            tokio::select! {
+                biased;
+                // Check the leader even if a descendant continuously writes.
+                result = leader::wait_for_exit(self.group.pid()) => {
+                    result.map_err(ProcessError::Wait)?;
+                    self.drain = ExitDrain::Draining;
+                }
+                line = self.stdout.next() => return match line {
+                    Ok(Some(line)) => Ok(self.utf8_notices.check(line)),
+                    Ok(None) => self.closed_stdout().await,
+                    Err(ProcessError::Read(_)) if leader::has_exited(self.group.pid()).unwrap_or(false) => {
+                        Err(self.exit(true).await)
+                    }
+                    Err(error) => Err(error),
+                },
+            }
+        }
+    }
+
+    async fn drain_stdout(&mut self) -> Result<Vec<u8>, ProcessError> {
+        loop {
+            self.group.leader_exited();
+            match self.stdout.read_waiting().await {
+                Ok(Some(line)) => return Ok(self.utf8_notices.check(line)),
+                Err(ProcessError::LineLimit) => return Err(ProcessError::LineLimit),
+                Err(ProcessError::Read(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(ProcessError::Read(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                _ => break,
+            }
+            let deadline = match self.drain {
+                ExitDrain::Waiting(deadline) => deadline,
+                _ => {
+                    let deadline = Instant::now() + EXIT_DRAIN;
+                    self.drain = ExitDrain::Waiting(deadline);
+                    deadline
+                }
+            };
+            if Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, self.stdout.next()).await {
+                Ok(Ok(Some(line))) => return Ok(self.utf8_notices.check(line)),
+                Ok(Err(ProcessError::LineLimit)) => return Err(ProcessError::LineLimit),
+                Ok(_) => break,
+                Err(_) => {} // Recheck the pipe before honouring the deadline.
+            }
+        }
+        Err(self.exit(true).await)
+    }
+
+    async fn closed_stdout(&mut self) -> Result<Vec<u8>, ProcessError> {
+        let exited = tokio::time::timeout(EXIT_DRAIN, leader::wait_for_exit(self.group.pid()))
+            .await
+            .ok()
+            .transpose()
+            .map_err(ProcessError::Wait)?
+            .is_some();
+        Err(self.exit(exited).await)
+    }
+
+    pub(crate) async fn stop(&mut self) {
+        self.group.stop().await;
+        let _ = tokio::time::timeout(EXIT_DRAIN, self.child.wait()).await;
+    }
+
+    async fn exit(&mut self, exited: bool) -> ProcessError {
+        self.stdout.discard_partial();
+        // A descendant can inherit either pipe. Stop the group before
+        // collecting stderr, with a bound even if a descendant escaped it.
+        self.group.stop().await;
+        let status = if exited {
+            match self.child.wait().await {
+                Ok(status) => Some(status),
+                Err(error) => return ProcessError::Wait(error),
+            }
+        } else {
+            None
+        };
+        if self.group.engine_is_shutting_down() {
+            // The engine retires this reader with its runtime. Leave the turn
+            // for shutdown recovery rather than persisting a harness crash.
+            return std::future::pending().await;
+        }
+        let stderr = self.stderr.finish(EXIT_DRAIN).await;
+        let launcher = status
+            .filter(|status| !status.success())
+            .and_then(|_| stderr.launch_failure());
+        if let Some(kind) = launcher {
+            log::debug!("harness launcher failed: {kind:?}");
+            return ProcessError::Launch(kind);
+        }
+        log::debug!(
+            "harness exited: status={:?}, stderr_bytes={}",
+            status.and_then(|status| status.code()),
+            stderr.len(),
+        );
+        ProcessError::Exit { status, stderr }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.group.stop_blocking();
+    }
+}
+
+#[derive(Debug, Default)]
+struct Utf8Notices {
+    repaired: bool,
+    damaged: bool,
+}
+
+impl Utf8Notices {
+    fn check(&mut self, line: Vec<u8>) -> Vec<u8> {
+        match utf8::decode(&line) {
+            utf8::Frame::Clean => line,
+            utf8::Frame::Repaired(repaired) => {
+                if !std::mem::replace(&mut self.repaired, true) {
+                    log::debug!("harness stdout contained invalid UTF-8 in display text");
+                }
+                repaired
+            }
+            utf8::Frame::Damaged => {
+                if !std::mem::replace(&mut self.damaged, true) {
+                    log::debug!("harness stdout contained invalid UTF-8 in an unrepairable frame");
+                }
+                line
+            }
+        }
+    }
+}
+
+fn inherit_launch_settings(command: &mut Command) {
+    let overrides = command
+        .as_std()
+        .get_envs()
+        .map(|(name, value)| (name.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+        .collect::<Vec<_>>();
+    command.env_clear().envs(inherited_variables());
+    for (name, value) in overrides {
+        if let Some(value) = value {
+            command.env(name, value);
+        } else {
+            command.env_remove(name);
+        }
+    }
+}

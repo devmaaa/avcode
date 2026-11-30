@@ -11,40 +11,115 @@
 //! driver session, numbers every thread event, appends it to the log and only
 //! then publishes it.
 
+mod acp;
+mod claude;
+mod codex;
+mod delegation;
+mod discovery;
+mod discovery_environment;
 mod driver;
 mod engine_task;
-mod thread_log;
+mod event_delivery;
+mod harness_process;
+mod harness_version;
+mod late_frames;
+#[cfg(test)]
+mod lifecycle_tests;
+mod permission_policy;
+mod permission_target;
+mod permissions;
+mod question_form;
+mod question_notice;
+mod question_replies;
+mod questions;
 mod scripted;
+mod thread_folder;
+mod thread_log;
+mod thread_mode;
+mod thread_recovery;
+mod thread_store;
 mod thread_task;
+mod thread_turn;
+mod tool_server;
+mod turn_stop;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use avcode_events::{Command, EngineEvent};
+use avcode_events::Command;
 use tokio::sync::mpsc;
 
+use crate::harness_process::ProcessGroups;
+use crate::thread_store::{StorageConfig, StorageThread, ThreadStore};
+use crate::turn_stop::{Incoming, TurnStops};
+
+pub use crate::acp::AcpConfig;
+pub use crate::claude::ClaudeConfig;
+pub use crate::codex::CodexConfig;
+pub use crate::discovery_environment::DiscoveryEnvironment;
 pub use crate::driver::{
-    BoxFuture, DriverError, DriverSession, PermissionReply, Prompt, Turn,
+    BoxFuture, DriverError, DriverSession, PermissionDetails, PermissionReply, Prompt,
+    QuestionReply, Turn,
+};
+pub use crate::event_delivery::EngineEvents;
+pub use crate::scripted::{
+    MARKDOWN_TOUR, Script, ScriptDelegation, ScriptDelegationMatch, ScriptStep, ScriptTool,
 };
 pub use crate::thread_log::{LogError, LogStore, MemoryLog, MemoryStore, ThreadLog};
-pub use crate::scripted::{MARKDOWN_TOUR, Script, ScriptStep};
+pub use crate::thread_store::opening::{DatabaseOpenError, DatabaseOpenFailure};
+pub use avcode_discovery::Environment as ProbeEnvironment;
 
 /// How to start the engine.
 pub struct EngineConfig {
-    log_store: Arc<dyn LogStore>,
+    storage: StorageConfig,
+    drivers: DriverConfig,
+    discovery: Option<DiscoveryEnvironment>,
+    bridge: Option<PathBuf>,
+    tool_server_base: Option<PathBuf>,
+}
+
+struct DriverConfig {
     scripts: scripted::Scripts,
+    delegation_catalogue: delegation::catalogue::Catalogue,
     script_delay_factor: f64,
     cancel_grace: Duration,
+    groups: ProcessGroups,
+    antigravity: Option<AcpConfig>,
+    claude: Option<ClaudeConfig>,
+    codex: Option<CodexConfig>,
+    #[cfg(test)]
+    test_driver: Option<lifecycle_tests::DriverFactory>,
+    #[cfg(test)]
+    test_session_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(test)]
+    test_ids: std::collections::VecDeque<avcode_events::ThreadId>,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            log_store: Arc::new(MemoryStore),
-            scripts: scripted::Scripts::default(),
-            script_delay_factor: 1.0,
-            cancel_grace: Duration::from_secs(5),
+            storage: StorageConfig::Memory(Arc::new(MemoryStore)),
+            discovery: None,
+            bridge: None,
+            tool_server_base: None,
+            drivers: DriverConfig {
+                scripts: scripted::Scripts::default(),
+                delegation_catalogue: delegation::catalogue::Catalogue::default(),
+                script_delay_factor: 1.0,
+                cancel_grace: Duration::from_secs(5),
+                groups: ProcessGroups::default(),
+                antigravity: None,
+                claude: None,
+                codex: None,
+                #[cfg(test)]
+                test_driver: None,
+                #[cfg(test)]
+                test_session_opens: None,
+                #[cfg(test)]
+                test_ids: Default::default(),
+            },
         }
     }
 }
@@ -52,44 +127,108 @@ impl Default for EngineConfig {
 impl fmt::Debug for EngineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EngineConfig")
-            .field("log_store", &self.log_store)
-            .field("script_delay_factor", &self.script_delay_factor)
-            .field("cancel_grace", &self.cancel_grace)
+            .field("storage", &self.storage)
+            .field("discovery_enabled", &self.discovery.is_some())
+            .field("script_delay_factor", &self.drivers.script_delay_factor)
+            .field("cancel_grace", &self.drivers.cancel_grace)
             .finish_non_exhaustive()
     }
 }
 
 impl EngineConfig {
-    /// Where thread logs are kept. In memory by default.
+    /// Selects the executable that dispatches the local MCP bridge role.
+    /// The installed app uses its own executable; replays can select a stand-in.
+    pub fn mcp_bridge(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.bridge = Some(executable.into());
+        self
+    }
+
+    /// Gives replays their own local tool server directory.
+    #[doc(hidden)]
+    pub fn tool_server_base(mut self, path: impl Into<PathBuf>) -> Self {
+        self.tool_server_base = Some(path.into());
+        self
+    }
+
+    /// Uses a custom in-memory log store.
     pub fn log_store(mut self, store: Arc<dyn LogStore>) -> Self {
-        self.log_store = store;
+        self.storage = StorageConfig::Memory(store);
+        self
+    }
+
+    /// Keeps threads and their logs in a SQLite file in an existing directory.
+    /// In memory by default.
+    pub fn database_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.storage = StorageConfig::Disk(path.into());
         self
     }
 
     /// Makes a script available to scripted threads under `name`, next to the
     /// built-in ones such as [`MARKDOWN_TOUR`].
     pub fn script(mut self, name: impl Into<String>, script: Script) -> Self {
-        self.scripts.insert(name.into(), script);
+        self.drivers.scripts.insert(name.into(), script);
+        self
+    }
+
+    /// Registers a prepared child script for a harness and model selection.
+    pub fn delegation_script(
+        mut self,
+        harness: avcode_events::Harness,
+        model: impl Into<String>,
+        script: Script,
+    ) -> Self {
+        let model = model.into();
+        let name = format!("delegation:{harness:?}:{model}");
+        self.drivers.scripts.insert(name.clone(), script);
+        self.drivers
+            .delegation_catalogue
+            .register(harness, model, name);
         self
     }
 
     /// Multiplies every delay in every script: 0 plays scripts at once, 2
     /// plays them at half speed.
     pub fn script_delay_factor(mut self, factor: f64) -> Self {
-        self.script_delay_factor = factor.max(0.0);
+        self.drivers.script_delay_factor = factor.max(0.0);
         self
     }
 
     /// How long a driver may take to stop after a cancel before the engine
     /// ends the turn without it.
     pub fn cancel_grace(mut self, grace: Duration) -> Self {
-        self.cancel_grace = grace;
+        self.drivers.cancel_grace = grace;
+        self
+    }
+
+    /// Selects an explicit Claude Code executable, taking precedence over discovery.
+    pub fn claude(mut self, config: ClaudeConfig) -> Self {
+        self.drivers.claude = Some(config);
+        self
+    }
+
+    /// Selects an explicit Antigravity executable, taking precedence over discovery.
+    pub fn antigravity(mut self, config: AcpConfig) -> Self {
+        self.drivers.antigravity = Some(config);
+        self
+    }
+
+    /// Selects an explicit Codex executable, taking precedence over discovery.
+    pub fn codex(mut self, config: CodexConfig) -> Self {
+        self.drivers.codex = Some(config);
+        self
+    }
+
+    /// Enables discovery with these inputs. The engine probes at startup and
+    /// when asked to refresh. By default discovery is switched off.
+    pub fn discovery(mut self, environment: DiscoveryEnvironment) -> Self {
+        self.discovery = Some(environment);
         self
     }
 }
 
 /// Starts the engine on a Tokio runtime of its own.
 ///
+/// Opens the configured file and loads the thread index before returning.
 /// The caller does not need Tokio: [`Engine::send`] never blocks, and
 /// [`EngineEvents`] can be awaited from any executor.
 pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
@@ -99,14 +238,67 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
         .enable_all()
         .build()?;
     let (commands, command_rx) = mpsc::unbounded_channel();
-    let (event_tx, events) = mpsc::unbounded_channel();
-    runtime.spawn(engine_task::EngineTask::new(config, command_rx, event_tx).run());
+    let (event_tx, events) = event_delivery::channel();
+    let database = match &config.storage {
+        StorageConfig::Disk(path) => Some(path.clone()),
+        StorageConfig::Memory(_) => None,
+    };
+    let (store, threads, storage_thread) =
+        match ThreadStore::start(config.storage, event_tx.clone()) {
+            Ok(started) => started,
+            Err(error) => {
+                runtime.shutdown_background();
+                return Err(error);
+            }
+        };
+    // The storage worker holds the database owner lock until shutdown.
+    let executable = config.bridge.or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .filter(|path| path.file_stem().is_some_and(|name| name == "avcode"))
+    });
+    let (server, socket_path) = match executable {
+        Some(executable) if executable.is_absolute() => {
+            match tool_server::start(
+                &runtime,
+                database.as_deref(),
+                executable,
+                config.tool_server_base.as_deref(),
+            ) {
+                Ok((server, path)) => (Some(server), Some(path)),
+                Err(error) => {
+                    log::warn!(
+                        "avcode's local tool server is unavailable ({:?})",
+                        error.kind()
+                    );
+                    (None, None)
+                }
+            }
+        }
+        _ => (None, None),
+    };
+    let groups = config.drivers.groups.clone();
+    let stops = TurnStops::default();
+    let task = engine_task::EngineTask::new(
+        config.drivers,
+        config.discovery,
+        (store, threads),
+        (command_rx, stops.clone()),
+        event_tx.clone(),
+        server,
+    );
+    runtime.spawn(task.run());
     Ok((
         Engine {
             runtime: Some(runtime),
+            groups,
             commands,
+            stops,
+            storage_thread,
+            socket_path,
+            events: event_tx,
         },
-        EngineEvents { events },
+        events,
     ))
 }
 
@@ -114,60 +306,50 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
 #[derive(Debug)]
 pub struct Engine {
     runtime: Option<tokio::runtime::Runtime>,
-    commands: mpsc::UnboundedSender<Command>,
+    groups: ProcessGroups,
+    commands: mpsc::UnboundedSender<Incoming>,
+    stops: TurnStops,
+    storage_thread: Option<StorageThread>,
+    socket_path: Option<tool_server::SocketPath>,
+    events: event_delivery::EventSender,
 }
 
 impl Engine {
     /// Sends a command. Never blocks; the answer arrives as engine events.
-    pub fn send(&self, command: Command) {
-        if self.commands.send(command).is_err() {
-            log::error!("the engine has stopped; command dropped");
+    pub fn send(&self, command: Command) -> Result<(), EngineStopped> {
+        if self.runtime.is_none() {
+            return Err(EngineStopped);
         }
+        self.stops.send(&self.commands, command)
     }
-}
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Does not wait for tasks, so it is safe on any thread. Once drivers
-        // run harness processes, stopping them will need a graceful step here.
+    /// Synchronously stops all harness process groups and closes the engine.
+    /// Call this on app quit while the operating system still runs the app.
+    pub fn shutdown(&mut self) {
+        self.groups.shutdown();
+        self.events.close();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+        drop(self.socket_path.take());
+        drop(self.storage_thread.take());
     }
 }
 
-/// The stream of engine events. Its futures need no Tokio runtime, so it can
-/// be awaited from GPUI's executor or any other.
-///
-/// Events are never dropped and never wait for the reader: the engine does not
-/// slow down for the interface, and the reader takes what has piled up in one
-/// go with [`EngineEvents::recv_batch`].
-#[derive(Debug)]
-pub struct EngineEvents {
-    events: mpsc::UnboundedReceiver<EngineEvent>,
+/// The engine no longer accepts commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineStopped;
+
+impl fmt::Display for EngineStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the engine has stopped")
+    }
 }
 
-impl EngineEvents {
-    /// Waits for the next engine event. `None` once the engine has stopped.
-    pub async fn recv(&mut self) -> Option<EngineEvent> {
-        self.events.recv().await
-    }
+impl std::error::Error for EngineStopped {}
 
-    /// The next engine event if one is waiting.
-    pub fn try_recv(&mut self) -> Option<EngineEvent> {
-        self.events.try_recv().ok()
-    }
-
-    /// Waits for at least one engine event, then takes every event already
-    /// waiting, so that a reader can handle a burst and redraw once. `None`
-    /// once the engine has stopped.
-    pub async fn recv_batch(&mut self) -> Option<Vec<EngineEvent>> {
-        let first = self.events.recv().await?;
-        let mut batch = Vec::with_capacity(1 + self.events.len());
-        batch.push(first);
-        while let Ok(event) = self.events.try_recv() {
-            batch.push(event);
-        }
-        Some(batch)
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

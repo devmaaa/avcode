@@ -2,14 +2,28 @@
 //! instead of running a harness. Tests use it, and the app runs on it so that
 //! interface work spends no subscription.
 
+mod catalogue;
+mod charts;
+mod delegation;
+mod delegation_examples;
+mod native;
+#[cfg(test)]
+mod playback;
+pub(crate) mod questions;
+mod tools;
 mod tour;
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use avcode_events::{PermissionOption, StopReason, ThreadEvent, ToolCallId};
+use avcode_events::{
+    EngineMessageSource, PermissionMode, PermissionOption, PermissionOptionKind, PermissionOutcome,
+    QuestionRequest, StopReason, ThreadEvent, ToolCallId,
+};
 
-use crate::driver::{BoxFuture, DriverError, DriverSession, Prompt, Turn};
+use crate::driver::{BoxFuture, DriverError, DriverSession, PermissionDetails, Prompt, Turn};
+
+pub use delegation::{ScriptDelegation, ScriptDelegationMatch, ScriptTool};
 
 /// The name of the built-in script that shows a streamed markdown answer and a
 /// tool call.
@@ -19,13 +33,20 @@ pub const MARKDOWN_TOUR: &str = "markdown-tour";
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Script {
     steps: Vec<ScriptStep>,
+    on_assignment: Option<Box<Script>>,
+    on_wake: Option<Box<Script>>,
+    person_prompts: HashMap<String, Script>,
+    wake_acceptance: delegation::WakeAcceptance,
 }
 
 /// One step of a script. Each waits for its delay, then acts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptStep {
     /// Emit a thread event.
-    Emit { after: Duration, event: ThreadEvent },
+    Emit {
+        after: Duration,
+        event: ThreadEvent,
+    },
     /// Ask for permission and wait for the answer. The script goes on the same
     /// way whatever the answer is.
     AskPermission {
@@ -33,6 +54,46 @@ pub enum ScriptStep {
         tool_call: ToolCallId,
         options: Vec<PermissionOption>,
     },
+    /// Ask for several permissions before waiting for their answers.
+    AskPermissions {
+        after: Duration,
+        requests: Vec<(ToolCallId, Vec<PermissionOption>)>,
+    },
+    /// Ask for permission, then emit the events for the selected branch.
+    BranchPermission {
+        after: Duration,
+        tool_call: ToolCallId,
+        options: Vec<PermissionOption>,
+        allowed: Vec<ThreadEvent>,
+        rejected: Vec<ThreadEvent>,
+    },
+    /// Ask with the tool kind, paths and optional thread grant.
+    Permission {
+        after: Duration,
+        tool_call: ToolCallId,
+        options: Vec<PermissionOption>,
+        details: PermissionDetails,
+        allowed: Vec<ThreadEvent>,
+        rejected: Vec<ThreadEvent>,
+    },
+    ReportPermissionMode {
+        after: Duration,
+        mode: PermissionMode,
+    },
+    /// Pause for the person, or simulate the harness withdrawing its request.
+    Question {
+        after: Duration,
+        question: QuestionRequest,
+        withdraw_after: Option<Duration>,
+    },
+    #[cfg(test)]
+    QuestionBoundary(questions::testing::Boundary),
+    /// Return a driver error, which the thread task records as a failed turn.
+    Fail {
+        after: Duration,
+        detail: String,
+    },
+    Delegation(ScriptDelegation),
 }
 
 impl Script {
@@ -42,6 +103,18 @@ impl Script {
 
     pub fn steps(&self) -> &[ScriptStep] {
         &self.steps
+    }
+
+    /// The built-in script names and their labels in the app.
+    pub const CATALOGUE: &[(&str, &str)] = catalogue::CATALOGUE;
+
+    /// Number of turns to generate when opening the long thread example.
+    pub fn history_turns(name: &str) -> usize {
+        if name == catalogue::LONG_THREAD {
+            500
+        } else {
+            0
+        }
     }
 
     /// Adds an event, emitted `after` the previous step.
@@ -65,17 +138,55 @@ impl Script {
         self
     }
 
+    pub fn ask_permission_with_details(
+        mut self,
+        after: Duration,
+        tool_call: ToolCallId,
+        options: Vec<PermissionOption>,
+        details: PermissionDetails,
+    ) -> Self {
+        self.steps.push(ScriptStep::Permission {
+            after,
+            tool_call,
+            options,
+            details,
+            allowed: Vec::new(),
+            rejected: Vec::new(),
+        });
+        self
+    }
+
+    pub fn ask_permissions(
+        mut self,
+        after: Duration,
+        requests: Vec<(ToolCallId, Vec<PermissionOption>)>,
+    ) -> Self {
+        self.steps
+            .push(ScriptStep::AskPermissions { after, requests });
+        self
+    }
+
+    pub fn report_permission_mode(mut self, after: Duration, mode: PermissionMode) -> Self {
+        self.steps
+            .push(ScriptStep::ReportPermissionMode { after, mode });
+        self
+    }
+
     /// Adds `text` as message chunks, one every `every`. The text is cut into
     /// pieces of the given sizes in turn (in characters, cycling), and also at
     /// every `¦`, which is removed. The cuts land wherever they land, inside
     /// markup included, which is what a harness does too.
     pub fn stream_message(self, every: Duration, text: &str, sizes: &[usize]) -> Self {
-        self.stream(every, text, sizes, |text| ThreadEvent::MessageChunk { text })
+        self.stream(every, text, sizes, |text| ThreadEvent::MessageChunk {
+            text,
+        })
     }
 
     /// Adds `text` as thought chunks, cut as in [`Script::stream_message`].
     pub fn stream_thought(self, every: Duration, text: &str, sizes: &[usize]) -> Self {
-        self.stream(every, text, sizes, |text| ThreadEvent::ThoughtChunk { text })
+        self.stream(every, text, sizes, |text| ThreadEvent::ThoughtChunk {
+            text,
+        })
     }
 
     fn stream(
@@ -120,9 +231,11 @@ pub(crate) struct Scripts {
 
 impl Default for Scripts {
     fn default() -> Self {
-        let mut scripts = HashMap::new();
-        scripts.insert(MARKDOWN_TOUR.to_owned(), tour::script());
-        Self { scripts }
+        Self {
+            scripts: catalogue::scripts()
+                .map(|(name, script)| (name.into(), script))
+                .collect(),
+        }
     }
 }
 
@@ -137,7 +250,7 @@ impl Scripts {
 }
 
 /// A thread's session on the scripted driver. Every turn plays the whole
-/// script.
+/// script, so a saved thread needs no harness session id to resume.
 #[derive(Debug)]
 pub(crate) struct ScriptedSession {
     script: Script,
@@ -153,10 +266,46 @@ impl ScriptedSession {
         }
     }
 
-    async fn play(&self, turn: Turn) -> Result<StopReason, DriverError> {
-        for step in self.script.steps() {
+    async fn play(&self, prompt: Prompt, turn: Turn) -> Result<StopReason, DriverError> {
+        let script = match prompt.origin {
+            Some(EngineMessageSource::DelegationResults { .. }) => {
+                match self.script.wake_acceptance {
+                    delegation::WakeAcceptance::Accept => turn.acknowledge_prompt(),
+                    delegation::WakeAcceptance::Fail => {
+                        return Err(DriverError::new(
+                            "The scripted driver could not accept the wake.",
+                        ));
+                    }
+                    delegation::WakeAcceptance::Hold => {
+                        turn.cancelled().await;
+                        return Ok(StopReason::Cancelled);
+                    }
+                }
+                self.script.on_wake.as_deref().unwrap_or(&self.script)
+            }
+            Some(EngineMessageSource::DelegatedAssignment { .. }) => {
+                self.script.on_assignment.as_deref().unwrap_or(&self.script)
+            }
+            _ => self
+                .script
+                .person_prompts
+                .get(&prompt.text)
+                .unwrap_or(&self.script),
+        };
+        let mut bindings = delegation::Bindings::default();
+        for step in script.steps() {
             let after = match step {
-                ScriptStep::Emit { after, .. } | ScriptStep::AskPermission { after, .. } => *after,
+                ScriptStep::Emit { after, .. }
+                | ScriptStep::AskPermission { after, .. }
+                | ScriptStep::AskPermissions { after, .. }
+                | ScriptStep::BranchPermission { after, .. }
+                | ScriptStep::Permission { after, .. }
+                | ScriptStep::ReportPermissionMode { after, .. }
+                | ScriptStep::Question { after, .. }
+                | ScriptStep::Fail { after, .. } => *after,
+                ScriptStep::Delegation(_) => Duration::ZERO,
+                #[cfg(test)]
+                ScriptStep::QuestionBoundary(_) => Duration::ZERO,
             };
             let delay = after.mul_f64(self.delay_factor);
             if !delay.is_zero() {
@@ -168,30 +317,145 @@ impl ScriptedSession {
             if turn.is_cancelled() {
                 return Ok(StopReason::Cancelled);
             }
-            match step {
-                ScriptStep::Emit { event, .. } => turn.emit(event.clone()),
-                ScriptStep::AskPermission {
-                    tool_call, options, ..
-                } => {
-                    let reply = turn.request_permission(tool_call.clone(), options.clone());
-                    tokio::select! {
-                        _outcome = reply => {}
-                        () = turn.cancelled() => return Ok(StopReason::Cancelled),
-                    }
-                }
+            if !play_step(step, &turn, &mut bindings, self.delay_factor).await? {
+                return Ok(StopReason::Cancelled);
             }
         }
         Ok(StopReason::Completed)
     }
 }
 
+async fn play_step(
+    step: &ScriptStep,
+    turn: &Turn,
+    bindings: &mut delegation::Bindings,
+    delay_factor: f64,
+) -> Result<bool, DriverError> {
+    let (call, options, details, allowed, rejected) = match step {
+        ScriptStep::Delegation(step) => return bindings.play(step, turn).await,
+        ScriptStep::Emit { event, .. } => {
+            turn.emit(event.clone());
+            return Ok(true);
+        }
+        ScriptStep::ReportPermissionMode { mode, .. } => {
+            turn.report_permission_mode(*mode).await?;
+            return Ok(true);
+        }
+        ScriptStep::Fail { detail, .. } => return Err(DriverError::new(detail.clone())),
+        ScriptStep::Question {
+            question,
+            withdraw_after,
+            ..
+        } => {
+            let withdraw_after = withdraw_after.map(|delay| delay.mul_f64(delay_factor));
+            return Ok(questions::play(turn, question, withdraw_after).await);
+        }
+        #[cfg(test)]
+        ScriptStep::QuestionBoundary(boundary) => return boundary.play(turn).await,
+        ScriptStep::AskPermissions { requests, .. } => return Ok(permissions(turn, requests).await),
+        ScriptStep::AskPermission {
+            tool_call, options, ..
+        } => (
+            tool_call,
+            options,
+            PermissionDetails::default(),
+            &[][..],
+            &[][..],
+        ),
+        ScriptStep::BranchPermission {
+            tool_call,
+            options,
+            allowed,
+            rejected,
+            ..
+        } => (
+            tool_call,
+            options,
+            PermissionDetails::default(),
+            allowed.as_slice(),
+            rejected.as_slice(),
+        ),
+        ScriptStep::Permission {
+            tool_call,
+            options,
+            details,
+            allowed,
+            rejected,
+            ..
+        } => (
+            tool_call,
+            options,
+            details.clone(),
+            allowed.as_slice(),
+            rejected.as_slice(),
+        ),
+    };
+    let Some(allow) = permission(turn, call, options, details).await else {
+        return Ok(false);
+    };
+    for event in if allow { allowed } else { rejected } {
+        turn.emit(event.clone());
+    }
+    Ok(true)
+}
+
+async fn permissions(turn: &Turn, requests: &[(ToolCallId, Vec<PermissionOption>)]) -> bool {
+    let replies: Vec<_> = requests
+        .iter()
+        .map(|(tool, options)| turn.request_permission(tool.clone(), options.clone()))
+        .collect();
+    for reply in replies {
+        tokio::select! {
+            biased;
+            () = turn.cancelled() => return false,
+            _ = reply => {}
+        }
+    }
+    true
+}
+
+async fn permission(
+    turn: &Turn,
+    call: &ToolCallId,
+    options: &[PermissionOption],
+    details: PermissionDetails,
+) -> Option<bool> {
+    let reply = turn.request_permission_with_details(call.clone(), options.to_vec(), None, details);
+    let outcome = tokio::select! {
+        biased;
+        () = turn.cancelled() => return None,
+        outcome = reply => outcome,
+    };
+    let PermissionOutcome::Selected { option } = outcome else {
+        return Some(false);
+    };
+    Some(options.iter().any(|choice| {
+        choice.id == option
+            && matches!(
+                choice.kind,
+                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+            )
+    }))
+}
+
 impl DriverSession for ScriptedSession {
+    fn supported_permission_mode(&self, requested: PermissionMode) -> Option<PermissionMode> {
+        Some(crate::thread_mode::known(requested))
+    }
+
+    fn apply_permission_mode(
+        &mut self,
+        _mode: PermissionMode,
+    ) -> BoxFuture<'_, Result<Option<PermissionMode>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn run_turn(
         &mut self,
-        _prompt: Prompt,
+        prompt: Prompt,
         turn: Turn,
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
-        Box::pin(self.play(turn))
+        Box::pin(self.play(prompt, turn))
     }
 }
 

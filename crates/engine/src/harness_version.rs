@@ -1,0 +1,41 @@
+//! Version floors for drivers that require a prompt identity echo.
+
+/// T3 Code's Claude background Monitor and queued-wake captures report
+/// Claude Code 2.1.281 and echo the offered prompt UUID as command_uuid.
+/// avcode replays its captured 2.1.332 read session after a matching start.
+/// A capture proving the echo on an earlier release could lower this floor.
+pub(crate) const MIN_CLAUDE_VERSION: &str = "2.1.281";
+
+/// Oldest Codex release checked for echoing the supplied rootTurnId.
+pub(crate) const MIN_CODEX_VERSION: &str = "0.171.0";
+
+pub(crate) fn supported(version: &str, minimum: &str) -> Option<bool> {
+    let (release, prerelease) = version_parts(version)?;
+    let minimum = release_parts(minimum)?;
+    Some(release > minimum || (release == minimum && !prerelease))
+}
+
+pub(crate) fn supported_codex(version: &str) -> Option<bool> {
+    let (release, prerelease) = version_parts(version)?;
+    Some(!prerelease && release >= release_parts(MIN_CODEX_VERSION)?)
+}
+
+fn version_parts(version: &str) -> Option<([u64; 3], bool)> {
+    let version = version
+        .split_once('+')
+        .map_or(version, |(release, _)| release);
+    let (release, prerelease) = version
+        .split_once('-')
+        .map_or((version, false), |(release, _)| (release, true));
+    Some((release_parts(release)?, prerelease))
+}
+
+fn release_parts(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split('.');
+    let numbers = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(numbers)
+}
