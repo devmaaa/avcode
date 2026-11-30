@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: a malformed error object omits the human-readable message and sends a noninteger code.
+{"jsonrpc":"2.0","id":4,"error":{"code":"internal","data":"private detail"}}

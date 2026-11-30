@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guess: a harness error object has an integer code but no human-readable message.
+{"jsonrpc":"2.0","id":4,"error":{"code":-32602}}

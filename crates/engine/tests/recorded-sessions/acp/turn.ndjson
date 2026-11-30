@@ -1,0 +1,12 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: tool payloads, usage values and the inline `output` field of terminal content (an extension to v1).
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Let me check."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"plan","entries":[{"content":"Update the greeting","priority":"high","status":"in_progress"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call","toolCallId":"write-1","title":"Edit greeting","kind":"edit","status":"pending","rawInput":{"path":"/project/greeting.txt"},"locations":[{"path":"/project/greeting.txt","line":1}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call_update","toolCallId":"write-1","status":"completed","content":[{"type":"diff","path":"/project/greeting.txt","oldText":"before","newText":"after"}],"rawOutput":{"success":true}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call","toolCallId":"terminal-1","title":"Print greeting","kind":"execute","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call_update","toolCallId":"terminal-1","status":"completed","content":[{"type":"terminal","terminalId":"embedded-1","output":"hello\n"},{"type":"content","content":{"type":"text","text":"Done."}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"usage_update","used":22,"size":1024}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello, "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world."}}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}

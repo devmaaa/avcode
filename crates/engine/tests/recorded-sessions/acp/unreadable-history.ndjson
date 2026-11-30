@@ -1,0 +1,3 @@
+# Hand-written ACP v1 Antigravity corrupt-history error, based on Zeron's ACP replay test (MIT).
+# Zeron copyright (c) 2026 Wing.
+{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed to setup trajectory: file is not a database"}}

@@ -1,0 +1,4 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: numeric request ID and sparse metadata as seen by avcode.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call","toolCallId":"write-1","title":"Original title","kind":"edit","status":"pending"}}}
+{"jsonrpc":"2.0","id":42,"method":"session/request_permission","params":{"sessionId":"acp-thread","toolCall":{"toolCallId":"write-1","kind":"edit","title":"Edit the greeting","status":"pending","locations":[{"path":"/project/greeting.txt","line":1}]},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Always allow"},{"optionId":"no","kind":"reject_once","name":"Reject once"},{"optionId":"never","kind":"reject_always","name":"Always reject"}]}}

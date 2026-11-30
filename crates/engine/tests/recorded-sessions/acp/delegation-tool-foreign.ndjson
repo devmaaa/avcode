@@ -1,0 +1,2 @@
+# ACP version 1, Antigravity 1.5.12-shaped. Written by hand.
+{"jsonrpc":"2.0","id":"foreign","method":"session/request_permission","params":{"sessionId":"acp-thread","toolCall":{"toolCallId":"foreign-tool","kind":"other","title":"mcp__catalog__avcode_delegate","status":"pending"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow once"},{"optionId":"no","kind":"reject_once","name":"Reject"}]}}

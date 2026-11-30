@@ -1,0 +1,326 @@
+use avcode_events::{PlanEntryPriority, PlanEntryStatus, ToolCallContent, ToolKind, ToolStatus};
+
+use super::*;
+
+#[test]
+fn native_timelines_require_an_announcement_and_preserve_child_state() {
+    use avcode_events::{NativeSubagentItem, SubagentStatus};
+
+    let recording = include_str!("../../../tests/recorded-sessions/acp/native-timelines.ndjson");
+    let mut native = native::Subagents::default();
+    let mut events = Vec::new();
+    let mut drift = 0;
+    for line in recording.lines().filter(|line| !line.starts_with('#')) {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if frame["method"] != "session/update"
+            || frame["params"]["sessionId"] == "acp-thread"
+                && frame["params"]["update"]["sessionUpdate"] != "subagent_update"
+        {
+            continue;
+        }
+        let result = native.update("acp-thread", &frame["params"]);
+        events.extend(result.events);
+        drift += usize::from(result.drift);
+    }
+    assert_eq!(drift, 3);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::Subagent { id, .. } if id == "hidden" || id == "partial"))
+    );
+    for (child, status) in [
+        ("alpha", SubagentStatus::Completed),
+        ("beta", SubagentStatus::Failed),
+        ("nested", SubagentStatus::Cancelled),
+    ] {
+        assert!(events.iter().any(|event| matches!(event,
+            ThreadEvent::Subagent { id, status: actual, .. } if id == child && actual == &status)));
+    }
+    assert!(events.iter().any(|event| matches!(event,
+        ThreadEvent::Subagent { id, parent: Some(parent), .. } if id == "nested" && parent == "alpha")));
+    assert!(events.iter().any(|event| matches!(event,
+        ThreadEvent::NativeSubagentEntry { id, item: NativeSubagentItem::Plan { .. }, .. } if id == "nested")));
+    assert!(events.iter().any(|event| matches!(event,
+        ThreadEvent::NativeSubagentEntry { id, item: NativeSubagentItem::ToolCallUpdate(update), .. }
+        if id == "alpha" && update.status == Some(ToolStatus::Completed))));
+}
+use crate::acp::protocol::{Frame, frame};
+
+const TURN: &str = include_str!("../../../tests/recorded-sessions/acp/turn.ndjson");
+const DRIFT: &str = include_str!("../../../tests/recorded-sessions/acp/protocol-drift.ndjson");
+const NATIVE_TOOLS: &str = include_str!("../../../tests/recorded-sessions/acp/native-tools.ndjson");
+
+fn translated(recording: &str) -> (Vec<ThreadEvent>, usize) {
+    let mut translator = Translator::default();
+    let mut events = Vec::new();
+    let mut drift = 0;
+    for line in recording.lines().filter(|line| !line.starts_with('#')) {
+        let Ok(value) = serde_json::from_str(line) else {
+            continue;
+        };
+        if let Some(Frame::Notification {
+            method: protocol::UPDATE,
+            params,
+        }) = frame(&value)
+        {
+            let (update, unexpected) = translator.translate(&params["update"]);
+            drift += usize::from(unexpected);
+            if let Some(Update::Event(event)) = update {
+                events.push(event);
+            }
+        }
+    }
+    (events, drift)
+}
+
+#[test]
+fn text_plan_and_usage_translate_without_a_process() {
+    let (events, drift) = translated(TURN);
+    assert_eq!(drift, 0);
+    assert_eq!(events.len(), 9);
+    assert_eq!(
+        events[0],
+        ThreadEvent::ThoughtChunk {
+            text: "Let me check.".into()
+        }
+    );
+    assert_eq!(
+        events[1],
+        ThreadEvent::Plan {
+            entries: vec![PlanEntry {
+                content: "Update the greeting".into(),
+                priority: PlanEntryPriority::High,
+                status: PlanEntryStatus::InProgress,
+            }]
+        }
+    );
+    assert_eq!(
+        events[6],
+        ThreadEvent::Usage(Usage {
+            context_used: Some(22),
+            context_size: Some(1024),
+            ..Usage::default()
+        })
+    );
+    assert_eq!(
+        events[7],
+        ThreadEvent::MessageChunk {
+            text: "Hello, ".into()
+        }
+    );
+    assert_eq!(
+        events[8],
+        ThreadEvent::MessageChunk {
+            text: "world.".into()
+        }
+    );
+}
+
+#[test]
+fn tool_diffs_and_inline_terminal_output_translate_without_a_process() {
+    let (events, _) = translated(TURN);
+    let ThreadEvent::ToolCall(edit) = &events[2] else {
+        panic!("expected edit tool")
+    };
+    assert_eq!(edit.kind, ToolKind::Edit);
+    assert_eq!(edit.status, ToolStatus::Pending);
+    assert_eq!(edit.locations[0].line, Some(1));
+    assert_eq!(
+        edit.raw_input.as_deref(),
+        Some(r#"{"path":"/project/greeting.txt"}"#)
+    );
+    let ThreadEvent::ToolCallUpdate(edit) = &events[3] else {
+        panic!("expected edit result")
+    };
+    assert_eq!(edit.status, Some(ToolStatus::Completed));
+    assert_eq!(edit.raw_output.as_deref(), Some(r#"{"success":true}"#));
+    assert!(
+        matches!(edit.content.as_deref(), Some([ToolCallContent::Diff(diff)])
+        if diff.path == "/project/greeting.txt" && diff.old_text.as_deref() == Some("before") && diff.new_text == "after")
+    );
+    let ThreadEvent::ToolCallUpdate(exec) = &events[5] else {
+        panic!("expected terminal result")
+    };
+    assert_eq!(
+        exec.content.as_deref(),
+        Some(
+            [
+                ToolCallContent::Terminal {
+                    exit_code: None,
+                    output: "hello\n".into()
+                },
+                ToolCallContent::Text {
+                    text: "Done.".into()
+                },
+            ]
+            .as_slice()
+        ),
+    );
+}
+
+#[test]
+fn unknown_update_fields_and_variants_leave_later_chunks_intact() {
+    let (events, drift) = translated(DRIFT);
+    assert_eq!(drift, 2);
+    assert_eq!(
+        events,
+        [ThreadEvent::MessageChunk {
+            text: "Still reading.".into()
+        }]
+    );
+}
+
+#[test]
+fn null_tool_fields_leave_the_earlier_input_output_and_scope_intact() {
+    let recording = include_str!("../../../tests/recorded-sessions/acp/null-tool-fields.ndjson");
+    let mut translator = Translator::default();
+    let mut updates = recording
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| serde_json::from_str::<Value>(line).expect("a protocol line"));
+    let start = updates.next().expect("started tool");
+    translator.translate(&start["params"]["update"]);
+    let next = updates.next().expect("tool update");
+    let (update, drift) = translator.translate(&next["params"]["update"]);
+    assert!(!drift);
+    let Some(Update::Event(ThreadEvent::ToolCallUpdate(update))) = update else {
+        panic!("expected tool update");
+    };
+    assert!(update.raw_input.is_none());
+    assert!(update.raw_output.is_none());
+    assert!(update.title.is_none());
+    assert_eq!(
+        translator.tools[&update.id].permission.paths,
+        ["/project/greeting.txt"]
+    );
+}
+
+#[test]
+fn a_completed_native_command_is_materialized_once_and_keeps_its_exit_status() {
+    let (events, drift) = translated(NATIVE_TOOLS);
+    assert_eq!(drift, 0);
+    let ThreadEvent::ToolCall(command) = &events[0] else {
+        panic!("the first update must materialize the command row")
+    };
+    assert_eq!(command.title, "test -f sample.txt");
+    assert_eq!(command.kind, ToolKind::Execute);
+    assert_eq!(command.status, ToolStatus::Completed);
+    assert_eq!(
+        command.content,
+        [
+            ToolCallContent::Terminal {
+                exit_code: Some(1),
+                output: "Missing\n".into()
+            },
+            ToolCallContent::Text {
+                text: "Exit code: 1".into()
+            },
+        ]
+    );
+    let ThreadEvent::ToolCallUpdate(late_start) = &events[1] else {
+        panic!("a delayed start must patch the existing tool row")
+    };
+    assert_eq!(late_start.id, command.id);
+    assert_eq!(late_start.title.as_deref(), Some(command.title.as_str()));
+    assert_eq!(late_start.status, None);
+    assert_eq!(late_start.content, None);
+}
+
+#[test]
+fn native_command_output_keeps_a_utf8_tail_when_the_exit_arrives_separately() {
+    let recording =
+        include_str!("../../../tests/recorded-sessions/acp/native-command-sparse.ndjson");
+    let recording = recording.replace("EARLIER_OUTPUT", &"🦀".repeat(20_000));
+    let (events, drift) = translated(&recording);
+    assert_eq!(drift, 0);
+    let [
+        ThreadEvent::ToolCall(command),
+        ThreadEvent::ToolCallUpdate(update),
+    ] = events.as_slice()
+    else {
+        panic!("expected a command and its completion");
+    };
+    let [ToolCallContent::Terminal { output, .. }] = command.content.as_slice() else {
+        panic!("expected one terminal output");
+    };
+    assert!(output.starts_with("[Earlier output truncated]\n"));
+    assert!(output.ends_with("\nFinal line.\n"));
+    assert!(output.len() < 9_000);
+
+    assert_eq!(update.status, Some(ToolStatus::Completed));
+    assert_eq!(
+        update.content.as_deref().unwrap(),
+        &[
+            ToolCallContent::Terminal {
+                exit_code: Some(3),
+                output: output.clone()
+            },
+            ToolCallContent::Text {
+                text: "Exit code: 3".into()
+            }
+        ]
+    );
+}
+
+#[test]
+fn native_checklist_snapshots_update_and_clear_the_plan() {
+    let (events, _) = translated(NATIVE_TOOLS);
+    let status = |event: &ThreadEvent| match event {
+        ThreadEvent::Plan { entries } => {
+            entries.iter().map(|entry| entry.status).collect::<Vec<_>>()
+        }
+        _ => panic!("expected a plan, got {event:?}"),
+    };
+    let plans = &events[2..];
+    assert_eq!(plans.len(), 3);
+    assert_eq!(
+        status(&plans[0]),
+        [PlanEntryStatus::InProgress, PlanEntryStatus::Pending]
+    );
+    assert_eq!(
+        status(&plans[1]),
+        [PlanEntryStatus::Completed, PlanEntryStatus::InProgress]
+    );
+    assert!(status(&plans[2]).is_empty());
+}
+
+#[test]
+fn terminal_references_get_a_visible_fallback_and_inline_output_stays_readable() {
+    let mut translator = Translator::default();
+    for (name, content, expected) in [
+        (
+            "reference",
+            serde_json::json!({"type":"terminal","terminalId":"term"}),
+            ToolCallContent::Text {
+                text: "Terminal output is unavailable in avcode.".into(),
+            },
+        ),
+        (
+            "inline",
+            serde_json::json!({"type":"content","content":{"type":"text","text":"inline"}}),
+            ToolCallContent::Text {
+                text: "inline".into(),
+            },
+        ),
+        (
+            "delete",
+            serde_json::json!({"type":"diff","path":"old","oldText":"before","newText":""}),
+            ToolCallContent::Diff(avcode_events::Diff {
+                operation: Some(avcode_events::DiffOperation::Modified),
+                unified_patch: None,
+                path: "old".into(),
+                old_text: Some("before".into()),
+                new_text: String::new(),
+            }),
+        ),
+    ] {
+        let (event, drift) = translator.translate(&serde_json::json!({
+            "sessionUpdate":"tool_call","toolCallId":name,"status":"completed","content":[content]
+        }));
+        assert!(!drift);
+        let Some(Update::Event(ThreadEvent::ToolCall(call))) = event else {
+            panic!("missing {name} tool call")
+        };
+        assert_eq!(call.content, [expected], "{name}");
+    }
+}

@@ -1,0 +1,4 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: harness sends a final tool update after receiving the cancel notification and a cancelled permission outcome.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call_update","toolCallId":"write-1","status":"failed"}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}

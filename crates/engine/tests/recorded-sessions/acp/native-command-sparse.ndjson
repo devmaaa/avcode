@@ -1,0 +1,3 @@
+# Hand-written ACP v1 Antigravity command update. The exit code is deliberately sent in a separate update.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call","toolCallId":"command","title":"run_command","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"print report"},"rawOutput":{"combinedOutput":"EARLIER_OUTPUT\nFinal line.\n"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"completed","rawOutput":{"exitCode":3}}}}

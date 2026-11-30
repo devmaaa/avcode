@@ -1,0 +1,5 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: replayed text and restored modes. ACP sends its response only after every replayed update.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Old question."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Old answer."}}}}
+{"jsonrpc":"2.0","id":2,"result":{"modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Ask"},{"id":"accept-edits","name":"Accept edits"},{"id":"auto","name":"Auto"}]}}}

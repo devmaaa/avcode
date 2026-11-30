@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guess: authentication is first required by session/new. The error code is standard ACP.
+{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required","data":{"message":"Login details stay private."}}}
