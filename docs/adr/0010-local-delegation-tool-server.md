@@ -1,0 +1,44 @@
+---
+status: accepted
+---
+
+# Delegation tools over a local Unix socket
+
+The scripted driver already exercises one engine-owned delegation service. Harnesses can reach that same service through MCP and the existing app executable. The app and engine keep their in-process channels from [ADR 0007](0007-engine-in-process-on-its-own-runtime.md).
+
+Another agent or MCP server running as the same person can read a private registration file. The file conveys one part of the authority to act for a thread.
+
+## Decision
+
+1. A harness launches `avcode mcp-bridge` as its stdio MCP server. The bridge relays frames to a Unix domain socket on the engine's runtime, where the tool server calls the existing delegation service.
+2. The bridge crate has no GPUI or engine dependency. The app dispatches this role before logging, preferences, the owner lock, the database or any interface setup.
+3. The engine binds a 0600 socket in an owned 0700 directory, using 96 bits of a digest of the canonical database path. The base is the system's per-user temporary directory on macOS and the user runtime directory on Linux. The engine requires an owned 0700 base with no symlink components. The base's parent must belong to the effective user or root and have neither the group nor the other write bit set. If the system supplies no base, it tries an owned 0700 `avcode-<uid>` directory in the shared temporary directory under the same rule. A base longer than 66 bytes or an unsafe base leaves the tools unavailable and logs a warning. The engine removes the socket at shutdown and replaces a stale disk socket only while it holds the database owner lock. In-memory engines use unique scratch directories. Windows offers no delegation tools.
+4. Each root driver session gets 256 random bits from the operating system. The engine compares capability digests in constant time and checks that the socket peer has its effective user id and is the harness process it started or a descendant. The engine obtains the peer PID from the socket and checks the process start time and parent chain using Darwin process metadata or Linux procfs. It refuses unverifiable peers, with one quiet thread entry per driver session when the capability identifies one. One connection can claim a capability at a time. The bridge verifies directory and socket ownership and modes, then reads the 0600 registration. The engine removes it once a connection has claimed the capability. A same-user process outside the harness tree can read the registration, but its claim is refused and the bridge leaves the file available to the harness. After the claimed connection closes the engine revokes the old capability and atomically publishes a fresh one at the same path while the driver session is open. Session close removes the file and revokes the capability. Engine startup removes stale disk registrations under the database owner lock. The capability is local avcode authority and stays out of arguments, thread logs, the database, diagnostics and crash reports.
+5. The engine supplies the active turn and thread for each call. avcode issues registrations only to root driver sessions. It issues none to delegated threads or native subagents. The service independently enforces depth one.
+6. The server implements a bounded, newline-delimited subset of JSON-RPC 2.0 and MCP by hand. It negotiates the version at initialization and identifies as `avcode` with the app version. It handles initialization, ping, tool discovery, calls and cancellation. A malformed or oversized frame gets a parse error and the connection can continue.
+7. The catalog has four tools named `avcode_capabilities`, `avcode_delegate`, `avcode_status` and `avcode_cancel`. Each accepts strict arguments and returns structured data plus one human-readable sentence. Results from children arrive later in a wake. A refusal by the person is final for the same assignment in that turn and has its own result code. The comparison ignores case, whitespace runs, trailing sentence punctuation and invisible controls.
+8. The existing `avcode:delegate` grant governs the typed request in the parent thread. The call waits for the person's answer and reports progress after validation when requested. Cancellation, disconnection or turn end withdraws pending requests. Claude Code and Codex automatically answer a root harness permission request only when its structured fields identify the session's avcode tool. Each driver answer is recorded by tool name in the thread log. Claude Code receives exact allow rules for those names so its `dontAsk` mode can reach the service. Codex's alternate user-input form lacks the server and tool identities and still goes to the person. ACP v1 supplies tool text and an optional tool name without a server identity that is bound by the harness. Antigravity follows the ordinary permission path, so the person can see a harness permission request followed by avcode's typed delegation request. Read only refuses delegation in the engine.
+9. The service receives the supplied request id when present. Otherwise it receives a digest derived from the turn and parsed arguments. A same-turn retry reuses the result even after the bridge reconnects. The same arguments in a later turn are a new request.
+10. Claude Code receives an additive `--mcp-config` file. Codex gets an entry for just this server in its thread start and resume configuration. Antigravity gets a stdio entry in ACP `session/new`, `session/load` and `session/resume`. The registration identifies this instance with an avcode-owned session-specific name and conveys the registration file path through the server environment. The person's configuration and servers stay in place. An explicit unsupported-registration response during setup revokes the registration and starts the ordinary session with no app-supplied server.
+11. When the engine is unavailable, the bridge serves a minimal MCP response that explains the failure and lasts until stdin closes. Its stdout contains only protocol frames.
+12. The socket is local IPC. No TCP, HTTP or outbound connection is added ([ADR 0006](0006-no-telemetry.md)).
+13. Charts as a tool, worktree isolation of children and remote access are later work.
+
+## Considered options
+
+- **TCP or HTTP listener.** Adds a port, exposure to requests from outside the app's process tree and a wider authentication surface.
+- **Separate helper binary.** Adds another executable to ship, sign and keep compatible with the app.
+- **Editing harness configuration.** Affects the person's other sessions and can leave a broken registration behind after a crash.
+- **Protocol SDK.** The four tools and stdio subset fit behind a small protocol module with bounded framing and direct tests.
+
+## Consequences
+
+- The engine remains the only owner of delegation state and permissions. The relay is independent of storage, discovery and the UI.
+- The first real run must confirm registration, permissions and resume behavior against supported releases. Prepared replay sessions exercise the full local path before that gate.
+- The database owner removes stale disk registrations when it next opens the socket directory. If a database never opens again, registrations whose capabilities have expired can remain until the temporary directory is cleaned. An in-memory engine holds its own directory lock, which lets later engines sweep abandoned registrations without touching a running engine.
+- A restarted bridge waits up to four seconds for a missing registration while the previous connection's close is processed. If the previous bridge stopped before claiming the capability, the registration is still available.
+- The process check samples the peer identity at accept and rechecks the lineage and start times at binding. PID reuse before the first sample and, on Linux, reuse within the same start-time tick are residual races. The check covers the harness's process tree, which can include native subagents if the harness gives them access to its tools. Another program running as the same person can still delete or read an unconsumed registration.
+- macOS peer audit tokens with PID versions and Linux's `SO_PEERPIDFD` are options for strengthening peer identity in a later change.
+- A harness that starts its bridge outside its own process tree runs without the tools and receives the quiet thread entry.
+
+The protocol and registration contracts are documented by their maintainers. [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle), [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports), [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference), [Codex app-server](https://developers.openai.com/codex/app-server), [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup).
