@@ -1,0 +1,391 @@
+use avcode_events::{
+    PermissionId, PermissionOption, PermissionOptionKind, PermissionOutcome, PermissionResolver,
+    ToolStatus,
+};
+
+use super::*;
+
+#[tokio::test]
+async fn a_reported_path_is_a_structured_permission_target() {
+    let mut replay = Replay::start(|dir| turn(dir, &[recording("permission-allow")])).await;
+    replay.prompt(PROMPT);
+    loop {
+        match replay.event().await {
+            ThreadEvent::PermissionRequest { target, .. } => {
+                assert_eq!(
+                    target,
+                    Some(avcode_events::PermissionTarget::Path {
+                        path: "/project/greeting.txt".into()
+                    })
+                );
+                break;
+            }
+            ThreadEvent::TurnEnd { reason, .. } => panic!("ended before permission: {reason:?}"),
+            _ => {}
+        }
+    }
+}
+
+async fn permission(replay: &mut Replay) -> (PermissionId, Vec<PermissionOption>) {
+    loop {
+        match replay.event().await {
+            ThreadEvent::PermissionRequest {
+                id,
+                tool_call,
+                options,
+                grant,
+                ..
+            } => {
+                assert_eq!(tool_call.0, "write-1");
+                assert_eq!(grant, None);
+                assert_eq!(
+                    options.iter().map(|option| option.kind).collect::<Vec<_>>(),
+                    [
+                        PermissionOptionKind::AllowOnce,
+                        PermissionOptionKind::RejectOnce
+                    ]
+                );
+                return (id, options);
+            }
+            ended @ ThreadEvent::TurnEnd { .. } => {
+                panic!("turn ended before permission: {ended:?}")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolved(id: PermissionId, outcome: PermissionOutcome) -> ThreadEvent {
+    ThreadEvent::PermissionResolved {
+        id,
+        outcome,
+        by: PermissionResolver::Person,
+    }
+}
+
+async fn selected(record: &str, rpc_id: Value, option: &str, index: usize) {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[
+                recording(record),
+                message("While waiting."),
+                json!({"expect":{"jsonrpc":"2.0","id":rpc_id,
+            "result":{"outcome":{"outcome":"selected","optionId":option}}}}),
+                completed(4),
+            ],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    let (id, options) = permission(&mut replay).await;
+    // Output keeps streaming while the engine has no permission answer.
+    assert_eq!(
+        replay.event().await,
+        ThreadEvent::MessageChunk {
+            text: "While waiting.".into()
+        }
+    );
+    let outcome = PermissionOutcome::Selected {
+        option: options[index].id.clone(),
+    };
+    let _ = replay.engine.send(Command::AnswerPermission {
+        request: None,
+        thread: replay.thread.clone(),
+        id: id.clone(),
+        outcome: outcome.clone(),
+    });
+    assert_eq!(replay.event().await, resolved(id, outcome));
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn permits_a_tool_once_with_the_original_string_request_id() {
+    selected("permission-allow", json!("permission-1"), "yes", 0).await;
+}
+
+#[tokio::test]
+async fn refuses_a_tool_once_with_the_original_numeric_request_id() {
+    selected("permission-refuse", json!(42), "no", 1).await;
+}
+
+#[tokio::test]
+async fn identical_permissions_keep_boundary_request_ids_and_opaque_option_ids() {
+    let ids = [
+        json!(9007199254740993_i64),
+        json!(i64::MIN),
+        json!(i64::MAX),
+        json!(""),
+        json!("ünïcødé \"quoted\""),
+        Value::Null,
+    ];
+    let choice = " choice: review!? ";
+    let params = json!({
+        "sessionId":SESSION,"toolCall":{"toolCallId":"write-1","kind":"read","title":"Read"},
+        "options":[
+            {"optionId":"allow","kind":"allow_once","name":"Same label"},
+            {"optionId":choice,"kind":"reject_once","name":"Same label"}
+        ]
+    });
+    let mut replay = Replay::start_in(
+        |dir| {
+            let mut steps: Vec<_> = ids.iter().map(|id| {
+                let request = json!({
+                    "jsonrpc":"2.0","id":id,"method":"session/request_permission","params":params
+                });
+                let raw = request.to_string().replace("ünïcødé", r"\u00fcn\u00efc\u00f8d\u00e9");
+                json!({"stdout":format!("{raw}\n")})
+            }).collect();
+            for id in &ids {
+                steps.push(json!({"expect":{"jsonrpc":"2.0","id":id,
+                    "result":{"outcome":{"outcome":"selected","optionId":choice}}
+                }}));
+                steps.push(message("Answered."));
+            }
+            steps.push(completed(4));
+            turn(dir, &steps)
+        },
+        PermissionMode::ReadOnly,
+    )
+    .await;
+    replay.prompt(PROMPT);
+    let mut requests = Vec::new();
+    for _ in &ids {
+        let (id, options) = permission(&mut replay).await;
+        assert!(!requests.contains(&id));
+        assert_eq!(options[1].id.0, choice);
+        assert_eq!(options[0].label, options[1].label);
+        requests.push(id);
+    }
+    for id in requests {
+        let outcome = PermissionOutcome::Selected {
+            option: avcode_events::PermissionOptionId::new(choice),
+        };
+        let _ = replay.engine.send(Command::AnswerPermission {
+            request: None,
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: outcome.clone(),
+        });
+        assert_eq!(replay.event().await, resolved(id, outcome));
+        assert_eq!(
+            replay.event().await,
+            ThreadEvent::MessageChunk {
+                text: "Answered.".into()
+            }
+        );
+    }
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+fn cancellation_answer(id: &Value) -> Value {
+    json!({"expect":{"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}}})
+}
+
+#[tokio::test]
+async fn withdraws_the_keyed_permission_when_the_harness_cancels_the_request() {
+    let mut replay = Replay::start(|dir| turn(dir, &[
+        recording("permission-allow"),
+        json!({"wait_file":"withdraw"}),
+        stdout(&json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"permission-1"}})),
+                cancellation_answer(&json!("permission-1")),
+        completed(4),
+    ])).await;
+    replay.prompt(PROMPT);
+    let (id, _) = permission(&mut replay).await;
+    std::fs::write(replay.directory.path().join("withdraw"), []).unwrap();
+    assert_eq!(
+        replay.event().await,
+        resolved(id, PermissionOutcome::Cancelled)
+    );
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn cancel_answers_pending_permissions_and_reads_until_the_prompt_finishes() {
+    let mut replay = Replay::start(|dir| {
+        let mut steps = turn(dir, &[
+            recording("permission-allow"),
+                recording("permission-refuse"),
+            json!({"expect":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":SESSION}}}),
+                cancellation_answer(&json!("permission-1")),
+                cancellation_answer(&json!(42)),
+            recording("cancelled"),
+        ]);
+        steps.extend(legacy_mode(5, "default"));
+        steps.extend([prompt(6, "More."), recording("follow-up")]);
+        steps
+    }).await;
+    replay.prompt(PROMPT);
+    let (first, _) = permission(&mut replay).await;
+    let (second, _) = permission(&mut replay).await;
+    replay.cancel();
+    assert_eq!(
+        replay.event().await,
+        resolved(first, PermissionOutcome::Cancelled)
+    );
+    assert_eq!(
+        replay.event().await,
+        resolved(second, PermissionOutcome::Cancelled)
+    );
+    let events = replay.until_end().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::ToolCallUpdate(update)
+        if update.status == Some(ToolStatus::Failed)))
+    );
+    assert_eq!(end(&events, StopReason::Cancelled), None);
+    replay.prompt("More.");
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn permission_reaches_the_person_before_a_mode_change_is_acknowledged() {
+    let mut replay = Replay::start_in(|dir| [
+        initialize(), recording("initialize"), create(dir), recording("new-session"),
+    ].into_iter().chain(legacy_mode(3, "accept-edits")).chain([
+        prompt(4, PROMPT), message("Ready."),
+        expect(5, "session/set_mode", &json!({"sessionId":SESSION,"modeId":"default"})),
+        recording("permission-allow"),
+        json!({"expect":{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
+        response(5, &json!({})), completed(4),
+    ]).collect(), PermissionMode::AcceptEdits).await;
+    modes::ready(&mut replay).await;
+    modes::narrow(&replay);
+    let (id, options) = permission(&mut replay).await;
+    let _ = replay.engine.send(Command::AnswerPermission {
+        request: None,
+        thread: replay.thread.clone(),
+        id,
+        outcome: PermissionOutcome::Selected {
+            option: options[1].id.clone(),
+        },
+    });
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_request_with_only_persistent_options_is_recorded_and_refused() {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[
+                recording("permission-only-persistent"),
+                cancellation_answer(&json!("persistent")),
+                completed(4),
+            ],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    let events = replay.until_end().await;
+    let request = events
+        .iter()
+        .find_map(|event| match event {
+            ThreadEvent::PermissionRequest {
+                id, options, grant, ..
+            } => {
+                assert!(options.is_empty());
+                assert!(grant.is_none());
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .expect("the refusal should be recorded");
+    assert!(events.contains(&resolved(request, PermissionOutcome::Cancelled)));
+    assert_eq!(end(&events, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_read_only_thread_refuses_an_edit_through_the_once_option() {
+    let mut replay = Replay::start_in(|dir| turn(dir, &[
+        recording("permission-allow"),
+        json!({"expect":{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
+        completed(4),
+    ]), PermissionMode::ReadOnly).await;
+    replay.prompt(PROMPT);
+    let events = replay.until_end().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::PermissionResolved {
+        by: PermissionResolver::Mode, outcome: PermissionOutcome::Selected { option }, ..
+    } if option.0 == "no"))
+    );
+    assert_eq!(end(&events, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn an_edit_in_accept_edits_is_left_for_the_person_when_the_harness_asks() {
+    let mut replay = Replay::start_in(|dir| {
+        let mut request: Value = serde_json::from_str(
+            include_str!("../../../engine/tests/recorded-sessions/acp/permission-allow.ndjson")
+                .lines().find(|line| !line.starts_with('#')).unwrap(),
+        ).unwrap();
+        request["params"]["toolCall"]["locations"][0]["path"] = json!(dir.join("greeting.txt"));
+        [
+        initialize(), recording("initialize"), create(dir), recording("new-session"),
+    ].into_iter().chain(legacy_mode(3, "accept-edits")).chain([
+        prompt(4, PROMPT), stdout(&request),
+        json!({"expect":{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"selected","optionId":"yes"}}}}),
+        completed(4),
+    ]).collect()
+    }, PermissionMode::AcceptEdits).await;
+    replay.prompt(PROMPT);
+    let (id, options) = permission(&mut replay).await;
+    let outcome = PermissionOutcome::Selected {
+        option: options[0].id.clone(),
+    };
+    let _ = replay.engine.send(Command::AnswerPermission {
+        request: None,
+        thread: replay.thread.clone(),
+        id: id.clone(),
+        outcome: outcome.clone(),
+    });
+    assert_eq!(replay.event().await, resolved(id, outcome));
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_reject_only_menu_waits_for_the_person_and_echoes_its_opaque_id() {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[
+                recording("permission-reject-only"),
+                json!({"expect":{"jsonrpc":"2.0","id":"unusual","result":{"outcome":{
+                    "outcome":"selected","optionId":"leave-unmodified"
+                }}}}),
+                completed(4),
+            ],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    let (id, option) = loop {
+        match replay.event().await {
+            ThreadEvent::PermissionRequest { id, options, .. } => {
+                let [option] = options.as_slice() else {
+                    panic!("unexpected options: {options:?}")
+                };
+                assert_eq!(option.kind, PermissionOptionKind::RejectOnce);
+                break (id, option.id.clone());
+            }
+            ended @ ThreadEvent::TurnEnd { .. } => panic!("expected the offered choice: {ended:?}"),
+            _ => {}
+        }
+    };
+    let outcome = PermissionOutcome::Selected { option };
+    replay
+        .engine
+        .send(Command::AnswerPermission {
+            thread: replay.thread.clone(),
+            request: None,
+            id: id.clone(),
+            outcome: outcome.clone(),
+        })
+        .unwrap();
+    assert_eq!(replay.event().await, resolved(id, outcome));
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
