@@ -1,0 +1,5 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: errors is an array of strings containing the actionable diagnostic.
+# The error envelope follows Anthropic's Agent SDK result types. The error text is illustrative.
+{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"{{session}}","permissionMode":"default"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"{{session}}","errors":["The request did not complete."],"usage":{"input_tokens":2,"output_tokens":0}}

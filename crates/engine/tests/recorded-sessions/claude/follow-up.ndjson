@@ -1,0 +1,5 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: a retained process can finish a second turn without another init.
+# No second init is assumed for a retained process. Session id continuity follows the Zeron stream-json driver.
+{"type":"assistant","message":{"id":"follow-up-message","content":[{"type":"text","text":"Same harness session."}]}}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"{{session}}"}

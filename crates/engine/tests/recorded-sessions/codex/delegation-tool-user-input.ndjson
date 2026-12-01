@@ -1,0 +1,2 @@
+# Codex app-server v2. The alternate permission request has only thread, turn and item IDs.
+{"method":"item/tool/requestUserInput","id":"tool-input","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"call","isBlocking":true,"autoResolutionMs":null,"questions":[{"id":"mcp_tool_call_approval_call","header":"Tool permission","question":"Allow this tool call?","isOther":false,"isSecret":false,"options":[{"label":"Allow","description":"Run this call"},{"label":"Cancel","description":"Skip this call"}]}]}}

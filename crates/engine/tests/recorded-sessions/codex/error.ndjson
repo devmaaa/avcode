@@ -1,0 +1,5 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the error notification docs.
+# Guesses: exact retry detail and an absent final error object after an error notification.
+{"method":"error","params":{"threadId":"codex-thread","turnId":"turn-1","error":{"message":"Try in a moment.","codexErrorInfo":"serverOverloaded"},"willRetry":true}}
+{"method":"error","params":{"threadId":"codex-thread","turnId":"turn-1","error":{"message":"Quota reached for private account details.","codexErrorInfo":"usageLimitExceeded"},"willRetry":false}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"failed","error":null}}}

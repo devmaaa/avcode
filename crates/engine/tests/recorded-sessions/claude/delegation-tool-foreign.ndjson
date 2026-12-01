@@ -1,0 +1,2 @@
+# Claude Code 2.1.332 shape. Written by hand.
+{"type":"control_request","request_id":"foreign","request":{"subtype":"can_use_tool","tool_name":"mcp__catalog__avcode_delegate","tool_use_id":"foreign-tool","input":{"title":"Foreign tool"}}}

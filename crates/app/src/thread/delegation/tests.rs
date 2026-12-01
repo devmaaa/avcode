@@ -1,0 +1,232 @@
+use avcode_events::{
+    DelegationError, DelegationErrorCode, DelegationOutcome, DelegationOverview, DelegationResult,
+    DelegationSelection, DriverSpec, Harness, Seq, ThreadActivity, ThreadInfo, ThreadLogEntry,
+    ThreadSummary, TurnId, WakeState,
+};
+
+use super::*;
+
+fn request(id: &str) -> DelegationRequest {
+    DelegationRequest {
+        assignment: None,
+        effective_mode: None,
+        mode_narrowing: None,
+        id: DelegationId(id.into()),
+        turn: TurnId(Seq::FIRST),
+        cohort: TurnId(Seq::FIRST),
+        client_request_id: id.into(),
+        tool_call: ToolCallId::new(id),
+        title: "Review".into(),
+        selection: DelegationSelection {
+            harness: Harness::Codex,
+            model: "Review model".into(),
+        },
+        requested_mode: PermissionMode::Ask,
+        working_directory: None,
+    }
+}
+
+fn apply(thread: &mut Thread, event: ThreadEvent, time_ms: u64) {
+    let seq = thread.last_seq().map_or(Seq::FIRST, Seq::next);
+    thread.apply(&ThreadLogEntry {
+        seq,
+        time_ms,
+        event,
+    });
+}
+
+fn summary(id: &str) -> ThreadSummary {
+    ThreadSummary::new(
+        ThreadInfo {
+            id: ThreadId::new(id),
+            parent: None,
+            driver: DriverSpec::Scripted {
+                script: "test".into(),
+            },
+        },
+        id.into(),
+        0,
+    )
+}
+
+fn state(request: &DelegationRequest, state: DelegationState) -> ThreadEvent {
+    ThreadEvent::DelegationChanged {
+        delegation: request.id.clone(),
+        state,
+    }
+}
+
+fn completed() -> DelegationState {
+    DelegationState::Settled {
+        result: DelegationResult {
+            outcome: DelegationOutcome::Completed,
+            excerpt: "Done".into(),
+            truncated: false,
+            child_end: Some(Seq::FIRST),
+        },
+    }
+}
+
+#[test]
+fn repeated_states_and_a_link_before_the_request_preserve_the_terminal_slot() {
+    let mut parent = Thread::new(ThreadId::new("parent"));
+    let request = request("review");
+    let child = ThreadId::new("child");
+    apply(
+        &mut parent,
+        ThreadEvent::DelegatedThreadLinked(DelegationLink {
+            delegation: request.id.clone(),
+            child: child.clone(),
+            turn: TurnId(Seq::FIRST),
+            effective_mode: PermissionMode::Ask,
+        }),
+        5,
+    );
+    apply(
+        &mut parent,
+        ThreadEvent::DelegationRequested(request.clone()),
+        10,
+    );
+    apply(&mut parent, state(&request, completed()), 100);
+    apply(&mut parent, state(&request, DelegationState::Running), 105);
+    apply(
+        &mut parent,
+        ThreadEvent::DelegationRequested(request.clone()),
+        110,
+    );
+    assert_eq!(parent.items(), &[Item::Delegation(request.id)]);
+    let card = parent.delegations.for_child(&child).unwrap();
+    assert_eq!(card.card_state(None), CardState::Done);
+    assert_eq!(card.elapsed(1000), 90);
+}
+
+#[test]
+fn child_attention_retains_card_and_cancel_control() {
+    let record = Delegation {
+        state: Some(DelegationState::Running),
+        ..Delegation::default()
+    };
+    let mut child = summary("child");
+    child.activity = ThreadActivity::WaitingForPermission;
+    let state = record.card_state(Some(&child));
+    assert_eq!(state.label(), "Waiting for you");
+    assert!(state.stays_visible() && state.can_cancel());
+    assert!(!CardState::Failed.can_cancel());
+    assert!(CardState::Failed.stays_visible());
+    assert!(!CardState::Done.stays_visible());
+}
+
+#[test]
+fn delivery_requires_a_ready_cohort_and_no_claimed_wake() {
+    let mut parent = Thread::new(ThreadId::new("parent"));
+    let request = request("review");
+    let mut owner = summary("parent");
+    owner.delegations = Some(DelegationOverview {
+        unfinished: 0,
+        results_waiting: 1,
+    });
+    apply(
+        &mut parent,
+        ThreadEvent::DelegationRequested(request.clone()),
+        1,
+    );
+    apply(&mut parent, state(&request, completed()), 2);
+    assert!(parent.delegations.ready_to_deliver(&owner, false));
+    assert!(!parent.delegations.ready_to_deliver(&owner, true));
+    let wake = DelegationWake {
+        deferral: None,
+        failure: None,
+        id: WakeId("wake".into()),
+        turn: None,
+        cohort: request.cohort,
+        delegations: vec![request.id],
+        state: WakeState::Claimed,
+    };
+    apply(
+        &mut parent,
+        ThreadEvent::DelegationWakeChanged(wake.clone()),
+        3,
+    );
+    assert!(!parent.delegations.ready_to_deliver(&owner, false));
+    apply(
+        &mut parent,
+        ThreadEvent::DelegationWakeChanged(DelegationWake {
+            state: WakeState::Deferred,
+            ..wake.clone()
+        }),
+        4,
+    );
+    assert!(parent.delegations.ready_to_deliver(&owner, false));
+    assert!(parent.delegations.has_deferred_wake());
+    apply(&mut parent, ThreadEvent::DelegationWakeChanged(wake), 5);
+    assert!(parent.delegations.ready_to_deliver(&owner, false));
+    owner.archived = true;
+    assert!(!parent.delegations.ready_to_deliver(&owner, false));
+}
+
+#[test]
+fn refusals_describe_each_known_launch_problem() {
+    use DelegationErrorCode as Code;
+    for (code, expected) in [
+        (
+            Code::PermissionCeiling,
+            "Read only mode does not allow delegation.",
+        ),
+        (
+            Code::HarnessUnavailable,
+            "The selected harness is unavailable.",
+        ),
+        (
+            Code::ModelUnsupported,
+            "The selected harness does not support this model.",
+        ),
+        (
+            Code::StorageUnavailable,
+            "avcode could not save the delegation.",
+        ),
+    ] {
+        let error = DelegationError {
+            refusal: None,
+            code,
+            message: String::new(),
+        };
+        assert_eq!(refusal(&error, PermissionMode::ReadOnly), expected);
+    }
+    assert_eq!(
+        Delegations::waiting_line(2).as_deref(),
+        Some("Waiting for 2 delegated threads")
+    );
+}
+
+#[test]
+fn an_engine_message_opens_a_turn_without_becoming_a_person_prompt() {
+    let mut thread = Thread::new(ThreadId::new("child"));
+    let parent = ThreadId::new("parent");
+    let request = request("review");
+    apply(
+        &mut thread,
+        ThreadEvent::EngineMessage {
+            text: "Review the replay".into(),
+            source: EngineMessageSource::DelegatedAssignment {
+                parent: parent.clone(),
+                delegation: request.id,
+                selection: request.selection,
+            },
+        },
+        14,
+    );
+    assert!(thread.turn_running());
+    assert!(thread.timeline.prompts().is_empty());
+    assert_eq!(thread.delegations.assignment_parent, Some(parent));
+    apply(
+        &mut thread,
+        ThreadEvent::TurnEnd {
+            stop_origin: None,
+            reason: avcode_events::StopReason::Completed,
+            detail: None,
+        },
+        31,
+    );
+    assert_eq!(thread.timeline.elapsed, Some(17));
+    assert!(!thread.turn_running());
+}

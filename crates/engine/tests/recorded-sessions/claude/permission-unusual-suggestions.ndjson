@@ -1,0 +1,2 @@
+# Claude Code 2.1.332 shape. Written by hand. Suggestions are prospective rule changes, never reply options.
+{"type":"control_request","request_id":"unusual","request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"write-1","input":{"file_path":"/project/notes.txt","content":"notes"},"permission_suggestions":[{"type":"futureRule","destination":"userSettings"}]}}

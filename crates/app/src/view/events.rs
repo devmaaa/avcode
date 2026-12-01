@@ -1,0 +1,309 @@
+//! Applies engine events and schedules one redraw per frame.
+
+use avcode_events::{EngineEvent, RejectionKind, RequestId, ThreadActivity, ThreadId, ThreadInfo};
+use gpui_kit::*;
+
+use super::WorkspaceView;
+use crate::composer::submission::stop_notice;
+use crate::new_thread::Edit;
+use crate::rejection::{self, Scope};
+use crate::thread_tab::ThreadTab;
+
+impl WorkspaceView {
+    pub(crate) fn apply_batch(
+        &mut self,
+        batch: Vec<EngineEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(feature = "snapshots")]
+        crate::snapshots::measure::work::events(batch.len());
+        let was_connected = !self.conversation.disconnected;
+        let mut changed = false;
+        let mut rebuild = false;
+        let mut check_folders = false;
+        let mut restore = false;
+        let mut deleted_cursor = None;
+        let mut lost_focus = false;
+        for event in batch {
+            changed |= match event {
+                EngineEvent::ThreadStarted { request, thread } => {
+                    self.thread_started(request, thread, window, cx);
+                    true
+                }
+                EngineEvent::ThreadList { request, threads }
+                    if Some(request) == self.pending_list =>
+                {
+                    restore |= self.replace_thread_list(threads);
+                    rebuild = true;
+                    check_folders = true;
+                    true
+                }
+                EngineEvent::ThreadSummaryChanged { summary }
+                    if !self.shell.deleted.contains(&summary.info.id) =>
+                {
+                    self.permissions_in_summary(&summary);
+                    let resumed = summary.activity != ThreadActivity::Failed
+                        && self
+                            .tab_index(&summary.info.id)
+                            .is_some_and(|index| self.tabs[index].clear_save_failure());
+                    self.delegation_summary_changed(&summary);
+                    check_folders |= self
+                        .summary(&summary.info.id)
+                        .and_then(|row| row.working_directory.as_ref())
+                        != summary.working_directory.as_ref();
+                    self.summary_for_actions(&summary, window, cx);
+                    let updated = self.shell.apply_summary(summary);
+                    rebuild |= updated;
+                    updated || resumed
+                }
+                EngineEvent::ThreadDeleted { thread } => {
+                    self.forget_questions(&thread);
+                    self.forget_rebind(&thread);
+                    check_folders |= self
+                        .summary(&thread)
+                        .is_some_and(|row| row.working_directory.is_some());
+                    deleted_cursor =
+                        deleted_cursor.or_else(|| self.deleted_cursor_position(&thread));
+                    lost_focus |= self.remove_thread(&thread);
+                    rebuild = true;
+                    true
+                }
+                EngineEvent::DiscoveryFinished { result } => {
+                    self.discovery.apply(result);
+                    true
+                }
+                EngineEvent::ThreadSaveFailed { thread, reason } => {
+                    let updated = self.thread_save_failed(&thread, reason);
+                    rebuild |= updated;
+                    updated
+                }
+                EngineEvent::CommandRejected {
+                    thread,
+                    request,
+                    reason,
+                    kind,
+                } => {
+                    if kind == RejectionKind::Other {
+                        log::warn!("command rejected: {reason}");
+                    }
+                    self.command_rejected(thread.as_ref(), request, kind, window, cx)
+                }
+                event => self.apply_conversation_event(event, window, cx),
+            };
+        }
+        if let Some(position) = deleted_cursor {
+            self.recover_deleted_cursor(position);
+        }
+        if rebuild {
+            self.shell.rebuild();
+            self.refresh_switcher(cx);
+            self.load_attention_reviews();
+        }
+        if check_folders {
+            self.check_working_folders(false, cx);
+        }
+        if deleted_cursor.is_some() || lost_focus {
+            self.recover_sidebar_focus(deleted_cursor.is_some(), lost_focus, window, cx);
+        }
+        if restore {
+            self.restore_thread(window, cx);
+        }
+        self.mark_active_read(window);
+        if changed || (was_connected && self.conversation.disconnected) {
+            self.queue_paint(window, cx);
+        }
+    }
+
+    fn replace_thread_list(&mut self, threads: Vec<avcode_events::ThreadSummary>) -> bool {
+        let first = !self.shell.loaded;
+        self.pending_list = None;
+        self.list_failed = false;
+        self.shell.loaded = true;
+        self.shell.summaries.clear();
+        for summary in threads {
+            self.shell.apply_summary(summary);
+        }
+        first
+    }
+
+    fn queue_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.paint_queued {
+            self.paint_queued = true;
+            let view = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.paint_queued = false;
+                    cx.notify();
+                });
+            });
+        }
+    }
+
+    fn thread_save_failed(&mut self, thread: &ThreadId, reason: String) -> bool {
+        let open = self.tab_index(thread).is_some_and(|index| {
+            self.tabs[index].save_failed(reason);
+            true
+        });
+        let Some(mut summary) = self.summary(thread).cloned() else {
+            return open;
+        };
+        summary.activity = ThreadActivity::Failed;
+        summary.pending_permissions.clear();
+        summary.pending_questions.clear();
+        summary.turn_started_at_ms = None;
+        self.permissions_in_summary(&summary);
+        self.shell.apply_summary(summary);
+        true
+    }
+
+    fn thread_started(
+        &mut self,
+        request: Option<RequestId>,
+        info: ThreadInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = request else { return };
+        if self.tab_index(&info.id).is_some() {
+            return;
+        }
+        let Some((prompt, stop)) = self.new_thread.take_start(request) else {
+            return;
+        };
+        let id = info.id.clone();
+        let mut tab = ThreadTab::new(info, prompt.is_none());
+        if let Some(prompt) = prompt {
+            tab.opening = true;
+            tab.draft = prompt.clone().into();
+            tab.submission.start(prompt, Some(request));
+            if stop.active() {
+                tab.submission.keep_draft();
+            }
+            tab.stop = stop;
+        }
+        let command = tab.prepare_seed();
+        let index = self.insert_tab(tab);
+        self.save_draft(index);
+        self.remember_new_thread();
+        self.leave_new_thread();
+        self.select_thread(&id, window, cx);
+        if let Some(command) = command {
+            self.send_command(command);
+        }
+    }
+
+    fn reject_conversation(
+        &mut self,
+        thread: Option<&ThreadId>,
+        request: RequestId,
+        kind: RejectionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(thread) = thread else {
+            if self
+                .new_thread
+                .opening_stop()
+                .is_some_and(|stop| stop.reject(request, kind))
+            {
+                if let Some(notice) = stop_notice(kind) {
+                    self.new_thread
+                        .apply(Edit::StartStopRejected(notice.into()));
+                }
+                return true;
+            }
+            return self
+                .tabs
+                .iter_mut()
+                .any(|tab| tab.reject_stop(request, kind));
+        };
+        let Some(index) = self.tab_index(thread) else {
+            if let Some(sent) = self
+                .loaded_threads
+                .submissions
+                .get_mut(thread)
+                .and_then(|pending| pending.reject(request))
+            {
+                self.loaded_threads.submissions.remove(thread);
+                if self.conversation.drafts.get(thread).is_empty() {
+                    self.conversation.drafts.set(thread, sent);
+                }
+                return true;
+            }
+            return false;
+        };
+        if self.tabs[index].reject_page(request) || self.tabs[index].reject_stop(request, kind) {
+            return true;
+        }
+        if !self.reject_submission(index, request, kind, window, cx) {
+            return false;
+        }
+        if kind == RejectionKind::WorkingFolderUnusable {
+            self.folder_rejected(thread);
+        }
+        true
+    }
+
+    fn command_rejected(
+        &mut self,
+        thread: Option<&ThreadId>,
+        request: Option<RequestId>,
+        kind: RejectionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(request) = request else {
+            let changed = thread
+                .and_then(|id| self.tab_index(id))
+                .is_some_and(|index| self.tabs[index].command_rejected(kind));
+            return changed;
+        };
+        if self.finish_delegation_command(thread, request, Some(kind)) {
+            return true;
+        }
+        if self.reject_rebind(thread, request, kind)
+            || self.question_rejected(thread, request, kind)
+            || self.permission_rejected(thread, request)
+            || self.reject_attention_review(thread, request)
+            || self.reject_question_preview(thread, request)
+        {
+            return true;
+        }
+        if self.reject_conversation(thread, request, kind, window, cx) {
+            return true;
+        }
+        if Some(request) == self.new_thread.pending() {
+            let scope = if self
+                .new_thread
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.parent.is_some())
+            {
+                Scope::StartChild
+            } else {
+                Scope::Start
+            };
+            let notice =
+                rejection::notice(kind, scope).unwrap_or("Couldn’t start the thread. Try again.");
+            let notice = self
+                .new_thread
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.driver.as_ref())
+                .filter(|_| kind == RejectionKind::HarnessUpdateNeeded)
+                .map_or_else(
+                    || notice.into(),
+                    |driver| self.discovery.update_needed(driver),
+                );
+            self.new_thread.apply(Edit::Rejected(notice));
+            self.focus_draft(window, cx);
+            return true;
+        } else if Some(request) == self.pending_list {
+            self.list_failed = true;
+            self.pending_list = None;
+            return true;
+        }
+        self.reject_shell_command(request, kind, window, cx)
+    }
+}

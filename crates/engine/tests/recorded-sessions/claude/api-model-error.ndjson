@@ -1,0 +1,4 @@
+# Claude Code 2.1.301 shape. Independently written using OpenCode’s Claude stream-json recordings as protocol evidence.
+{"type":"assistant","uuid":"first","message":{"id":"first","model":"claude-sonnet-example","usage":{"input_tokens":2,"cache_read_input_tokens":10},"content":[{"type":"text","text":"Earlier answer."}]}}
+{"type":"assistant","uuid":"error","error":"model_not_found","api_error_status":404,"message":{"id":"error","model":"<synthetic>","usage":{"input_tokens":0},"content":[{"type":"text","text":"API private-sentinel diagnostic."}]}}
+{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":404,"result":"API private-sentinel diagnostic.","modelUsage":{"claude-sonnet-example":{"contextWindow":200000},"other":{"contextWindow":1000000}}}

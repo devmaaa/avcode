@@ -7,7 +7,7 @@ This is a reading of public pages, not legal advice.
 ## Rules avcode follows
 
 1. Launch only the unmodified official CLI that the person installed.
-2. Leave login to that CLI. avcode shows no login screen of its own and never reads, stores or forwards credentials or tokens.
+2. Leave login to that CLI. avcode shows no login screen of its own and never reads, stores or forwards credentials or tokens. It learns whether a harness is signed in only by running that harness's own status command, never by opening its credential or settings files or the keychain.
 3. Identify as `avcode` wherever a protocol asks for a client name. Never present as another client.
 4. No automatic switching or pooling of accounts.
 5. Offer an API key route beside every subscription login.
@@ -45,3 +45,11 @@ Sources: [FAQ](https://antigravity.google/docs/faq), [terms](https://antigravity
 Consequence: lowest risk of the three. Contacting OpenAI about the known clients list is worth doing before a public release.
 
 Source: [Codex app-server](https://developers.openai.com/codex/app-server). The page was read only in part; the two points above are paraphrased, not quoted.
+
+## Local delegation tools (2026-11-30)
+
+- Claude Code receives an additive stdio server through `--mcp-config` and an avcode-owned temporary file. Its four qualified tool names go in `--allowedTools` so the engine can answer them in Read only. Recheck the CLI flags, managed MCP settings and the permissions documentation before release. [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference), [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp), [Claude Code permissions](https://code.claude.com/docs/en/permissions)
+- Codex receives one named `mcp_servers.<name>` override on `thread/start` and `thread/resume`. Recheck the app-server protocol and the stdio configuration and approval fields before release. [Codex app-server](https://developers.openai.com/codex/app-server), [Codex MCP configuration](https://developers.openai.com/codex/mcp)
+- Antigravity receives one stdio server declaration in ACP session setup and reopening. Recheck the ACP session setup contract, Antigravity ACP documentation, FAQ and terms before release. [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup), [Antigravity ACP](https://antigravity.google/docs/cli/acp/), [FAQ](https://antigravity.google/docs/faq), [Terms](https://antigravity.google/terms)
+
+avcode leaves the person's configuration and servers alone, identifies itself as avcode and leaves provider credentials and login with the official CLI. The bridge gets a path to a private file containing a one-use capability. The engine also checks that the bridge belongs to that driver session's harness process tree. [ADR 0010](adr/0010-local-delegation-tool-server.md)

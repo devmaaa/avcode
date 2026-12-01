@@ -1,0 +1,2 @@
+# Written by hand from the ACP subagent extension used in native-timelines.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"subagent_update","sessionId":"late-child","title":"Late child","state":{"state":"running"}}}}

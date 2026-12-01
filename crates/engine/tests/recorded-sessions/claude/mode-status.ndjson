@@ -1,0 +1,4 @@
+# Claude Code stream-json shape. Written by hand from the Agent SDK's SDKStatusMessage.
+# The report of a wider mode is illustrative.
+{"type":"system","subtype":"status","status":null,"permissionMode":"plan"}
+{"type":"system","subtype":"status","status":null,"permissionMode":"bypassPermissions"}

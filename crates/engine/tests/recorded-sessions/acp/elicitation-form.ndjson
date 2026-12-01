@@ -1,0 +1,2 @@
+# Written by hand from ACP v1 elicitation/create with session scope.
+{"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{"sessionId":"acp-thread","toolCallId":"metadata","mode":"form","message":"Review the metadata","requestedSchema":{"type":"object","properties":{"publish":{"type":"boolean"},"label":{"type":"string"}},"required":["publish"]}}}

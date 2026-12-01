@@ -1,0 +1,4 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: texts and timing. This reply follows a second prompt on the same harness session.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Same harness session."}}}}
+{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}

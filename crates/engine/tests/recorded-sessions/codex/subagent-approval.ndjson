@@ -1,0 +1,12 @@
+# Codex app-server v2, written by hand from a 0.156.1 native subagent recording and the 0.171 schema.
+# Guesses: ids, timing (including delivery before the parent reply), command text, and the same child issuing concurrent permission requests.
+{"method":"thread/started","params":{"thread":{"id":"child-thread","parentThreadId":"codex-thread"}}}
+{"method":"turn/started","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"inProgress"}}}
+{"method":"item/commandExecution/requestApproval","id":10,"params":{"kind":"command","threadId":"child-thread","turnId":"child-turn","itemId":"exec-child","startedAtMs":1,"environmentId":"local","command":"printf hello","cwd":"{{cwd}}","commandActions":[{"type":"unknown","command":"printf hello"}],"proposedExecpolicyAmendment":["printf","hello"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf","hello"]}},"cancel"]}}
+{"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress"}}}
+{"method":"serverRequest/resolved","params":{"threadId":"child-thread","requestId":10},"emittedAtMs":2}
+{"method":"item/commandExecution/requestApproval","id":"child-withdrawn","params":{"kind":"command","threadId":"child-thread","turnId":"child-turn","itemId":"exec-next","startedAtMs":3,"environmentId":"local","command":"printf goodbye","cwd":"{{cwd}}","availableDecisions":["accept","cancel"]}}
+{"method":"item/commandExecution/requestApproval","id":18,"params":{"kind":"command","threadId":"child-thread","turnId":"child-turn","itemId":"exec-still-waiting","startedAtMs":4,"environmentId":"local","command":"printf ready","cwd":"{{cwd}}","availableDecisions":["accept","cancel"]}}
+{"method":"serverRequest/resolved","params":{"threadId":"child-thread","requestId":"child-withdrawn"},"emittedAtMs":4}
+{"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"completed"}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}

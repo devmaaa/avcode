@@ -1,0 +1,9 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: malformed frames, unknown members and an unsolicited response precede one valid chunk.
+an invalid JSON line
+{"jsonrpc":"2.0","id":123,"result":{"stopReason":"refusal"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"future_update","payload":"private"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","newField":{"opaque":"private"},"content":{"type":"something_new"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Still reading."}}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}

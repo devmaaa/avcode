@@ -1,0 +1,4 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: Claude can withdraw a request after displaying it and may omit the corresponding tool result.
+# The control cancellation frame follows pandacode.
+{"type":"control_cancel_request","request_id":"withdrawn"}

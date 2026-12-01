@@ -1,0 +1,19 @@
+# ACP v1, subagents extension. Written by hand from the ACP v1 subagent and tool call protocols.
+# Guesses: Antigravity may not expose this optional feature. The missing announcement and malformed child frame are intentional.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"hidden","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"No announcement."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"subagent_update","sessionId":"alpha","title":"Read tests","state":{"state":"running"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"subagent_update","sessionId":"beta","title":"Check build","state":{"state":"running"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Child answer."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"beta","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Second thought."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha","update":{"sessionUpdate":"subagent_update","sessionId":"nested","title":"Check parser"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nested","update":{"sessionUpdate":"plan","entries":[{"content":"Inspect parser","priority":"medium","status":"pending"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Parent answer."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha","update":{"sessionUpdate":"tool_call","toolCallId":"read","title":"Read the tests","kind":"read","status":"pending"}}}
+{"jsonrpc":"2.0","id":"child-permission","method":"session/request_permission","params":{"sessionId":"alpha","toolCall":{"toolCallId":"read","kind":"read","title":"Read the tests","status":"pending"},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow once"},{"optionId":"no","kind":"reject_once","name":"Reject once"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha","update":{"sessionUpdate":"tool_call_update","toolCallId":"read","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Test output."}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"partial","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Unannounced output."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"partial","update":{"sessionUpdate":"agent_message_chunk","content":false}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"alpha","update":{"sessionUpdate":"subagent_update","sessionId":"nested","state":{"state":"idle","stopReason":"cancelled"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"subagent_update","sessionId":"beta","state":{"state":"idle","stopReason":"error","error":{"code":-32000,"message":"Failed"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"subagent_update","sessionId":"alpha","state":{"state":"idle","stopReason":"end_turn"}}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}

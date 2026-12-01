@@ -1,0 +1,6 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: a native subagent's request carries tool_use_id and agent_id but no parent_tool_use_id.
+# A forwarded user frame pairs the same tool_use_id with a result under the native subagent's parent tool use.
+{"type":"control_request","request_id":"child-permission","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"child-tool","agent_id":"child-1","input":{"command":"printf done"}}}
+{"type":"user","parent_tool_use_id":"agent-tool","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"child-tool","is_error":true,"content":"child tool denied"}]}}
+{"type":"result","subtype":"success"}

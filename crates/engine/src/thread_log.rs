@@ -1,17 +1,13 @@
 //! Thread logs and where they are kept.
 //!
-//! The thread log is the truth about a thread: every thread event is numbered,
-//! appended here, and only then published. The skeleton keeps logs in memory
-//! ([`MemoryStore`]); the SQLite store of phase 1 implements the same two
-//! traits.
-//!
-//! The traits are synchronous on purpose. Only the thread's own task touches
-//! its log, appends are small, and a SQLite store can hand writes to a writer
-//! thread of its own without changing this interface.
+//! The synchronous in-memory log interface. The engine's storage receiver
+//! uses it when no SQLite file was configured.
+
+pub(crate) mod recording;
 
 use std::fmt;
 
-use avcode_events::{Seq, ThreadId, ThreadLogEntry};
+use avcode_events::{RejectionKind, ReplayPage, Seq, ThreadId, ThreadLogEntry, ThreadLogPage};
 
 /// Opens thread logs. Shared by the whole engine.
 pub trait LogStore: Send + Sync + fmt::Debug {
@@ -28,20 +24,39 @@ pub trait ThreadLog: Send + fmt::Debug {
     /// [`ThreadLog::last_seq`]; the thread task guarantees that.
     fn append(&mut self, entry: &ThreadLogEntry) -> Result<(), LogError>;
 
+    /// Appends all entries together or leaves the log unchanged on error.
+    fn append_batch(&mut self, entries: &[ThreadLogEntry]) -> Result<(), LogError> {
+        match entries {
+            [] => Ok(()),
+            [entry] => self.append(entry),
+            _ => Err(LogError::new("this thread log cannot append a batch")),
+        }
+    }
+
     /// The entries after `after`, in order, or all of them for `None`.
     fn read_after(&self, after: Option<Seq>) -> Result<Vec<ThreadLogEntry>, LogError>;
+
+    fn read_page(&self, after: Option<Seq>, range: ReplayPage) -> Result<ThreadLogPage, LogError> {
+        Ok(avcode_storage::page_from_entries(
+            &self.read_after(None)?,
+            after,
+            range,
+        ))
+    }
 }
 
 /// A thread log could not be read or written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogError {
     message: String,
+    pub(crate) kind: RejectionKind,
 }
 
 impl LogError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            kind: RejectionKind::Storage,
         }
     }
 }
@@ -53,6 +68,25 @@ impl fmt::Display for LogError {
 }
 
 impl std::error::Error for LogError {}
+
+impl From<avcode_storage::StorageError> for LogError {
+    fn from(error: avcode_storage::StorageError) -> Self {
+        use avcode_storage::StorageError;
+
+        let kind = match error {
+            StorageError::ThreadNotFound(_) | StorageError::InvalidParent(_) => {
+                RejectionKind::ThreadNotFound
+            }
+            StorageError::ArchivedParent(_) => RejectionKind::ThreadArchived,
+            StorageError::SubtreeTurnRunning(_) => RejectionKind::SubtreeTurnRunning,
+            _ => RejectionKind::Storage,
+        };
+        Self {
+            message: error.to_string(),
+            kind,
+        }
+    }
+}
 
 /// Keeps every thread log in memory, for as long as the engine runs.
 #[derive(Debug, Default)]
@@ -71,19 +105,34 @@ pub struct MemoryLog {
 }
 
 impl ThreadLog for MemoryLog {
+    fn read_page(&self, after: Option<Seq>, range: ReplayPage) -> Result<ThreadLogPage, LogError> {
+        Ok(avcode_storage::page_from_entries(
+            &self.entries,
+            after,
+            range,
+        ))
+    }
+
     fn last_seq(&self) -> Option<Seq> {
         self.entries.last().map(|entry| entry.seq)
     }
 
     fn append(&mut self, entry: &ThreadLogEntry) -> Result<(), LogError> {
-        let expected = self.last_seq().map_or(Seq::FIRST, Seq::next);
-        if entry.seq != expected {
-            return Err(LogError::new(format!(
-                "entry {} appended where {expected} was expected",
-                entry.seq
-            )));
+        self.append_batch(std::slice::from_ref(entry))
+    }
+
+    fn append_batch(&mut self, entries: &[ThreadLogEntry]) -> Result<(), LogError> {
+        let mut expected = self.last_seq().map_or(Seq::FIRST, Seq::next);
+        for entry in entries {
+            if entry.seq != expected {
+                return Err(LogError::new(format!(
+                    "entry {} appended where {expected} was expected",
+                    entry.seq
+                )));
+            }
+            expected = expected.next();
         }
-        self.entries.push(entry.clone());
+        self.entries.extend_from_slice(entries);
         Ok(())
     }
 
@@ -119,7 +168,10 @@ mod tests {
         }
         assert_eq!(log.last_seq(), Some(Seq(4)));
         assert_eq!(log.read_after(None).unwrap().len(), 4);
-        assert_eq!(log.read_after(Some(Seq(2))).unwrap(), vec![entry(3), entry(4)]);
+        assert_eq!(
+            log.read_after(Some(Seq(2))).unwrap(),
+            vec![entry(3), entry(4)]
+        );
         assert!(log.read_after(Some(Seq(4))).unwrap().is_empty());
         assert!(log.read_after(Some(Seq(99))).unwrap().is_empty());
     }
@@ -131,5 +183,15 @@ mod tests {
         log.append(&entry(1)).unwrap();
         assert!(log.append(&entry(1)).is_err());
         assert!(log.append(&entry(3)).is_err());
+    }
+
+    #[test]
+    fn a_failed_batch_keeps_the_in_memory_log_unchanged() {
+        let mut log = MemoryLog::default();
+        log.append(&entry(1)).unwrap();
+        assert!(log.append_batch(&[entry(2), entry(4)]).is_err());
+        assert_eq!(log.read_after(None).unwrap(), vec![entry(1)]);
+        log.append_batch(&[entry(2), entry(3)]).unwrap();
+        assert_eq!(log.last_seq(), Some(Seq(3)));
     }
 }

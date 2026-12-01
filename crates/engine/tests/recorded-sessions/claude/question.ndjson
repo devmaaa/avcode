@@ -1,0 +1,2 @@
+# Claude Code 2.1.332 shape. Written by hand from the Claude Agent SDK question input and the stdio permission envelope.
+{"type":"control_request","request_id":"question","request":{"subtype":"can_use_tool","tool_use_id":"ask","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which database?","header":"Database","multiSelect":false,"options":[{"label":"Postgres","description":"Network service"},{"label":"SQLite","description":"Local file"}]}]}}}

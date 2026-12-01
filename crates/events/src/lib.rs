@@ -25,15 +25,47 @@
 //!   on disk.
 
 mod command;
+mod delegation;
+mod discovery;
 mod engine_event;
 mod ids;
+mod native_subagent;
+mod permission_mode;
+mod probe_failure;
+mod question;
+mod replay;
 mod thread_event;
+mod thread_summary;
+mod wire_path;
 
 pub use command::{Command, DriverSpec};
-pub use engine_event::{EngineEvent, ThreadInfo, ThreadLogEntry};
+pub use delegation::{
+    Delegate, DelegationAnswer, DelegationCall, DelegationCapabilities, DelegationError,
+    DelegationErrorCode, DelegationId, DelegationLimits, DelegationLink, DelegationOutcome,
+    DelegationOverview, DelegationRefusal, DelegationReply, DelegationRequest, DelegationResult,
+    DelegationSelection, DelegationState, DelegationStatus, DelegationTarget, DelegationWake,
+    EngineMessageSource, TurnId, WakeDeferral, WakeFailure, WakeId, WakeState,
+};
+pub use discovery::{
+    DiscoveryFailure, DiscoveryResult, Harness, HarnessDiscovery, Installation, LoginKind,
+    LoginState, VersionState,
+};
+pub use engine_event::{EngineEvent, RejectionKind, ThreadInfo, ThreadLogEntry};
 pub use ids::{PermissionId, PermissionOptionId, RequestId, Seq, ThreadId, ToolCallId};
+pub use native_subagent::{NativeSubagentItem, NativeTimelineGapReason};
+pub use permission_mode::{PermissionMode, PermissionModeCause, PermissionResolver};
+pub use probe_failure::{ProbeFailure, ProbeIoKind};
+pub use question::{
+    Question, QuestionAnswer, QuestionDeclineReason, QuestionId, QuestionOption, QuestionOutcome,
+    QuestionRequest, QuestionResponse,
+};
+pub use replay::{ReplayGap, ReplayPage, ThreadLogPage};
 pub use thread_event::{
-    Diff, Location, PermissionOption, PermissionOptionKind, PermissionOutcome, PlanEntry,
-    PlanEntryPriority, PlanEntryStatus, StopReason, SubagentStatus, ThreadEvent, ToolCall,
-    ToolCallContent, ToolCallUpdate, ToolKind, ToolStatus, Usage,
+    Diff, DiffOperation, Location, PermissionOption, PermissionOptionKind, PermissionOutcome,
+    PermissionTarget, PlanEntry, PlanEntryPriority, PlanEntryStatus, StopOrigin, StopReason,
+    SubagentStatus, ThreadEvent, ToolCall, ToolCallContent, ToolCallUpdate, ToolKind, ToolStatus,
+    Usage,
+};
+pub use thread_summary::{
+    PendingPermissionSummary, PendingQuestionSummary, ThreadActivity, ThreadSummary,
 };

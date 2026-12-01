@@ -1,0 +1,2 @@
+# Codex app-server v2, 0.171 shape. Written by hand with object-form approval and explicit refusals.
+{"id":"unusual","method":"item/commandExecution/requestApproval","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"second-shell","command":"printf hello","cwd":"{{cwd}}","kind":"command","availableDecisions":[{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf"]}},"decline","cancel"]}}

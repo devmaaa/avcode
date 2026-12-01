@@ -1,0 +1,3 @@
+# Codex 0.171 app-server shape. Written by hand. The child is not linked to the root.
+{"id":41,"method":"item/tool/requestUserInput","params":{"threadId":"unlinked","turnId":"child-turn","itemId":"child-question","questions":[{"id":"value","header":"Private detail","question":"Enter private token","isSecret":true,"isOther":false,"options":[]}]}}
+{"id":42,"method":"item/commandExecution/requestApproval","params":{"threadId":"unlinked","turnId":"child-turn","itemId":"child-command","command":"printf private","availableDecisions":["decline"]}}

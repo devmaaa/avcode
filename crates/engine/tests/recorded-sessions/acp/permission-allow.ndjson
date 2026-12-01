@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: option IDs and names; the permission request may be the first frame for the tool call.
+{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"acp-thread","toolCall":{"toolCallId":"write-1","kind":"edit","title":"Edit the greeting","status":"pending","locations":[{"path":"/project/greeting.txt","line":1}]},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Always allow"},{"optionId":"no","kind":"reject_once","name":"Reject once"},{"optionId":"never","kind":"reject_always","name":"Always reject"}]}}

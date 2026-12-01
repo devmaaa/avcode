@@ -1,0 +1,6 @@
+# Written by hand from the app-server v2 user input and MCP elicitation schemas.
+{"id":21,"method":"item/tool/requestUserInput","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"secret-input","questions":[{"id":"secret","header":"Synthetic hidden header","question":"Synthetic hidden content","isSecret":true,"isOther":true,"options":null}]}}
+{"id":"url","method":"mcpServer/elicitation/request","params":{"threadId":"codex-thread","turnId":"turn-1","serverName":"catalog","mode":"url","message":"Private URL notice","url":"https://example.test/path-sentinel?query-sentinel","elicitationId":"browser"}}
+{"id":22,"method":"mcpServer/elicitation/request","params":{"threadId":"codex-thread","turnId":"turn-1","mode":"form","message":"Sign in to continue","requestedSchema":{"type":"object","properties":{"password":{"type":"string","format":"password","default":"private-form-sentinel"}}}}}
+{"id":23,"method":"mcpServer/elicitation/request","params":{"threadId":"codex-thread","turnId":"turn-1","mode":"form","message":"Unsupported form sentinel","requestedSchema":{"type":"object","properties":{"nested":{"type":"object","properties":{}}}}}}
+{"id":24,"method":"item/tool/requestUserInput","params":{"threadId":"unlinked-child","turnId":"child-turn","itemId":"question","questions":[{"id":"choice","question":"Unlinked content sentinel", "options":null}]}}

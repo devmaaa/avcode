@@ -1,0 +1,2 @@
+# Claude Code 2.1.332 shape. Written by hand. Exact MCP name decoration needs real-run confirmation.
+{"type":"control_request","request_id":"own","request":{"subtype":"can_use_tool","tool_name":"mcp__{{mcp_server}}__avcode_delegate","tool_use_id":"own-tool","input":{"title":"Review","assignment":"Review the change."}}}

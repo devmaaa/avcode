@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guess: the harness advertises both ways to reopen a harness session. ACP v1 uses an object for resume.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}}

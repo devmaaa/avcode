@@ -1,0 +1,7 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: a completed tool, context usage and partial text precede the quiet interval. The test advances the clock before the prompt response.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call","toolCallId":"slow-1","title":"Run tests","kind":"execute","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call_update","toolCallId":"slow-1","status":"completed"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"usage_update","used":23}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The tests ran."}}}}
+{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}

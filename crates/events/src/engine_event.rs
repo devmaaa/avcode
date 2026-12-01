@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::command::DriverSpec;
+use crate::discovery::DiscoveryResult;
 use crate::ids::{RequestId, Seq, ThreadId};
+use crate::replay::ThreadLogPage;
 use crate::thread_event::ThreadEvent;
+use crate::thread_summary::ThreadSummary;
 
 /// Anything the engine tells the app.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -21,10 +24,46 @@ pub enum EngineEvent {
         thread: ThreadId,
         entry: ThreadLogEntry,
     },
+    /// The app fell behind. Replay open thread logs from their last applied
+    /// sequence. Durable entries may overlap live events after this notice.
+    ThreadStreamLagged,
     /// Part of a thread log, sent in answer to [`crate::Command::ReplayThread`].
     ThreadReplay {
         thread: ThreadId,
         entries: Vec<ThreadLogEntry>,
+    },
+    /// The newest bounded page in the requested range, in sequence order.
+    ThreadReplayPage {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+        page: ThreadLogPage,
+    },
+    /// The thread tree as records with parent ids, newest activity first.
+    ThreadList {
+        request: RequestId,
+        threads: Vec<ThreadSummary>,
+    },
+    /// The latest listing information for a new or changed thread.
+    ThreadSummaryChanged { summary: ThreadSummary },
+    /// A thread and its log were deleted. One event is sent for each deletion.
+    ThreadDeleted { thread: ThreadId },
+    /// The complete discovery result, at startup or after a refresh.
+    DiscoveryFinished { result: DiscoveryResult },
+    /// A turn stopped because the engine could not save its progress.
+    /// The thread log contains only the entries already saved.
+    ThreadSaveFailed { thread: ThreadId, reason: String },
+    /// The person's prompt is durable at this sequence number.
+    PromptAccepted {
+        thread: ThreadId,
+        request: RequestId,
+        seq: Seq,
+    },
+    /// The engine signalled a stop. A saved turn still awaits its turn end.
+    TurnStopAccepted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadId>,
+        request: RequestId,
     },
     /// A command could not be carried out. Nothing changed.
     CommandRejected {
@@ -32,11 +71,79 @@ pub enum EngineEvent {
         thread: Option<ThreadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
+        /// Why, for the app to choose its own words and its reaction.
+        #[serde(default)]
+        kind: RejectionKind,
+        /// Detail for logs and for a kind the app has no words for. Never
+        /// shown to the person as it is when the kind is known.
         reason: String,
+    },
+    SubtreeStopAccepted {
+        root: ThreadId,
+        affected: Vec<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    DelegationCancelled {
+        parent: ThreadId,
+        delegation: crate::DelegationStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    DelegationResultsDeliveryAccepted {
+        parent: ThreadId,
+        wake: crate::WakeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
     },
     /// An event from a newer engine that this app does not know.
     #[serde(other)]
     Unknown,
+}
+
+/// Why a command was rejected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionKind {
+    /// The thread, or the parent named for a new thread, does not exist.
+    ThreadNotFound,
+    /// A turn is running in the thread, so a prompt cannot be sent.
+    TurnRunning,
+    /// No turn is running, so there is nothing to cancel.
+    NoTurnRunning,
+    /// The driver has returned and its final output is being saved.
+    TurnFinishing,
+    /// The permission request is not waiting any more, or the option was not
+    /// offered. A late click: nothing for the person to do.
+    PermissionNotWaiting,
+    /// The driver runs a harness and the command named no folder.
+    WorkingFolderRequired,
+    /// The folder is not an absolute path to an existing directory.
+    WorkingFolderUnusable,
+    /// The harness cannot be started now: not found, not signed in, or
+    /// discovery is switched off or still running.
+    HarnessNotReady,
+    /// The driver can run neither the requested permission mode nor a
+    /// narrower one.
+    PermissionModeUnsupported,
+    /// The engine could not read or save the thread.
+    Storage,
+    /// The named parent is archived.
+    ThreadArchived,
+    /// A turn is running in the thread or one of its descendants.
+    SubtreeTurnRunning,
+    /// A replay's persisted sequence skips one or more entries.
+    ReplayGap,
+    /// The question has already resolved or does not belong to this turn.
+    QuestionNotWaiting,
+    /// The answer did not match the questions and choices offered.
+    InvalidQuestionAnswer,
+    /// Discovery found a release older than the driver supports.
+    HarnessUpdateNeeded,
+    /// Anything else, including kinds written by a newer avcode.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// What the thread tree knows about one thread.

@@ -1,0 +1,7 @@
+# Codex app-server v2, written by hand from 0.156.1 file-change approval frames and the 0.171 schema.
+# Guesses: ids, timing and hypothetical absolute patch paths.
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"fileChange","id":"inside","changes":[{"path":"{{cwd}}/greeting.txt","kind":{"type":"add"},"diff":"Hello."}],"status":"inProgress"}}}
+{"method":"item/fileChange/requestApproval","id":15,"params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"inside","startedAtMs":1,"reason":null,"grantRoot":null}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"fileChange","id":"outside","changes":[{"path":"{{cwd}}/../outside.txt","kind":{"type":"add"},"diff":"Hello."}],"status":"inProgress"}}}
+{"method":"item/fileChange/requestApproval","id":16,"params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"outside","startedAtMs":2,"reason":null,"grantRoot":null}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}

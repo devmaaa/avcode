@@ -1,0 +1,6 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the turn interrupt docs.
+# Guesses: acknowledgement follows completion, which can race with cancellation.
+{"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"answer","delta":"Starting."}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"interrupted"}}}
+{"id":4,"result":{}}

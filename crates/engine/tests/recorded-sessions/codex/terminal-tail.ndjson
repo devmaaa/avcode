@@ -1,0 +1,9 @@
+# Hand-written from the Codex app-server 0.171.0 command output schema.
+# Synthetic ANSI output and progress writes, with an interrupted second tool call.
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"done","type":"commandExecution","command":"show progress","status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"open","type":"commandExecution","command":"check build","status":"inProgress"}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"done","delta":"\u001b[32mfirst\u001b[0m\r\n"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"done","delta":"10%\r"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"done","delta":"100%"}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"done","type":"commandExecution","status":"completed","aggregatedOutput":"\u001b[32mfirst\u001b[0m\r\n10%\r100%","exitCode":0}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"interrupted"}}}

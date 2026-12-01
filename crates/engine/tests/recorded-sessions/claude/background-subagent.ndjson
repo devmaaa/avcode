@@ -1,0 +1,9 @@
+# Claude Code 2.1.332 shape. Written by hand.
+# Guess: task_notification without tool_use_id still names the task from task_started; both can arrive in the launching turn.
+# Async launch wording and task frame shapes follow pandacode and T3 Code.
+{"type":"assistant","message":{"id":"launch","content":[{"type":"tool_use","id":"agent-tool","name":"Agent","input":{"description":"Review greeting","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","task_id":"background-id","tool_use_id":"agent-tool","is_backgrounded":true,"task_type":"local_agent"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent-tool","content":"Async agent launched successfully."}]}}
+{"type":"assistant","message":{"id":"launch-ack","content":[{"type":"text","text":"Review launched."}]}}
+{"type":"system","subtype":"task_notification","task_id":"background-id","status":"completed"}
+{"type":"result","subtype":"success"}

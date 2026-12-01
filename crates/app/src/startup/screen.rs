@@ -1,0 +1,189 @@
+//! The startup window: the same brand row as the title row, then the
+//! database message in a texture card, so a failed start still looks like
+//! avcode.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{Failure, StartupView, State};
+use crate::assets;
+use crate::surface::{TextureCard, card_description, card_footer, card_header, etched_separator};
+use crate::theme::scale::{border, control, icon, radius, space, typography};
+use crate::theme::tokens::{Palette, StateKind};
+use crate::title_row::layout::{self, FULLSCREEN_LEFT_INSET, TRAFFIC_LIGHT_INSET};
+
+/// The widest the startup message grows, so its lines stay readable.
+const MESSAGE_WIDTH: Pixels = px(460.);
+
+impl Failure {
+    /// How serious the failure is: a lock or a newer database waits on the
+    /// person; damage or a missing folder is a failure.
+    fn state(self) -> StateKind {
+        match self {
+            Self::Locked | Self::Newer => StateKind::Attention,
+            Self::Damaged | Self::Unavailable => StateKind::Failure,
+        }
+    }
+}
+
+impl StartupView {
+    fn failure(&self, failure: Failure, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let (title, detail) = failure.words();
+        let palette = Palette::of(cx);
+        let state = failure.state();
+        div()
+            .id("database-startup-failure")
+            .test_support()
+            .role(Role::Alert)
+            .aria_label(title)
+            .w_full()
+            .max_w(MESSAGE_WIDTH)
+            .child(
+                TextureCard::raised()
+                    .rounded(radius::LG)
+                    .child(
+                        card_header()
+                            .pt(space::LG)
+                            .gap(space::XS)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(space::SM)
+                                    .child(
+                                        svg()
+                                            .path(match state {
+                                                StateKind::Failure => "icons/circle-x.svg",
+                                                _ => "icons/triangle-alert.svg",
+                                            })
+                                            .size(icon::SM)
+                                            .flex_none()
+                                            .text_color(palette.state.tone(state).mark),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(typography::HEADING.size)
+                                            .line_height(typography::HEADING.line_height)
+                                            .font_weight(typography::HEADING.weight)
+                                            .text_color(palette.text.primary)
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                card_description(detail, cx)
+                                    .pl(icon::SM + space::SM)
+                                    .pb(space::XS)
+                                    .whitespace_normal(),
+                            ),
+                    )
+                    .child(etched_separator(window, cx))
+                    .child(self.actions(cx)),
+            )
+    }
+
+    fn actions(&self, cx: &Context<Self>) -> Div {
+        card_footer()
+            .child(
+                Button::new("startup-quit")
+                    .ghost()
+                    .label("Quit")
+                    .on_click(|_, _, cx| cx.quit()),
+            )
+            .child(
+                h_flex()
+                    .gap(space::SM)
+                    .when_some(self.directory.clone(), |row, directory| {
+                        row.child(
+                            Button::new("startup-data-folder")
+                                .secondary()
+                                .label("Open data folder")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(folder) =
+                                        directory.ancestors().find(|path| path.is_dir())
+                                    {
+                                        cx.open_with_system(folder);
+                                    }
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new("startup-retry")
+                            .primary()
+                            .label("Try again")
+                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                    ),
+            )
+    }
+}
+
+impl Render for StartupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let content = match &self.state {
+            State::Ready(view) => return view.clone().into_any_element(),
+            State::Opening => div()
+                .text_size(typography::LABEL.size)
+                .line_height(typography::LABEL.line_height)
+                .text_color(palette.text.muted)
+                .child("Opening threads…")
+                .into_any_element(),
+            State::Failed(failure) => self.failure(*failure, window, cx).into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .bg(palette.surface.window.background)
+            .text_color(palette.text.primary)
+            .text_size(typography::BODY.size)
+            .line_height(typography::BODY.line_height)
+            .font_family(cx.theme().font_family.clone())
+            .child(startup_title(window, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .justify_center()
+                    .items_center()
+                    .px(space::XL)
+                    .pb(control::TITLE_ROW)
+                    .child(content),
+            )
+            .into_any_element()
+    }
+}
+
+/// The brand half of the title row: mark and name where the app's title row
+/// has them, on the window's ground, with the same hairline below.
+fn startup_title(window: &Window, cx: &App) -> impl IntoElement {
+    let palette = Palette::of(cx);
+    let inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+        TRAFFIC_LIGHT_INSET
+    } else {
+        FULLSCREEN_LEFT_INSET
+    };
+    h_flex()
+        .id("startup-title")
+        .h(control::TITLE_ROW)
+        .flex_none()
+        .items_center()
+        .pl(inset + control::ICON_BUTTON + space::XS * 2.)
+        .gap(layout::BRAND_GAP)
+        .border_b(border::hairline(window.scale_factor()))
+        .border_color(palette.surface.divider)
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+        .child(
+            svg()
+                .path(assets::MARK)
+                .w(layout::BRAND_MARK_WIDTH)
+                .h(layout::BRAND_MARK_HEIGHT)
+                .flex_none()
+                .text_color(palette.text.primary),
+        )
+        .child(
+            div()
+                .text_size(typography::LABEL.size)
+                .line_height(typography::LABEL.line_height)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("avcode"),
+        )
+}

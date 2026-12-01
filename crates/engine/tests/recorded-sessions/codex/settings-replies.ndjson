@@ -1,0 +1,6 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the tagged thread response and constraint types.
+# Guesses: ids, the wider sandbox on resume, and abbreviated metadata. The first response deliberately omits settings.
+{"id":2,"result":{"thread":{"id":"codex-thread"}}}
+{"id":2,"result":{"thread":{"id":"codex-thread","turns":[]},"cwd":"{{cwd}}","approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":true,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}}
+{"id":2,"result":{"thread":{"id":"codex-thread","turns":[]},"cwd":"{{cwd}}","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}}
+{"id":2,"error":{"code":-32600,"message":"failed to load configuration: invalid value for `sandbox_mode`: `danger-full-access` is not in the allowed set [workspace-write] (set by requirements)"}}

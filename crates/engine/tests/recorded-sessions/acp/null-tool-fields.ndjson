@@ -1,0 +1,4 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: tool payloads and a partial update with null fields, equivalent to omitted fields in ACP.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call","toolCallId":"write-1","title":"Edit greeting","kind":"edit","status":"pending","rawInput":{"path":"/project/greeting.txt"},"rawOutput":{"success":true},"locations":[{"path":"/project/greeting.txt","line":1}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"tool_call_update","toolCallId":"write-1","status":"completed","name":null,"rawInput":null,"rawOutput":null}}}

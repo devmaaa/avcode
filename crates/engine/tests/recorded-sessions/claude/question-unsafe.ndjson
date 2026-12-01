@@ -1,0 +1,5 @@
+# Written by hand. Secret and malformed tool requests in Claude's control envelope.
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"hidden","name":"AskUserQuestion","input":{"questions":[{"question":"Synthetic private sentinel","isSecret":true}],"answers":{"synthetic":"never-store-this"}}}]}}
+{"type":"control_request","request_id":"secret-question","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"hidden","input":{"questions":[{"question":"Synthetic private sentinel","isSecret":true,"options":[],"multiSelect":false}]}}}
+{"type":"control_request","request_id":"unknown-question","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"unannounced","input":{"questions":[{"question":"Malformed sentinel","options":false}]}}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"unannounced","content":"Unannounced output sentinel"}]}}

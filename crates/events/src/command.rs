@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{PermissionId, RequestId, Seq, ThreadId};
+use crate::permission_mode::PermissionMode;
+use crate::replay::ReplayPage;
 use crate::thread_event::PermissionOutcome;
+use crate::{QuestionAnswer, QuestionId};
 
 /// A request from the app to the engine. The engine answers with engine
 /// events; a command that cannot be carried out is answered with
@@ -17,29 +20,159 @@ pub enum Command {
         /// The thread to start this one under, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<ThreadId>,
+        /// The folder the harness works in, as an absolute path. Required by
+        /// every driver that runs a harness; the scripted driver ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_directory: Option<String>,
+        /// The mode the person chose. A thread under a parent never runs
+        /// wider than its parent.
+        #[serde(default)]
+        permission_mode: PermissionMode,
+        /// The person's first message, saved together with the new thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+    },
+    /// Change a thread's permission mode. Answered in the thread log with
+    /// [`crate::ThreadEvent::PermissionModeChanged`]. A narrower mode takes
+    /// effect at once, a wider one with the next turn.
+    SetPermissionMode {
+        thread: ThreadId,
+        mode: PermissionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
     },
     /// Send the person's message, starting a turn. Rejected while a turn is
     /// running in that thread.
-    SendPrompt { thread: ThreadId, text: String },
+    SendPrompt {
+        thread: ThreadId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
     /// Stop the running turn. It ends with [`crate::StopReason::Cancelled`].
-    CancelTurn { thread: ThreadId },
+    CancelTurn {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// Stop the initial prompt before the app knows its thread id.
+    CancelStartThread {
+        start: RequestId,
+        request: RequestId,
+    },
     /// Answer a permission request.
     AnswerPermission {
         thread: ThreadId,
         id: PermissionId,
         outcome: PermissionOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
     },
     /// Send the thread log, from after `after` (or from the start), as one
     /// [`crate::EngineEvent::ThreadReplay`]. Live events keep arriving after
-    /// it, and the sequence numbers continue without a gap.
+    /// it. A page instead answers with [`crate::EngineEvent::ThreadReplayPage`].
     ReplayThread {
         thread: ThreadId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<Seq>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<ReplayPage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// List the thread tree, including threads that have no running task.
+    /// Answered with [`crate::EngineEvent::ThreadList`].
+    ListThreads {
+        request: RequestId,
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_archived: bool,
+    },
+    /// An empty title restores the title derived from the first message.
+    RenameThread {
+        thread: ThreadId,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    SetThreadPinned {
+        thread: ThreadId,
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// Applies to the thread and its descendants.
+    SetThreadArchived {
+        thread: ThreadId,
+        archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// Permanently deletes the thread, its descendants and their logs.
+    DeleteThread {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// Records the latest thread entry the person has seen.
+    MarkThreadRead {
+        thread: ThreadId,
+        through: Seq,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    MarkThreadUnread {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    CancelDelegation {
+        parent: ThreadId,
+        delegation: crate::DelegationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    StopSubtree {
+        root: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    DeliverDelegationResults {
+        parent: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// Refresh the installations and login states of the known harnesses.
+    /// Answered with [`crate::EngineEvent::DiscoveryFinished`]. Requests
+    /// during a run share that run's result.
+    DiscoverHarnesses,
+    RebindWorkingFolder {
+        thread: ThreadId,
+        working_directory: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// Answers or declines one pending question request.
+    AnswerQuestion {
+        #[serde(default = "default_thread")]
+        thread: ThreadId,
+        #[serde(default)]
+        id: QuestionId,
+        #[serde(default)]
+        answer: QuestionAnswer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
     },
     /// A command from a newer avcode that this engine does not know.
     #[serde(other)]
     Unknown,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_thread() -> ThreadId {
+    ThreadId::new("")
 }
 
 /// Which driver a thread runs on, and what it needs to start.
@@ -48,6 +181,12 @@ pub enum Command {
 pub enum DriverSpec {
     /// The scripted driver, playing the script of this name.
     Scripted { script: String },
+    /// Claude Code, using the explicit configuration or discovery.
+    Claude,
+    /// Codex, through `codex app-server`.
+    Codex,
+    /// Antigravity, through `agy acp`.
+    Antigravity,
     /// A driver written by a newer avcode.
     #[serde(other)]
     Unknown,

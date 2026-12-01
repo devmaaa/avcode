@@ -1,0 +1,13 @@
+ALTER TABLE threads ADD COLUMN activity_json TEXT NOT NULL DEFAULT '"idle"';
+ALTER TABLE threads ADD COLUMN pending_permissions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE threads ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN title_is_manual INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN derived_title TEXT;
+ALTER TABLE threads ADD COLUMN turn_started_at_ms INTEGER;
+ALTER TABLE threads ADD COLUMN turn_started_seq INTEGER;
+ALTER TABLE threads ADD COLUMN last_attention_seq INTEGER;
+ALTER TABLE threads ADD COLUMN read_through_seq INTEGER;
+ALTER TABLE threads ADD COLUMN summary_updated_at_ms INTEGER;
+CREATE INDEX threads_by_parent ON threads (parent_id);

@@ -1,0 +1,2 @@
+# ACP v1, Antigravity ACP 1.5.12 shape. Written by hand with a single rejection choice.
+{"jsonrpc":"2.0","id":"unusual","method":"session/request_permission","params":{"sessionId":"acp-thread","toolCall":{"toolCallId":"write-1","kind":"edit","title":"Edit notes","status":"pending"},"options":[{"optionId":"leave-unmodified","kind":"reject_once","name":"Leave unmodified"}]}}

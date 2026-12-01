@@ -45,9 +45,8 @@ impl fmt::Display for Seq {
     }
 }
 
-/// Chosen by whoever sends a command that creates something, and echoed in
-/// the engine event that answers it, so the sender can tell which answer is
-/// its own. The engine does not interpret it.
+/// Chosen by the sender and echoed in a command's rejection or its correlated
+/// reply, so the sender can identify the command. The engine does not interpret it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RequestId(pub u64);

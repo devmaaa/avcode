@@ -22,6 +22,7 @@ Early development. The workspace skeleton exists; no harness is connected yet. T
 
 - [Direction](docs/direction.md): what the first version contains and what comes later.
 - [Architecture](docs/architecture.md): how it is meant to be built.
+- [Engineering practices](docs/engineering.md): how the code is shaped and checked.
 - [Decisions](docs/adr/): why the main choices were made.
 - [Vocabulary](CONTEXT.md): the project's terms.
 - [Branding](branding/README.md) includes the logo, typeface and app icons.

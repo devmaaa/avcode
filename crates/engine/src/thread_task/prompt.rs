@@ -1,0 +1,128 @@
+//! Saves the turn opening and starts its driver only if Stop did not win.
+
+use avcode_events::{RejectionKind, StopReason, ThreadEvent, TurnId};
+
+use crate::delegation::channel::{Notice, TurnStart};
+use crate::driver::Prompt;
+use crate::thread_log::LogError;
+use crate::thread_turn;
+use crate::turn_stop::TurnStop;
+
+use super::ThreadTask;
+
+impl ThreadTask {
+    pub(super) async fn start_prompt(
+        &mut self,
+        prompt: Prompt,
+        recorded: Option<TurnId>,
+        stop: Option<TurnStop>,
+    ) -> Result<bool, LogError> {
+        if recorded.is_none()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.harness_update_needed())
+        {
+            self.log
+                .reject(
+                    RejectionKind::HarnessUpdateNeeded,
+                    avcode_discovery::LaunchFailure::UpdateNeeded.message(),
+                )
+                .await;
+            return Ok(true);
+        }
+        let stop = stop.unwrap_or_else(|| self.stops.register(&self.log.id));
+        if let Some(turn) = recorded {
+            self.log.prompt_accepted(turn.0).await;
+        }
+        let prepared = self.mode.prepare(&mut self.log).await;
+        if let (Err(_), Some(turn)) = (&prepared, recorded) {
+            self.notify_end(turn, StopReason::Failed, None);
+        }
+        if !prepared? {
+            if let Some(turn) = recorded {
+                let reason = if stop.finish() {
+                    StopReason::Cancelled
+                } else {
+                    StopReason::Failed
+                };
+                self.close_opening(turn, reason, &stop).await?;
+            }
+            self.log.request = None;
+            return Ok(true);
+        }
+        let turn = if let Some(turn) = recorded {
+            turn
+        } else {
+            let turn = TurnId(self.log.next_seq());
+            self.log.begin(prompt.text.clone()).await?;
+            self.log.prompt_accepted(turn.0).await;
+            turn
+        };
+        self.run_prompt(prompt, turn, stop).await
+    }
+
+    pub(super) async fn run_prompt(
+        &mut self,
+        prompt: Prompt,
+        id: TurnId,
+        stop: TurnStop,
+    ) -> Result<bool, LogError> {
+        self.log.request = None;
+        if !stop.begin(id) {
+            stop.finish();
+            self.close_opening(id, StopReason::Cancelled, &stop).await?;
+            return Ok(true);
+        }
+        self.log.begin_native_turn(id.0);
+        let port = self.port(id);
+        if let Some(port) = &port {
+            let _ = port
+                .sender
+                .send(Notice::Began(port.origin.clone(), prompt.origin.clone()));
+        }
+        let turn = TurnStart { prompt, port };
+        let started_with = self.mode.effective();
+        let keep = thread_turn::run(
+            &mut self.session,
+            &mut self.inbox,
+            &mut self.log,
+            &mut self.mode,
+            self.cancel_grace,
+            (turn, &stop),
+        )
+        .await;
+        if keep.is_err() {
+            self.notify_end(id, StopReason::Failed, None);
+        }
+        if keep? {
+            return self.sync_idle_mode(started_with).await;
+        }
+        Ok(false)
+    }
+
+    async fn close_opening(
+        &mut self,
+        turn: TurnId,
+        reason: StopReason,
+        stop: &TurnStop,
+    ) -> Result<(), LogError> {
+        let seq = self.log.next_seq();
+        let detail = (reason == StopReason::Failed)
+            .then(|| "The initial prompt could not run in the effective permission mode.".into());
+        let stop_origin = self.mode.has_parent().then(|| stop.origin()).flatten();
+        self.log
+            .end(
+                ThreadEvent::TurnEnd {
+                    stop_origin,
+                    reason,
+                    detail,
+                },
+                true,
+                stop.end_commit(),
+            )
+            .await?;
+        self.notify_end(turn, reason, Some(seq));
+        Ok(())
+    }
+}

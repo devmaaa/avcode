@@ -1,0 +1,110 @@
+//! Tracks tool starts and settlements that affect a child thread's summary.
+
+use avcode_events::{ThreadEvent, ToolCallId, ToolKind, ToolStatus};
+use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation as _;
+
+const MAX_STEP_CHARS: usize = 80;
+const MAX_ACTIVE_TOOLS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ActiveTool {
+    id: ToolCallId,
+    pub(crate) title: Option<String>,
+}
+
+struct Transition<'a> {
+    id: &'a ToolCallId,
+    status: ToolStatus,
+    title: Option<&'a str>,
+}
+
+fn transition(event: &ThreadEvent) -> Option<Transition<'_>> {
+    Some(match event {
+        ThreadEvent::ToolCall(call) => Transition {
+            id: &call.id,
+            status: call.status,
+            title: filtered_title(Some(call.kind), Some(&call.title)),
+        },
+        ThreadEvent::ToolCallUpdate(update) => Transition {
+            id: &update.id,
+            status: update.status?,
+            title: filtered_title(update.kind, update.title.as_deref()),
+        },
+        _ => return None,
+    })
+}
+
+fn filtered_title(kind: Option<ToolKind>, title: Option<&str>) -> Option<&str> {
+    if kind == Some(ToolKind::Execute) {
+        Some("Run command")
+    } else {
+        title
+    }
+}
+
+pub(crate) fn changes_status(event: &ThreadEvent) -> bool {
+    transition(event)
+        .is_some_and(|tool| tool.status == ToolStatus::InProgress || tool.status.is_finished())
+}
+
+pub(crate) fn starting_without_title<'a>(
+    tools: &[ActiveTool],
+    event: &'a ThreadEvent,
+) -> Option<&'a ToolCallId> {
+    let tool = transition(event)?;
+    (tool.status == ToolStatus::InProgress
+        && tool.title.is_none()
+        && tools.iter().all(|active| active.id != *tool.id))
+    .then_some(tool.id)
+}
+
+pub(crate) fn advance(
+    tools: &mut Vec<ActiveTool>,
+    event: &ThreadEvent,
+    previous: Option<&str>,
+) -> bool {
+    let Some(tool) = transition(event) else {
+        return false;
+    };
+    let index = tools.iter().position(|active| active.id == *tool.id);
+    match (tool.status, index) {
+        (ToolStatus::InProgress, None) => {
+            if tools.len() == MAX_ACTIVE_TOOLS {
+                tools.remove(0);
+            }
+            tools.push(ActiveTool {
+                id: tool.id.clone(),
+                title: tool.title.or(previous).and_then(one_line),
+            });
+        }
+        (status, Some(index)) if status.is_finished() => {
+            tools.remove(index);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn one_line(title: &str) -> Option<String> {
+    let title = title
+        .split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+        .next()?
+        .trim();
+    if title.is_empty() || title.contains(['=', '$']) || title.chars().any(char::is_control) {
+        return None;
+    }
+    if title.chars().take(MAX_STEP_CHARS + 1).count() <= MAX_STEP_CHARS {
+        return Some(title.to_owned());
+    }
+    let mut remaining = MAX_STEP_CHARS - 1;
+    let mut end = 0;
+    for cluster in title.graphemes(true) {
+        let Some(left) = remaining.checked_sub(cluster.chars().count()) else {
+            break;
+        };
+        remaining = left;
+        end += cluster.len();
+    }
+    Some(format!("{}…", &title[..end]))
+}

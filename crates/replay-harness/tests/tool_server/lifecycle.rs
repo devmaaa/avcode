@@ -1,0 +1,433 @@
+use std::fs::File;
+
+use super::*;
+
+pub(super) struct Running {
+    pub(super) replay: Replay,
+    gate: File,
+    _directory: tempfile::TempDir,
+    pub(super) bridge: client::Direct,
+}
+
+impl Running {
+    pub(super) async fn start(mode: PermissionMode, child: Script) -> Self {
+        Self::with_targets(mode, [(Harness::Codex, child)]).await
+    }
+
+    pub(super) async fn with_targets(
+        mode: PermissionMode,
+        targets: impl IntoIterator<Item = (Harness, Script)>,
+    ) -> Self {
+        let directory = scratch();
+        let path = directory.path().join("allow-parent-to-end");
+        let gate = File::create(&path).unwrap();
+        gate.lock().unwrap();
+        let steps = [
+            save_ticket(),
+            json!({"mcp_proxy":"ctl"}),
+            json!({"stdout":concat!(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bridge ready."}}}}"#, "\n"
+            )}),
+            json!({"lock":path}),
+        ];
+        let mut replay =
+            Replay::with_targets(DriverSpec::Antigravity, mode, steps.into(), true, targets).await;
+        wait_ready(&mut replay).await;
+        let bridge = client::Direct::connect(&replay.directory.path().join("ctl")).await;
+        Self {
+            replay,
+            gate,
+            _directory: directory,
+            bridge,
+        }
+    }
+
+    pub(super) async fn add_root(&mut self) -> client::Direct {
+        let path = self.replay.directory.path();
+        let working = path.join("r");
+        fs::create_dir(&working).unwrap();
+        fs::copy(path.join("replay.json"), working.join("replay.json")).unwrap();
+        self.replay
+            .engine
+            .send(Command::StartThread {
+                request: RequestId(2),
+                driver: DriverSpec::Antigravity,
+                parent: None,
+                working_directory: Some(working.to_str().unwrap().into()),
+                initial_prompt: Some(plans::PROMPT.into()),
+                permission_mode: PermissionMode::Ask,
+            })
+            .unwrap();
+        loop {
+            if let EngineEvent::ThreadStarted {
+                request: Some(RequestId(2)),
+                thread,
+            } = self.replay.next().await
+            {
+                self.replay.root = thread.id;
+                break;
+            }
+        }
+        wait_ready(&mut self.replay).await;
+        client::Direct::connect(&working.join("ctl")).await
+    }
+
+    async fn pending(&mut self, id: u64, title: &str) -> PermissionId {
+        self.bridge.send(client::launch(id, title, false)).await;
+        self.replay.wait_permission(Some("avcode:delegate")).await.0
+    }
+
+    async fn withdrawn(&mut self, permission: &PermissionId) {
+        loop {
+            if let EngineEvent::Thread { thread, entry } = self.replay.next().await
+                && thread == self.replay.root
+            {
+                match entry.event {
+                    ThreadEvent::PermissionResolved { id, outcome, .. } if &id == permission => {
+                        assert_eq!(outcome, PermissionOutcome::Cancelled);
+                        return;
+                    }
+                    ThreadEvent::DelegatedThreadLinked(_) => {
+                        panic!("a cancelled call started a child")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn wait_ready(replay: &mut Replay) {
+    loop {
+        if let EngineEvent::Thread { thread, entry } = replay.next().await
+            && thread == replay.root
+            && matches!(entry.event, ThreadEvent::MessageChunk { text } if text == "Bridge ready.")
+        {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn denied_permission_and_read_only_return_typed_refusals() {
+    let mut ask = Running::start(PermissionMode::Ask, completed_child()).await;
+    let mut denied = client::launch(2, "Deny", true);
+    denied["params"]["arguments"]["request_id"] = json!("denied-id");
+    denied["params"]["arguments"]["assignment"] = json!("Check wide");
+    ask.bridge.send(denied).await;
+    assert_eq!(
+        ask.bridge.recv().await["params"]["progressToken"],
+        "approval-2"
+    );
+    ask.replay
+        .permission(PermissionOptionKind::RejectOnce, Some("avcode:delegate"))
+        .await;
+    assert_refusal(&ask.bridge.result(2).await, "person_refused", "person");
+    let mut retry = client::launch(3, "Different title", true);
+    retry["params"]["arguments"]["request_id"] = json!("another-id");
+    retry["params"]["arguments"]["permission_mode"] = json!("read_only");
+    retry["params"]["arguments"]["assignment"] = json!("  CHECK   wide. ");
+    ask.bridge.send(retry).await;
+    assert_refusal(&ask.bridge.result(3).await, "person_refused", "person");
+    let mut retry = client::launch(4, "Deny", false);
+    retry["params"]["arguments"]["request_id"] = json!("denied-id");
+    retry["params"]["arguments"]["assignment"] = json!("  CHECK   wide. ");
+    ask.bridge.send(retry).await;
+    assert_refusal(&ask.bridge.result(4).await, "person_refused", "person");
+    ask.bridge.close().await;
+    drop(ask.gate);
+    ask.replay.finished_root().await;
+    assert_eq!(
+        ask.replay
+            .observed
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::Thread { entry, .. }
+                if matches!(entry.event, ThreadEvent::PermissionRequest { .. })))
+            .count(),
+        1
+    );
+
+    let mut read = Running::start(PermissionMode::ReadOnly, completed_child()).await;
+    read.bridge.send(client::launch(2, "Read only", true)).await;
+    assert_refusal(
+        &read.bridge.result(2).await,
+        "permission_ceiling",
+        "read_only",
+    );
+    read.bridge.close().await;
+    drop(read.gate);
+    read.replay.finished_root().await;
+    assert!(
+        !read
+            .replay
+            .observed
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Thread { entry, .. }
+        if matches!(entry.event, ThreadEvent::DelegatedThreadLinked(_))))
+    );
+}
+
+#[tokio::test]
+async fn cancelling_an_rpc_and_losing_a_connection_withdraw_waiting_permissions() {
+    let mut running = Running::start(PermissionMode::Ask, completed_child()).await;
+    let first = running.pending(2, "Cancel via notification").await;
+    running
+        .bridge
+        .send(json!({
+            "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}
+        }))
+        .await;
+    running.withdrawn(&first).await;
+    let second = running.pending(3, "Cancel via disconnect").await;
+    let bridge = std::mem::replace(&mut running.bridge, client::Direct::open(None).await);
+    bridge.close().await;
+    running.withdrawn(&second).await;
+}
+
+#[tokio::test]
+async fn turn_end_withdraws_approval_and_idle_tool_calls_are_refused() {
+    let mut running = Running::start(PermissionMode::Ask, completed_child()).await;
+    let waiting = running.pending(2, "End the turn").await;
+    running.gate.unlock().unwrap();
+    running.withdrawn(&waiting).await;
+    assert_eq!(
+        running.bridge.result(2).await["structuredContent"]["code"],
+        "no_active_turn"
+    );
+    let result = running.bridge.call(3, "capabilities", json!({})).await;
+    assert_eq!(result["structuredContent"]["code"], "no_active_turn");
+}
+
+#[tokio::test]
+async fn loss_of_the_engine_resolves_a_forwarded_call_and_then_reports_unavailability() {
+    use avcode_mcp_bridge::{CAPABILITY_BYTES, wire};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    // Simulate endpoint loss while the bridge remains alive. Orderly engine
+    // shutdown stops the entire replay harness process group.
+    let directory = scratch();
+    let socket = directory.path().join("mcp.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let ticket = directory.path().join("registration-test");
+    let capability = [7; CAPABILITY_BYTES];
+    fs::write(&ticket, capability).unwrap();
+    fs::set_permissions(&ticket, fs::Permissions::from_mode(0o600)).unwrap();
+    let endpoint = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_u8(wire::HANDSHAKE_READY).await.unwrap();
+        let mut bytes = [0; CAPABILITY_BYTES];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, capability);
+        stream.write_u8(wire::HANDSHAKE_OK).await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            client::initialize()
+        );
+        wire::write(
+            stream.get_mut(),
+            &wire::response(json!(1), wire::initialize("2025-11-25")),
+        )
+        .await
+        .unwrap();
+        for expected in ["notifications/initialized", "tools/call"] {
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["method"],
+                expected
+            );
+        }
+    });
+    let mut bridge = client::Direct::open(Some(&ticket)).await;
+    bridge
+        .send(client::launch(2, "Stop the engine", false))
+        .await;
+    let error = bridge.result(2).await;
+    assert_eq!(error["structuredContent"]["code"], "engine_unavailable");
+    let offline = bridge.call(3, "capabilities", json!({})).await;
+    assert_eq!(offline["structuredContent"]["code"], "engine_unavailable");
+    bridge.close().await;
+    endpoint.await.unwrap();
+}
+
+#[tokio::test]
+async fn absent_socket_still_negotiates_and_answers_in_stdio() {
+    let mut bridge = client::Direct::open(None).await;
+    bridge
+        .send(client::request(2, "tools/list", json!({})))
+        .await;
+    assert_eq!(bridge.result(2).await, json!({"tools":[]}));
+    assert_eq!(
+        bridge.call(3, "capabilities", json!({})).await["structuredContent"]["code"],
+        "engine_unavailable"
+    );
+    bridge.close().await;
+}
+
+#[tokio::test]
+async fn handshake_overload_has_one_protocol_error_and_keeps_the_live_bridge() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    let mut running = Running::start(PermissionMode::Ask, completed_child()).await;
+    let ticket = running.replay.registration();
+    let socket = ticket.with_file_name("mcp.sock");
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        assert_eq!(
+            stream.read_u8().await.unwrap(),
+            avcode_mcp_bridge::wire::HANDSHAKE_READY
+        );
+        held.push(stream);
+    }
+    let mut busy = client::Direct::spawn(Some(&ticket));
+    busy.send(client::initialize()).await;
+    assert_eq!(
+        busy.recv().await,
+        json!({
+            "jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"avcode's local tool server has too many connections."}
+        })
+    );
+    busy.expect_eof().await;
+    busy.close().await;
+    assert_eq!(
+        running.bridge.call(2, "capabilities", json!({})).await["isError"],
+        false
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_retry_while_waiting_reuses_the_launch_and_explicit_conflicts_are_refused() {
+    let mut running = Running::start(PermissionMode::Ask, completed_child()).await;
+    let mut first = client::launch(2, "Retry", false);
+    first["params"]["arguments"]["request_id"] = json!("same-request");
+    let mut retry = first.clone();
+    retry["id"] = json!(3);
+    running.bridge.send(first).await;
+    running.bridge.send(retry.clone()).await;
+    // The capabilities reply is an ordering barrier through the engine task.
+    assert_eq!(
+        running.bridge.call(4, "capabilities", json!({})).await["isError"],
+        false
+    );
+    running
+        .replay
+        .permission(PermissionOptionKind::AllowOnce, Some("avcode:delegate"))
+        .await;
+    let first = running.bridge.result(2).await;
+    let second = running.bridge.result(3).await;
+    assert_eq!(first, second);
+    assert_eq!(first["structuredContent"]["type"], "delegated");
+    retry["id"] = json!(5);
+    retry["params"]["arguments"]["title"] = json!("Different");
+    running.bridge.send(retry).await;
+    assert_eq!(
+        running.bridge.result(5).await["structuredContent"]["code"],
+        "request_conflict"
+    );
+}
+
+#[tokio::test]
+async fn a_child_harness_has_no_registration_and_cannot_present_its_parents_capability() {
+    let gate_dir = scratch();
+    let gate_path = gate_dir.path().join("open");
+    let gate = File::create(&gate_path).unwrap();
+    gate.lock().unwrap();
+    let mut parent = Replay::start(
+        DriverSpec::Antigravity,
+        PermissionMode::Ask,
+        vec![save_ticket(), ready(), json!({"lock":gate_path})],
+        false,
+        completed_child(),
+    )
+    .await;
+    wait_ready(&mut parent).await;
+    let path = parent.directory.path().canonicalize().unwrap();
+    let working = path.join("r");
+    fs::create_dir(&working).unwrap();
+    let ticket = parent.registration();
+    let attempt = (0..2)
+        .flat_map(|_| {
+            [
+                json!({"mcp_start_path":ticket}),
+                client::send(client::initialize()),
+                client::receive(json!({"id":1,"result":{"serverInfo":{"name":"avcode"}}})),
+                client::send(client::initialized()),
+                client::send(client::request(2, "tools/list", json!({}))),
+                client::receive(json!({"id":2,"result":{"tools":[]}})),
+                json!("mcp_close"),
+            ]
+        })
+        .collect();
+    let mut plain = plans::plan(&path, &DriverSpec::Antigravity, attempt, false);
+    let steps = plain["steps"].as_array_mut().unwrap();
+    steps.retain(|step| step.get("mcp_start").is_none());
+    let setup = steps
+        .iter_mut()
+        .find(|step| step["expect_subset"]["method"] == "session/new")
+        .unwrap();
+    setup["expect_subset"]["params"]["mcpServers"] = json!([]);
+    fs::write(working.join("replay.json"), plain.to_string()).unwrap();
+    parent
+        .engine
+        .send(Command::StartThread {
+            request: RequestId(2),
+            driver: DriverSpec::Antigravity,
+            parent: Some(parent.root.clone()),
+            working_directory: Some(working.to_str().unwrap().into()),
+            initial_prompt: Some(plans::PROMPT.into()),
+            permission_mode: PermissionMode::Ask,
+        })
+        .unwrap();
+    loop {
+        if let EngineEvent::Thread { thread, entry } = parent.next().await
+            && thread != parent.root
+            && let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event
+        {
+            let failure = fs::read_to_string(working.join("mcp-replay-error")).ok();
+            assert_eq!(
+                reason,
+                avcode_events::StopReason::Completed,
+                "{detail:?} {failure:?}"
+            );
+            break;
+        }
+    }
+    assert!(ticket.exists());
+    gate.unlock().unwrap();
+    parent.finished_root().await;
+    assert_eq!(
+        parent
+            .observed
+            .iter()
+            .filter(|event| matches!(event,
+                EngineEvent::Thread { thread, entry } if thread == &parent.root
+                && matches!(entry.event, ThreadEvent::ToolServerUnavailable)
+            ))
+            .count(),
+        1
+    );
+    parent.engine.shutdown();
+    assert!(!ticket.exists());
+}
+
+fn ready() -> Value {
+    plans::stdout(&json!({"jsonrpc":"2.0","method":"session/update","params":{
+        "sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{
+            "type":"text","text":"Bridge ready."
+        }}
+    }}))
+}
+
+fn assert_refusal(result: &Value, code: &str, reason: &str) {
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["code"], code);
+    assert_eq!(result["structuredContent"]["refusal"], reason);
+}

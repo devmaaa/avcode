@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: agent info, listed login method and advertised load capability. Version negotiation follows ACP initialization.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"antigravity","version":"1.5.12"},"agentCapabilities":{"loadSession":true},"authMethods":[{"id":"login","name":"Sign in"}]}}

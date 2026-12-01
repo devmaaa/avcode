@@ -1,0 +1,9 @@
+# Codex app-server v2, 0.171 shape. Written by hand from the app-server docs.
+# Guesses: abbreviated turn objects, ids and exact ordering of streamed text.
+{"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress","items":[]}}}
+{"method":"turn/started","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"inProgress","items":[]}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"agentMessage","id":"answer","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"answer","delta":"Hello, "}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"answer","delta":"world."}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"agentMessage","id":"answer","text":"Hello, world."}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed","items":[],"error":null}}}

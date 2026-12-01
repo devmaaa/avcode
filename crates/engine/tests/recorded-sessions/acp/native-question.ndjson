@@ -1,0 +1,3 @@
+# Hand-written ACP v1 Antigravity native question. Shape adapted from T3 Code's AntigravityProtocol.test.ts (MIT).
+# T3 Code copyright (c) 2026 T3 Tools Inc.
+{"jsonrpc":"2.0","id":"native-question","method":"session/request_permission","params":{"sessionId":"acp-thread","toolCall":{"toolCallId":"interaction_label","status":"pending","title":"Which label should be used?","rawInput":{}},"options":[{"optionId":"1","name":"Verified","kind":"allow_once"},{"optionId":"2","name":"Needs review","kind":"allow_once"}]}}

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 use avcode_engine::{EngineConfig, MARKDOWN_TOUR};
-use avcode_events::{Command, DriverSpec, EngineEvent, RequestId, ThreadEvent};
+use avcode_events::{Command, DriverSpec, EngineEvent, PermissionMode, RequestId, ThreadEvent};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -24,20 +24,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
 
     engine.send(Command::StartThread {
+        initial_prompt: None,
         request: RequestId(1),
         driver: DriverSpec::Scripted {
             script: MARKDOWN_TOUR.into(),
         },
         parent: None,
-    });
+        working_directory: None,
+        permission_mode: PermissionMode::default(),
+    })?;
 
     while let Some(event) = block_on(events.recv()) {
         writeln!(out, "{}", serde_json::to_string(&event)?)?;
         match event {
             EngineEvent::ThreadStarted { thread, .. } => engine.send(Command::SendPrompt {
+                request: None,
                 thread: thread.id,
                 text: "Show me how a streamed answer looks.".into(),
-            }),
+            })?,
             EngineEvent::Thread { entry, .. }
                 if matches!(entry.event, ThreadEvent::TurnEnd { .. }) =>
             {

@@ -1,0 +1,180 @@
+//! Status priority and rollup across the rows hidden inside a working folder.
+
+use avcode_events::{ThreadActivity, ThreadSummary};
+
+use crate::theme::tokens::StateKind;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Status {
+    #[default]
+    Idle,
+    Unread,
+    Working,
+    Interrupted,
+    Failed,
+    Waiting,
+}
+
+impl Status {
+    pub(crate) fn of(thread: &ThreadSummary) -> Self {
+        if !thread.pending_permissions.is_empty() || !thread.pending_questions.is_empty() {
+            return Self::Waiting;
+        }
+        match thread.activity {
+            ThreadActivity::WaitingForPermission | ThreadActivity::WaitingForQuestion => {
+                Self::Waiting
+            }
+            ThreadActivity::Failed => Self::Failed,
+            ThreadActivity::Interrupted => Self::Interrupted,
+            ThreadActivity::Running => Self::Working,
+            _ if thread.unread => Self::Unread,
+            _ => Self::Idle,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Unread => "Unread",
+            Self::Working => "Working",
+            Self::Interrupted => "Interrupted",
+            Self::Failed => "Failed",
+            Self::Waiting => "Needs you",
+        }
+    }
+
+    /// The Lucide icon drawn in a row's mark slot. Unread draws a dot
+    /// instead and Idle draws nothing.
+    pub(crate) fn icon(self) -> Option<&'static str> {
+        match self {
+            Self::Idle | Self::Unread => None,
+            Self::Working => Some("icons/loader-circle.svg"),
+            Self::Interrupted => Some("icons/circle-pause.svg"),
+            Self::Failed => Some("icons/circle-x.svg"),
+            Self::Waiting => Some("icons/circle-alert.svg"),
+        }
+    }
+
+    /// The state tone the mark takes its colour from.
+    pub(crate) fn state(self) -> StateKind {
+        match self {
+            Self::Working => StateKind::Working,
+            Self::Waiting | Self::Interrupted => StateKind::Attention,
+            Self::Failed => StateKind::Failure,
+            Self::Idle | Self::Unread => StateKind::Neutral,
+        }
+    }
+}
+
+pub(crate) fn waiting_count(thread: &ThreadSummary) -> usize {
+    (thread.pending_permissions.len() + thread.pending_questions.len())
+        .max(usize::from(Status::of(thread) == Status::Waiting))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Rollup {
+    pub(crate) urgent: Status,
+    pub(crate) threads: usize,
+    pub(crate) waiting: usize,
+    pub(crate) unread: usize,
+    pub(crate) working: usize,
+    pub(crate) failed: usize,
+    pub(crate) interrupted: usize,
+}
+
+impl Rollup {
+    pub(crate) fn from_threads<'a>(threads: impl Iterator<Item = &'a ThreadSummary>) -> Self {
+        let mut totals = Self::default();
+        for thread in threads {
+            let status = Status::of(thread);
+            totals.urgent = totals.urgent.max(status);
+            totals.threads += 1;
+            totals.waiting += waiting_count(thread);
+            totals.unread += usize::from(thread.unread);
+            totals.working += usize::from(status == Status::Working);
+            totals.failed += usize::from(status == Status::Failed);
+            totals.interrupted += usize::from(status == Status::Interrupted);
+        }
+        totals
+    }
+
+    pub(crate) fn description(&self) -> String {
+        let threads = if self.threads == 1 {
+            "thread"
+        } else {
+            "threads"
+        };
+        let mut parts = vec![format!("{} {threads}", self.threads)];
+        for (count, label) in [
+            (self.waiting, "waiting"),
+            (self.failed, "failed"),
+            (self.interrupted, "interrupted"),
+            (self.working, "working"),
+            (self.unread, "unread"),
+        ] {
+            if count > 0 {
+                parts.push(format!("{count} {label}"));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use avcode_events::{DriverSpec, ThreadId, ThreadInfo};
+
+    use super::*;
+
+    #[test]
+    fn urgent_state_and_counts_are_independent() {
+        let make_thread = |activity, unread| {
+            let mut thread = ThreadSummary::new(
+                ThreadInfo {
+                    id: ThreadId::new("test"),
+                    parent: None,
+                    driver: DriverSpec::Codex,
+                },
+                "Review".into(),
+                0,
+            );
+            thread.activity = activity;
+            thread.unread = unread;
+            thread
+        };
+        let threads = [
+            make_thread(ThreadActivity::Running, true),
+            make_thread(ThreadActivity::Interrupted, false),
+            make_thread(ThreadActivity::Failed, true),
+            make_thread(ThreadActivity::WaitingForPermission, false),
+        ];
+        assert_eq!(
+            Rollup::from_threads(threads.iter()),
+            Rollup {
+                urgent: Status::Waiting,
+                threads: 4,
+                waiting: 1,
+                unread: 2,
+                working: 1,
+                failed: 1,
+                interrupted: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn every_status_but_idle_has_a_mark_and_a_tone_beyond_neutral_when_urgent() {
+        for status in [
+            Status::Working,
+            Status::Interrupted,
+            Status::Failed,
+            Status::Waiting,
+        ] {
+            assert!(status.icon().is_some(), "{status:?} has no icon");
+            assert_ne!(status.state(), StateKind::Neutral, "{status:?}");
+        }
+        assert_eq!(Status::Idle.icon(), None);
+        assert_eq!(Status::Unread.icon(), None);
+        assert_eq!(Status::Failed.state(), StateKind::Failure);
+    }
+}

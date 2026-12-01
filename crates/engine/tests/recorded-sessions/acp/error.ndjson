@@ -1,0 +1,4 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guesses: the error text and data may include file contents. The driver uses only the error code.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Before the error."}}}}
+{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"private path and command","data":{"stderr":"private output"}}}

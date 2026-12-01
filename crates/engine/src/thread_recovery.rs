@@ -1,0 +1,96 @@
+//! What must be recorded when opening a log whose last turn was interrupted.
+
+use avcode_events::{
+    PendingPermissionSummary, PendingQuestionSummary, PermissionId, PermissionOutcome,
+    PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason, ThreadEvent, ThreadLogEntry,
+};
+
+pub(crate) use avcode_storage::UNTITLED;
+
+/// Resolves unanswered requests and closes the open turn, in log order.
+pub(crate) fn close_interrupted(entries: &[ThreadLogEntry]) -> Vec<ThreadEvent> {
+    let Some(boundary) = entries.iter().rposition(|entry| {
+        entry.event.opens_turn() || matches!(entry.event, ThreadEvent::TurnEnd { .. })
+    }) else {
+        return Vec::new();
+    };
+    if matches!(entries[boundary].event, ThreadEvent::TurnEnd { .. }) {
+        return Vec::new();
+    }
+    let mut pending = Vec::new();
+    for entry in &entries[boundary + 1..] {
+        match &entry.event {
+            ThreadEvent::PermissionRequest { id, .. } => {
+                pending.push(interrupt_permission(id.clone()));
+            }
+            ThreadEvent::QuestionRequested { id, .. } => {
+                pending.push(interrupt_question(id.clone()));
+            }
+            ThreadEvent::PermissionResolved { id, .. } => {
+                pending.retain(|event| !matches!(event, ThreadEvent::PermissionResolved { id: waiting, .. } if id == waiting));
+            }
+            ThreadEvent::QuestionResolved { id, .. } => {
+                pending.retain(|event| !matches!(event, ThreadEvent::QuestionResolved { id: waiting, .. } if id == waiting));
+            }
+            _ => {}
+        }
+    }
+    pending.push(interrupted_end());
+    pending
+}
+
+pub(crate) fn interrupted_entries(
+    permissions: Vec<PendingPermissionSummary>,
+    questions: Vec<PendingQuestionSummary>,
+    last: Option<Seq>,
+    time_ms: u64,
+) -> Vec<ThreadLogEntry> {
+    let mut seq = last.map_or(Seq::FIRST, Seq::next);
+    let mut pending: Vec<_> = permissions
+        .into_iter()
+        .map(|permission| (permission.seq, interrupt_permission(permission.id)))
+        .chain(
+            questions
+                .into_iter()
+                .map(|question| (question.seq, interrupt_question(question.id))),
+        )
+        .collect();
+    pending.sort_unstable_by_key(|(seq, _)| seq.0);
+    pending
+        .into_iter()
+        .map(|(_, event)| event)
+        .chain([interrupted_end()])
+        .map(|event| {
+            let entry = ThreadLogEntry {
+                event,
+                seq,
+                time_ms,
+            };
+            seq = seq.next();
+            entry
+        })
+        .collect()
+}
+
+fn interrupt_permission(id: PermissionId) -> ThreadEvent {
+    ThreadEvent::PermissionResolved {
+        id,
+        outcome: PermissionOutcome::Cancelled,
+        by: PermissionResolver::Person,
+    }
+}
+
+fn interrupt_question(id: QuestionId) -> ThreadEvent {
+    ThreadEvent::QuestionResolved {
+        id,
+        outcome: QuestionOutcome::Interrupted,
+    }
+}
+
+fn interrupted_end() -> ThreadEvent {
+    ThreadEvent::TurnEnd {
+        stop_origin: None,
+        reason: StopReason::Interrupted,
+        detail: Some("The previous turn was interrupted before it could finish.".into()),
+    }
+}

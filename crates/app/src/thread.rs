@@ -1,0 +1,396 @@
+//! The app's copy of one thread, built only by applying thread log entries.
+//!
+//! Nothing else changes it: the app sends commands and shows what comes back,
+//! so what is on screen is always a replay of thread events. This module knows
+//! nothing of GPUI and is tested on its own.
+
+use std::collections::{BTreeSet, HashMap};
+
+use avcode_events::{
+    PermissionId, PermissionMode, PermissionOption, PermissionOutcome, PlanEntry, Seq, StopReason,
+    SubagentStatus, ThreadEvent, ThreadId, ThreadLogEntry, ToolCall, ToolCallId, ToolCallUpdate,
+    Usage,
+};
+
+use crate::permission::AutomaticPermission;
+use crate::permission_mode::ModeChange;
+
+pub(crate) mod activity;
+pub(crate) mod answer;
+pub(crate) mod delegation;
+pub(crate) mod native;
+mod permissions;
+pub(crate) mod questions;
+pub(crate) mod replay;
+mod tools;
+
+/// One thing shown in the conversation, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Item {
+    User {
+        text: String,
+    },
+    Engine {
+        text: String,
+        source: avcode_events::EngineMessageSource,
+    },
+    Delegation(avcode_events::DelegationId),
+    /// A segment of the harness's answer. Work can appear between segments.
+    Message {
+        text: String,
+    },
+    Thought {
+        text: String,
+    },
+    Tool(ToolCall),
+    Permission {
+        id: PermissionId,
+        tool_call: Option<usize>,
+        options: Vec<PermissionOption>,
+        outcome: Option<PermissionOutcome>,
+        grant: Option<String>,
+        target: Option<avcode_events::PermissionTarget>,
+        automatic: Option<AutomaticPermission>,
+        subagent: Option<String>,
+    },
+    Question {
+        id: avcode_events::QuestionId,
+        request: avcode_events::QuestionRequest,
+        outcome: Option<avcode_events::QuestionOutcome>,
+    },
+    PermissionMode(ModeChange),
+    Plan(Vec<PlanEntry>),
+    Subagent {
+        id: String,
+        title: String,
+        status: SubagentStatus,
+    },
+    HarnessSessionReset,
+    ToolServerUnavailable,
+    ToolServerPermissionAllowed(String),
+    QuestionNotice(String),
+    WorkingFolderRebound(String),
+    HistoryNotice(replay::HistoryNotice),
+    TurnEnd {
+        reason: StopReason,
+        detail: Option<String>,
+        stop_origin: Option<avcode_events::StopOrigin>,
+    },
+}
+
+/// What applying one log entry did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    /// The item at this index was added or changed.
+    Changed(usize),
+    /// The thread changed, but no item did (usage, for instance).
+    Other,
+    /// Already applied, or nothing to show; the entry was skipped.
+    Skipped,
+    /// The entry is not the next one: events were missed. Nothing was applied;
+    /// the caller asks the engine to replay the log after `after`.
+    Gap { after: Option<Seq> },
+}
+
+#[derive(Debug)]
+pub(crate) struct Thread {
+    id: ThreadId,
+    last_seq: Option<Seq>,
+    items: Vec<Item>,
+    item_sequences: Vec<Seq>,
+    model: Option<String>,
+    has_saved_mode: bool,
+    pub(crate) timeline: activity::Timeline,
+    pub(crate) answers: answer::Answers,
+    pending: BTreeSet<usize>,
+    tool_calls: HashMap<ToolCallId, usize>,
+    early_updates: HashMap<ToolCallId, ToolCallUpdate>,
+    permissions: HashMap<PermissionId, usize>,
+    questions: questions::Questions,
+    permissions_by_tool: HashMap<ToolCallId, Vec<usize>>,
+    pub(crate) delegations: delegation::Delegations,
+    wake_items: HashMap<avcode_events::WakeId, usize>,
+    pub(crate) native: native::NativeTimelines,
+    plan: Option<usize>,
+    turn_start: Option<usize>,
+    usage: Option<Usage>,
+    mode: ModeChange,
+    waiting_mode: Option<PermissionMode>,
+}
+
+impl Thread {
+    pub(crate) fn new(id: ThreadId) -> Self {
+        Self {
+            id,
+            last_seq: None,
+            items: Vec::new(),
+            item_sequences: Vec::new(),
+            model: None,
+            has_saved_mode: false,
+            timeline: activity::Timeline::default(),
+            answers: answer::Answers::default(),
+            pending: BTreeSet::new(),
+            tool_calls: HashMap::new(),
+            early_updates: HashMap::new(),
+            permissions: HashMap::new(),
+            questions: questions::Questions::default(),
+            permissions_by_tool: HashMap::new(),
+            native: native::NativeTimelines::default(),
+            delegations: delegation::Delegations::default(),
+            wake_items: HashMap::new(),
+            plan: None,
+            turn_start: None,
+            usage: None,
+            mode: ModeChange::default(),
+            waiting_mode: None,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &ThreadId {
+        &self.id
+    }
+
+    pub(crate) fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub(crate) fn turn_running(&self) -> bool {
+        self.turn_start.is_some()
+    }
+
+    pub(crate) fn in_running_turn(&self, index: usize) -> bool {
+        self.turn_start.is_some_and(|start| index >= start)
+    }
+
+    pub(crate) fn permission_position(&self, id: &PermissionId) -> Option<(usize, Option<usize>)> {
+        let &index = self.permissions.get(id)?;
+        match self.items.get(index)? {
+            Item::Permission { tool_call, .. } => Some((index, *tool_call)),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "snapshots"))]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn pending(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.pending.iter().copied()
+    }
+
+    pub(crate) fn active_step(&self) -> Option<&str> {
+        self.timeline
+            .current()
+            .and_then(|index| match &self.items[index] {
+                Item::Tool(call) => Some(call.title.as_str()),
+                _ => None,
+            })
+            .or_else(|| match self.items.get(self.plan?) {
+                Some(Item::Plan(steps)) => activity::plan_step(steps),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn last_seq(&self) -> Option<Seq> {
+        self.last_seq
+    }
+
+    pub(crate) fn usage(&self) -> Option<&Usage> {
+        self.usage.as_ref()
+    }
+
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref().filter(|model| !model.is_empty())
+    }
+
+    pub(crate) fn has_saved_mode(&self) -> bool {
+        self.has_saved_mode
+    }
+
+    pub(crate) fn mode(&self) -> ModeChange {
+        self.mode
+    }
+
+    pub(crate) fn waiting_mode(&self) -> Option<PermissionMode> {
+        self.waiting_mode
+    }
+
+    /// Applies the next log entry. Entries already applied are skipped, so a
+    /// replay that overlaps live events is harmless.
+    pub(crate) fn apply(&mut self, entry: &ThreadLogEntry) -> Applied {
+        let expected = self.last_seq.map_or(Seq::FIRST, Seq::next);
+        if entry.seq < expected {
+            return Applied::Skipped;
+        }
+        if entry.seq > expected {
+            return Applied::Gap {
+                after: self.last_seq,
+            };
+        }
+        self.last_seq = Some(entry.seq);
+        let changed = self.apply_timed(&entry.event, entry.time_ms);
+        self.item_sequences.resize(self.items.len(), entry.seq);
+        self.update_native_placement(&entry.event);
+        changed
+    }
+
+    fn apply_timed(&mut self, event: &ThreadEvent, time: u64) -> Applied {
+        if event.opens_turn() {
+            if matches!(event, ThreadEvent::UserMessage { .. }) {
+                self.timeline.start(self.items.len(), time);
+            } else {
+                self.timeline.start_engine(time);
+            }
+            self.answers.settle();
+        }
+        let applied = self
+            .apply_native(event, time)
+            .or_else(|| self.apply_question(event))
+            .or_else(|| self.apply_delegation(event, time))
+            .unwrap_or_else(|| self.apply_event(event));
+        if let Applied::Changed(index) = applied {
+            self.timeline.update(index, &self.items, &self.native);
+        }
+        if let ThreadEvent::TurnEnd { reason, detail, .. } = event {
+            self.settle_turn(*reason, detail.as_deref(), time);
+        }
+        applied
+    }
+
+    pub(crate) fn settle_turn(&mut self, reason: StopReason, detail: Option<&str>, time: u64) {
+        self.turn_start = None;
+        self.settle_native_permissions();
+        self.settle_permissions();
+        self.end_native_turn(reason, detail, time);
+        self.timeline.settle(time, &self.items, &self.native);
+        self.early_updates.clear();
+        self.answers.settle();
+    }
+
+    fn apply_event(&mut self, event: &ThreadEvent) -> Applied {
+        match event {
+            ThreadEvent::UserMessage { text } => self.open_turn(Item::User { text: text.clone() }),
+            ThreadEvent::MessageChunk { text } => match self.items.last_mut() {
+                Some(Item::Message { text: message }) => {
+                    message.push_str(text);
+                    Applied::Changed(self.items.len() - 1)
+                }
+                _ => {
+                    self.answers.record(self.items.len(), &self.items);
+                    self.push(Item::Message { text: text.clone() })
+                }
+            },
+            ThreadEvent::ThoughtChunk { text } => match self.items.last_mut() {
+                Some(Item::Thought { text: thought }) => {
+                    thought.push_str(text);
+                    Applied::Changed(self.items.len() - 1)
+                }
+                _ => self.push(Item::Thought { text: text.clone() }),
+            },
+            ThreadEvent::ToolCall(call) => self.announce_tool(call),
+            ThreadEvent::ToolCallUpdate(update) => self.update_tool(update),
+            ThreadEvent::PermissionRequest {
+                id,
+                tool_call,
+                options,
+                grant,
+                target,
+                ..
+            } => self.request_permission(id, tool_call, options, grant.as_deref(), target.as_ref()),
+            ThreadEvent::PermissionResolved { id, outcome, by } => {
+                self.resolve_permission(id, outcome, *by)
+            }
+            ThreadEvent::PermissionModeWaiting { requested } => self.wait_for_mode(*requested),
+            ThreadEvent::PermissionModeChanged {
+                requested,
+                effective,
+                cause,
+            } => {
+                self.has_saved_mode = true;
+                self.apply_mode(ModeChange {
+                    requested: *requested,
+                    effective: *effective,
+                    cause: *cause,
+                })
+            }
+            ThreadEvent::Plan { entries } => {
+                if let Some(index) = self.plan {
+                    self.items[index] = Item::Plan(entries.clone());
+                    Applied::Changed(index)
+                } else {
+                    self.plan = Some(self.items.len());
+                    self.push(Item::Plan(entries.clone()))
+                }
+            }
+            ThreadEvent::Usage(usage) => {
+                self.usage = Some(usage.clone());
+                Applied::Other
+            }
+            ThreadEvent::ThreadModelReported { model } => {
+                self.model = Some(model.clone());
+                Applied::Other
+            }
+            ThreadEvent::LogEntryUnreadable => {
+                self.answers.settle();
+                self.push(Item::HistoryNotice(replay::HistoryNotice::Unreadable))
+            }
+            ThreadEvent::LogEntryTooLarge { original_bytes } => {
+                self.answers.settle();
+                self.push(Item::HistoryNotice(replay::HistoryNotice::Oversized(
+                    *original_bytes,
+                )))
+            }
+            ThreadEvent::HarnessSessionReset => self.push(Item::HarnessSessionReset),
+            ThreadEvent::ToolServerUnavailable => self.push(Item::ToolServerUnavailable),
+            ThreadEvent::ToolServerPermissionAllowed { tool } => {
+                self.push(Item::ToolServerPermissionAllowed(tool.clone()))
+            }
+            ThreadEvent::WorkingFolderRebound { working_directory } => {
+                self.push(Item::WorkingFolderRebound(working_directory.clone()))
+            }
+            ThreadEvent::TurnEnd {
+                reason,
+                detail,
+                stop_origin,
+            } => {
+                self.turn_start = None;
+                if *reason == StopReason::Completed && detail.is_none() {
+                    return Applied::Other;
+                }
+                self.push(Item::TurnEnd {
+                    reason: *reason,
+                    detail: detail.clone(),
+                    stop_origin: *stop_origin,
+                })
+            }
+            _ => Applied::Skipped,
+        }
+    }
+
+    fn open_turn(&mut self, item: Item) -> Applied {
+        if let Item::Engine {
+            source: avcode_events::EngineMessageSource::DelegationResults { wake, .. },
+            ..
+        } = &item
+        {
+            self.wake_items.insert(wake.clone(), self.items.len());
+        }
+        self.turn_start = Some(self.items.len());
+        self.plan = None;
+        self.usage = None;
+        self.push(item)
+    }
+
+    fn push(&mut self, item: Item) -> Applied {
+        self.items.push(item);
+        Applied::Changed(self.items.len() - 1)
+    }
+}
+
+#[cfg(test)]
+mod order_tests;
+#[cfg(test)]
+mod permission_tests;
+#[cfg(test)]
+mod tests;

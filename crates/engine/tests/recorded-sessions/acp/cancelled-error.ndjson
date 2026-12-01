@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guess: cancellation uses the ACP Request Cancelled error in place of a cancelled stop reason.
+{"jsonrpc":"2.0","id":4,"error":{"code":-32800,"message":"Request cancelled"}}

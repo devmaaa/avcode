@@ -7,13 +7,30 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+avcode-discovery.workspace = true
 avcode-events.workspace = true
+avcode-mcp-bridge.workspace = true
+avcode-storage.workspace = true
 log.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
+
+[target.'cfg(unix)'.dependencies]
+getrandom.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 env_logger.workspace = true
-serde_json.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true

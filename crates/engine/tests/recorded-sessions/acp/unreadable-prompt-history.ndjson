@@ -1,0 +1,3 @@
+# Hand-written ACP v1 Antigravity replay. The diagnostic is observed at resume in Zeron's ACP replay test (MIT), and is placed on the prompt response here.
+# Zeron copyright (c) 2026 Wing.
+{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"failed to setup trajectory: file is not a database"}}

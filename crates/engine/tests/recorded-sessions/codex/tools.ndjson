@@ -1,0 +1,22 @@
+# Codex app-server v2, 0.171 shape. Written by hand from docs and generated app-server types.
+# Guesses: abbreviated payloads and relative file paths. The example edit has one unified diff hunk.
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"thought","delta":"Check the output.","summaryIndex":0}}
+{"method":"item/reasoning/summaryPartAdded","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"thought","summaryIndex":1}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"thought","delta":"Open the result.","summaryIndex":1}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"reasoning","id":"thought","summary":["Check the output.","Open the result."],"content":[]}}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"raw","delta":"Inspect the file.","contentIndex":0}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"reasoning","id":"raw","summary":[],"content":["Inspect the file."]}}}
+{"method":"turn/plan/updated","params":{"threadId":"codex-thread","turnId":"turn-1","plan":[{"step":"Run a check","status":"completed"},{"step":"Edit greeting","status":"inProgress"}]}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"commandExecution","id":"shell","command":"printf hello","cwd":"/project","status":"inProgress"}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"shell","delta":"hel"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"shell","delta":"lo"}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"commandExecution","id":"shell","command":"printf hello","cwd":"/project","status":"completed","aggregatedOutput":"hello","exitCode":0}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"fileChange","id":"edit","changes":[{"path":"greeting.txt","kind":{"type":"update","move_path":null},"diff":"@@ -1,2 +1,2 @@\n Greeting\n-old\n+new\n"}],"status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"fileChange","id":"edit","changes":[{"path":"greeting.txt","kind":{"type":"update","move_path":null},"diff":"@@ -1,2 +1,2 @@\n Greeting\n-old\n+new\n"}],"status":"completed"}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"webSearch","id":"search","query":"Rust","action":{"type":"search","query":"Rust"}}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"webSearch","id":"open","query":"","action":{"type":"openPage","url":"https://example.org"}}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"mcpToolCall","id":"mcp","server":"catalog","tool":"lookup","arguments":{"name":"book"},"status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"mcpToolCall","id":"mcp","server":"catalog","tool":"lookup","status":"completed","result":{"content":[{"type":"text","text":"Found it."}]}}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"type":"dynamicToolCall","id":"other","tool":"check","status":"failed","success":false}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-thread","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":180,"outputTokens":43},"last":{"totalTokens":204},"modelContextWindow":1024}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}

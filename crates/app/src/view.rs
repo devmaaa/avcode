@@ -1,0 +1,378 @@
+//! The desktop window routes commands and applies engine events to its thread copies.
+
+use std::collections::HashMap;
+
+use avcode_engine::{Engine, EngineEvents};
+use avcode_events::{Command, DriverSpec, RequestId, ThreadId};
+use gpui_kit::component::input::TextareaState;
+use gpui_kit::*;
+
+use crate::data::PreferenceFile;
+use crate::discovery::Discovery;
+use crate::new_thread::NewThread;
+use crate::thread_tab::ThreadTab;
+mod command_delivery;
+mod composer_editors;
+mod conversation_controls;
+mod conversation_events;
+mod delegations;
+mod events;
+mod keyboard;
+mod layout;
+mod lifecycle;
+mod loaded_threads;
+mod mode_control;
+mod native_timeline;
+pub(crate) mod permissions;
+pub(crate) mod questions;
+mod shell;
+#[path = "sidebar.rs"]
+mod sidebar;
+#[cfg(feature = "snapshots")]
+mod snapshot_controls;
+mod start_form;
+mod thread_setup;
+
+pub(crate) struct WorkspaceView {
+    engine: Engine,
+    tabs: Vec<ThreadTab>,
+    tab_indices: HashMap<ThreadId, usize>,
+    loaded_threads: loaded_threads::Loaded,
+    shell: shell::Shell,
+    pending_list: Option<RequestId>,
+    list_failed: bool,
+    active: Option<ThreadId>,
+    next_request: u64,
+    new_thread: NewThread,
+    draft_input: thread_setup::DraftInput,
+    new_thread_focus: FocusHandle,
+    new_thread_cancel_focus: FocusHandle,
+    new_thread_submit_focus: FocusHandle,
+    new_thread_folder_focus: FocusHandle,
+    new_thread_return_focus: Option<FocusHandle>,
+    discovery: Discovery,
+    menu: Option<thread_setup::Menu>,
+    harnesses_enabled: bool,
+    input: Entity<TextareaState>,
+    conversation: conversation_controls::ConversationControls,
+    permissions: permissions::Permissions,
+    questions: questions::Questions,
+    cancel_delegation: Option<delegations::Confirmation>,
+    panel: bool,
+    paint_queued: bool,
+    quit_prompt: Option<Task<()>>,
+    _pump: Task<()>,
+    _input_subscription: Subscription,
+    _keys: Subscription,
+    _quit: Subscription,
+}
+
+impl WorkspaceView {
+    pub(crate) fn new(
+        engine: Engine,
+        mut events: EngineEvents,
+        harnesses_enabled: bool,
+        preferences: PreferenceFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = Self::new_editor(window, cx);
+        let input_subscription = Self::watch_editor(&input, window, cx);
+
+        let target = window.window_handle().window_id();
+        let view = cx.weak_entity();
+        // A virtual row can leave the focus tree while it has a text selection.
+        // Window-level routing keeps the composer reachable in that case.
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() == target {
+                let _ = view.update(cx, |this, cx| {
+                    this.route_keystroke(&event.keystroke, window, cx);
+                });
+            }
+        });
+
+        // Quitting must not leave a harness working on the person's files with
+        // nobody watching, and a quit does not reliably drop this view.
+        let quit = cx.on_app_quit(|this, _| {
+            this.engine.shutdown();
+            async {}
+        });
+
+        let pump = cx.spawn_in(window, async move |this, cx| {
+            while let Some(batch) = events.recv_batch().await {
+                let updated = cx.update(|window, cx| {
+                    this.update(cx, |view, cx| view.apply_batch(batch, window, cx))
+                });
+                if !matches!(updated, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        });
+
+        let mut view = Self {
+            engine,
+            input,
+            conversation: conversation_controls::ConversationControls::new(window, cx),
+            permissions: permissions::Permissions::default(),
+            questions: questions::Questions::default(),
+            cancel_delegation: None,
+            tabs: Vec::new(),
+            tab_indices: HashMap::new(),
+            loaded_threads: loaded_threads::Loaded::default(),
+            shell: shell::Shell::new(preferences, cx),
+            pending_list: None,
+            list_failed: false,
+            active: None,
+            next_request: 0,
+            new_thread: NewThread::default(),
+            draft_input: thread_setup::DraftInput::new(window, cx),
+            new_thread_focus: cx.focus_handle(),
+            new_thread_cancel_focus: cx.focus_handle(),
+            new_thread_submit_focus: cx.focus_handle(),
+            new_thread_folder_focus: cx.focus_handle(),
+            new_thread_return_focus: None,
+            discovery: if harnesses_enabled {
+                Discovery::Checking
+            } else {
+                Discovery::Disabled
+            },
+            menu: None,
+            harnesses_enabled,
+            panel: false,
+            paint_queued: false,
+            quit_prompt: None,
+            _pump: pump,
+            _input_subscription: input_subscription,
+            _keys: keys,
+            _quit: quit,
+        };
+        view.refresh_threads();
+        view.start_sidebar_clock(shell::now_ms, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            let was_connected = !this.conversation.disconnected;
+            this.mark_active_read(window);
+            if was_connected && this.conversation.disconnected {
+                cx.notify();
+            }
+        })
+        .detach();
+        view
+    }
+
+    fn request_id(&mut self) -> RequestId {
+        self.next_request += 1;
+        RequestId(self.next_request)
+    }
+
+    fn refresh_threads(&mut self) {
+        if self.pending_list.is_none() {
+            let request = self.request_id();
+            self.pending_list = Some(request);
+            self.send_command(Command::ListThreads {
+                request,
+                include_archived: true,
+            });
+        }
+    }
+
+    fn can_use(&self, driver: &DriverSpec) -> bool {
+        self.harnesses_enabled || matches!(driver, DriverSpec::Scripted { .. })
+    }
+
+    pub(crate) fn select_thread(
+        &mut self,
+        id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .new_thread
+            .draft
+            .as_ref()
+            .is_some_and(crate::new_thread::Draft::busy)
+        {
+            return;
+        }
+        self.leave_new_thread();
+        self.dismiss_cancel_delegation(cx);
+        let index = match self.tab_index(id) {
+            Some(index) => {
+                if self.tabs[index].replay == crate::thread_tab::Replay::Failed {
+                    self.request_history(index, crate::thread_tab::PageKind::Newest);
+                    cx.notify();
+                }
+                index
+            }
+            None => {
+                let Some(summary) = self.summary(id) else {
+                    return;
+                };
+                let mut tab = ThreadTab::new(summary.info.clone(), false);
+                tab.draft = self.conversation.drafts.get(id).to_owned().into();
+                tab.draft_cursor = self.loaded_threads.draft_cursors.remove(id);
+                tab.submission = self
+                    .loaded_threads
+                    .submissions
+                    .remove(id)
+                    .unwrap_or_default();
+                let index = self.insert_tab(tab);
+                self.request_history(index, crate::thread_tab::PageKind::Newest);
+                index
+            }
+        };
+        if self.active.as_ref() == Some(id) {
+            self.thread_selected(id, cx);
+            self.recover_thread(index);
+            self.load_decision_history(index);
+            self.focus_input(window, cx);
+            self.mark_active_read(window);
+            cx.notify();
+            return;
+        }
+        if let Some(previous) = self.active_index() {
+            self.tabs[previous].draft = self.input.read(cx).value();
+            self.save_draft(previous);
+        }
+        self.tabs[index].clear_save_failure();
+        self.active = Some(id.clone());
+        self.thread_selected(id, cx);
+        self.select_editor(index, window, cx);
+        self.load_search(index, window, cx);
+        self.recover_thread(index);
+        self.load_decision_history(index);
+        self.restore_reading_position(index);
+        self.trim_loaded_threads(id, cx);
+        base::TextSelection::clear(window, cx);
+        self.mark_active_read(window);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_item(&mut self, id: &ThreadId, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_index(id).and_then(|index| self.tabs.get(index)) else {
+            return;
+        };
+        let mut expanded = tab.expanded.borrow_mut();
+        if !expanded.remove(&index) {
+            expanded.insert(index);
+            // Keep the clicked disclosure in view if its content fills the viewport.
+            tab.list.pause_following_tail();
+        }
+        if let Some(row) = tab.copy.borrow().timeline.row(index) {
+            tab.list.remeasure_items(row..row + 1);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_message(&self, id: &ThreadId, index: usize, cx: &mut App) {
+        let Some(tab) = self.tab_index(id).map(|index| &self.tabs[index]) else {
+            return;
+        };
+        let copy = tab.copy.borrow();
+        if let Some(text) = copy
+            .items()
+            .get(index)
+            .and_then(crate::thread_markdown::message)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        }
+    }
+
+    fn copy_thread(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_index().map(|index| &self.tabs[index]) else {
+            return;
+        };
+        let copy = tab.copy.borrow();
+        if tab.replay != crate::thread_tab::Replay::Ready || copy.items().is_empty() {
+            return;
+        }
+        let title = self
+            .summary(&tab.info.id)
+            .map_or("New thread", |summary| summary.title.as_str());
+        let mut markdown = crate::thread_markdown::thread(title, copy.items());
+        if tab.history.partial() {
+            markdown.insert_str(0, "> This copy includes loaded history only.\n\n");
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+    }
+
+    fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self
+            .active_index()
+            .and_then(|index| self.tabs[index].native.as_ref())
+        {
+            open.back.focus(window, cx);
+            return;
+        }
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn input_is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn tab_index(&self, id: &ThreadId) -> Option<usize> {
+        self.tab_indices.get(id).copied()
+    }
+
+    fn insert_tab(&mut self, tab: ThreadTab) -> usize {
+        let index = self.tabs.len();
+        self.tab_indices.insert(tab.info.id.clone(), index);
+        self.tabs.push(tab);
+        index
+    }
+
+    fn unload_tab(&mut self, id: &ThreadId) {
+        if let Some(index) = self.tab_indices.remove(id) {
+            self.conversation.editors.take(id);
+            if self.conversation.editor_owner.as_ref() == Some(id) {
+                self.conversation.editor_owner = None;
+            }
+            self.tabs.swap_remove(index);
+            if let Some(moved) = self.tabs.get(index) {
+                self.tab_indices.insert(moved.info.id.clone(), index);
+            }
+        }
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        self.active.as_ref().and_then(|id| self.tab_index(id))
+    }
+
+    fn summary(&self, id: &ThreadId) -> Option<&avcode_events::ThreadSummary> {
+        self.shell.summaries.get(id).map(std::rc::Rc::as_ref)
+    }
+
+    fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        if self.new_thread.draft.is_some()
+            || !self.can_use(&self.tabs[index].info.driver)
+            || self
+                .active
+                .as_ref()
+                .and_then(|id| self.summary(id))
+                .is_some_and(|thread| thread.archived)
+        {
+            return;
+        }
+        let tab = &self.tabs[index];
+        let text = self.input.read(cx).value();
+        if text.trim().is_empty() || !tab.ready() || tab.sending() || tab.running() {
+            return;
+        }
+        let request = self.request_id();
+        if let Some(command) = self.tabs[index].prepare_prompt(text.to_string(), Some(request))
+            && self.send_command(command)
+        {
+            self.tabs[index].list.set_follow_mode(FollowMode::Tail);
+        }
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel = !self.panel;
+        cx.notify();
+    }
+}

@@ -1,0 +1,2 @@
+# ACP version 1, Antigravity 1.5.12-shaped. Written by hand. Exact MCP tool title needs real-run confirmation.
+{"jsonrpc":"2.0","id":"own","method":"session/request_permission","params":{"sessionId":"acp-thread","toolCall":{"toolCallId":"own-tool","kind":"other","title":"mcp__{{mcp_server}}__avcode_delegate","status":"pending"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow once"},{"optionId":"no","kind":"reject_once","name":"Reject"}]}}

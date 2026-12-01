@@ -1,0 +1,3 @@
+# Claude Code stream-json control envelope, written by hand.
+# Illustrates an initialize response reporting a wider permission mode.
+{"type":"control_response","response":{"request_id":"avcode-initialize","subtype":"success","response":{"permissionMode":"bypassPermissions"}}}

@@ -1,0 +1,19 @@
+# Claude Code 2.1.332-shaped. Written by hand from the Claude stream format and Zeron's Claude parser cases.
+# Guesses: interleaving, reuse of the same API message ID across children, and a permission request after the child tool announcement.
+{"type":"assistant","message":{"id":"root","content":[{"type":"tool_use","id":"alpha","name":"Agent","input":{"description":"Read tests","run_in_background":true}}]}}
+{"type":"stream_event","parent_tool_use_id":"early","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Early output."}}}
+{"type":"system","subtype":"task_started","task_id":"task-alpha","tool_use_id":"alpha","subagent_type":"general-purpose","is_backgrounded":true}
+{"type":"user","toolUseResult":{"agentId":"permission-alias","status":"async_launched"},"message":{"content":[{"type":"tool_result","tool_use_id":"alpha","content":"Launched."}]}}
+{"type":"assistant","parent_tool_use_id":"alpha","message":{"id":"same-id","content":[{"type":"thinking","thinking":"Check tests."},{"type":"tool_use","id":"child-tool","name":"Read","input":{"file_path":"tests.rs"}},{"type":"tool_use","id":"nested","name":"Task","input":{"description":"Check parser"}}]}}
+{"type":"control_request","request_id":"perm","request":{"subtype":"can_use_tool","tool_name":"Read","tool_use_id":"child-tool","agent_id":"permission-alias","input":{"file_path":"tests.rs"}}}
+{"type":"assistant","message":{"id":"root","content":[{"type":"text","text":"Parent answer."},{"type":"tool_use","id":"early","name":"Agent","input":{"description":"Check errors"}}]}}
+{"type":"stream_event","api_message_id":"child-answer","parent_tool_use_id":"alpha","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Child "}}}
+{"type":"assistant","parent_tool_use_id":"nested","message":{"id":"same-id","content":[{"type":"text","text":"Nested answer."},{"type":"tool_use","id":"nested-read","name":"Read","input":{"file_path":"parser.rs"}}]}}
+{"type":"user","parent_tool_use_id":"nested","message":{"content":[{"type":"tool_result","tool_use_id":"nested-read","content":"Parser output."}]}}
+{"type":"assistant","parent_tool_use_id":"alpha","message":{"id":"child-answer","content":[{"type":"text","text":"Child answer."}]}}
+{"type":"assistant","parent_tool_use_id":"alpha","message":{"id":"child-answer","content":[{"type":"text","text":"Child answer."}]}}
+{"type":"stream_event","parent_tool_use_id":"alpha","event":false}
+{"type":"user","parent_tool_use_id":"alpha","message":{"content":[{"type":"tool_result","tool_use_id":"child-tool","content":"test names"},{"type":"tool_result","tool_use_id":"nested","content":"done"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"early","is_error":true,"content":"failed"}]}}
+{"type":"system","subtype":"task_notification","task_id":"task-alpha","status":"completed"}
+{"type":"result","subtype":"success"}

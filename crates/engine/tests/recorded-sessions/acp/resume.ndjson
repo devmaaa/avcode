@@ -1,0 +1,3 @@
+# ACP version 1, Antigravity ACP 1.5.12-shaped. Written by hand.
+# Guess: a resumed harness session reports legacy mode state. ACP does not replay history during resume.
+{"jsonrpc":"2.0","id":2,"result":{"modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Ask"},{"id":"auto","name":"Auto"}]}}}

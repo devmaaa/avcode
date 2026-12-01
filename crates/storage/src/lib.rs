@@ -1,0 +1,71 @@
+//! The durable list of threads and their thread logs.
+//!
+//! A store owns one SQLite connection. Its operations are blocking, and a
+//! successful write means SQLite committed it. Open separate stores at the
+//! same path to read and write from different threads of execution.
+
+mod delegation;
+mod error;
+mod management;
+mod projection;
+mod replay;
+mod schema;
+mod thread_log;
+mod thread_title;
+mod threads;
+mod tool_payload;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+pub use delegation::{
+    DelegationAssignment, DelegationCohort, DelegationLedger, DelegationReceipt, DelegationWrite,
+    SavedDelegationLedger,
+};
+pub use error::StorageError;
+pub use projection::{
+    ThreadChange, ThreadProjection, affects_summary, immediately_resolved, project, title_of_tool,
+};
+pub use replay::{
+    MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRY_BYTES, MAX_REPLAY_PAGE_BYTES, page_from_entries,
+};
+pub use thread_title::UNTITLED;
+pub use threads::ThreadRecord;
+pub use tool_payload::{TOOL_INLINE_BYTES, bound_tool_payload};
+
+#[derive(Debug)]
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    /// Opens or creates a store in an existing directory and upgrades its schema.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(2))?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA trusted_schema = OFF;
+             PRAGMA fullfsync = ON;
+             PRAGMA synchronous = EXTRA;",
+        )?;
+        // EXTRA also syncs the directory for migrations in rollback journal
+        // mode. Once in WAL mode it has the same behavior as FULL.
+        schema::check_integrity(&connection)?;
+        if connection.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(StorageError::ReadOnly);
+        }
+        schema::migrate(&mut connection)?;
+        let mode: String =
+            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if mode != "wal" {
+            return Err(StorageError::JournalMode(mode));
+        }
+        Ok(Self { connection })
+    }
+}

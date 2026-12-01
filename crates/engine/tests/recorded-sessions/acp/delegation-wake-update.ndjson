@@ -1,0 +1,2 @@
+# ACP version 1, written by hand. The prompt has begun but has not replied.
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Result received."}}}}
