@@ -80,7 +80,7 @@ impl Environment {
         Ok(variables)
     }
 
-    pub(crate) fn validate(&self) -> Result<(), EnvironmentError> {
+    pub fn validate(&self) -> Result<(), EnvironmentError> {
         if !self.home.is_absolute() {
             return Err(EnvironmentError::RelativeHome);
         }

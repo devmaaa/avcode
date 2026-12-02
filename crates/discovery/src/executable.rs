@@ -41,6 +41,17 @@ impl ExecutableIdentity {
         &self.canonical_path
     }
 
+    pub(crate) fn file_number(&self) -> (u64, u64) {
+        (self.unix_file.0, self.unix_file.1)
+    }
+
+    /// Stable local stamp for a saved catalogue. Unix change time detects
+    /// content replacement even when a modification time is restored.
+    pub fn stamp(&self) -> String {
+        let (device, inode, changed, nanos) = self.unix_file;
+        format!("{device}:{inode}:{}:{changed}:{nanos}", self.size)
+    }
+
     /// Compare the launch path with the file seen before probing.
     pub fn matches(&self, path: &Path) -> bool {
         Self::read(path).as_ref() == Some(self)

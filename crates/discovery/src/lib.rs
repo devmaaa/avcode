@@ -22,14 +22,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub use avcode_events::{
-    Harness, HarnessDiscovery, Installation, LoginKind, LoginState, ProbeFailure, ProbeIoKind,
-    VersionState,
+    Harness, HarnessDiscovery, HarnessSet, Installation, LoginKind, LoginState, ProbeFailure,
+    ProbeIoKind, Readiness, VersionState,
 };
 pub use environment::{Environment, EnvironmentError};
 pub use executable::ExecutableIdentity;
 pub use launch_failure::LaunchFailure;
 pub use session_environment::inherited_variables;
-pub use shell_environment::{ShellEnvironmentUnavailable, merge_login_shell};
+pub use shell_environment::{ShellEnvironmentUnavailable, merge_launchctl_path, merge_login_shell};
 use shell_environment::{safe_value, shell_names};
 
 use process::Probe;
@@ -51,7 +51,8 @@ pub async fn discover(
 pub struct Search<'a> {
     environment: &'a Environment,
     node_bins: Vec<PathBuf>,
-    configured: Vec<(Harness, &'a Path)>,
+    configured: Vec<(Harness, &'a Path, bool)>,
+    harnesses: HarnessSet,
 }
 
 impl<'a> Search<'a> {
@@ -61,14 +62,27 @@ impl<'a> Search<'a> {
             environment,
             node_bins: paths::node_bins(&environment.home),
             configured: Vec::new(),
+            harnesses: HarnessSet::ALL,
         })
     }
 
     /// Prefer an explicit absolute launcher. An unavailable override leaves
     /// that harness unavailable rather than selecting another installation.
     pub fn with_executable(mut self, harness: Harness, executable: &'a Path) -> Self {
-        self.configured.retain(|(kind, _)| *kind != harness);
-        self.configured.push((harness, executable));
+        self.configured.retain(|(kind, ..)| *kind != harness);
+        self.configured.push((harness, executable, true));
+        self
+    }
+
+    /// Probe a pin first, and keep listing other installations if it is inaccessible.
+    pub fn with_pin(mut self, harness: Harness, executable: &'a Path) -> Self {
+        self.configured.retain(|(kind, ..)| *kind != harness);
+        self.configured.push((harness, executable, false));
+        self
+    }
+
+    pub fn checking(mut self, harnesses: HarnessSet) -> Self {
+        self.harnesses = harnesses;
         self
     }
 
@@ -96,22 +110,26 @@ impl<'a> Search<'a> {
     }
 
     async fn probe(&self, harness: Harness, executable_name: &str) -> InspectedHarness {
-        let search_dirs = paths::search_dirs(harness, self.environment, &self.node_bins);
         let mut inspected = InspectedHarness {
             report: HarnessDiscovery {
                 harness,
-                installations: Vec::new(),
+                ..HarnessDiscovery::default()
             },
             evidence: Vec::new(),
         };
+        if !self.harnesses.contains(harness) {
+            inspected.report.without_installation = Readiness::NotChecked;
+            return inspected;
+        }
+        let search_dirs = paths::search_dirs(harness, self.environment, &self.node_bins);
         let configured = self
             .configured
             .iter()
-            .find(|(kind, _)| *kind == harness)
-            .map(|(_, path)| *path);
+            .find(|(kind, ..)| *kind == harness)
+            .map(|(_, path, strict)| (*path, *strict));
         let candidates = configured
             .into_iter()
-            .map(Path::to_path_buf)
+            .map(|(path, _)| path.to_path_buf())
             .chain(search_dirs.iter().map(|dir| dir.join(executable_name)));
         let mut seen = HashSet::new();
         for executable in candidates {
@@ -120,12 +138,12 @@ impl<'a> Search<'a> {
                 .then(|| ExecutableIdentity::read(&executable))
                 .flatten()
             else {
-                if configured == Some(executable.as_path()) {
+                if configured == Some((executable.as_path(), true)) {
                     break;
                 }
                 continue;
             };
-            if seen.insert(identity.canonical_path().to_path_buf()) {
+            if seen.insert(identity.file_number()) {
                 let probe = Probe::new(
                     harness,
                     self.environment,
@@ -153,6 +171,7 @@ impl<'a> Search<'a> {
                     real_path: identity.canonical_path().to_path_buf(),
                     version,
                     login,
+                    readiness: Readiness::Unknown,
                 });
                 inspected.evidence.push(InstallationEvidence {
                     identity,

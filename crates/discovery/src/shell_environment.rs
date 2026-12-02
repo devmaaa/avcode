@@ -13,7 +13,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::Environment;
-use crate::process::Process;
+use crate::process::{Output, Process};
 
 const PROXIES: &[&str] = &[
     "http_proxy",
@@ -70,6 +70,7 @@ pub enum ShellEnvironmentUnavailable {
     Unavailable,
     TimedOut,
     InvalidOutput,
+    NoPath,
 }
 
 impl fmt::Display for ShellEnvironmentUnavailable {
@@ -77,12 +78,10 @@ impl fmt::Display for ShellEnvironmentUnavailable {
         let reason = match self {
             Self::Unavailable => "Could not read the login shell environment.",
             Self::TimedOut => "The login shell took too long to respond.",
+            Self::NoPath => "The login shell did not return an absolute PATH directory.",
             Self::InvalidOutput => "The login shell did not return usable environment settings.",
         };
-        write!(
-            f,
-            "{reason} Discovery used the inherited settings and known install folders."
-        )
+        f.write_str(reason)
     }
 }
 
@@ -94,7 +93,7 @@ pub async fn merge_login_shell(
     deadline: Duration,
     nonce: u128,
 ) -> Result<(), ShellEnvironmentUnavailable> {
-    use ShellEnvironmentUnavailable::{InvalidOutput, TimedOut, Unavailable};
+    use ShellEnvironmentUnavailable::{InvalidOutput, NoPath, Unavailable};
 
     if !shell.is_absolute() || !environment.home.is_absolute() {
         return Err(Unavailable);
@@ -145,9 +144,48 @@ pub async fn merge_login_shell(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut process = Process::spawn(&mut command).map_err(|_| Unavailable)?;
-    let capture = timeout(deadline, process.capture()).await;
-    let result = capture.unwrap_or(Err(crate::ProbeFailure::TimedOut));
+    let output = capture_environment(&mut command, deadline).await?;
+    let variables = parse(&output.stdout, begin.as_bytes(), end.as_bytes()).ok_or(InvalidOutput)?;
+    merge(environment, variables).then_some(()).ok_or(NoPath)
+}
+
+/// Read only PATH from the macOS login session when the shell supplies none.
+pub async fn merge_launchctl_path(
+    environment: &mut Environment,
+    launchctl: &Path,
+    deadline: Duration,
+) -> Result<(), ShellEnvironmentUnavailable> {
+    use ShellEnvironmentUnavailable::{InvalidOutput, NoPath, Unavailable};
+
+    if !launchctl.is_absolute() {
+        return Err(Unavailable);
+    }
+    let mut command = Command::new(launchctl);
+    command
+        .args(["getenv", "PATH"])
+        .env_clear()
+        .current_dir(&environment.home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = capture_environment(&mut command, deadline).await?;
+    let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    if path.contains(&0) || path.contains(&b'\n') {
+        return Err(InvalidOutput);
+    }
+    let path = OsString::from_vec(path.to_vec());
+    prepend_path(environment, &path).then_some(()).ok_or(NoPath)
+}
+
+async fn capture_environment(
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<Output, ShellEnvironmentUnavailable> {
+    use ShellEnvironmentUnavailable::{InvalidOutput, TimedOut, Unavailable};
+
+    let mut process = Process::spawn(command).map_err(|_| Unavailable)?;
+    let captured = timeout(deadline, process.capture()).await;
+    let result = captured.unwrap_or(Err(crate::ProbeFailure::TimedOut));
     let output = process.finish(result).await.map_err(|error| match error {
         crate::ProbeFailure::TimedOut => TimedOut,
         crate::ProbeFailure::OutputLimit => InvalidOutput,
@@ -156,9 +194,7 @@ pub async fn merge_login_shell(
     if output.code != Some(0) {
         return Err(Unavailable);
     }
-    let variables = parse(&output.stdout, begin.as_bytes(), end.as_bytes()).ok_or(InvalidOutput)?;
-    merge(environment, variables);
-    Ok(())
+    Ok(output)
 }
 
 fn parse(bytes: &[u8], begin: &[u8], end: &[u8]) -> Option<Vec<(&'static str, OsString)>> {
@@ -202,22 +238,34 @@ pub(crate) fn safe_value(name: &str, value: &OsStr) -> bool {
     value.to_str().is_some_and(|value| !value.contains('@'))
 }
 
-fn merge(environment: &mut Environment, variables: Vec<(&'static str, OsString)>) {
+fn merge(environment: &mut Environment, variables: Vec<(&'static str, OsString)>) -> bool {
     let inherited_locale = environment
         .variables
         .iter()
         .any(|(name, _)| LOCALE.iter().any(|key| name == *key));
+    let mut has_path = false;
     for (name, value) in variables {
         if name == "PATH" {
-            let mut path = split_paths(&value).collect::<Vec<_>>();
-            path.append(&mut environment.path);
-            environment.path = path;
+            has_path = prepend_path(environment, &value);
         } else if !(inherited_locale && LOCALE.contains(&name))
             && !environment.variables.iter().any(|(key, _)| key == name)
         {
             environment.variables.push((name.into(), value));
         }
     }
+    has_path
+}
+
+fn prepend_path(environment: &mut Environment, value: &OsStr) -> bool {
+    let mut path: Vec<_> = split_paths(value)
+        .filter(|path| path.is_absolute())
+        .collect();
+    if path.is_empty() {
+        return false;
+    }
+    path.append(&mut environment.path);
+    environment.path = path;
+    true
 }
 
 #[cfg(test)]
