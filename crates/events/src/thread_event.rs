@@ -377,6 +377,7 @@ impl ToolCall {
             self.raw_output.clone_from(&update.raw_output);
             self.payload.raw_output_bytes = update.payload.raw_output_bytes;
         }
+        self.payload.edit_versions_omitted |= update.payload.edit_versions_omitted;
     }
 }
 
@@ -405,6 +406,9 @@ pub struct ToolCallUpdate {
     pub raw_output: Option<String>,
     #[serde(default, skip_serializing_if = "ToolPayload::is_empty")]
     pub payload: ToolPayload,
+    /// Internal driver output consumed by the recorder before publishing.
+    #[serde(skip)]
+    pub retention: Option<crate::ToolOutputRetention>,
 }
 
 impl ToolCallUpdate {
@@ -421,6 +425,7 @@ impl ToolCallUpdate {
             raw_input: None,
             raw_output: None,
             payload: ToolPayload::default(),
+            retention: None,
         }
     }
 

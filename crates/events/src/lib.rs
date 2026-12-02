@@ -40,6 +40,7 @@ mod replay;
 mod terminal_patch;
 mod thread_event;
 mod thread_summary;
+mod tool_output_retention;
 mod tool_payload;
 mod turn_status;
 mod wire_path;
@@ -85,6 +86,7 @@ pub use thread_event::{
 pub use thread_summary::{
     PendingPermissionSummary, PendingQuestionSummary, ThreadActivity, ThreadSummary,
 };
+pub use tool_output_retention::ToolOutputRetention;
 pub use tool_payload::ToolPayload;
 pub use turn_status::{StopReason, TurnEnding, TurnFailure, Usage, UsageLimits, UsageWindow};
 

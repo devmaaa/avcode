@@ -15,6 +15,9 @@ pub struct ToolPayload {
     pub raw_input_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output_bytes: Option<u64>,
+    /// Some intermediate replacements for this tool were not saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit_versions_omitted: bool,
 }
 
 impl ToolPayload {
