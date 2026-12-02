@@ -31,6 +31,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PROMPT: &str = "Read the greeting.\nKeep it brief.";
+#[path = "backpressure_support/mod.rs"]
+mod backpressure_support;
+
+#[path = "codex/backpressure.rs"]
+mod backpressure;
 const PATIENCE: Duration = Duration::from_secs(8);
 const SESSION: &str = "codex-thread";
 

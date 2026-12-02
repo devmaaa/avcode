@@ -22,6 +22,11 @@ mod gaps;
 mod native;
 
 const PROMPT: &str = "Read the greeting.\nKeep it brief.";
+#[path = "backpressure_support/mod.rs"]
+mod backpressure_support;
+
+#[path = "claude/backpressure.rs"]
+mod backpressure;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 struct Replay {
@@ -605,23 +610,26 @@ async fn oversized_unterminated_line_is_bounded() {
 }
 
 #[tokio::test]
-async fn turn_budget_is_bytes_only() {
+async fn a_turn_can_receive_sixty_four_mib_of_stdout() {
     let mut replay = Replay::start(&[
         message(PROMPT), started("prompt"),
-        json!({ "repeat": { "text": "{\"type\":\"keep_alive\"}\n", "count": 16_385 } }),
+        json!({ "repeat": { "text": format!("{{\"type\":\"keep_alive\",\"pad\":\"{}\"}}\n", "x".repeat(65_536)), "count": 1024 } }),
         emit("follow-up.ndjson"),
-        offer("Use the byte budget.", "second"), started("second"),
-        json!({ "repeat": { "text": format!("{{\"type\":\"keep_alive\",\"pad\":\"{}\"}}\n", "x".repeat(65_536)), "count": 512 } }),
-        json!("hang"),
     ]).await;
     replay.prompt(PROMPT);
-    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
-    replay.prompt("Use the byte budget.");
-    assert!(
-        end(&replay.until_end().await, StopReason::Failed)
-            .unwrap()
-            .contains("stdout budget")
-    );
+    // This burst yields no thread events while the harness is writing.
+    let ending = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let EngineEvent::Thread { entry, .. } = replay.events.recv().await.unwrap()
+                && matches!(entry.event, ThreadEvent::TurnEnd { .. })
+            {
+                break entry.event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end(&[ending], StopReason::Completed), None);
 }
 
 #[tokio::test]

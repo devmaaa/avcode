@@ -40,6 +40,11 @@ use tempfile::TempDir;
 
 const SESSION: &str = "acp-thread";
 const PROMPT: &str = "Say hello.\nKeep it brief.";
+#[path = "backpressure_support/mod.rs"]
+mod backpressure_support;
+
+#[path = "acp/backpressure.rs"]
+mod backpressure;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 struct Replay {
@@ -56,6 +61,14 @@ impl Replay {
     }
 
     async fn start_in(plan: impl FnOnce(&Path) -> Vec<Value>, mode: PermissionMode) -> Self {
+        Self::start_with(plan, mode, config).await
+    }
+
+    async fn start_with(
+        plan: impl FnOnce(&Path) -> Vec<Value>,
+        mode: PermissionMode,
+        config: impl FnOnce(&Path) -> EngineConfig,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         write_plan(directory.path(), &plan(directory.path()));
         let (engine, mut events) = start(config(directory.path())).unwrap();

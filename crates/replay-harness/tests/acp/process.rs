@@ -78,6 +78,67 @@ async fn a_restart_leaves_a_mismatched_replay_process_alive_and_records_uncertai
     assert_eq!(saved["records"], json!([]));
 }
 
+#[tokio::test]
+async fn unreadable_process_journals_leave_threads_available_without_signalling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (contents, mode) in [
+        (None, 0o644),
+        (Some(r#"{"version":2,"records":[]}"#), 0o600),
+        (Some(r#"{"version":1,"records":["#), 0o600),
+        (Some("invalid JSON"), 0o600),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let _release = ReleaseReplay(path);
+        let lock = crash_replay_owner(path);
+        let journal = path.join("threads.sqlite.processes");
+        let aside = path.join("threads.sqlite.processes.unreadable");
+        std::fs::write(&aside, "previous").unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(&journal, contents).unwrap();
+        }
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(mode)).unwrap();
+        let unreadable = std::fs::read(&journal).unwrap();
+
+        let (engine, _events) = start(config(path)).unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(engine);
+        assert!(interruption_detail(path).contains("may still hold this harness session"));
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(aside).unwrap(), unreadable);
+    }
+}
+
+#[tokio::test]
+async fn an_already_empty_process_group_is_known_to_be_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let release = ReleaseReplay(path);
+    let lock = crash_replay_owner(path);
+    let journal = path.join("threads.sqlite.processes");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    let pid = saved["records"][0]["pid"].as_i64().unwrap() as i32;
+    let group = rustix::process::Pid::from_raw(pid).unwrap();
+    drop(release);
+    tokio::time::timeout(PATIENCE, async {
+        while rustix::process::test_kill_process_group(group) != Err(rustix::io::Errno::SRCH) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(lock.try_lock().is_ok());
+
+    let (engine, _events) = start(config(path)).unwrap();
+    drop(engine);
+    let detail = interruption_detail(path);
+    assert!(detail.contains("had already exited"), "{detail}");
+}
+
 fn crash_replay_owner(path: &Path) -> std::fs::File {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", RESTART_TEST, "--nocapture"])

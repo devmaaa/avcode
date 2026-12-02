@@ -266,15 +266,29 @@ fn methods(lines: &[Value]) -> Vec<&str> {
 #[test]
 fn a_later_stage_requires_the_saved_pass() {
     let replay = Replay::new();
-    assert!(replay.request.run(Stage::Check).is_err());
+    assert_eq!(
+        replay.request.run(Stage::Check).unwrap_err().to_string(),
+        "A required diagnostic path or record is missing."
+    );
     assert!(!replay.request.data_dir.exists());
     let describe = replay.request.run(Stage::Describe).unwrap();
     assert!(describe.contains("explicit absolute path") && describe.contains("names withheld"));
     assert!(!replay.work().join("replay.json").exists());
-    assert!(replay.request.run(Stage::Handshake).is_err());
+    assert_eq!(
+        replay
+            .request
+            .run(Stage::Handshake)
+            .unwrap_err()
+            .to_string(),
+        "Run the check stage before handshake."
+    );
     replay.request.run(Stage::Check).unwrap();
-    assert!(replay.request.run(turn(false, 4)).is_err());
+    assert_eq!(
+        replay.request.run(turn(false, 4)).unwrap_err().to_string(),
+        "Run a passing handshake before one-turn."
+    );
     assert!(!replay.request.data_dir.join("handshake.ndjson").exists());
+    assert!(!replay.request.data_dir.join("turn-1.ndjson").exists());
     assert_eq!(codex_diagnostic::VERSION, "0.171.0");
 }
 
