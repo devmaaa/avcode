@@ -70,7 +70,8 @@ impl ThreadRecord {
             turn_started_at_ms: state.turn_started_at_ms,
             active_step: state
                 .active_tools
-                .last()
+                .iter()
+                .rfind(|tool| !tool.background)
                 .and_then(|tool| tool.title.clone()),
             last_attention_seq: state.last_attention_seq,
             delegations: state.delegations,
@@ -362,13 +363,20 @@ fn read_thread(
     row: &Row<'_>,
     before: Option<Seq>,
 ) -> Result<ThreadRecord, StorageError> {
-    let driver_json: String = row.get(2)?;
+    // The stored driver stays untouched. A damaged row can still be listed
+    // and read, while the engine refuses to open an unknown driver.
+    let driver = row
+        .get_ref(2)?
+        .as_str()
+        .ok()
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or(avcode_events::DriverSpec::Unknown);
     let mut json = ProjectionJson::default();
     let mut record = ThreadRecord {
         info: ThreadInfo {
             id: ThreadId(row.get(0)?),
             parent: row.get::<_, Option<String>>(1)?.map(ThreadId),
-            driver: serde_json::from_str(&driver_json)?,
+            driver,
         },
         harness_session_id: row.get(3)?,
         title: row.get(4)?,

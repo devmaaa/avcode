@@ -57,6 +57,13 @@ impl ThreadProjection {
         active_tools::starting_without_title(&self.active_tools, event)
     }
 
+    pub fn background_tools(&self) -> impl Iterator<Item = &ToolCallId> {
+        self.active_tools
+            .iter()
+            .filter(|tool| tool.background)
+            .map(|tool| &tool.id)
+    }
+
     pub fn has_live_turn(&self) -> bool {
         matches!(
             self.activity,
@@ -74,8 +81,9 @@ impl ThreadProjection {
         self.turn_started_at_ms = Some(entry.time_ms);
         self.turn_started_seq = Some(entry.seq);
         self.pending_permissions.clear();
-        self.active_tools.clear();
-        self.pending_questions.clear();
+        self.active_tools.retain(|tool| tool.background);
+        self.pending_questions
+            .retain(|question| question.id.is_asynchronous());
     }
 
     fn end(
@@ -101,9 +109,10 @@ impl ThreadProjection {
         };
         self.turn_started_at_ms = None;
         self.turn_started_seq = None;
-        self.active_tools.clear();
+        self.active_tools.retain(|tool| tool.background);
         self.pending_permissions.clear();
-        self.pending_questions.clear();
+        self.pending_questions
+            .retain(|question| question.id.is_asynchronous());
         self.attention(seq);
     }
 
@@ -113,6 +122,15 @@ impl ThreadProjection {
         let changed = self.has_live_turn() && !self.stop_requested;
         self.stop_requested |= changed;
         changed
+    }
+
+    fn permission_requested(&mut self, permission: PendingPermissionSummary) {
+        let seq = permission.seq;
+        self.pending_permissions
+            .retain(|pending| pending.id != permission.id);
+        self.pending_permissions.push(permission);
+        self.update_waiting_activity();
+        self.attention(seq);
     }
 
     fn attention(&mut self, seq: Seq) {
@@ -127,6 +145,7 @@ pub fn affects_summary(event: &ThreadEvent) -> bool {
         event,
         ThreadEvent::UserMessage { .. }
             | ThreadEvent::EngineMessage { .. }
+            | ThreadEvent::EngineNotice { .. }
             | ThreadEvent::DelegationChanged { .. }
             | ThreadEvent::PermissionRequest { .. }
             | ThreadEvent::PermissionResolved { .. }
@@ -138,6 +157,7 @@ pub fn affects_summary(event: &ThreadEvent) -> bool {
             | ThreadEvent::PermissionModeChanged { .. }
             | ThreadEvent::ThreadModelReported { .. }
             | ThreadEvent::ReasoningLevelReported { .. }
+            | ThreadEvent::ReasoningLevelCleared
             | ThreadEvent::ModelChoiceChanged { .. }
             | ThreadEvent::WorkingFolderRebound { .. }
     ) || title_of_tool(event).is_some()
@@ -190,7 +210,8 @@ pub fn project(
             }
             record.projection.begin(entry);
         }
-        ThreadEvent::DelegationChanged {
+        ThreadEvent::EngineNotice { .. }
+        | ThreadEvent::DelegationChanged {
             state: avcode_events::DelegationState::Settled { .. },
             ..
         } => {
@@ -203,10 +224,7 @@ pub fn project(
             subagent,
             ..
         } if !immediately_resolved => {
-            state
-                .pending_permissions
-                .retain(|pending| pending.id != *id);
-            state.pending_permissions.push(PendingPermissionSummary {
+            state.permission_requested(PendingPermissionSummary {
                 id: id.clone(),
                 tool_call: tool_call.clone(),
                 options: options.clone(),
@@ -214,8 +232,6 @@ pub fn project(
                 seq: entry.seq,
                 subagent: subagent.clone(),
             });
-            state.activity = ThreadActivity::WaitingForPermission;
-            state.attention(entry.seq);
         }
         ThreadEvent::PermissionResolved { id, .. } => {
             let previous = state.pending_permissions.len();
@@ -251,6 +267,7 @@ pub fn project(
         ThreadEvent::PermissionModeChanged { effective, .. } => record.permission_mode = *effective,
         ThreadEvent::ThreadModelReported { .. }
         | ThreadEvent::ReasoningLevelReported { .. }
+        | ThreadEvent::ReasoningLevelCleared
         | ThreadEvent::ModelChoiceChanged { .. } => {
             if !project_model(record, &entry.event) {
                 return false;
@@ -262,9 +279,9 @@ pub fn project(
         }
         _ if !immediately_resolved && state.project_question(entry) => {}
         event => {
-            let step_changed = record.info.parent.is_some()
-                && state.has_live_turn()
-                && active_tools::advance(&mut state.active_tools, event, tool_title);
+            let live_step = record.info.parent.is_some() && state.has_live_turn();
+            let step_changed =
+                active_tools::advance(&mut state.active_tools, event, tool_title, live_step);
             if !update_tool_title(state, event) && !step_changed {
                 return false;
             }
@@ -306,6 +323,7 @@ fn project_model(record: &mut ThreadRecord, event: &ThreadEvent) -> bool {
         {
             state.reasoning_level = Some(level.clone());
         }
+        ThreadEvent::ReasoningLevelCleared => return state.reasoning_level.take().is_some(),
         ThreadEvent::ModelChoiceChanged { choice } if state.model_choice != *choice => {
             state.model_choice = choice.clone();
         }

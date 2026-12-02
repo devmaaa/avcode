@@ -180,6 +180,16 @@ fn projects_the_model_choice_and_the_reported_model_and_level() {
     assert_eq!(summary.model_choice, choice);
     assert_eq!(summary.model.as_deref(), Some("large-2"));
     assert_eq!(summary.reasoning_level.as_deref(), Some("high"));
+
+    let cleared = ThreadLogEntry {
+        seq: Seq(6),
+        time_ms: 6,
+        event: ThreadEvent::ReasoningLevelCleared,
+    };
+    assert!(affects_summary(&cleared.event));
+    assert!(project(&mut record, &cleared, None, false));
+    assert_eq!(record.summary().reasoning_level, None);
+    assert!(!project(&mut record, &cleared, None, false));
 }
 
 #[test]

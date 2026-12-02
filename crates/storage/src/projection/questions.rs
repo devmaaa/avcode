@@ -33,9 +33,16 @@ impl ThreadProjection {
     }
 
     pub(super) fn update_waiting_activity(&mut self) {
+        if !self.has_live_turn() {
+            return;
+        }
         self.activity = if !self.pending_permissions.is_empty() {
             ThreadActivity::WaitingForPermission
-        } else if !self.pending_questions.is_empty() {
+        } else if self
+            .pending_questions
+            .iter()
+            .any(|question| !question.id.is_asynchronous())
+        {
             ThreadActivity::WaitingForQuestion
         } else {
             ThreadActivity::Running

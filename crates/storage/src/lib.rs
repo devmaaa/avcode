@@ -34,6 +34,7 @@ pub use projection::{
 };
 pub use replay::{
     MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRY_BYTES, MAX_REPLAY_PAGE_BYTES, page_from_entries,
+    page_from_indexed_entries,
 };
 pub use thread_title::UNTITLED;
 pub use threads::ThreadRecord;

@@ -1,4 +1,4 @@
-//! Bounded backward reads of the thread log.
+//! Bounded keyset reads of the thread log.
 
 use std::borrow::Cow;
 
@@ -46,10 +46,16 @@ const PAGE: &str = "SELECT seq, time_ms,
         END
     END,
     octet_length(event_json) FROM thread_log
-    WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT ?4";
+    WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3";
+
+fn page_sql(forward: bool) -> String {
+    let order = if forward { "ASC" } else { "DESC" };
+    format!("{PAGE} ORDER BY seq {order} LIMIT ?4")
+}
 
 pub(crate) fn validate_schema(connection: &Connection) -> rusqlite::Result<()> {
-    connection.prepare_cached(PAGE)?;
+    connection.prepare_cached(&page_sql(false))?;
+    connection.prepare_cached(&page_sql(true))?;
     connection.prepare_cached(BOUNDARIES)?;
     Ok(())
 }
@@ -75,7 +81,7 @@ fn read_page(
 ) -> Result<ThreadLogPage, StorageError> {
     let last = crate::thread_log::last_seq(snapshot, thread)?;
     let mut page = ReplayWindow::new(last, after, range);
-    let mut statement = snapshot.prepare_cached(PAGE)?;
+    let mut statement = snapshot.prepare_cached(&page_sql(range.forward))?;
     let mut rows = statement.query(params![
         thread.as_str(),
         page.after.0 as i64,
@@ -88,7 +94,7 @@ fn read_page(
     let mut bytes_decoded = 0;
     while let Some(row) = rows.next()? {
         if page.entries.len() == page.limit {
-            page.has_older = true;
+            page.has_more = true;
             break;
         }
         let bytes = unsigned_integer(3, row.get(3)?)?;
@@ -103,7 +109,7 @@ fn read_page(
         } else {
             bytes_decoded += bytes;
             if bytes_decoded > MAX_REPLAY_PAGE_BYTES && !page.entries.is_empty() {
-                page.has_older = true;
+                page.has_more = true;
                 break;
             }
             decode_entry(row)?
@@ -112,7 +118,8 @@ fn read_page(
             break;
         }
     }
-    let (before, after) = match (page.entries.last(), page.entries.first()) {
+    page.order_entries();
+    let (before, after) = match (page.entries.first(), page.entries.last()) {
         (Some(oldest), Some(newest)) => (
             open_turn(snapshot, thread, Seq(oldest.seq.0 - 1))?,
             open_turn(snapshot, thread, newest.seq)?,
@@ -146,26 +153,39 @@ pub fn page_from_entries(
     after: Option<Seq>,
     range: ReplayPage,
 ) -> ThreadLogPage {
+    page_from_indexed_entries(entries, after, range, |through| {
+        let end = entries.partition_point(|entry| entry.seq <= through);
+        open_turn_in(&entries[..end])
+    })
+}
+
+/// Builds an in-memory page using a separately indexed turn boundary lookup.
+pub fn page_from_indexed_entries(
+    entries: &[ThreadLogEntry],
+    after: Option<Seq>,
+    range: ReplayPage,
+    open_turn: impl Fn(Seq) -> Option<Seq>,
+) -> ThreadLogPage {
     let mut page = ReplayWindow::new(entries.last().map(|entry| entry.seq), after, range);
+    let start = entries.partition_point(|entry| entry.seq <= page.after);
     let end = entries.partition_point(|entry| entry.seq <= page.through);
-    for entry in entries[..end]
-        .iter()
-        .rev()
-        .take_while(|entry| entry.seq > after.unwrap_or(Seq(0)))
-    {
+    let mut selected = entries[start..end].iter();
+    while let Some(entry) = if range.forward {
+        selected.next()
+    } else {
+        selected.next_back()
+    } {
         if !page.push(crate::preview_tool_entry(entry)) {
             break;
         }
     }
-    let (before, after) = match page.entries.last() {
-        Some(oldest) => {
-            let start = entries.partition_point(|entry| entry.seq < oldest.seq);
-            (
-                open_turn_in(&entries[..start]),
-                open_turn_in(&entries[..end]),
-            )
-        }
-        None => (None, None),
+    page.order_entries();
+    let (before, after) = match (page.entries.first(), page.entries.last()) {
+        (Some(oldest), Some(newest)) => (
+            open_turn(Seq(oldest.seq.0.saturating_sub(1))),
+            open_turn(newest.seq),
+        ),
+        _ => (None, None),
     };
     page.finish(before, after)
 }
@@ -188,7 +208,8 @@ struct ReplayWindow {
     limit: usize,
     bytes: u64,
     entries: Vec<ThreadLogEntry>,
-    has_older: bool,
+    has_more: bool,
+    forward: bool,
 }
 
 impl ReplayWindow {
@@ -203,13 +224,14 @@ impl ReplayWindow {
             limit: range.limit.clamp(1, MAX_REPLAY_ENTRIES) as usize,
             bytes: 0,
             entries: Vec::new(),
-            has_older: false,
+            has_more: false,
+            forward: range.forward,
         }
     }
 
     fn push(&mut self, entry: Cow<'_, ThreadLogEntry>) -> bool {
         if self.entries.len() == self.limit {
-            self.has_older = true;
+            self.has_more = true;
             return false;
         }
         let size = json_size(entry.as_ref());
@@ -239,7 +261,7 @@ impl ReplayWindow {
             MAX_REPLAY_PAGE_BYTES
         };
         if self.bytes + size + 1 + PAGE_METADATA_BYTES > budget {
-            self.has_older = true;
+            self.has_more = true;
             return false;
         }
         self.bytes += size + 1;
@@ -247,22 +269,31 @@ impl ReplayWindow {
         true
     }
 
+    fn order_entries(&mut self) {
+        if !self.forward {
+            self.entries.reverse();
+        }
+    }
+
     fn finish(
-        mut self,
+        self,
         turn_started_before: Option<Seq>,
         turn_open_after: Option<Seq>,
     ) -> ThreadLogPage {
-        self.entries.reverse();
-        let lower = if self.has_older {
+        let lower = if self.has_more && !self.forward {
             self.entries
                 .first()
                 .map_or(self.after, |entry| Seq(entry.seq.0 - 1))
         } else {
             self.after
         };
-        let gaps = sequence_gaps(&self.entries, lower, self.through);
-        let older_before = self
-            .has_older
+        let through = if self.has_more && self.forward {
+            self.entries.last().map_or(lower, |entry| entry.seq)
+        } else {
+            self.through
+        };
+        let gaps = sequence_gaps(&self.entries, lower, through);
+        let older_before = (self.has_more && !self.forward)
             .then(|| self.entries.first().map(|entry| entry.seq))
             .flatten();
         ThreadLogPage {

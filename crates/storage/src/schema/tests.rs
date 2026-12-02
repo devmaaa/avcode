@@ -131,6 +131,7 @@ fn a_version_ten_log_migrates_without_rewriting_its_tool_events() {
             avcode_events::ReplayPage {
                 before: None,
                 limit: 10,
+                forward: false,
             },
         )
         .unwrap();
