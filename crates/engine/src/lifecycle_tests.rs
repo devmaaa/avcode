@@ -8,6 +8,7 @@ mod reply_delivery;
 mod retirement;
 mod stop_fact;
 mod stop_progress;
+mod stop_races;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -75,7 +75,7 @@ fn recover_open(
 ) -> Result<Vec<ThreadLogEntry>, StorageError> {
     let background = projection.background_tools().cloned().collect();
     let last = retry_locked(|| store.last_seq(id))?;
-    let open = retry_locked(|| store.read_after(id, projection.turn_started_seq))?;
+    let open = retry_locked(|| store.read_for_restart(id, projection.turn_started_seq))?;
     let mut interrupted = interrupted_entries(
         projection.pending_permissions,
         projection.pending_questions,

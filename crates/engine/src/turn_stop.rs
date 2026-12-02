@@ -7,6 +7,11 @@ use avcode_events::{Command, RequestId, StopOrigin, ThreadId, TurnId};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+#[cfg(test)]
+mod recorder_gate;
+#[cfg(test)]
+pub(crate) use recorder_gate::RecorderBoundary;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum StopTarget {
     Thread(ThreadId),
@@ -53,6 +58,7 @@ type Targets = HashMap<StopTarget, Vec<Weak<Signal>>>;
 pub(crate) struct TurnStops(
     Arc<Mutex<Targets>>,
     #[cfg(test)] Arc<Mutex<Option<EndGate>>>,
+    #[cfg(test)] Arc<recorder_gate::RecorderGateSlot>,
 );
 
 #[derive(Debug)]

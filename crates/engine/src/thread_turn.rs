@@ -22,6 +22,8 @@ use crate::thread_mode::{ThreadMode, unsupported};
 use crate::thread_task::background::BackgroundWork;
 use crate::thread_task::{ThreadAction, ThreadCommand, record_subtree_stop};
 use crate::tool_settlement::OpenTools;
+#[cfg(test)]
+use crate::turn_stop::RecorderBoundary;
 use crate::turn_stop::TurnStop;
 
 mod driver_events;
@@ -196,7 +198,11 @@ impl RunningTurn<'_> {
                     Some(command) => self.command(command).await?,
                 },
                 () = self.log.finish_permission_read() => {},
-                Some(out) = output.recv() => self.output(out, output).await?,
+                Some(out) = output.recv() => {
+                    #[cfg(test)]
+                    self.stop.wait_at_selected_question(&out).await;
+                    self.output(out, output).await?;
+                },
             }
         }
     }
@@ -236,8 +242,10 @@ impl RunningTurn<'_> {
     }
 
     async fn command(&mut self, command: ThreadCommand) -> Result<(), LogError> {
-        self.note_stop().await?;
+        #[cfg(test)]
+        self.stop.wait_at_recorder(RecorderBoundary::Command).await;
         self.log.request = command.request;
+        self.note_stop().await?;
         match command.action {
             ThreadAction::Prompt { .. }
             | ThreadAction::Assignment { .. }
@@ -478,6 +486,10 @@ impl RunningTurn<'_> {
     }
 
     async fn ask_permission(&mut self, mut request: PermissionRequest) -> Result<(), LogError> {
+        #[cfg(test)]
+        self.stop
+            .wait_at_recorder(RecorderBoundary::Permission)
+            .await;
         if request.details.grant.as_deref() == Some(crate::delegation::GRANT) {
             request.details.grant = None;
         }

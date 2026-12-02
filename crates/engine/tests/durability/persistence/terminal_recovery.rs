@@ -362,9 +362,7 @@ async fn restart_closes_native_commands_left_open_between_turns() {
         drop(store);
 
         if migrate {
-            let old = Connection::open(&path).unwrap();
-            old.execute_batch("DROP TABLE native_restart_work; PRAGMA user_version = 17;")
-                .unwrap();
+            rewind_native_work_schema(&path);
         }
         let (mut engine, mut events) = start(config(&path)).unwrap();
         let repaired = replay(&engine, &mut events, &thread, None).await;
@@ -405,4 +403,15 @@ async fn restart_closes_native_commands_left_open_between_turns() {
         assert_eq!(replay(&engine, &mut events, &thread, None).await, repaired);
         engine.shutdown();
     }
+}
+
+fn rewind_native_work_schema(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE oversized_native_entries;
+             DROP TABLE native_restart_work;
+             PRAGMA user_version = 17;",
+        )
+        .unwrap();
 }

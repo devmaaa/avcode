@@ -339,7 +339,11 @@ impl Tools {
             target: if let Some(host) = host {
                 target::host(host)
             } else {
-                command.and_then(target::command)
+                // Only a plain command is what its command line says. Older
+                // servers send no kind.
+                command
+                    .filter(|_| params["kind"].is_null() || params["kind"] == "command")
+                    .and_then(target::command)
             },
             ..PermissionDetails::default()
         }

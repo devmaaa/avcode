@@ -12,6 +12,8 @@ mod retained_output;
 
 #[path = "persistence/opening.rs"]
 mod opening;
+#[path = "persistence/oversized_native.rs"]
+mod oversized_native;
 #[path = "persistence/projection_rows.rs"]
 mod projection_rows;
 #[path = "persistence/terminal_recovery.rs"]

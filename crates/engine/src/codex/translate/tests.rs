@@ -6,6 +6,7 @@ use avcode_events::{
 };
 use serde_json::json;
 
+mod approval_kind;
 mod edge;
 mod retained_output;
 

@@ -44,9 +44,12 @@ pub(super) fn command_has_scope(params: &Value) -> bool {
     .any(|key| !params[*key].is_null())
 }
 
-/// Preserve the exact executable input and scope alongside the display summary.
+/// Preserve the exact executable input and scope alongside the display
+/// summary, with the action's kind: input written to a running terminal is
+/// not the command it names.
 pub(super) fn approval_input(params: &Value) -> Option<String> {
     let input: std::collections::BTreeMap<_, _> = [
+        "kind",
         "command",
         "cwd",
         "environmentId",
