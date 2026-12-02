@@ -19,8 +19,41 @@ pub enum PermissionTarget {
     NetworkHost {
         host: String,
     },
+    Review {
+        description: PermissionDescription,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        target: Option<Box<PermissionTarget>>,
+    },
     #[serde(other)]
     Unknown,
+}
+
+/// The driver's account of whether the harness described the action fully.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PermissionDescription {
+    Described {
+        tool: String,
+    },
+    Prepared,
+    Undescribed {
+        tool: String,
+        reason: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+impl PermissionDescription {
+    pub fn tool(&self) -> Option<&str> {
+        match self {
+            Self::Described { tool } | Self::Undescribed { tool, .. } if !tool.is_empty() => {
+                Some(tool)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One choice offered by a permission request.
