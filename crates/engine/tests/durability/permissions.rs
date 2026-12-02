@@ -1,6 +1,100 @@
 use super::*;
 use avcode_engine::PermissionDetails;
-use avcode_events::{NativeSubagentItem, ToolKind};
+use avcode_events::{NativeSubagentItem, RejectionKind, ToolCall, ToolKind};
+
+#[tokio::test]
+async fn a_reopened_thread_cannot_review_the_previous_sessions_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("threads.sqlite");
+    let tool = ToolCallId::new("reused");
+    let ask = || {
+        vec![PermissionOption {
+            id: PermissionOptionId::new("allow"),
+            label: "Allow".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        }]
+    };
+    let script = |input: Option<&str>| {
+        let mut call = ToolCall::new(tool.clone(), "Run", ToolKind::Execute);
+        call.raw_input = input.map(str::to_owned);
+        Script::new()
+            .emit(Duration::ZERO, ThreadEvent::ToolCall(call))
+            .ask_permission(Duration::ZERO, tool.clone(), ask())
+    };
+    let (engine, mut events) =
+        start(config(&path).script("review", script(Some(r#"{"command":"printf earlier"}"#))))
+            .unwrap();
+    let (thread, _) = create(&engine, &mut events, 1, "review", None).await;
+    prompt(&engine, &thread, "First turn");
+    let (old_id, old_seq) = next_review_opening(&mut events, &thread).await;
+    let receipt = RequestId(16);
+    engine
+        .send(Command::ReadPermissionReview {
+            thread: thread.clone(),
+            id: old_id,
+            seq: old_seq,
+            request: receipt,
+        })
+        .unwrap();
+    let EngineEvent::PermissionReview {
+        version: Some(version),
+        ..
+    } = next(&mut events).await
+    else {
+        panic!("the earlier turn must have received a version");
+    };
+    drop(engine);
+
+    let (engine, mut events) = start(config(&path).script("review", script(None))).unwrap();
+    prompt(&engine, &thread, "Second turn");
+    let (id, seq) = next_review_opening(&mut events, &thread).await;
+    engine
+        .send(Command::ReadPermissionReview {
+            thread: thread.clone(),
+            id: id.clone(),
+            seq,
+            request: receipt,
+        })
+        .unwrap();
+    let EngineEvent::PermissionReview {
+        entries,
+        scope_start,
+        ..
+    } = next(&mut events).await
+    else {
+        panic!("the new decision must be readable");
+    };
+    assert!(scope_start > old_seq);
+    assert!(entries.iter().all(|entry| entry.seq > old_seq));
+    assert!(entries.iter().any(
+        |entry| matches!(&entry.event, ThreadEvent::ToolCall(call) if call.raw_input.is_none())
+    ));
+    engine
+        .send(Command::AnswerPermission {
+            thread,
+            id,
+            request: Some(receipt),
+            reviewed_through: Some(version),
+            outcome: PermissionOutcome::Selected {
+                option: PermissionOptionId::new("allow"),
+            },
+        })
+        .unwrap();
+    assert!(
+        matches!(next(&mut events).await, EngineEvent::CommandRejected {
+        request: Some(key), kind: RejectionKind::PermissionReviewChanged, ..
+    } if key == receipt)
+    );
+}
+
+async fn next_review_opening(events: &mut EngineEvents, thread: &ThreadId) -> (PermissionId, Seq) {
+    loop {
+        let entry = live(events, thread).await;
+        if let ThreadEvent::PermissionRequest { id, .. } = entry.event {
+            return (id, entry.seq);
+        }
+    }
+}
 
 fn change(engine: &Engine, thread: &ThreadId, mode: PermissionMode) {
     let _ = engine.send(Command::SetPermissionMode {
@@ -134,7 +228,7 @@ fn grant_options() -> Vec<PermissionOption> {
 }
 
 fn answer(engine: &Engine, thread: &ThreadId, id: PermissionId, choice: &str) {
-    let _ = engine.send(Command::AnswerPermission {
+    let _ = engine.answer_fixture_permission(Command::AnswerPermission {
         reviewed_through: None,
         request: None,
         thread: thread.clone(),
@@ -506,7 +600,7 @@ async fn a_driver_input_omission_survives_a_preview_of_large_output() {
             assert!(payload.raw_output_bytes.is_some());
         }
         engine
-            .send(Command::AnswerPermission {
+            .answer_fixture_permission(Command::AnswerPermission {
                 reviewed_through: None,
                 request: None,
                 thread: thread.clone(),

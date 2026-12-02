@@ -84,3 +84,65 @@ async fn login_shell_failure_uses_the_inherited_path() {
         assert!(matches!(preferred.login, LoginState::SignedIn { .. }));
     }
 }
+
+#[tokio::test]
+async fn a_dock_launch_asks_launchctl_once_when_the_shell_has_no_absolute_path() {
+    use avcode_events::{HarnessSet, Readiness};
+
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir(root.join("dock bin")).unwrap();
+    fixture.executable(
+        "dock bin/codex",
+        r#"
+case "$*" in
+  --version) printf 'codex-cli 0.171.0\n' ;;
+  'login status') printf 'Logged in using ChatGPT\n' ;;
+  *) exit 90 ;;
+esac
+"#,
+    );
+    let shell = fixture.executable(
+        "test-shell",
+        r#"
+export PATH=relative:
+export LANG=test-locale
+exec /bin/sh -c "$4"
+"#,
+    );
+    let launchctl = fixture.executable(
+        "test-launchctl",
+        r#"
+[ "$*" = 'getenv PATH' ] || exit 91
+[ -z "${AVCODE_TEST_ROOT+x}" ] || exit 92
+printf 'launchctl\n' >> ../launchctl-calls
+printf 'relative::%s/dock bin\n' "${PWD%/*}"
+"#,
+    );
+    let inputs = DiscoveryEnvironment::new(fixture.probes())
+        .checking(HarnessSet::CODEX_ONLY)
+        .with_login_shell(shell, PATIENCE)
+        .with_launchctl(launchctl, PATIENCE);
+    let (_engine, mut events) = start(EngineConfig::default().discovery(inputs)).unwrap();
+
+    let EngineEvent::DiscoveryFinished {
+        result:
+            DiscoveryResult::Completed {
+                harnesses,
+                warning: Some(warning),
+            },
+    } = next(&mut events).await
+    else {
+        panic!("expected a result with a PATH fallback note")
+    };
+    assert!(warning.contains("macOS login session"));
+    assert_eq!(
+        harnesses[1].preferred().unwrap().executable,
+        root.join("dock bin/codex")
+    );
+    assert_eq!(harnesses[1].readiness(), &Readiness::Ready);
+    assert_eq!(
+        fs::read_to_string(root.join("launchctl-calls")).unwrap(),
+        "launchctl\n"
+    );
+}

@@ -9,12 +9,15 @@ const NATIVE_OWNERS: usize = 64;
 type Tool = (Option<String>, ToolCallId);
 
 #[cfg(test)]
+#[path = "permission_review/recheck_tests.rs"]
+mod recheck_tests;
+#[cfg(test)]
 #[path = "permission_review/tests.rs"]
 mod tests;
 
 use avcode_events::{
-    DelegationId, NativeSubagentItem, PermissionId, PermissionOptionKind, Seq, ThreadEvent,
-    ThreadLogEntry, ToolCallId,
+    DelegationId, NativeSubagentItem, PermissionId, PermissionOptionKind, Seq, SubagentStatus,
+    ThreadEvent, ThreadLogEntry, ToolCallId,
 };
 
 #[derive(Default)]
@@ -24,11 +27,12 @@ pub(super) struct Reviews {
     delegations: HashMap<ToolCallId, (DelegationId, Seq)>,
     native_titles: HashMap<String, Seq>,
     native_gaps: HashMap<String, Seq>,
+    native_scopes: HashMap<String, (Seq, bool)>,
     ambiguity: Option<Seq>,
     opening: Option<Seq>,
-    since: Option<Seq>,
+    scope_start: Option<Seq>,
     mode: Option<Seq>,
-    evicted: bool,
+    turnover: Option<Seq>,
 }
 
 struct Review {
@@ -42,14 +46,22 @@ struct Review {
     latest: Seq,
     sources: Sources,
     uncertain: bool,
-    tried_scan: bool,
-    issued: Option<Option<Seq>>,
+    scope_start: Seq,
+    closed: bool,
+    issued: Option<Seq>,
 }
 
 impl Reviews {
     pub(super) fn turn_started(&mut self, start: Seq) {
+        if self.opening == Some(start) {
+            return;
+        }
+        self.clear_sources();
+        for review in self.waiting.values_mut() {
+            review.close_scope(start);
+        }
         self.opening = Some(start);
-        self.since.get_or_insert(start);
+        self.scope_start = Some(start);
     }
 
     pub(super) fn observe_entries(&mut self, entries: &[ThreadLogEntry]) {
@@ -68,11 +80,15 @@ impl Reviews {
 
     pub(super) fn observe(&mut self, entry: &ThreadLogEntry) {
         let seq = entry.seq;
+        if self.observe_boundary(entry) {
+            return;
+        }
         self.observe_sources(entry);
         match &entry.event {
             ThreadEvent::DelegationRequested(request) => {
                 if self.delegations.len() >= RECENT_TOOLS {
                     self.delegations.clear();
+                    self.turnover = Some(seq);
                 }
                 self.delegations
                     .insert(request.tool_call.clone(), (request.id.clone(), seq));
@@ -100,6 +116,10 @@ impl Reviews {
                     .filter(|_| subagent.is_none());
                 sources.delegation = delegation.map(|(_, at)| *at);
                 sources.mode = self.mode.filter(|_| delegation.is_some());
+                let native = subagent
+                    .as_ref()
+                    .and_then(|owner| self.native_scopes.get(owner));
+                let scope_start = native.map_or(self.scope_start.unwrap_or(seq), |(at, _)| *at);
                 self.waiting.insert(
                     id.clone(),
                     Review {
@@ -112,8 +132,9 @@ impl Reviews {
                         requested: seq,
                         latest: seq,
                         sources,
-                        uncertain: self.evicted,
-                        tried_scan: false,
+                        uncertain: self.turnover.is_some_and(|at| at >= scope_start),
+                        scope_start,
+                        closed: native.is_some_and(|(_, closed)| *closed),
                         issued: None,
                     },
                 );
@@ -129,15 +150,10 @@ impl Reviews {
                 }
                 return;
             }
-            ThreadEvent::TurnEnd { .. } => {
-                self.waiting.clear();
-                self.opening = None;
-                return;
-            }
             _ => {}
         }
         for review in self.waiting.values_mut() {
-            if review.concerns(&entry.event) {
+            if !review.closed && review.concerns(&entry.event) {
                 review.latest = seq;
                 observe_tool(&mut review.sources, seq, &entry.event);
                 match &entry.event {
@@ -155,19 +171,98 @@ impl Reviews {
         }
     }
 
+    fn observe_boundary(&mut self, entry: &ThreadLogEntry) -> bool {
+        let seq = entry.seq;
+        match &entry.event {
+            event if event.opens_turn() => {
+                self.turn_started(seq);
+            }
+            ThreadEvent::TurnEnd { .. } => {
+                self.clear_sources();
+                self.waiting.clear();
+                self.opening = None;
+                self.scope_start = Some(seq.next());
+                return true;
+            }
+            ThreadEvent::HarnessSessionReset => {
+                self.clear_sources();
+                for review in self.waiting.values_mut() {
+                    review.close_scope(seq);
+                }
+                self.scope_start = Some(seq.next());
+                return true;
+            }
+            ThreadEvent::Subagent { id, status, .. } => self.native_boundary(id, *status, seq),
+            ThreadEvent::DelegationRequested(request)
+                if request.turn.0 != Seq(0) && self.opening != Some(request.turn.0) =>
+            {
+                return true;
+            }
+            ThreadEvent::NativeSubagentEntry {
+                id,
+                owning_turn_start,
+                ..
+            } => {
+                if self
+                    .native_scopes
+                    .get(id)
+                    .is_some_and(|(_, closed)| *closed)
+                {
+                    return true;
+                }
+                if owning_turn_start.is_some_and(|owner| self.opening != Some(owner)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn clear_sources(&mut self) {
+        self.recent.clear();
+        self.delegations.clear();
+        self.native_titles.clear();
+        self.native_gaps.clear();
+        self.native_scopes.clear();
+        self.ambiguity = None;
+    }
+
+    fn native_boundary(&mut self, owner: &str, status: SubagentStatus, seq: Seq) {
+        let closed = matches!(
+            status,
+            SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Cancelled
+        );
+        if !closed && status != SubagentStatus::Started {
+            return;
+        }
+        self.recent
+            .retain(|(id, _), _| id.as_deref() != Some(owner));
+        self.native_titles.remove(owner);
+        self.native_gaps.remove(owner);
+        if self.native_scopes.len() < NATIVE_OWNERS || self.native_scopes.contains_key(owner) {
+            self.native_scopes.insert(owner.to_owned(), (seq, closed));
+        } else {
+            self.ambiguity = Some(seq);
+        }
+        for review in self
+            .waiting
+            .values_mut()
+            .filter(|review| review.owner.as_deref() == Some(owner))
+        {
+            review.close_scope(seq);
+        }
+    }
+
     fn observe_sources(&mut self, entry: &ThreadLogEntry) {
         let event = &entry.event;
         let seq = entry.seq;
-        self.since.get_or_insert(seq);
-        if event.opens_turn() {
-            self.opening = Some(seq);
-        }
+        self.scope_start.get_or_insert(seq);
         match event {
             ThreadEvent::PermissionModeChanged { .. } => self.mode = Some(seq),
             ThreadEvent::Unknown
             | ThreadEvent::LogEntryUnreadable
-            | ThreadEvent::LogEntryTooLarge { .. }
-            | ThreadEvent::HarnessSessionReset => self.ambiguity = Some(seq),
+            | ThreadEvent::LogEntryTooLarge { .. } => self.ambiguity = Some(seq),
             ThreadEvent::NativeTimelineGap { id, .. }
             | ThreadEvent::NativeSubagentEntry {
                 id,
@@ -190,25 +285,24 @@ impl Reviews {
         let Some(key) = tool_key(event) else { return };
         if self.recent.len() == RECENT_TOOLS && !self.recent.contains_key(&key) {
             self.recent.clear();
-            self.evicted = true;
+            self.turnover = Some(seq);
         }
         observe_tool(self.recent.entry(key).or_default(), seq, event);
     }
 
-    pub(super) fn begin_scan(&mut self, id: &PermissionId, seq: Seq) -> Option<Scan> {
-        let review = self.waiting.get_mut(id)?;
-        if review.requested != seq
-            || review.tried_scan
-            || (!review.uncertain && review.sources.first().is_some())
-        {
+    pub(super) fn begin_scan(&self, id: &PermissionId, seq: Seq) -> Option<Scan> {
+        let review = self.waiting.get(id)?;
+        if review.requested != seq || review.closed || !review.uncertain {
             return None;
         }
-        review.tried_scan = true;
         Some(Scan {
-            since: self.since?,
+            since: review.scope_start,
             tool: (review.owner.clone(), review.tool.clone()),
             id: id.clone(),
-            replay: Self::default(),
+            replay: Self {
+                opening: self.opening.filter(|start| *start < review.scope_start),
+                ..Self::default()
+            },
         })
     }
 
@@ -216,10 +310,16 @@ impl Reviews {
         let Some(supplier) = scan.replay.waiting.get(&scan.id) else {
             return;
         };
-        let Some(review) = self.waiting.get_mut(&scan.id) else {
+        let Some(review) = self
+            .waiting
+            .get_mut(&scan.id)
+            .filter(|review| !review.closed)
+        else {
             return;
         };
+        let mode = review.sources.mode;
         review.sources.clone_from(&supplier.sources);
+        review.sources.mode = review.sources.mode.or(mode);
         review.uncertain = false;
         self.ambiguity = self.ambiguity.max(scan.replay.ambiguity);
     }
@@ -235,27 +335,25 @@ impl Reviews {
             .filter(|review| review.requested == seq)?;
         let mut addresses = review.sources.addresses();
         addresses.push(seq);
-        if let Some(title) = review
-            .owner
-            .as_ref()
+        if let Some(title) = (!review.closed)
+            .then_some(review)
+            .and_then(|review| review.owner.as_ref())
             .and_then(|owner| self.native_titles.get(owner))
         {
             addresses.push(*title);
         }
         addresses.sort_unstable();
         addresses.dedup();
-        let first = self.opening.into_iter().chain(review.sources.first()).min();
+        let first = review.scope_start;
         let scoped_gap = review
             .owner
             .as_ref()
             .and_then(|owner| self.native_gaps.get(owner))
             .copied();
-        let known = !review.uncertain
+        let known = !review.closed
+            && !review.uncertain
             && review.sources.complete()
-            && self
-                .ambiguity
-                .max(scoped_gap)
-                .is_none_or(|gap| Some(gap) < first);
+            && self.ambiguity.max(scoped_gap).is_none_or(|gap| gap < first);
         let other_waiting = review.grant.as_ref().map_or(0, |grant| {
             self.waiting
                 .iter()
@@ -271,9 +369,26 @@ impl Reviews {
         ))
     }
 
+    pub(super) fn revision(&self, id: &PermissionId, seq: Seq) -> Option<Seq> {
+        let review = self
+            .waiting
+            .get(id)
+            .filter(|review| review.requested == seq)?;
+        Some(
+            review
+                .latest
+                .max(review.last_grant_change)
+                .max(self.ambiguity.unwrap_or(Seq(0))),
+        )
+    }
+
+    pub(super) fn scope_start(&self, id: &PermissionId) -> Option<Seq> {
+        self.waiting.get(id).map(|review| review.scope_start)
+    }
+
     pub(super) fn issued(&mut self, id: &PermissionId, version: Option<Seq>) {
         if let Some(review) = self.waiting.get_mut(id) {
-            review.issued = Some(version);
+            review.issued = version;
         }
     }
 
@@ -289,25 +404,40 @@ impl Reviews {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn issue_fixture_version(&mut self, id: &PermissionId) -> Option<Seq> {
+        let seq = self.waiting.get(id)?.requested;
+        let version = self.revision(id, seq);
+        self.issued(id, version);
+        version
+    }
+
     pub(super) fn current(
         &self,
         id: &PermissionId,
         reviewed_through: Option<Seq>,
-        granting: bool,
+        _granting: bool,
     ) -> bool {
+        let Some(version) = reviewed_through else {
+            return false;
+        };
         self.waiting.get(id).is_some_and(|review| {
-            if let Some(issued) = review.issued {
-                return issued.is_some()
-                    && reviewed_through == issued
-                    && issued == Some(review.latest.max(review.last_grant_change));
-            }
-            let reviewed = reviewed_through.unwrap_or(review.requested);
-            reviewed >= review.latest && (!granting || reviewed >= review.last_grant_change)
+            !review.closed
+                && review.issued == Some(version)
+                && self.revision(id, review.requested) == Some(version)
         })
     }
 }
 
 impl Review {
+    fn close_scope(&mut self, seq: Seq) {
+        self.closed = true;
+        self.issued = None;
+        self.sources = Sources::default();
+        self.delegation = None;
+        self.latest = seq;
+    }
+
     fn concerns(&self, event: &ThreadEvent) -> bool {
         match event {
             ThreadEvent::ToolCall(call) => self.root_tool(&call.id),

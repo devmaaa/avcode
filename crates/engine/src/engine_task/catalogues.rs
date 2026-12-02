@@ -27,6 +27,15 @@ impl EngineTask {
     }
 
     pub(super) async fn catalogue_report(&mut self, report: Report) {
+        if let CatalogueKey::Harness { harness } = report.catalogue.key
+            && let Some(generation) = report.discovery_generation
+            && (self.discovery.catalogue_generation(harness) != Some(generation)
+                || self.catalogues.version(harness).is_some_and(|version| {
+                    report.catalogue.harness_version.as_deref() != Some(version)
+                }))
+        {
+            return;
+        }
         let Some(changed) = self
             .catalogues
             .apply_report(report.catalogue, report.complete)
@@ -43,10 +52,16 @@ impl EngineTask {
             .await;
     }
 
-    pub(super) async fn catalogues_discovered(&mut self, result: &DiscoveryResult) {
-        for emptied in self.catalogues.discovered(result) {
-            if let Err(error) = self.store.remove_harness_catalogue(emptied.key).await {
-                log::warn!("could not forget a harness catalogue: {error}");
+    pub(super) async fn catalogues_discovered(
+        &mut self,
+        result: &DiscoveryResult,
+        stale: &[Harness],
+    ) {
+        for emptied in self.catalogues.discovered(result, stale, |harness| {
+            self.discovery.catalogue_installation(harness)
+        }) {
+            if let Err(error) = self.store.save_harness_catalogue(emptied.clone()).await {
+                log::warn!("could not save a stale harness catalogue: {error}");
             }
             self.publish(EngineEvent::HarnessCatalogueChanged { catalogue: emptied })
                 .await;
@@ -88,7 +103,15 @@ impl EngineTask {
             _ => None,
         };
         let wanted = self.catalogues.wanted(&key, version.as_deref());
+        let installation = match key {
+            CatalogueKey::Harness { harness } if !self.explicit(harness) => self
+                .discovery
+                .catalogue_installation(harness)
+                .zip(self.discovery.catalogue_generation(harness)),
+            _ => None,
+        };
         Reporter::new(key, version, wanted, self.catalogue_reports.0.clone())
+            .with_installation(installation)
             .with_known(self.catalogues.get(&key))
     }
 

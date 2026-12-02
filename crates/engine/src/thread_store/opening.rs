@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use avcode_storage::StorageError;
+use tokio::sync::oneshot;
 
 mod owner_lock;
 use owner_lock::OwnerLock;
@@ -15,6 +16,22 @@ use owner_lock::OwnerLock;
 #[derive(Debug, Clone)]
 pub struct DataFolderLease {
     _lock: Arc<OwnerLock>,
+}
+
+/// A single progress notification while the engine is opening its thread store.
+#[derive(Debug)]
+pub struct StorageUpgradeNotice(oneshot::Sender<()>);
+
+impl StorageUpgradeNotice {
+    /// Returns the notification sender and a future that resolves to whether an upgrade began.
+    pub fn channel() -> (Self, impl Future<Output = bool>) {
+        let (sender, receiver) = oneshot::channel();
+        (Self(sender), async move { receiver.await.is_ok() })
+    }
+
+    pub(super) fn send(self) {
+        let _ = self.0.send(());
+    }
 }
 
 /// Why the engine could not open its database.

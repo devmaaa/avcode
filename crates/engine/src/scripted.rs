@@ -101,6 +101,8 @@ pub enum ScriptStep {
     PermissionBoundary(permission_review::Boundary),
     #[cfg(feature = "snapshots")]
     WaitingDecisions(usize),
+    #[cfg(feature = "snapshots")]
+    WaitingChunks(usize),
     /// Return a driver error, which the thread task records as a failed turn.
     Fail {
         after: Duration,
@@ -117,6 +119,12 @@ impl Script {
     #[cfg(feature = "snapshots")]
     pub fn waiting_decisions(mut self, entries: usize) -> Self {
         self.steps.push(ScriptStep::WaitingDecisions(entries));
+        self
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub fn waiting_chunks(mut self, chunks: usize) -> Self {
+        self.steps.push(ScriptStep::WaitingChunks(chunks));
         self
     }
 
@@ -374,7 +382,7 @@ impl ScriptedSession {
                 | ScriptStep::Fail { after, .. } => *after,
                 ScriptStep::Delegation(_) | ScriptStep::FlushOutput => Duration::ZERO,
                 #[cfg(feature = "snapshots")]
-                ScriptStep::WaitingDecisions(_) => Duration::ZERO,
+                ScriptStep::WaitingDecisions(_) | ScriptStep::WaitingChunks(_) => Duration::ZERO,
                 #[cfg(test)]
                 ScriptStep::QuestionBoundary(_) | ScriptStep::PermissionBoundary(_) => {
                     Duration::ZERO
@@ -438,6 +446,10 @@ async fn play_step(
         #[cfg(feature = "snapshots")]
         ScriptStep::WaitingDecisions(entries) => {
             return waiting_decisions::play(turn, *entries).await;
+        }
+        #[cfg(feature = "snapshots")]
+        ScriptStep::WaitingChunks(chunks) => {
+            return crate::stress_data::live::play(turn, *chunks).await;
         }
         ScriptStep::AskPermissions { requests, .. } => return Ok(permissions(turn, requests).await),
         ScriptStep::AskPermission {

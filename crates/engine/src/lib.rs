@@ -34,6 +34,8 @@ mod question_notice;
 mod question_replies;
 mod questions;
 mod scripted;
+#[cfg(any(test, feature = "snapshots"))]
+pub mod stress_data;
 #[cfg(test)]
 mod test_log;
 mod thread_folder;
@@ -75,7 +77,9 @@ pub use crate::scripted::{
     MARKDOWN_TOUR, Script, ScriptDelegation, ScriptDelegationMatch, ScriptStep, ScriptTool,
 };
 pub use crate::thread_log::{LogError, LogStore, MemoryLog, MemoryStore, ThreadLog};
-pub use crate::thread_store::opening::{DataFolderLease, DatabaseOpenError, DatabaseOpenFailure};
+pub use crate::thread_store::opening::{
+    DataFolderLease, DatabaseOpenError, DatabaseOpenFailure, StorageUpgradeNotice,
+};
 pub use avcode_discovery::Environment as ProbeEnvironment;
 
 /// How to start the engine.
@@ -241,6 +245,14 @@ impl EngineConfig {
 /// The caller does not need Tokio: [`Engine::send`] never blocks, and
 /// [`EngineEvents`] can be awaited from any executor.
 pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
+    start_with_upgrade_notice(config, None)
+}
+
+/// Starts the engine, optionally reporting a thread database upgrade before startup finishes.
+pub fn start_with_upgrade_notice(
+    config: EngineConfig,
+    notice: Option<StorageUpgradeNotice>,
+) -> std::io::Result<(Engine, EngineEvents)> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("avcode-engine")
@@ -253,7 +265,7 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
         StorageConfig::Memory(_) => None,
     };
     let (store, mut threads, storage_thread) =
-        match ThreadStore::start(config.storage, event_tx.clone()) {
+        match ThreadStore::start_with_upgrade_notice(config.storage, event_tx.clone(), notice) {
             Ok(started) => started,
             Err(error) => {
                 runtime.shutdown_background();
@@ -328,8 +340,33 @@ pub struct Engine {
 
 impl Engine {
     /// Sends a command. Never blocks; the answer arrives as engine events.
-    pub fn send(&self, command: Command) -> Result<(), EngineStopped> {
+    pub fn send(&self, command: Command) -> Result<(), EngineSendError> {
         self.send_with_start_id(command, None)
+    }
+
+    /// Prepared harness tests use this to issue a version for their known fixture before answering.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn answer_fixture_permission(&self, mut command: Command) -> Result<(), EngineSendError> {
+        if self.runtime.is_none() || !matches!(command, Command::AnswerPermission { .. }) {
+            return Err(EngineStopped);
+        }
+        if !self.events.admit(&mut command)? {
+            return Ok(());
+        }
+        let request = command.request_id();
+        self.commands
+            .send(Incoming {
+                command,
+                turn: None,
+                stop_answer: turn_stop::StopAnswer::Idle,
+                start_id: None,
+                fixture_permission: true,
+            })
+            .map_err(|_| {
+                self.events.release_admission(request);
+                EngineStopped
+            })
     }
 
     /// Assigns an identity before a first-message draft records its start.
@@ -340,13 +377,19 @@ impl Engine {
     /// Sends a start command with an identity already recorded by the app.
     pub fn send_with_start_id(
         &self,
-        command: Command,
+        mut command: Command,
         start_id: Option<ThreadId>,
-    ) -> Result<(), EngineStopped> {
+    ) -> Result<(), EngineSendError> {
         if self.runtime.is_none() {
             return Err(EngineStopped);
         }
-        self.stops.send(&self.commands, command, start_id)
+        if !self.events.admit(&mut command)? {
+            return Ok(());
+        }
+        let request = command.request_id();
+        self.stops
+            .send(&self.commands, command, start_id)
+            .inspect_err(|_| self.events.release_admission(request))
     }
 
     /// Shares the existing owner lock once with the app's draft store.
@@ -367,17 +410,26 @@ impl Engine {
     }
 }
 
-/// The engine no longer accepts commands.
+/// The engine did not accept a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EngineStopped;
+pub enum EngineSendError {
+    Stopped,
+    /// The command can be retried after reading more engine events.
+    Busy,
+}
 
-impl fmt::Display for EngineStopped {
+pub use EngineSendError::Stopped as EngineStopped;
+
+impl fmt::Display for EngineSendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the engine has stopped")
+        f.write_str(match self {
+            Self::Stopped => "the engine has stopped",
+            Self::Busy => "the engine is busy; read pending replies and retry the command",
+        })
     }
 }
 
-impl std::error::Error for EngineStopped {}
+impl std::error::Error for EngineSendError {}
 
 impl Drop for Engine {
     fn drop(&mut self) {

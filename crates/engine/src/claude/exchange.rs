@@ -21,6 +21,7 @@ use crate::driver::{Turn, progress::Progress};
 use crate::harness_process::Writes;
 use crate::question_replies::QuestionReplies;
 
+mod live;
 mod mode_wait;
 mod questions;
 mod startup;
@@ -126,44 +127,6 @@ impl<'a> Exchange<'a> {
         let write = write_prompt(self.connection, self.turn, prompt);
         let output = self.read_live();
         crate::harness_process::with_writer(write, output).await
-    }
-
-    async fn read_live(&mut self) -> Result<StopReason, Error> {
-        self.progress.received(self.turn);
-        let ownership_deadline = self.turn.silence_now() + Duration::from_secs(90);
-        loop {
-            if let Some(end) = self.end_after_mode.take() {
-                return end;
-            }
-            let quiet_at = self.progress.deadline(
-                self.turn,
-                !self.permissions.is_empty() || !self.questions.is_empty(),
-            );
-            tokio::select! {
-                biased;
-                Ok(()) = self.updates.changed() => self.sync_mode(false).await?,
-                result = self.writes.ended() => {
-                    result.map_err(Error::from)?;
-                    return Err(Error::ReaderStopped);
-                }
-                frame = next_output(self.turn, &mut self.queued, &mut self.route.frames) => {
-                    if let Some(reason) = self.read_frame(frame).await? {
-                        return Ok(reason);
-                    }
-                }
-                () = self.turn.silence_until(Some(ownership_deadline)), if !self.started => {
-                    return Err(Error::PromptUncertain);
-                }
-                () = self.turn.silence_until(quiet_at) => self.progress.stalled(self.turn),
-                Some(Ok((request, outcome))) = self.replies.join_next() => {
-                    self.answer_permission(&request, &outcome)?;
-                }
-                (id, reply, outcome) = self.questions.next() => {
-                    self.reply_to_question(&id, reply, outcome)?;
-                }
-            }
-            tokio::task::yield_now().await;
-        }
     }
 
     async fn read_frame(&mut self, frame: Option<Frame>) -> Result<Option<StopReason>, Error> {

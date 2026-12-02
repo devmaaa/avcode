@@ -1,7 +1,7 @@
 //! Saving the catalogues of installed harnesses. In-memory engines keep them
 //! for their own lifetime only.
 
-use avcode_events::{CatalogueKey, HarnessCatalogue};
+use avcode_events::HarnessCatalogue;
 
 use super::ThreadStore;
 use super::backend::{Backend, Tables};
@@ -20,11 +20,6 @@ impl ThreadStore {
         self.ask(move |store| store.save_harness_catalogue(catalogue))
             .await
     }
-
-    pub(crate) async fn remove_harness_catalogue(&self, key: CatalogueKey) -> Result<(), LogError> {
-        self.ask(move |store| store.remove_harness_catalogue(&key))
-            .await
-    }
 }
 
 impl Backend {
@@ -41,16 +36,6 @@ impl Backend {
             Tables::Memory(memory) => {
                 memory.catalogues.retain(|saved| saved.key != catalogue.key);
                 memory.catalogues.push(catalogue);
-                Ok(())
-            }
-        }
-    }
-
-    fn remove_harness_catalogue(&mut self, key: &CatalogueKey) -> Result<(), LogError> {
-        match &mut self.tables {
-            Tables::Disk(store) => Ok(retry_locked(|| store.remove_harness_catalogue(key))?),
-            Tables::Memory(memory) => {
-                memory.catalogues.retain(|saved| saved.key != *key);
                 Ok(())
             }
         }

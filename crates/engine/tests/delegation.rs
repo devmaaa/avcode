@@ -136,6 +136,7 @@ impl App {
             EngineEvent::ThreadReplay {
                 thread: id,
                 entries,
+                ..
             } if id == thread => Some(entries.clone()),
             _ => None,
         })
@@ -153,15 +154,17 @@ impl App {
     }
 
     fn answer(&self, thread: &ThreadId, id: PermissionId, option: &str) {
-        let _ = self.engine.send(Command::AnswerPermission {
-            reviewed_through: None,
-            thread: thread.clone(),
-            id,
-            request: None,
-            outcome: PermissionOutcome::Selected {
-                option: PermissionOptionId::new(option),
-            },
-        });
+        let _ = self
+            .engine
+            .answer_fixture_permission(Command::AnswerPermission {
+                reviewed_through: None,
+                thread: thread.clone(),
+                id,
+                request: None,
+                outcome: PermissionOutcome::Selected {
+                    option: PermissionOptionId::new(option),
+                },
+            });
     }
 
     async fn reply(&mut self, thread: &ThreadId, name: &str) -> DelegationReply {

@@ -1,6 +1,6 @@
 //! Translates ACP updates that cannot belong to the current prompt.
 
-use avcode_events::{NativeTimelineGapReason, ThreadEvent, ToolCallUpdate, ToolStatus};
+use avcode_events::{NativeTimelineGapReason, ThreadEvent, ToolStatus};
 use serde_json::Value;
 
 pub(super) mod decisions;
@@ -184,9 +184,10 @@ impl Live {
         let mut events = self
             .subagents
             .incomplete(NativeTimelineGapReason::DriverDisconnected);
-        events.extend(self.translator.running_tools().into_iter().map(|id| {
-            ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(id).status(ToolStatus::Unresolved))
-        }));
+        events.extend(
+            self.translator
+                .settle_tool_output(Some(ToolStatus::Unresolved)),
+        );
         events
     }
 

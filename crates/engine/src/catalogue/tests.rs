@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use avcode_events::{
-    CatalogueModel, HarnessDiscovery, Installation, LoginKind, LoginState, ProbeFailure,
-    ReasoningLevel,
+    CatalogueModel, HarnessDiscovery, Installation, LoginKind, LoginState, ProbeFailure, Readiness,
+    ReasoningLevel, VersionState,
 };
 
 use super::*;
@@ -36,16 +36,19 @@ fn codex(version: Option<&str>) -> HarnessCatalogue {
 
 fn discovered(harness: Harness, version: VersionState) -> DiscoveryResult {
     DiscoveryResult::Completed {
+        warning: None,
         harnesses: vec![HarnessDiscovery {
             harness,
             installations: vec![Installation {
                 executable: PathBuf::from("/bin/harness"),
                 real_path: PathBuf::from("/bin/harness"),
                 version,
+                readiness: Readiness::Ready,
                 login: LoginState::SignedIn {
                     kind: LoginKind::Unspecified,
                 },
             }],
+            ..HarnessDiscovery::default()
         }],
     }
 }
@@ -161,11 +164,14 @@ fn a_different_release_drops_the_saved_catalogue() {
         ),
     ] {
         let mut catalogues = Catalogues::new(vec![codex(saved)], Vec::new());
-        let emptied = catalogues.discovered(&discovered(Harness::Codex, found));
+        let emptied = catalogues.discovered(&discovered(Harness::Codex, found), &[], |_| None);
         assert_eq!(
             emptied,
             if dropped {
-                vec![HarnessCatalogue::empty(key)]
+                vec![HarnessCatalogue {
+                    stale: true,
+                    ..HarnessCatalogue::empty(key)
+                }]
             } else {
                 Vec::new()
             }
@@ -174,7 +180,11 @@ fn a_different_release_drops_the_saved_catalogue() {
         assert_eq!(catalogues.version(Harness::Codex), version);
     }
     let mut catalogues = Catalogues::new(vec![codex(Some("1"))], Vec::new());
-    assert!(catalogues.discovered(&DiscoveryResult::Disabled).is_empty());
+    assert!(
+        catalogues
+            .discovered(&DiscoveryResult::Disabled, &[], |_| None)
+            .is_empty()
+    );
     assert!(catalogues.get(&key).is_some());
 }
 
@@ -246,4 +256,54 @@ fn a_reporter_stamps_the_key_release_and_time() {
     assert_eq!(sent.key, key);
     assert_eq!(sent.harness_version.as_deref(), Some("2.1.322"));
     assert!(sent.reported_at_ms > 0);
+}
+
+#[test]
+fn saved_model_choices_go_stale_when_file_or_sign_in_changes() {
+    let found = discovered(
+        Harness::Codex,
+        VersionState::Known {
+            version: "0.171.0".into(),
+        },
+    );
+    let original = CatalogueInstallation {
+        file: "device:old".into(),
+        login: Some(LoginState::SignedIn {
+            kind: LoginKind::SubscriptionLogin,
+        }),
+    };
+    for (current, stale) in [
+        (original.clone(), false),
+        (
+            CatalogueInstallation {
+                file: "device:new".into(),
+                ..original.clone()
+            },
+            true,
+        ),
+        (
+            CatalogueInstallation {
+                login: Some(LoginState::NotSignedIn),
+                ..original.clone()
+            },
+            true,
+        ),
+        (
+            CatalogueInstallation {
+                login: None,
+                ..original.clone()
+            },
+            false,
+        ),
+    ] {
+        let mut saved = codex(Some("0.171.0"));
+        saved.installation = Some(original.clone());
+        let key = saved.key;
+        let mut catalogues = Catalogues::new(vec![saved], Vec::new());
+        let invalidated = catalogues.discovered(&found, &[], |_| Some(current.clone()));
+        assert_eq!(!invalidated.is_empty(), stale);
+        assert_eq!(catalogues.get(&key).is_none(), stale);
+        assert_eq!(catalogues.list()[0].stale, stale);
+        assert_eq!(catalogues.wanted(&key, Some("0.171.0")), stale);
+    }
 }

@@ -1,7 +1,8 @@
 use super::*;
 use crate::codex::settings::Settings;
 use avcode_events::{
-    PermissionMode, PermissionOptionId, PermissionOutcome, ToolCallContent, ToolKind, ToolStatus,
+    PermissionMode, PermissionOptionId, PermissionOutcome, ToolCall, ToolCallContent, ToolKind,
+    ToolStatus,
 };
 use serde_json::json;
 
@@ -232,20 +233,19 @@ fn reports_the_command_output_and_exit_status() {
         })
         .collect();
     assert_eq!(updates.len(), 3);
-    assert_eq!(
-        updates[0].content,
-        Some(vec![ToolCallContent::Terminal {
-            exit_code: None,
-            output: "hel".into()
-        }])
-    );
-    assert_eq!(
-        updates[1].content,
-        Some(vec![ToolCallContent::Terminal {
-            exit_code: None,
-            output: "hello".into()
-        }])
-    );
+    let mut running = call.clone();
+    for (update, (suffix, projected)) in updates.iter().zip([("hel", "hel"), ("lo", "hello")]) {
+        assert!(update.content.is_none());
+        assert_eq!(update.terminal_patch.as_ref().unwrap().text, suffix);
+        running.apply(update);
+        assert_eq!(
+            running.content,
+            [ToolCallContent::Terminal {
+                exit_code: None,
+                output: projected.into(),
+            }]
+        );
+    }
     assert_eq!(
         updates[2].content,
         Some(vec![
@@ -262,7 +262,7 @@ fn reports_the_command_output_and_exit_status() {
 }
 
 #[test]
-fn streams_a_cumulative_normalized_tail_and_settles_only_unfinished_items() {
+fn streams_terminal_edits_and_settles_only_unfinished_items() {
     let trace = replay(
         include_str!("../../../tests/recorded-sessions/codex/terminal-tail.ndjson"),
         "turn-1",
@@ -277,13 +277,15 @@ fn streams_a_cumulative_normalized_tail_and_settles_only_unfinished_items() {
     };
     let finished = updates("done");
     assert_eq!(finished.len(), 4);
+    let mut tool = ToolCall::new(finished[0].id.clone(), "Run command", ToolKind::Execute);
     for (index, (update, expected)) in finished
         .iter()
         .zip(["first\n", "first\n10%", "first\n100%", "first\n100%"])
         .enumerate()
     {
+        tool.apply(update);
         assert_eq!(
-            update.content.as_ref().unwrap()[0],
+            tool.content[0],
             ToolCallContent::Terminal {
                 exit_code: (index == 3).then_some(0),
                 output: expected.into()

@@ -15,8 +15,13 @@ use crate::permission_target as target;
 use super::super::approval::Kind;
 use super::super::protocol::identity;
 use super::diffs;
-use super::terminal::Terminal;
 use super::{Translation, field, presentation};
+
+mod commands;
+mod plan_output;
+
+use commands::CommandOutput;
+use plan_output::PlanOutput;
 
 const MAX_GRANT_COMMAND_BYTES: usize = 4096;
 
@@ -29,15 +34,9 @@ pub(super) struct Tools {
     next_order: usize,
     commands: HashMap<ToolCallId, CommandOutput>,
     pending_edits: HashMap<ToolCallId, Vec<String>>,
-    plans: HashSet<ToolCallId>,
+    plans: HashMap<ToolCallId, PlanOutput>,
     denied: HashMap<ToolCallId, String>,
     mcp: HashSet<ToolCallId>,
-}
-
-#[derive(Default)]
-struct CommandOutput {
-    terminal: Terminal,
-    actions: Vec<ToolCallContent>,
 }
 
 impl Tools {
@@ -100,6 +99,10 @@ impl Tools {
         }
     }
 
+    pub(super) fn retained_command(&self, id: &ToolCallId) -> Option<Vec<ToolCallContent>> {
+        self.commands.get(id).and_then(CommandOutput::retained)
+    }
+
     pub(super) fn command_snapshot(&mut self, id: ToolCallId, item: &Value) -> Translation {
         if self.announced.contains(&id) {
             Translation::default()
@@ -128,46 +131,6 @@ impl Tools {
         Translation::with(ThreadEvent::ToolCallUpdate(update))
     }
 
-    pub(super) fn output(&mut self, id: ToolCallId, delta: &str) -> Translation {
-        if delta.is_empty() || self.settled.contains(&id) || self.denied.contains_key(&id) {
-            return Translation::default();
-        }
-        let mut result = Translation::default();
-        self.ensure(&id, "Run command", ToolKind::Execute, &mut result);
-        let output = self.commands.entry(id.clone()).or_default();
-        output.terminal.push(delta);
-        result.events.push(ThreadEvent::ToolCallUpdate(
-            ToolCallUpdate::new(id)
-                .status(ToolStatus::InProgress)
-                .content(output.content(None)),
-        ));
-        result
-    }
-
-    fn command(&mut self, id: &ToolCallId, item: &Value, finished: bool) -> Vec<ToolCallContent> {
-        let mut output = self.commands.remove(id).unwrap_or_default();
-        if item["commandActions"].is_array() {
-            output.actions = presentation::command_actions(&item["commandActions"]);
-        }
-        if let Some(aggregate) = item["aggregatedOutput"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-        {
-            output.terminal = Terminal::default();
-            output.terminal.push(aggregate);
-        }
-        let exit_code = finished.then(|| item["exitCode"].as_i64()).flatten();
-        let mut content = output.content(exit_code);
-        if !finished {
-            self.commands.insert(id.clone(), output);
-        } else if let Some(code) = exit_code {
-            content.push(ToolCallContent::Text {
-                text: format!("Exit status {code}"),
-            });
-        }
-        content
-    }
-
     pub(super) fn patch(&mut self, id: ToolCallId, changes: &Value) -> Translation {
         self.track_edits(&id, changes, false);
         let (content, locations) = diffs::changes(changes);
@@ -182,7 +145,7 @@ impl Tools {
 
     pub(super) fn plan(&mut self, id: ToolCallId, text: &str, finished: bool) -> Translation {
         if self.settled.contains(&id)
-            || (text.is_empty() && (!finished || !self.plans.contains(&id)))
+            || (text.is_empty() && (!finished || !self.plans.contains_key(&id)))
         {
             return Translation::default();
         }
@@ -190,19 +153,21 @@ impl Tools {
         self.ensure(&id, "Proposed plan", ToolKind::Think, &mut result);
         if finished {
             let mut update = ToolCallUpdate::new(id.clone()).status(ToolStatus::Completed);
-            if !text.is_empty() {
-                update.content = Some(vec![ToolCallContent::Text { text: text.into() }]);
-            }
+            update.content = if text.is_empty() {
+                self.plans.remove(&id).and_then(|plan| plan.retained())
+            } else {
+                self.plans.remove(&id);
+                Some(vec![ToolCallContent::Text { text: text.into() }])
+            };
             result.events.push(ThreadEvent::ToolCallUpdate(update));
             self.active.remove(&id);
-            self.plans.remove(&id);
             self.settled.insert(id);
         } else {
-            self.plans.insert(id.clone());
-            result.events.push(ThreadEvent::ProposedPlanChunk {
-                id,
-                text: text.into(),
-            });
+            result.tool_progress = !text.is_empty();
+            self.plans
+                .entry(id.clone())
+                .or_default()
+                .save(id, text, &mut result.events);
         }
         result
     }
@@ -380,7 +345,14 @@ impl Tools {
             .into_iter()
             .map(|(id, _)| {
                 self.settled.insert(id.clone());
-                ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(id).status(status))
+                let content = self
+                    .commands
+                    .remove(&id)
+                    .and_then(|output| output.retained())
+                    .or_else(|| self.plans.remove(&id).and_then(|plan| plan.retained()));
+                let mut update = ToolCallUpdate::new(id).status(status);
+                update.content = content;
+                ThreadEvent::ToolCallUpdate(update)
             })
             .collect();
         Translation {
@@ -498,26 +470,6 @@ fn status(item: &Value, finished: bool) -> ToolStatus {
         _ if item["success"].as_bool() == Some(false) => ToolStatus::Failed,
         _ if finished => ToolStatus::Completed,
         _ => ToolStatus::InProgress,
-    }
-}
-
-impl CommandOutput {
-    fn content(&self, exit_code: Option<i64>) -> Vec<ToolCallContent> {
-        let mut content = self.actions.clone();
-        let output = self.terminal.text();
-        let omitted = self.terminal.omitted_bytes();
-        if omitted > 0 {
-            content.push(ToolCallContent::TerminalOmitted {
-                omitted_bytes: omitted as u64,
-            });
-        }
-        if !output.is_empty() || exit_code.is_some() {
-            content.push(ToolCallContent::Terminal {
-                exit_code,
-                output: output.into(),
-            });
-        }
-        content
     }
 }
 

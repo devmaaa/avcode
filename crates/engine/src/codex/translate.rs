@@ -32,6 +32,7 @@ pub(super) struct Translation {
     pub(super) events: Vec<ThreadEvent>,
     pub(super) action: Option<Action>,
     pub(super) notice: Option<&'static str>,
+    pub(super) tool_progress: bool,
     pub(super) interrupted_children: Vec<String>,
     pub(super) async_questions: Vec<super::async_questions::Offer>,
 }
@@ -97,11 +98,11 @@ impl Translator {
     }
 
     pub(super) fn settle_background(&self) -> Vec<ThreadEvent> {
-        self.root.background.settle()
+        self.root.background.settle(&self.root.tools)
     }
 
     pub(super) fn drain_background(&mut self) -> Vec<ThreadEvent> {
-        std::mem::take(&mut self.root.background).settle()
+        std::mem::take(&mut self.root.background).settle(&self.root.tools)
     }
 
     pub(super) fn retire(mut self) -> Self {
@@ -135,9 +136,9 @@ impl Activity {
             "item/agentMessage/delta" => self.text.delta(params, TextKind::Answer),
             "item/reasoning/summaryTextDelta" => self.text.delta(params, TextKind::Summary),
             "item/reasoning/textDelta" => self.text.delta(params, TextKind::Reasoning),
-            "item/commandExecution/outputDelta" => {
-                self.with_tool(params, |tools, id| tools.output(id, field(params, "delta")))
-            }
+            "item/commandExecution/outputDelta" => self.with_tool(params, |tools, id| {
+                tools.output(&id, field(params, "delta"))
+            }),
             "item/mcpToolCall/progress" => self.with_tool(params, |tools, id| {
                 tools.mcp_progress(id, field(params, "message"))
             }),
@@ -376,6 +377,7 @@ impl Activity {
 impl Translation {
     fn append(&mut self, other: Self) {
         self.events.extend(other.events);
+        self.tool_progress |= other.tool_progress;
         self.interrupted_children.extend(other.interrupted_children);
         self.async_questions.extend(other.async_questions);
         self.notice = self.notice.or(other.notice);

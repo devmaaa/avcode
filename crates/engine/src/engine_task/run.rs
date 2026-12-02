@@ -1,6 +1,6 @@
 //! Selects work for the engine task.
 
-use avcode_events::{DiscoveryResult, EngineEvent};
+use avcode_events::{DiscoveryResult, EngineEvent, Harness};
 use tokio::sync::mpsc;
 
 use crate::catalogue::Report;
@@ -40,8 +40,8 @@ impl EngineTask {
 
     async fn harness_news(&mut self, news: HarnessNews) {
         match news {
-            HarnessNews::Discovered(result) => {
-                self.catalogues_discovered(&result).await;
+            HarnessNews::Discovered((result, stale)) => {
+                self.catalogues_discovered(&result, &stale).await;
                 self.publish(EngineEvent::DiscoveryFinished { result })
                     .await;
             }
@@ -52,7 +52,7 @@ impl EngineTask {
 
 /// What the engine learns about harnesses: a discovery result or a catalogue.
 enum HarnessNews {
-    Discovered(DiscoveryResult),
+    Discovered((DiscoveryResult, Vec<Harness>)),
     Catalogue(Report),
 }
 

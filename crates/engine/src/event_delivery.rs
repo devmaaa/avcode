@@ -5,26 +5,38 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use avcode_events::{EngineEvent, RejectionKind};
+use avcode_events::{Command, EngineEvent, RejectionKind, RequestId};
 use serde::Serialize;
 use tokio::sync::Notify;
 
+mod admission;
+use admission::{Admissions, Reservation, anonymous_reply};
+
 pub(crate) const CAPACITY: usize = 512;
 const REPLY_CAPACITY: usize = 64;
-// One slot each for the lag notice and the latest discovery result.
-const UPDATE_CAPACITY: usize = CAPACITY - REPLY_CAPACITY - 2;
+// The app keeps at most 48 commands in flight, with part of its own limit
+// reserved for Stop and answers. An opening can publish two replies.
+// Leave one slot each for lag, discovery and a capacity notification.
+const UPDATE_CAPACITY: usize = CAPACITY - REPLY_CAPACITY - 3;
 const DISCOVERY_BYTES: usize = 64 * 1024;
 const UPDATE_BYTES: usize = 16 * 1024 * 1024;
 const BYTE_CAPACITY: usize = 32 * 1024 * 1024;
 const BUFFER_BYTES: usize = BYTE_CAPACITY - DISCOVERY_BYTES;
+const CONTROL_REPLY_BYTES: usize = 2 * 1024;
+const DATA_REPLY_BYTES: usize = BUFFER_BYTES - REPLY_CAPACITY * CONTROL_REPLY_BYTES;
 const BATCH_LIMIT: usize = 128;
 
 #[derive(Debug, Default)]
 struct Queue {
-    events: VecDeque<(EngineEvent, usize)>,
+    events: VecDeque<(EngineEvent, usize, Kind)>,
     updates: Charge,
     replies: Charge,
+    admissions: Admissions,
+    backpressured: bool,
+    capacity_notice: bool,
     lagged: bool,
+    #[cfg(feature = "snapshots")]
+    peak: usize,
     closed: bool,
 }
 
@@ -57,13 +69,14 @@ impl Charge {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Update,
     List,
     Discovery,
     Reply,
     Lagged,
+    Capacity,
 }
 
 fn kind(event: &EngineEvent) -> Kind {
@@ -78,6 +91,7 @@ fn kind(event: &EngineEvent) -> Kind {
         EngineEvent::ThreadList { .. } => Kind::List,
         EngineEvent::DiscoveryFinished { .. } => Kind::Discovery,
         EngineEvent::ThreadStreamLagged => Kind::Lagged,
+        EngineEvent::CommandCapacityAvailable => Kind::Capacity,
         EngineEvent::ThreadStarted {
             request: Some(_), ..
         }
@@ -85,6 +99,7 @@ fn kind(event: &EngineEvent) -> Kind {
         | EngineEvent::ThreadReplayPage { .. }
         | EngineEvent::ToolContent { .. }
         | EngineEvent::PermissionReview { .. }
+        | EngineEvent::CommandCompleted { .. }
         | EngineEvent::PromptAccepted { .. }
         | EngineEvent::ModelChoiceAccepted { .. }
         | EngineEvent::TurnStopAccepted { .. }
@@ -127,16 +142,76 @@ impl Drop for EventSender {
 }
 
 impl EventSender {
+    /// Returns whether the command needs to be forwarded to the engine task.
+    pub(crate) fn admit(&self, command: &mut Command) -> Result<bool, crate::EngineSendError> {
+        let mut queue = self.0.lock();
+        if queue.closed {
+            return Err(crate::EngineStopped);
+        }
+        let queued = queue.replies.count;
+        match queue.admissions.reserve(command, queued) {
+            Some(Reservation::Forward) => Ok(true),
+            Some(Reservation::DuplicateWaiting) => Ok(false),
+            Some(Reservation::DuplicateReady(request)) => {
+                self.0.duplicate_start_reply(&mut queue, request);
+                Ok(false)
+            }
+            None => {
+                queue.backpressured = true;
+                Err(crate::EngineSendError::Busy)
+            }
+        }
+    }
+
+    pub(crate) fn release_admission(&self, request: Option<RequestId>) {
+        let mut queue = self.0.lock();
+        queue.admissions.cancel(request);
+        self.0.capacity_available(&mut queue);
+    }
+
+    pub(crate) fn complete_command(&self, request: Option<RequestId>) {
+        let Some(request) = request else {
+            return;
+        };
+        let mut queue = self.0.lock();
+        if !queue.closed && queue.admissions.complete_from_log(request) {
+            let event = EngineEvent::CommandCompleted { request };
+            let size = serialized_size(&event);
+            self.0.offer(&mut queue, event, size);
+        }
+    }
+
     pub(crate) async fn publish(&self, event: EngineEvent) {
         self.publish_from_writer(event);
     }
 
     pub(crate) fn publish_from_writer(&self, event: EngineEvent) {
-        let size = serialized_size(&event);
+        self.publish_bounded(event);
+    }
+
+    pub(crate) fn publish_bounded(&self, event: EngineEvent) -> bool {
+        let expects_evidence = matches!(event, EngineEvent::PermissionReview { .. });
+        let (event, size) = bounded_evidence_reply(event);
         let mut queue = self.0.lock();
+        let was_completion = matches!(event, EngineEvent::CommandCompleted { .. });
+        let (event, size) = bounded_reply(event, size, queue.replies.bytes);
+        let has_evidence = matches!(event, EngineEvent::PermissionReview { .. })
+            && (queue.admissions.expects(event.request_id())
+                || queue.has_unreserved_reply_space(size));
         if !queue.closed {
+            if !was_completion && matches!(event, EngineEvent::CommandCompleted { .. }) {
+                self.0.lag(&mut queue);
+            }
             self.0.offer(&mut queue, event, size);
         }
+        !queue.closed && (!expects_evidence || has_evidence)
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn snapshot_peak_depth(&self) -> usize {
+        let mut queue = self.0.lock();
+        let depth = queue.events.len();
+        std::mem::replace(&mut queue.peak, depth)
     }
 
     pub(crate) fn close(&self) {
@@ -152,21 +227,30 @@ impl Delivery {
     }
 
     fn offer(&self, queue: &mut Queue, event: EngineEvent, size: usize) {
+        if let Some((anonymous, duplicates)) = queue.admissions.take(&event) {
+            let request = event.request_id();
+            self.admitted_reply(queue, event, size, anonymous);
+            if let Some(request) = request {
+                for _ in 0..duplicates {
+                    self.duplicate_start_reply(queue, request);
+                }
+            }
+            return;
+        }
         match kind(&event) {
             Kind::Update if queue.lagged => {}
             Kind::Update => self.update(queue, event, size, UPDATE_BYTES),
             Kind::List => self.list(queue, event, size),
             Kind::Discovery if size <= DISCOVERY_BYTES => {
-                queue
-                    .events
-                    .retain(|(event, _)| kind(event) != Kind::Discovery);
-                self.push(queue, event, size);
+                queue.events.retain(|(_, _, kind)| *kind != Kind::Discovery);
+                self.push(queue, event, size, Kind::Discovery);
             }
             Kind::Discovery => {
                 log::warn!("the discovery result exceeded the engine event size limit");
             }
-            Kind::Reply => self.reply(queue, size, event),
+            Kind::Reply => self.unaddressed_reply(queue, event, size),
             Kind::Lagged => self.lag(queue),
+            Kind::Capacity => self.capacity_available(queue),
         }
     }
 
@@ -174,7 +258,8 @@ impl Delivery {
         let available = (BUFFER_BYTES - queue.replies.bytes).min(byte_limit);
         if queue.updates.fits(size, UPDATE_CAPACITY, available) {
             queue.updates.add(size);
-            self.push(queue, event, size);
+            let kind = kind(&event);
+            self.push(queue, event, size, kind);
         } else {
             self.lag(queue);
         }
@@ -190,38 +275,82 @@ impl Delivery {
                 kind: RejectionKind::Storage,
                 reason: "The thread list exceeded the engine event size limit.".into(),
             };
-            self.reply(queue, serialized_size(&rejection), rejection);
+            let size = serialized_size(&rejection);
+            self.unaddressed_reply(queue, rejection, size);
         } else {
             self.update(queue, event, size, BUFFER_BYTES);
         }
     }
 
-    fn reply(&self, queue: &mut Queue, size: usize, event: EngineEvent) {
-        if queue.replies.fits(size, REPLY_CAPACITY, BUFFER_BYTES) {
-            if queue.updates.bytes + queue.replies.bytes + size > BUFFER_BYTES {
-                self.lag(queue);
-            }
-            queue.replies.add(size);
-            self.push(queue, event, size);
+    fn admitted_reply(&self, queue: &mut Queue, event: EngineEvent, size: usize, anonymous: bool) {
+        let event = if anonymous {
+            anonymous_reply(event)
         } else {
-            log::warn!("a command reply could not be queued; closing the app's event stream");
-            self.close_queue(queue);
+            Some(event)
+        };
+        if let Some(event) = event {
+            self.reply(queue, event, size);
+        } else {
+            self.capacity_available(queue);
+        }
+    }
+
+    fn unaddressed_reply(&self, queue: &mut Queue, event: EngineEvent, size: usize) {
+        if queue.has_unreserved_reply_space(size) {
+            self.reply(queue, event, size);
+        } else {
+            self.lag(queue);
+        }
+    }
+
+    fn duplicate_start_reply(&self, queue: &mut Queue, request: RequestId) {
+        let event = EngineEvent::CommandRejected {
+            thread: None,
+            request: Some(request),
+            kind: RejectionKind::Other,
+            reason: "a start with this request id is already pending".into(),
+        };
+        let size = serialized_size(&event);
+        self.reply(queue, event, size);
+    }
+
+    fn reply(&self, queue: &mut Queue, event: EngineEvent, size: usize) {
+        if queue.updates.bytes + queue.replies.bytes + size > BUFFER_BYTES {
+            self.lag(queue);
+        }
+        queue.replies.add(size);
+        self.push(queue, event, size, Kind::Reply);
+    }
+
+    fn capacity_available(&self, queue: &mut Queue) {
+        if queue.backpressured && !queue.capacity_notice && !queue.closed {
+            queue.capacity_notice = true;
+            self.push(
+                queue,
+                EngineEvent::CommandCapacityAvailable,
+                0,
+                Kind::Capacity,
+            );
         }
     }
 
     fn lag(&self, queue: &mut Queue) {
         queue
             .events
-            .retain(|(event, _)| !matches!(kind(event), Kind::Update | Kind::List));
+            .retain(|(_, _, kind)| !matches!(kind, Kind::Update | Kind::List));
         queue.updates = Charge::default();
         if !queue.lagged {
             queue.lagged = true;
-            self.push(queue, EngineEvent::ThreadStreamLagged, 0);
+            self.push(queue, EngineEvent::ThreadStreamLagged, 0, Kind::Lagged);
         }
     }
 
-    fn push(&self, queue: &mut Queue, event: EngineEvent, size: usize) {
-        queue.events.push_back((event, size));
+    fn push(&self, queue: &mut Queue, event: EngineEvent, size: usize, kind: Kind) {
+        queue.events.push_back((event, size, kind));
+        #[cfg(feature = "snapshots")]
+        {
+            queue.peak = queue.peak.max(queue.events.len());
+        }
         self.readable.notify_one();
     }
 
@@ -235,15 +364,72 @@ impl Delivery {
     }
 
     fn pop(&self, queue: &mut Queue) -> Option<EngineEvent> {
-        let (event, size) = queue.events.pop_front()?;
-        match kind(&event) {
+        let (event, size, kind) = queue.events.pop_front()?;
+        match kind {
             Kind::Update | Kind::List => queue.updates.remove(size),
             Kind::Reply => queue.replies.remove(size),
             Kind::Lagged => queue.lagged = false,
+            Kind::Capacity => {
+                queue.capacity_notice = false;
+                queue.backpressured = false;
+            }
             Kind::Discovery => {}
         }
         Some(event)
     }
+}
+
+impl Queue {
+    fn has_unreserved_reply_space(&self, size: usize) -> bool {
+        self.replies.fits(
+            size,
+            REPLY_CAPACITY - self.admissions.reserved(),
+            DATA_REPLY_BYTES,
+        )
+    }
+}
+
+fn bounded_reply(event: EngineEvent, size: usize, buffered: usize) -> (EngineEvent, usize) {
+    if size <= CONTROL_REPLY_BYTES || size.saturating_add(buffered) <= DATA_REPLY_BYTES {
+        return (event, size);
+    }
+    let Some(request) = event.request_id() else {
+        return (event, size);
+    };
+    let event = match event {
+        EngineEvent::ThreadList { .. }
+        | EngineEvent::ThreadReplay { .. }
+        | EngineEvent::ThreadReplayPage { .. }
+        | EngineEvent::PermissionReview { .. }
+        | EngineEvent::ToolContent { .. }
+        | EngineEvent::HarnessCatalogues { .. } => EngineEvent::CommandRejected {
+            thread: reply_thread(&event),
+            request: Some(request),
+            kind: RejectionKind::Busy,
+            reason: "The reply could not be buffered. Retry this read.".into(),
+        },
+        EngineEvent::CommandRejected { kind, .. } => EngineEvent::CommandRejected {
+            thread: reply_thread(&event),
+            request: Some(request),
+            kind,
+            reason: "The engine rejected the command.".into(),
+        },
+        _ => EngineEvent::CommandCompleted { request },
+    };
+    let size = serialized_size(&event);
+    (event, size)
+}
+
+fn reply_thread(event: &EngineEvent) -> Option<avcode_events::ThreadId> {
+    let thread = match event {
+        EngineEvent::ThreadReplay { thread, .. }
+        | EngineEvent::ThreadReplayPage { thread, .. }
+        | EngineEvent::PermissionReview { thread, .. }
+        | EngineEvent::ToolContent { thread, .. } => Some(thread),
+        EngineEvent::CommandRejected { thread, .. } => thread.as_ref(),
+        _ => None,
+    };
+    thread.filter(|id| id.0.len() < 128).cloned()
 }
 
 impl EngineEvents {
@@ -283,6 +469,54 @@ impl Drop for EngineEvents {
     fn drop(&mut self) {
         self.0.close();
     }
+}
+
+fn bounded_evidence_reply(event: EngineEvent) -> (EngineEvent, usize) {
+    let size = serialized_size(&event);
+    if size > avcode_events::MAX_DECISION_REPLY_BYTES
+        && let EngineEvent::PermissionReview {
+            thread, request, ..
+        }
+        | EngineEvent::ToolContent {
+            thread, request, ..
+        } = event
+    {
+        let rejection = EngineEvent::CommandRejected {
+            thread: Some(thread),
+            request: Some(request),
+            kind: RejectionKind::Storage,
+            reason: "The saved evidence exceeded the review limit.".into(),
+        };
+        let size = serialized_size(&rejection);
+        (rejection, size)
+    } else {
+        (event, size)
+    }
+}
+
+#[cfg(test)]
+mod reply_tests;
+
+#[cfg(test)]
+#[test]
+fn one_oversize_original_is_rejected_without_closing_the_stream() {
+    use avcode_events::{RequestId, Seq, ThreadId};
+
+    let (sender, mut events) = channel();
+    let thread = ThreadId::new("waiting");
+    sender.publish_from_writer(EngineEvent::ToolContent {
+        thread: thread.clone(),
+        seq: Seq::FIRST,
+        request: RequestId(1),
+        content: None,
+        raw_input: Some("\n".repeat(avcode_events::MAX_DECISION_REPLY_BYTES / 2)),
+    });
+    assert!(
+        matches!(events.try_recv(), Some(EngineEvent::CommandRejected {
+        thread: Some(owner), request: Some(RequestId(1)), kind: RejectionKind::Storage, ..
+    }) if owner == thread)
+    );
+    assert!(!sender.0.lock().closed);
 }
 
 pub(crate) fn serialized_size(value: &impl Serialize) -> usize {
@@ -329,7 +563,7 @@ fn a_stalled_reader_keeps_its_reply_and_can_read_again_after_100000_updates() {
         sender.publish_from_writer(EngineEvent::ThreadSummaryChanged { summary });
         let queue = sender.0.lock();
         assert!(queue.events.len() <= CAPACITY);
-        assert!(queue.events.iter().map(|(_, size)| size).sum::<usize>() <= BYTE_CAPACITY);
+        assert!(queue.events.iter().map(|(_, size, _)| size).sum::<usize>() <= BYTE_CAPACITY);
     }
     assert!(
         !sender.0.lock().closed,

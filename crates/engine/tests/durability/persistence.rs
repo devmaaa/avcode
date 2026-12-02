@@ -161,7 +161,7 @@ async fn replay_preserves_corrupt_rows_and_reports_bounded_sequence_gaps() {
     let raw = Connection::open(&path).unwrap();
     raw.execute_batch(
         "PRAGMA ignore_check_constraints=ON;
-         INSERT INTO thread_log VALUES
+         INSERT INTO thread_log (thread_id, seq, time_ms, event_json) VALUES
            ('corrupt',1,1,'{\"type\":\"message_chunk\",\"text\":\"before\"}'),
            ('corrupt',2,2,'{malformed'),
            ('corrupt',3,3,'{\"type\":\"unrecognized\",\"value\":9}'),

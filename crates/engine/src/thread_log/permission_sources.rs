@@ -79,13 +79,6 @@ impl Sources {
         }
     }
 
-    pub(super) fn first(&self) -> Option<Seq> {
-        self.opening
-            .into_iter()
-            .chain(self.early.addresses().into_iter().flatten())
-            .min()
-    }
-
     pub(super) fn complete(&self) -> bool {
         self.opening.is_some() && !self.lost_chunks
     }
@@ -117,18 +110,5 @@ impl Sources {
         addresses.sort_unstable();
         addresses.dedup();
         addresses
-    }
-}
-
-impl Fields {
-    fn addresses(&self) -> [Option<Seq>; 6] {
-        [
-            self.title,
-            self.kind,
-            self.content,
-            self.locations,
-            self.input,
-            self.status,
-        ]
     }
 }

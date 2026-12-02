@@ -87,6 +87,10 @@ async fn a_prompt_stays_open_past_two_minutes_without_output() {
     sender.send(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Work resumed."}}}}"#.to_vec()).await.unwrap();
     tokio::select! {
         result = &mut run => panic!("resumed work ended the prompt: {result:?}"),
+        event = events.recv() => assert!(matches!(event, Some(TurnOutput::Event(ThreadEvent::EngineNotice { text })) if text == "avcode is still waiting for Antigravity to finish the prompt.")),
+    }
+    tokio::select! {
+        result = &mut run => panic!("resumed work ended the prompt: {result:?}"),
         event = events.recv() => assert!(matches!(event, Some(TurnOutput::Event(ThreadEvent::TurnProgress { stalled: false })))),
     }
     sender.send(recording.next().unwrap()).await.unwrap();

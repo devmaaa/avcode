@@ -18,6 +18,8 @@ use crate::turn_stop::TurnEndCommit;
 mod chunks;
 #[path = "native.rs"]
 mod native;
+#[path = "permission_read.rs"]
+mod permission_read;
 #[path = "permission_review.rs"]
 mod permission_review;
 #[path = "permission_sources.rs"]
@@ -31,6 +33,7 @@ pub(crate) struct ThreadLogRecorder {
     events: EventSender,
     native: native::Ownership,
     reviews: permission_review::Reviews,
+    permission_read: Option<permission_read::Read>,
     model_choice: ModelChoice,
     working_directory: Option<String>,
     reported_model: Option<String>,
@@ -51,6 +54,7 @@ impl ThreadLogRecorder {
             events,
             native: native::Ownership::default(),
             reviews: permission_review::Reviews::default(),
+            permission_read: None,
             model_choice: ModelChoice::default(),
             working_directory: None,
             reported_model: None,
@@ -131,84 +135,166 @@ impl ThreadLogRecorder {
             && self.reviews.current(id, reviewed_through, granting)
     }
 
-    pub(crate) async fn read_permission_review(&mut self, id: PermissionId, seq: Seq) {
-        let Some(request) = self.request else { return };
-        if let Some(scan) = self.reviews.begin_scan(&id, seq) {
-            self.scan_permission_sources(scan).await;
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn fixture_permission_version(
+        &mut self,
+        id: &PermissionId,
+        version: Option<Seq>,
+        fixture: bool,
+    ) -> Option<Seq> {
+        if fixture {
+            let issued = self.reviews.issue_fixture_version(id);
+            version.or(issued)
+        } else {
+            version
         }
-        let Some((addresses, mut version, other_waiting)) = self.reviews.evidence(&id, seq) else {
-            self.reject(
-                RejectionKind::PermissionNotWaiting,
-                "The permission no longer waits.",
-            )
-            .await;
-            return;
-        };
-        let entries = self
-            .store
-            .read_permission_entries(self.id.clone(), addresses)
-            .await;
-        let entries = match entries {
-            Ok((entries, originals_match)) if entries.iter().any(|entry| {
-                entry.seq == seq && matches!(&entry.event, ThreadEvent::PermissionRequest { id: saved, .. } if saved == &id)
-            }) => {
-                if !originals_match {
-                    version = None;
-                }
-                entries
-            }
-            _ => {
-                version = None;
-                Vec::new()
-            }
-        };
-        self.reviews.issued(&id, version);
-        self.publish(EngineEvent::PermissionReview {
-            thread: self.id.clone(),
-            id,
-            seq,
-            request,
-            version,
-            other_waiting,
-            entries,
-        })
-        .await;
     }
 
-    async fn scan_permission_sources(&mut self, mut scan: permission_review::Scan) {
-        let through = Seq(self.next_seq.0.saturating_sub(1));
-        let mut after = Seq(scan.since.0.saturating_sub(1));
-        let started = std::time::Instant::now();
-        for _ in 0..512 {
-            if started.elapsed() > std::time::Duration::from_secs(2) {
-                break;
-            }
-            let Ok(page) = self
-                .store
-                .read_permission_scan(self.id.clone(), after, through)
-                .await
-            else {
-                break;
+    pub(crate) fn read_permission_review(&mut self, id: PermissionId, seq: Seq) {
+        let Some(request) = self.request else { return };
+        let Some(revision) = self.reviews.revision(&id, seq) else {
+            self.reject_review(
+                request,
+                RejectionKind::PermissionNotWaiting,
+                "The permission no longer waits.",
+            );
+            return;
+        };
+        if let Some(previous) = self.permission_read.take() {
+            self.reject_review(
+                previous.request,
+                RejectionKind::Storage,
+                "The permission review was replaced.",
+            );
+        }
+        if let Some(scan) = self.reviews.begin_scan(&id, seq) {
+            let through = Seq(self.next_seq.0.saturating_sub(1));
+            let plan = permission_read::Plan::Scan {
+                scan: Box::new(scan),
+                through,
             };
-            for entry in &page.entries {
-                scan.observe(entry);
-            }
-            for gap in &page.gaps {
-                scan.gap(gap.last);
-            }
-            let Some(next) = page
-                .entries
-                .last()
-                .map(|entry| entry.seq)
-                .max(page.gaps.last().map(|gap| gap.last))
-            else {
-                break;
-            };
-            if next >= through {
+            self.permission_read = Some(permission_read::Read::new(
+                (id, seq, request, revision),
+                self.store.clone(),
+                self.id.clone(),
+                plan,
+            ));
+        } else {
+            self.read_exact_permission(id, seq, request, revision);
+        }
+    }
+
+    fn read_exact_permission(
+        &mut self,
+        id: PermissionId,
+        seq: Seq,
+        request: RequestId,
+        revision: Seq,
+    ) {
+        let Some((addresses, version, other_waiting)) = self.reviews.evidence(&id, seq) else {
+            self.reject_review(
+                request,
+                RejectionKind::PermissionNotWaiting,
+                "The permission no longer waits.",
+            );
+            return;
+        };
+        let plan = permission_read::Plan::Exact {
+            addresses,
+            version,
+            other_waiting,
+        };
+        self.permission_read = Some(permission_read::Read::new(
+            (id, seq, request, revision),
+            self.store.clone(),
+            self.id.clone(),
+            plan,
+        ));
+    }
+
+    pub(crate) async fn finish_permission_read(&mut self) {
+        use permission_read::Outcome;
+        let outcome = permission_read::Read::wait(self.permission_read.as_mut()).await;
+        let Some(read) = self.permission_read.take() else {
+            return;
+        };
+        if self.reviews.revision(&read.id, read.seq) != Some(read.revision) {
+            self.reject_review(
+                read.request,
+                RejectionKind::PermissionReviewChanged,
+                "The permission changed while its details were being read.",
+            );
+            return;
+        }
+        match outcome {
+            Outcome::Scanned(scan) => {
                 self.reviews.finish_scan(&scan);
-                break;
+                let revision = self
+                    .reviews
+                    .revision(&read.id, read.seq)
+                    .unwrap_or(read.revision);
+                self.read_exact_permission(read.id.clone(), read.seq, read.request, revision);
             }
-            after = next;
+            Outcome::Evidence(evidence) => self.publish_permission_review(&read, evidence),
+            Outcome::Interrupted => self.reject_review(
+                read.request,
+                RejectionKind::Storage,
+                "Couldn't read the permission details.",
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_permission_read_for_test(&mut self) {
+        self.permission_read = Some(permission_read::Read::held_for_test());
+    }
+
+    fn publish_permission_review(
+        &mut self,
+        read: &permission_read::Read,
+        evidence: permission_read::Evidence,
+    ) {
+        let mut version = evidence.version.filter(|version| {
+            self.reviews
+                .evidence(&read.id, read.seq)
+                .and_then(|(_, current, _)| current)
+                == Some(*version)
+        });
+        if !evidence.entries.iter().any(|entry| {
+            entry.seq == read.seq && matches!(&entry.event, ThreadEvent::PermissionRequest { id, .. } if id == &read.id)
+        }) {
+            version = None;
+        }
+        let delivered = self.events.publish_bounded(EngineEvent::PermissionReview {
+            thread: self.id.clone(),
+            id: read.id.clone(),
+            seq: read.seq,
+            scope_start: self.reviews.scope_start(&read.id).unwrap_or(read.seq),
+            request: read.request,
+            version,
+            other_waiting: evidence.other_waiting,
+            entries: evidence.entries,
+        });
+        self.reviews.issued(&read.id, version.filter(|_| delivered));
+    }
+
+    fn reject_review(&self, request: RequestId, kind: RejectionKind, reason: &str) {
+        self.events
+            .publish_from_writer(EngineEvent::CommandRejected {
+                thread: Some(self.id.clone()),
+                request: Some(request),
+                kind,
+                reason: reason.to_owned(),
+            });
+    }
+
+    pub(crate) fn cancel_pending_review_reply(&mut self) {
+        if let Some(read) = self.permission_read.take() {
+            self.reject_review(
+                read.request,
+                RejectionKind::PermissionNotWaiting,
+                "The permission no longer waits.",
+            );
         }
     }
 
@@ -409,8 +495,13 @@ impl ThreadLogRecorder {
         self.publish(EngineEvent::ThreadReplay {
             thread: self.id.clone(),
             entries,
+            request: self.request,
         })
         .await;
+    }
+
+    pub(crate) fn complete_command(&self) {
+        self.events.complete_command(self.request);
     }
 
     pub(crate) async fn background_stop_accepted(&self) {
@@ -433,6 +524,14 @@ impl ThreadLogRecorder {
         .await;
     }
 
+    pub(crate) async fn reject_on_save_error(&self, error: &LogError) {
+        if let Some(request) = self.request
+            && !self.events.discard_implicit_reply(request)
+        {
+            self.reject(error.kind, &error.to_string()).await;
+        }
+    }
+
     pub(crate) async fn save_failed(&self, error: &LogError) {
         let reason = format!("Could not save the turn: {error}");
         log::error!("thread {}: {reason}", self.id);
@@ -453,6 +552,18 @@ impl ThreadLogRecorder {
     async fn publish(&self, event: EngineEvent) {
         // An error means the app has gone; there is nobody left to tell.
         self.events.publish(event).await;
+    }
+}
+
+impl Drop for ThreadLogRecorder {
+    fn drop(&mut self) {
+        if let Some(read) = self.permission_read.take() {
+            self.reject_review(
+                read.request,
+                RejectionKind::PermissionNotWaiting,
+                "The permission no longer waits.",
+            );
+        }
     }
 }
 

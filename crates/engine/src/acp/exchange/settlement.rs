@@ -42,10 +42,9 @@ impl Exchange<'_> {
         connection: &mut Connection,
         inbox: &mut Inbox,
     ) -> Result<(), Error> {
-        while let Some((_, at)) = &self.mode_request {
+        while let Some((_, wait)) = &mut self.mode_request {
             let message = tokio::select! {
                 biased;
-                () = self.turn.silence_until(Some(*at)) => return Err(Error::TimedOut("permission mode")),
                 reply = self.permissions.answer(), if !self.permissions.is_empty() => {
                     self.permission_answer(reply)?;
                     continue;
@@ -59,7 +58,9 @@ impl Exchange<'_> {
                     return Err(Error::ReaderStopped);
                 }
                 message = inbox.receive_output(connection, self.turn) => message?,
+                () = wait.expires(Some(self.turn)) => return Err(Error::TimedOut("permission mode")),
             };
+            wait.received(Some(self.turn));
             self.message(connection, inbox, None, &message).await?;
         }
         Ok(())

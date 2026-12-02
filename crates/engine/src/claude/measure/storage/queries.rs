@@ -35,7 +35,7 @@ pub(super) fn complete(database: &Path, sessions: &mut [Session]) -> Result<()> 
 
 fn totals(connection: &Connection, id: &ThreadId, table: &str) -> Result<(u64, u64)> {
     let (entries, bytes): (i64, i64) = connection.query_row(
-        &format!("SELECT count(*), coalesce(sum(octet_length(event_json)), 0) FROM {table} WHERE thread_id = ?1"),
+        &format!("SELECT count(*), coalesce(sum(coalesce(decoded_bytes, octet_length(event_json))), 0) FROM {table} WHERE thread_id = ?1"),
         [id.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -65,7 +65,7 @@ fn pages(store: &Store, connection: &Connection, id: &ThreadId, limit: u32) -> R
             })
             .try_fold(0, |sum, seq| -> Result<u64> {
                 let bytes: i64 = connection.query_row(
-                "SELECT octet_length(event_json) FROM thread_log WHERE thread_id = ?1 AND seq = ?2",
+                "SELECT coalesce(decoded_bytes, octet_length(event_json)) FROM thread_log WHERE thread_id = ?1 AND seq = ?2",
                     (id.as_str(), i64::try_from(seq.0)?), |row| row.get(0),
             )?;
                 Ok(sum + u64::try_from(bytes)?)

@@ -65,7 +65,7 @@ async fn restoring_a_parent_wakes_once_for_results_that_settled_during_archive()
     })
     .await;
     engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             reviewed_through: None,
             thread: child,
             id: permission,

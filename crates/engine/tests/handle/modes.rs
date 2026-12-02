@@ -255,7 +255,7 @@ fn answer(
     id: avcode_events::PermissionId,
     option: &str,
 ) {
-    let _ = engine.send(Command::AnswerPermission {
+    let _ = engine.answer_fixture_permission(Command::AnswerPermission {
         reviewed_through: None,
         request: None,
         thread: thread.clone(),

@@ -271,13 +271,13 @@ impl Exchange<'_> {
                 result.map_err(Error::from)?;
                 Err(Error::ReaderStopped)
             }
+            answer = answers::next(&mut self.permissions, &mut self.questions, &mut self.async_questions, can_steer) => {
+                self.send_answer(answer).map(|()| None)
+            }
             message = next_output(self.connection, &mut self.frames, self.turn) => self.message(message?).await,
             () = self.turn.silence_until(quiet_at), if self.cancel_deadline.is_none() => {
                 self.progress.stalled(self.turn);
                 Ok(None)
-            }
-            answer = answers::next(&mut self.permissions, &mut self.questions, &mut self.async_questions, can_steer) => {
-                self.send_answer(answer).map(|()| None)
             }
         }
     }
@@ -416,7 +416,8 @@ impl Exchange<'_> {
     }
 
     fn publish(&mut self, update: Translation) -> Option<Action> {
-        if !update.async_questions.is_empty()
+        if update.tool_progress
+            || !update.async_questions.is_empty()
             || update
                 .events
                 .iter()

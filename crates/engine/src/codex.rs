@@ -140,11 +140,10 @@ impl CodexSession {
         let mut seen = std::collections::HashSet::new();
         let mut cursor = None;
         let mut complete = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while pages.len() < catalogue::MAX_PAGES {
             let params = protocol::list_models(cursor.as_deref());
             let request = exchange::request(connection, frames, turn, "model/list", params);
-            let Ok(Ok(page)) = tokio::time::timeout_at(deadline, request).await else {
+            let Ok(page) = request.await else {
                 log::debug!("Codex model catalogue ended before the next page");
                 break;
             };

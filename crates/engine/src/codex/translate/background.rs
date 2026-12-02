@@ -49,11 +49,14 @@ impl Background {
         ids
     }
 
-    pub(super) fn settle(&self) -> Vec<ThreadEvent> {
+    pub(super) fn settle(&self, tools: &super::Tools) -> Vec<ThreadEvent> {
         self.ids()
             .into_iter()
             .map(|id| {
-                ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(id).status(ToolStatus::Unresolved))
+                let content = tools.retained_command(&id);
+                let mut update = ToolCallUpdate::new(id).status(ToolStatus::Unresolved);
+                update.content = content;
+                ThreadEvent::ToolCallUpdate(update)
             })
             .collect()
     }
@@ -78,7 +81,7 @@ impl Activity {
             self.background.track(id.clone(), item, true);
             return Some(self.tools.item(id, item, true));
         }
-        let mut out = self.tools.output(id, field(params, "delta"));
+        let mut out = self.tools.output(&id, field(params, "delta"));
         for event in &mut out.events {
             if let ThreadEvent::ToolCallUpdate(update) = event {
                 update.status = None;

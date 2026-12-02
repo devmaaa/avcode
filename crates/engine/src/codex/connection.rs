@@ -30,6 +30,7 @@ pub(super) struct Connection {
     reader: JoinHandle<()>,
     attachments: mpsc::Sender<Attachment>,
     terminal: watch::Receiver<Option<Arc<ProcessError>>>,
+    pub(super) activity: watch::Receiver<()>,
     next_id: u64,
     pub(super) startup: Startup,
     pub(super) late: crate::late_frames::Receiver<Activity>,
@@ -62,14 +63,23 @@ impl Connection {
             })?;
         let (attachments, receive) = mpsc::channel(1);
         let (failed, terminal) = watch::channel(None);
+        let (read_frame, activity) = watch::channel(());
         let (late_sender, late) = crate::late_frames::channel();
         let input = process.input.clone();
-        let reader = tokio::spawn(read(reader, input, receive, failed, late_sender));
+        let reader = tokio::spawn(read(
+            reader,
+            input,
+            receive,
+            failed,
+            late_sender,
+            read_frame,
+        ));
         Ok(Self {
             process,
             reader,
             attachments,
             terminal,
+            activity,
             next_id: 1,
             startup: Startup::default(),
             late,
@@ -267,6 +277,7 @@ async fn read(
     mut attachments: mpsc::Receiver<Attachment>,
     failed: watch::Sender<Option<Arc<ProcessError>>>,
     late: crate::late_frames::Sender<Activity>,
+    read_frame: watch::Sender<()>,
 ) {
     let mut route = Route {
         frames: None,
@@ -288,7 +299,10 @@ async fn read(
                 }
                 reader.receive().await
             } => match line {
-                Ok(line) => reader.while_routing(route.send(line, &input, &mut notices)).await,
+                Ok(line) => {
+                    read_frame.send_replace(());
+                    reader.while_routing(route.send(line, &input, &mut notices)).await
+                }
                 Err(error) => Err(error),
             }
         };

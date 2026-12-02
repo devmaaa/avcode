@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::timeout;
 
 use crate::harness_process::{Process, ProcessError, Reader};
 
@@ -154,47 +154,48 @@ impl Inbox {
         }
     }
 
-    pub(super) async fn receive(&mut self, connection: &Connection) -> Result<Value, Error> {
-        self.receive_message(connection, None).await
-    }
-
     pub(super) async fn receive_output(
         &mut self,
         connection: &Connection,
         turn: &crate::driver::Turn,
     ) -> Result<Value, Error> {
         turn.output_ready().await;
-        self.receive(connection).await
+        let line = self
+            .lines
+            .recv()
+            .await
+            .ok_or_else(|| connection.reader_error())?;
+        Ok(self.decode(&line).unwrap_or(Value::Null))
     }
 
     async fn receive_message(
         &mut self,
         connection: &Connection,
-        replay_at: Option<Instant>,
+        window: Duration,
+        method: &'static str,
     ) -> Result<Value, Error> {
         loop {
-            let line = if let Some(at) = replay_at {
-                if Instant::now() >= at {
-                    return Err(Error::TimedOut(protocol::LOAD));
-                }
-                timeout_at(at, self.lines.recv())
-                    .await
-                    .map_err(|_| Error::TimedOut(protocol::LOAD))?
-            } else {
-                self.lines.recv().await
-            }
-            .ok_or_else(|| connection.reader_error())?;
-            if replay_at.is_some() {
+            let line = timeout(window, self.lines.recv())
+                .await
+                .map_err(|_| Error::TimedOut(method))?
+                .ok_or_else(|| connection.reader_error())?;
+            if method == protocol::LOAD {
                 self.bytes += line.len() + 1;
                 if self.bytes > MAX_REPLAY_BYTES {
                     return Err(Error::ReplayBudget);
                 }
             }
-            if let Ok(message) = serde_json::from_slice(&line) {
+            if let Some(message) = self.decode(&line) {
                 return Ok(message);
             }
-            self.notice("discarded malformed JSON");
         }
+    }
+
+    fn decode(&mut self, line: &[u8]) -> Option<Value> {
+        serde_json::from_slice(line).ok().or_else(|| {
+            self.notice("discarded malformed JSON");
+            None
+        })
     }
 
     /// Control replies are correlated by id. Any other request still gets a reply.
@@ -257,9 +258,7 @@ impl Inbox {
                 .await
                 .unwrap_or(Err(Error::ReplayDeadline))
         } else {
-            timeout(CONTROL_WAIT, reply)
-                .await
-                .unwrap_or(Err(Error::TimedOut(method)))
+            reply.await
         };
         self.bytes = 0;
         result
@@ -273,10 +272,11 @@ impl Inbox {
         observe: &mut impl FnMut(&Value) -> bool,
         progress: &mut impl FnMut(usize),
     ) -> Result<Value, Error> {
-        let mut replay_at = (method == protocol::LOAD).then(|| Instant::now() + CONTROL_WAIT);
         let mut last_report = 0;
         loop {
-            let message = self.receive_message(connection, replay_at).await?;
+            let message = self
+                .receive_message(connection, CONTROL_WAIT, method)
+                .await?;
             match self.frame(&message) {
                 Some(Frame::Response { id, result }) if id == *expected => {
                     return result
@@ -288,11 +288,7 @@ impl Inbox {
                     params,
                 }) => {
                     let owned = observe(params);
-                    if let Some(at) = &mut replay_at
-                        && owned
-                        && replay_progress(params)
-                    {
-                        *at = Instant::now() + CONTROL_WAIT;
+                    if method == protocol::LOAD && owned && replay_progress(params) {
                         let mib = self.bytes / (1024 * 1024);
                         if mib >= last_report + 16 {
                             last_report = mib;
@@ -338,33 +334,38 @@ impl Inbox {
         connection: &Connection,
         mut observe: impl FnMut(&Value) -> Result<bool, Error> + Send,
     ) -> Result<(), Error> {
-        timeout(SETUP_MODE_WAIT, async {
-            loop {
-                let message = self.receive(connection).await?;
-                match self.frame(&message) {
-                    Some(Frame::Notification {
-                        method: protocol::UPDATE,
-                        params,
-                    }) => {
-                        if observe(params)? {
-                            return Ok(());
-                        }
+        loop {
+            let message = self
+                .receive_message(connection, SETUP_MODE_WAIT, "first permission mode")
+                .await
+                .map_err(|error| {
+                    if matches!(error, Error::TimedOut(_)) {
+                        Error::NoSavedPermissionModes
+                    } else {
+                        error
                     }
-                    Some(frame) => {
-                        if let Some(reply) = inactive(frame, self) {
-                            connection.send(reply).await?;
-                        }
+                })?;
+            match self.frame(&message) {
+                Some(Frame::Notification {
+                    method: protocol::UPDATE,
+                    params,
+                }) => {
+                    if observe(params)? {
+                        return Ok(());
                     }
-                    None => {
-                        if let Some(reply) = protocol::invalid_callback(&message) {
-                            connection.send(reply).await?;
-                        }
+                }
+                Some(frame) => {
+                    if let Some(reply) = inactive(frame, self) {
+                        connection.send(reply).await?;
+                    }
+                }
+                None => {
+                    if let Some(reply) = protocol::invalid_callback(&message) {
+                        connection.send(reply).await?;
                     }
                 }
             }
-        })
-        .await
-        .unwrap_or(Err(Error::NoSavedPermissionModes))
+        }
     }
 
     /// Processes frames already queued at the final pre-prompt boundary.

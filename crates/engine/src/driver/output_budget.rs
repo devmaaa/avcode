@@ -88,6 +88,24 @@ struct Budget {
     changed: watch::Sender<Clock>,
 }
 
+#[cfg(feature = "test-support")]
+#[expect(
+    clippy::print_stderr,
+    reason = "prints the test-support storage measurement"
+)]
+impl Drop for Budget {
+    fn drop(&mut self) {
+        if std::env::var_os("AVCODE_MEASURE_TOOL_OUTPUT").is_some()
+            && let Ok(state) = self.state.get_mut()
+        {
+            eprintln!(
+                "Peak outstanding: {} events, {} encoded bytes",
+                state.peak.events, state.peak.bytes
+            );
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     charge: Charge,
@@ -96,7 +114,7 @@ struct State {
     forced: bool,
     incomplete: bool,
     saving_notice: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     peak: Charge,
 }
 
@@ -139,7 +157,8 @@ impl OutputBudget {
                 hard: Charge::new(events, HARD.bytes),
                 ..Marks::default()
             },
-            ..Budget::default()
+            state: Mutex::default(),
+            changed: watch::Sender::default(),
         }))
     }
 
@@ -163,7 +182,7 @@ impl OutputBudget {
             return None;
         }
         state.charge = next;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             state.peak.events = state.peak.events.max(next.events);
             state.peak.bytes = state.peak.bytes.max(next.bytes);

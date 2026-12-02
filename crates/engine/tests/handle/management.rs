@@ -107,6 +107,7 @@ async fn replay(
         if let EngineEvent::ThreadReplay {
             thread: id,
             entries,
+            ..
         } = receive(events).await
         {
             assert_eq!(&id, thread);
@@ -357,7 +358,7 @@ async fn two_permissions_wait_and_an_old_read_cannot_clear_later_attention() {
 
     let answer = |index: usize, request| {
         let pending = &both.pending_permissions[index];
-        let _ = engine.send(Command::AnswerPermission {
+        let _ = engine.answer_fixture_permission(Command::AnswerPermission {
             reviewed_through: None,
             thread: thread.clone(),
             id: pending.id.clone(),

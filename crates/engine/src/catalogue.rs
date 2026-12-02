@@ -14,7 +14,8 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use avcode_events::{
-    CatalogueKey, DiscoveryResult, DriverSpec, Harness, HarnessCatalogue, VersionState,
+    CatalogueInstallation, CatalogueKey, DiscoveryResult, DriverSpec, Harness, HarnessCatalogue,
+    Readiness,
 };
 use tokio::sync::mpsc;
 
@@ -43,7 +44,7 @@ impl Catalogues {
     }
 
     pub(crate) fn get(&self, key: &CatalogueKey) -> Option<&HarnessCatalogue> {
-        self.entries.get(key)
+        self.entries.get(key).filter(|entry| !entry.stale)
     }
 
     /// Every catalogue, in a stable order.
@@ -72,6 +73,7 @@ impl Catalogues {
         if !complete
             && self.entries.get(&key).is_some_and(|known| {
                 known.harness_version == report.harness_version
+                    && !known.stale
                     && (!self.partial.contains(&key) || known.models.len() > report.models.len())
             })
         {
@@ -99,36 +101,52 @@ impl Catalogues {
     /// Records the releases a discovery run found and drops each saved
     /// catalogue that a different release reported. Returns the emptied
     /// catalogues to publish.
-    pub(crate) fn discovered(&mut self, result: &DiscoveryResult) -> Vec<HarnessCatalogue> {
-        let DiscoveryResult::Completed { harnesses } = result else {
+    pub(crate) fn discovered(
+        &mut self,
+        result: &DiscoveryResult,
+        changed: &[Harness],
+        installation: impl Fn(Harness) -> Option<CatalogueInstallation>,
+    ) -> Vec<HarnessCatalogue> {
+        let DiscoveryResult::Completed { harnesses, .. } = result else {
             return Vec::new();
         };
         let mut emptied = Vec::new();
         for found in harnesses {
+            if matches!(found.readiness(), Readiness::NotChecked) {
+                continue;
+            }
             let version = found
                 .preferred()
-                .and_then(|installation| match &installation.version {
-                    VersionState::Known { version }
-                    | VersionState::UpdateNeeded { version, .. } => Some(version.clone()),
-                    _ => None,
-                });
-            let Some(version) = version else {
-                self.versions.remove(&found.harness);
-                continue;
-            };
+                .and_then(|installation| installation.version.release());
             let key = CatalogueKey::Harness {
                 harness: found.harness,
             };
-            let stale = self
-                .entries
-                .get(&key)
-                .is_some_and(|saved| saved.harness_version.as_deref() != Some(version.as_str()));
-            if stale {
-                self.entries.remove(&key);
+            let saved = self.entries.get(&key);
+            let changed_release = version.is_some()
+                && saved.is_some_and(|saved| {
+                    !saved.stale && saved.harness_version.as_deref() != version
+                });
+            let changed_file_or_login = saved
+                .and_then(|saved| saved.installation.as_ref())
+                .is_some_and(|old| {
+                    matches!(found.readiness(), Readiness::NotInstalled)
+                        || installation(found.harness)
+                            .is_some_and(|current| current.changed_from(old))
+                });
+            if changed.contains(&found.harness) || changed_release || changed_file_or_login {
+                let stale = HarnessCatalogue {
+                    stale: true,
+                    ..HarnessCatalogue::empty(key)
+                };
+                self.entries.insert(key, stale.clone());
                 self.partial.remove(&key);
-                emptied.push(HarnessCatalogue::empty(key));
+                emptied.push(stale);
             }
-            self.versions.insert(found.harness, version);
+            if let Some(version) = version {
+                self.versions.insert(found.harness, version.to_owned());
+            } else {
+                self.versions.remove(&found.harness);
+            }
         }
         emptied
     }
@@ -144,7 +162,6 @@ impl Catalogues {
         version.is_some()
             && (self.partial.contains(key)
                 || self
-                    .entries
                     .get(key)
                     .is_none_or(|known| known.harness_version.as_deref() != version))
     }
@@ -192,6 +209,7 @@ pub(crate) struct Reporter {
     wanted: bool,
     sender: mpsc::UnboundedSender<Report>,
     known: Option<HarnessCatalogue>,
+    installation: Option<(CatalogueInstallation, u64)>,
 }
 
 impl Reporter {
@@ -207,6 +225,7 @@ impl Reporter {
             wanted,
             sender,
             known: None,
+            installation: None,
         }
     }
 
@@ -220,6 +239,14 @@ impl Reporter {
     /// engine's, whatever the driver filled in.
     pub(crate) fn report(&self, catalogue: HarnessCatalogue) {
         self.report_scan(catalogue, true);
+    }
+
+    pub(crate) fn with_installation(
+        mut self,
+        installation: Option<(CatalogueInstallation, u64)>,
+    ) -> Self {
+        self.installation = installation;
+        self
     }
 
     pub(crate) fn with_known(mut self, catalogue: Option<&HarnessCatalogue>) -> Self {
@@ -237,10 +264,16 @@ impl Reporter {
         catalogue.key = self.key;
         catalogue.harness_version.clone_from(&self.version);
         catalogue.reported_at_ms = now_ms();
+        catalogue.installation = self.installation.as_ref().map(|(stamp, _)| stamp.clone());
+        catalogue.stale = false;
         // A closed engine has nobody left to tell.
         let _ = self.sender.send(Report {
             catalogue,
             complete,
+            discovery_generation: self
+                .installation
+                .as_ref()
+                .map(|(_, generation)| *generation),
         });
     }
 }
@@ -248,4 +281,5 @@ impl Reporter {
 pub(crate) struct Report {
     pub(crate) catalogue: HarnessCatalogue,
     pub(crate) complete: bool,
+    pub(crate) discovery_generation: Option<u64>,
 }

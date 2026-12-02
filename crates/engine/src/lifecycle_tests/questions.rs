@@ -414,6 +414,7 @@ async fn saved(
             if let EngineEvent::ThreadReplay {
                 thread: source,
                 entries,
+                ..
             } = events.recv().await.unwrap()
                 && source == *thread
             {

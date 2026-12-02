@@ -7,7 +7,11 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::driver::{Turn, progress::Progress};
+use crate::driver::{
+    Turn,
+    progress::Progress,
+    reply_wait::{self, ReplyWait},
+};
 use crate::harness_process::Writes;
 use crate::question_replies::QuestionReplies;
 
@@ -39,9 +43,9 @@ pub(super) struct Exchange<'a> {
     offer: &'a mut Offer,
     choices: &'a mut Choices,
     reporter: Option<&'a crate::catalogue::Reporter>,
-    mode_request: Option<(Change, Instant)>,
+    mode_request: Option<(Change, ReplyWait)>,
     cancel_at: Option<Instant>,
-    prompt_at: Option<Instant>,
+    prompt_wait: Option<ReplyWait>,
     prompt_accepted: bool,
     progress: Progress,
     usage: Usage,
@@ -76,7 +80,7 @@ impl<'a> Exchange<'a> {
             reporter,
             mode_request: None,
             cancel_at: None,
-            prompt_at: None,
+            prompt_wait: None,
             prompt_accepted: false,
             progress: Progress::new(),
             usage: Usage::default(),
@@ -100,6 +104,8 @@ impl<'a> Exchange<'a> {
                 turn.emit(ThreadEvent::NativeWorkContinues { ids: ids.clone() });
                 turn.keep_native_tools_open(ids);
             }
+        } else {
+            turn.emit_frame(self.translator.settle_tool_output(None));
         }
         self.translator
     }
@@ -169,7 +175,11 @@ impl<'a> Exchange<'a> {
         cancel_grace: Duration,
     ) -> Result<StopReason, Error> {
         self.progress.received(self.turn);
-        self.prompt_at = Some(self.turn.silence_now() + Duration::from_secs(60 * 60));
+        self.prompt_wait = Some(ReplyWait::new(
+            Some(self.turn),
+            Duration::from_secs(60 * 60),
+            "Antigravity to finish the prompt",
+        ));
         loop {
             if let Some(reason) = self
                 .read_prompt(connection, inbox, Some(&prompt), cancel_grace)
@@ -193,7 +203,7 @@ impl<'a> Exchange<'a> {
             self.turn,
             !self.permissions.is_empty() || !self.questions.is_empty(),
         );
-        let mode_at = self.mode_request.as_ref().map(|(_, deadline)| *deadline);
+        let mode_wait = self.mode_request.as_mut().map(|(_, wait)| wait);
         tokio::select! {
             biased;
             () = self.turn.cancelled(), if self.cancel_at.is_none() => {
@@ -201,12 +211,8 @@ impl<'a> Exchange<'a> {
             }
             () = self.turn.silence_until(quiet_at), if self.cancel_at.is_none() => self.progress.stalled(self.turn),
             () = deadline(self.cancel_at) => return Err(Error::CancelTimeout),
-            () = self.turn.silence_until(self.prompt_at), if self.cancel_at.is_none() => {
-                return Err(Error::CompletionUnconfirmed);
-            }
-            () = self.turn.silence_until(mode_at), if self.cancel_at.is_none() => {
-                return Err(Error::TimedOut("permission mode"));
-            }
+
+
             changed = self.mode_updates.changed(), if self.cancel_at.is_none() => {
                 changed.map_err(|_| Error::ReaderStopped)?;
                 self.adjust_mode(connection).await?;
@@ -225,10 +231,26 @@ impl<'a> Exchange<'a> {
                 let message = message.map_err(|error| {
                     if error.exited_at_usage_limit() { Error::UsageLimit(None) } else { error }
                 })?;
+                self.received_reply_frame();
                 return self.message(connection, inbox, prompt, &message).await;
+            }
+            () = reply_wait::expires(self.prompt_wait.as_mut(), self.turn), if self.cancel_at.is_none() => {
+                return Err(Error::CompletionUnconfirmed);
+            }
+            () = reply_wait::expires(mode_wait, self.turn), if self.cancel_at.is_none() => {
+                return Err(Error::TimedOut("permission mode"));
             }
         }
         Ok(None)
+    }
+
+    fn received_reply_frame(&mut self) {
+        if let Some(wait) = &mut self.prompt_wait {
+            wait.received(Some(self.turn));
+        }
+        if let Some((_, wait)) = &mut self.mode_request {
+            wait.received(Some(self.turn));
+        }
     }
 
     async fn message(
@@ -474,7 +496,12 @@ impl<'a> Exchange<'a> {
         if self.offer.current.as_deref() != Some(target.id) {
             let (change, message) = self.offer.change(connection, self.session, target);
             self.writes.send(message)?;
-            self.mode_request = Some((change, self.turn.silence_now() + CONTROL_WAIT));
+            let wait = ReplyWait::new(
+                Some(self.turn),
+                CONTROL_WAIT,
+                "Antigravity to acknowledge its permission mode",
+            );
+            self.mode_request = Some((change, wait));
         }
         Ok(())
     }

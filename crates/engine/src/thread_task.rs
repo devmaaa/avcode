@@ -68,6 +68,8 @@ pub(crate) enum ThreadAction {
         id: PermissionId,
         outcome: PermissionOutcome,
         reviewed_through: Option<Seq>,
+        #[cfg(any(test, feature = "test-support"))]
+        fixture_permission: bool,
     },
     ReadPermissionReview {
         id: PermissionId,
@@ -152,6 +154,7 @@ impl ThreadTask {
                     break;
                 }
                 Err(error) => {
+                    self.log.cancel_pending_review_reply();
                     self.stop_on_save_error(&error).await;
                     return;
                 }
@@ -161,6 +164,7 @@ impl ThreadTask {
             };
             step = next;
         }
+        self.log.cancel_pending_review_reply();
         log::debug!("thread {} stopped", self.log.id);
     }
 
@@ -172,6 +176,7 @@ impl ThreadTask {
             biased;
             Ok(()) = changed.changed() => self.step(None).await,
             command = self.inbox.recv() => self.step(Some(command?)).await,
+            () = self.log.finish_permission_read() => Ok(true),
             output = native::next(&mut self.session) => self.record_idle(output).await,
             () = tokio::time::sleep(self.idle_timeout),
                 if self.can_retire() => Ok(false),
@@ -188,9 +193,7 @@ impl ThreadTask {
     async fn stop_on_save_error(&mut self, error: &LogError) {
         self.inbox.close();
         drop(self.session.take());
-        if self.log.request.is_some() {
-            self.log.reject(error.kind, &error.to_string()).await;
-        }
+        self.log.reject_on_save_error(error).await;
         self.log.save_failed(error).await;
         self.reject_queued(
             RejectionKind::Storage,
@@ -244,6 +247,7 @@ impl ThreadTask {
         if !result {
             self.idle_permissions.cancel(&mut self.log).await?;
         }
+        self.log.complete_command();
         self.log.request = None;
         Ok(result)
     }
@@ -269,7 +273,13 @@ impl ThreadTask {
                 id,
                 outcome,
                 reviewed_through,
+                #[cfg(any(test, feature = "test-support"))]
+                fixture_permission,
             } => {
+                #[cfg(any(test, feature = "test-support"))]
+                let reviewed_through =
+                    self.log
+                        .fixture_permission_version(&id, reviewed_through, fixture_permission);
                 self.idle_permissions
                     .answer(
                         &mut self.log,
@@ -286,7 +296,7 @@ impl ThreadTask {
                     .await?;
             }
             ThreadAction::ReadPermissionReview { id, seq } => {
-                self.log.read_permission_review(id, seq).await;
+                self.log.read_permission_review(id, seq);
             }
             ThreadAction::Replay { after } => self.log.replay(after).await,
             ThreadAction::Fence(done) => {

@@ -196,6 +196,7 @@ impl RunningTurn<'_> {
                     None => return Ok(None),
                     Some(command) => self.command(command).await?,
                 },
+                () = self.log.finish_permission_read() => {},
                 Some(out) = output.recv() => self.output(out, output).await?,
             }
         }
@@ -275,7 +276,13 @@ impl RunningTurn<'_> {
                 id,
                 outcome,
                 reviewed_through,
+                #[cfg(any(test, feature = "test-support"))]
+                fixture_permission,
             } => {
+                #[cfg(any(test, feature = "test-support"))]
+                let reviewed_through =
+                    self.log
+                        .fixture_permission_version(&id, reviewed_through, fixture_permission);
                 self.answer_permission(&id, outcome, reviewed_through)
                     .await?;
             }
@@ -283,7 +290,7 @@ impl RunningTurn<'_> {
                 self.answer_question(&id, answer).await?;
             }
             ThreadAction::ReadPermissionReview { id, seq } => {
-                self.log.read_permission_review(id, seq).await;
+                self.log.read_permission_review(id, seq);
             }
             ThreadAction::Replay { after } => self.log.replay(after).await,
             ThreadAction::SetPermissionMode(requested) => {
@@ -297,6 +304,7 @@ impl RunningTurn<'_> {
             }
             ThreadAction::Retire => {}
         }
+        self.log.complete_command();
         self.log.request = None;
         Ok(())
     }

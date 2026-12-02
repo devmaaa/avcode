@@ -1,22 +1,23 @@
 //! Runs discovery independently of the engine's command loop and publishes
 //! launch plans only from the most recent requested run.
 
+mod admission;
 mod versions;
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use avcode_discovery::{EnvironmentError, InspectedHarness, LaunchFailure, Search};
+use avcode_discovery::{ExecutableIdentity, LaunchFailure};
 use avcode_events::{
-    DiscoveryFailure, DiscoveryResult, Harness, LoginState, ProbeFailure, RejectionKind,
-    VersionState,
+    CatalogueInstallation, DiscoveryFailure, DiscoveryResult, Harness, HarnessSet, LoginState,
+    ProbeFailure, Readiness, RejectionKind,
 };
 use tokio::task::JoinSet;
 
-use crate::discovery_environment::ShellEnvironment;
 use crate::harness_process::{LaunchGuard, LaunchPlan};
 use crate::{AcpConfig, ClaudeConfig, CodexConfig, DiscoveryEnvironment};
+use admission::Run;
 use versions::Versions;
 
 pub(crate) struct Discovery {
@@ -25,16 +26,24 @@ pub(crate) struct Discovery {
     refresh_pending: bool,
     versions: Arc<Versions>,
     selections: [Selection; 3],
+    pins: [Option<PathBuf>; 3],
 }
 
 impl Discovery {
     pub(crate) fn new(environment: Option<DiscoveryEnvironment>) -> Self {
-        let initial = if environment.is_some() {
+        let initial = if environment
+            .as_ref()
+            .is_some_and(|inputs| !inputs.harnesses.is_empty())
+        {
             Unavailable::Pending
         } else {
             Unavailable::Disabled
         };
         Self {
+            pins: environment
+                .as_ref()
+                .map(|inputs| inputs.pins.clone())
+                .unwrap_or_default(),
             environment: environment.map(Arc::new),
             worker: JoinSet::new(),
             refresh_pending: false,
@@ -42,6 +51,8 @@ impl Discovery {
             selections: std::array::from_fn(|_| Selection {
                 guard: LaunchGuard::default(),
                 unavailable: initial,
+                observation: None,
+                generation: 0,
             }),
         }
     }
@@ -55,23 +66,49 @@ impl Discovery {
     }
 
     fn start_worker(&mut self) {
-        if let Some(environment) = &self.environment {
+        if let Some(environment) = self
+            .environment
+            .as_ref()
+            .filter(|inputs| !inputs.harnesses.is_empty())
+        {
             let environment = Arc::clone(environment);
             let versions = Arc::clone(&self.versions);
+            let pins = self.pins.clone();
             self.worker
-                .spawn(async move { Run::discover(&environment, &versions).await });
+                .spawn(async move { Run::discover(&environment, &versions, &pins).await });
         }
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.environment.is_some()
+        self.environment
+            .as_ref()
+            .is_some_and(|inputs| !inputs.harnesses.is_empty())
     }
 
-    pub(crate) async fn finished(&mut self) -> Option<DiscoveryResult> {
+    pub(crate) fn pin(&mut self, harness: Harness, path: Option<PathBuf>) {
+        let Some(index) = harness.index().filter(|_| {
+            self.environment
+                .as_ref()
+                .is_some_and(|inputs| inputs.harnesses.contains(harness))
+        }) else {
+            return;
+        };
+        if path.as_ref().is_none_or(|path| path.is_absolute()) && self.pins[index] != path {
+            self.pins[index] = path;
+            self.start();
+        }
+    }
+
+    pub(crate) async fn finished(&mut self) -> Option<(DiscoveryResult, Vec<Harness>)> {
         loop {
             let run = self.worker.join_next().await?.unwrap_or_else(|error| {
                 log::warn!("discovery worker stopped: {error}");
-                Run::failed(DiscoveryFailure::WorkerStopped)
+                Run::failed(
+                    DiscoveryFailure::WorkerStopped,
+                    self.environment
+                        .as_ref()
+                        .map_or(HarnessSet::NONE, |inputs| inputs.harnesses),
+                )
             });
             if let Some(versions) = run.versions {
                 self.versions = Arc::new(versions);
@@ -82,14 +119,49 @@ impl Discovery {
                 self.start_worker();
                 continue;
             }
-            if let ShellEnvironment::Fallback(reason) = run.shell {
-                log::warn!("{reason}");
+            let mut stale = Vec::new();
+            if let DiscoveryResult::Completed { harnesses, warning } = &run.result {
+                if let Some(warning) = warning {
+                    log::warn!("{warning}");
+                }
+                for report in harnesses {
+                    if let Some(index) = report.harness.index()
+                        && report.cleared_pin.is_some()
+                        && self.pins[index] == report.cleared_pin
+                    {
+                        self.pins[index] = None;
+                    }
+                }
+            }
+            for (index, selection) in self.selections.iter_mut().enumerate() {
+                if let Some(observed) = &run.observations[index]
+                    && selection.observe(observed.clone())
+                {
+                    stale.push(Harness::KNOWN[index]);
+                }
             }
             for (selection, outcome) in self.selections.iter_mut().zip(run.launches) {
                 selection.apply(outcome);
             }
-            return Some(run.result);
+            return Some((run.result, stale));
         }
+    }
+
+    pub(crate) fn catalogue_installation(&self, harness: Harness) -> Option<CatalogueInstallation> {
+        let Observation::Found {
+            identity, login, ..
+        } = self.selections[harness.index()?].observation.as_ref()?
+        else {
+            return None;
+        };
+        Some(CatalogueInstallation {
+            file: identity.stamp(),
+            login: *login,
+        })
+    }
+
+    pub(crate) fn catalogue_generation(&self, harness: Harness) -> Option<u64> {
+        Some(self.selections[harness.index()?].generation)
     }
 
     pub(crate) fn claude_config(&self) -> Result<ClaudeConfig, DiscoveryUnavailable> {
@@ -114,6 +186,11 @@ impl Discovery {
         index: usize,
         harness: Harness,
     ) -> Result<(PathBuf, LaunchGuard), DiscoveryUnavailable> {
+        if self.environment.as_ref().is_some_and(|inputs| {
+            !inputs.harnesses.is_empty() && !inputs.harnesses.contains(harness)
+        }) {
+            return Err(DiscoveryUnavailable(Unavailable::Skipped, harness));
+        }
         if !self.worker.is_empty() {
             return Err(DiscoveryUnavailable(Unavailable::Pending, harness));
         }
@@ -131,15 +208,67 @@ impl Discovery {
 struct Selection {
     guard: LaunchGuard,
     unavailable: Unavailable,
+    observation: Option<Observation>,
+    generation: u64,
+}
+
+#[derive(Clone)]
+enum Observation {
+    Missing,
+    Found {
+        path: PathBuf,
+        identity: ExecutableIdentity,
+        login: Option<LoginState>,
+    },
+}
+
+impl Observation {
+    fn preserve_login(&mut self, previous: &Self) -> bool {
+        match (previous, self) {
+            (Self::Missing, Self::Missing) => false,
+            (
+                Self::Found {
+                    path: old_path,
+                    identity: old_file,
+                    login: old_login,
+                },
+                Self::Found {
+                    path,
+                    identity,
+                    login,
+                },
+            ) if path == old_path && identity == old_file => {
+                let changed = old_login.is_some() && login.is_some() && *login != *old_login;
+                if login.is_none() {
+                    *login = *old_login;
+                }
+                changed
+            }
+            _ => true,
+        }
+    }
 }
 
 impl Selection {
+    fn observe(&mut self, mut observed: Observation) -> bool {
+        let stale = self
+            .observation
+            .as_ref()
+            .is_some_and(|previous| observed.preserve_login(previous));
+        self.observation = Some(observed);
+        if stale {
+            self.generation = self.generation.saturating_add(1);
+        }
+        stale
+    }
+
     fn apply(&mut self, outcome: Result<LaunchPlan, Unavailable>) {
         match outcome {
             Ok(plan) => self.guard.replace(plan),
             Err(unavailable) => {
                 self.unavailable = unavailable;
                 self.guard.unavailable(match unavailable {
+                    unavailable if unavailable.update_needed() => LaunchFailure::UpdateNeeded,
                     Unavailable::Launch(failure) => failure,
                     _ => LaunchFailure::DiscoveryRequired,
                 });
@@ -148,102 +277,49 @@ impl Selection {
     }
 }
 
-struct Run {
-    result: DiscoveryResult,
-    launches: [Result<LaunchPlan, Unavailable>; 3],
-    versions: Option<Versions>,
-    shell: ShellEnvironment,
-}
-
-impl Run {
-    async fn discover(environment: &DiscoveryEnvironment, previous: &Versions) -> Self {
-        let Ok((mut probes, _directory)) = environment.probe_inputs() else {
-            return Self::failed(DiscoveryFailure::ProbeDirectoryUnavailable);
-        };
-        let shell = environment.prepare_shell(&mut probes).await;
-        let search = match Search::new(&probes) {
-            Ok(search) => environment.configure_search(search),
-            Err(EnvironmentError::RelativeHome) => {
-                return Self::failed(DiscoveryFailure::RelativeHome);
-            }
-            Err(EnvironmentError::RelativeProbeDirectory) => {
-                return Self::failed(DiscoveryFailure::RelativeProbeDirectory);
-            }
-        };
-        let mut inspected = search.inspect().await;
-        let versions = previous.reconcile(&mut inspected);
-        versions::check_floors(&mut inspected);
-        let launches = inspected
-            .each_ref()
-            .map(|harness| launch_plan(&search, harness));
-        Self {
-            launches,
-            versions: Some(versions),
-            shell,
-            result: DiscoveryResult::Completed {
-                harnesses: inspected.map(|result| result.report).into(),
-            },
-        }
-    }
-
-    fn failed(reason: DiscoveryFailure) -> Self {
-        Self {
-            result: DiscoveryResult::Failed { reason },
-            launches: std::array::from_fn(|_| Err(Unavailable::DiscoveryFailed(reason))),
-            versions: None,
-            shell: ShellEnvironment::Inherited,
-        }
-    }
-}
-
-fn launch_plan(
-    search: &Search<'_>,
-    inspected: &InspectedHarness,
-) -> Result<LaunchPlan, Unavailable> {
-    let installation = inspected.report.preferred().ok_or(Unavailable::Missing)?;
-    let evidence = inspected.evidence.first().ok_or(Unavailable::Missing)?;
-    if matches!(installation.version, VersionState::UpdateNeeded { .. }) {
-        return Err(Unavailable::Launch(LaunchFailure::UpdateNeeded));
-    }
-    if let Some(failure) = evidence.launch_failure {
-        return Err(Unavailable::Launch(failure));
-    }
-    match installation.login {
-        LoginState::SignedIn { .. } => {}
-        LoginState::NotSignedIn => return Err(Unavailable::SignedOut),
-        LoginState::CouldNotTell { reason } => return Err(Unavailable::LoginIndeterminate(reason)),
-        LoginState::Unknown => return Err(Unavailable::LoginIndeterminate(ProbeFailure::Unknown)),
-    }
-    let executable = &installation.executable;
-    let variables = search
-        .launch_variables(inspected.report.harness, executable)
-        .map_err(|_| Unavailable::InvalidPath)?;
-    Ok(LaunchPlan::new(
-        executable.clone(),
-        evidence.identity.clone(),
-        variables,
-    ))
-}
-
 #[derive(Clone, Copy)]
 enum Unavailable {
     Disabled,
+    Skipped,
     Pending,
     Missing,
     SignedOut,
     LoginIndeterminate(ProbeFailure),
     DiscoveryFailed(DiscoveryFailure),
     InvalidPath,
+    InvalidPin,
     Launch(LaunchFailure),
+}
+
+impl Unavailable {
+    fn readiness(self, harness: Harness) -> Readiness {
+        let reason = || DiscoveryUnavailable(self, harness).to_string();
+        match self {
+            Self::Skipped | Self::Disabled => Readiness::NotChecked,
+            Self::Missing => Readiness::NotInstalled,
+            Self::SignedOut => Readiness::SignedOut,
+            _ if self.update_needed() => Readiness::UpdateNeeded { reason: reason() },
+            _ => Readiness::CouldNotCheck { reason: reason() },
+        }
+    }
+
+    fn update_needed(self) -> bool {
+        matches!(
+            self,
+            Self::Launch(LaunchFailure::UpdateNeeded | LaunchFailure::UnsupportedCommand)
+                | Self::LoginIndeterminate(ProbeFailure::UnsupportedProtocolVersion { .. })
+        )
+    }
 }
 
 pub(crate) struct DiscoveryUnavailable(Unavailable, Harness);
 
 impl DiscoveryUnavailable {
     pub(crate) fn kind(&self) -> RejectionKind {
-        match self.0 {
-            Unavailable::Launch(LaunchFailure::UpdateNeeded) => RejectionKind::HarnessUpdateNeeded,
-            _ => RejectionKind::HarnessNotReady,
+        if self.0.update_needed() {
+            RejectionKind::HarnessUpdateNeeded
+        } else {
+            RejectionKind::HarnessNotReady
         }
     }
 }
@@ -261,6 +337,7 @@ impl fmt::Display for DiscoveryUnavailable {
                 f,
                 "{name} has no configured executable because discovery is switched off."
             ),
+            Unavailable::Skipped => write!(f, "{name} was not included in this discovery run."),
             Unavailable::Pending => write!(
                 f,
                 "{name} discovery is still running. Try again when it finishes."
@@ -283,6 +360,7 @@ impl fmt::Display for DiscoveryUnavailable {
                 f,
                 "Could not prepare the executable search path for {name}."
             ),
+            Unavailable::InvalidPin => write!(f, "Could not check the pinned {name} executable."),
             Unavailable::Launch(reason) => write!(f, "{name}: {reason}"),
         }
     }

@@ -47,6 +47,25 @@ impl Translator {
         events
     }
 
+    pub(in crate::acp) fn settle_tool_output(
+        &self,
+        status: Option<ToolStatus>,
+    ) -> Vec<ThreadEvent> {
+        self.running_tools()
+            .into_iter()
+            .filter_map(|id| {
+                let content = self.tools.get(&id)?.command.retained();
+                if status.is_none() && content.is_none() {
+                    return None;
+                }
+                let mut update = ToolCallUpdate::new(id);
+                update.status = status;
+                update.content = content;
+                Some(ThreadEvent::ToolCallUpdate(update))
+            })
+            .collect()
+    }
+
     fn remember_tool(&mut self, id: &ToolCallId) {
         if self.tools.contains_key(id) || self.tools.len() < MAX_TOOLS {
             return;
@@ -76,7 +95,19 @@ impl Translator {
     pub(super) fn tool_update(&mut self, shape: &mut Shape, value: &Value) -> Option<ThreadEvent> {
         let update = fields(shape, value)?;
         let start = value["sessionUpdate"] == "tool_call";
-        Some(self.record(update, value, start))
+        let current = self.tools.get(&update.id).and_then(|tool| tool.status);
+        let event = self.record(update, value, start);
+        if let ThreadEvent::ToolCallUpdate(update) = &event
+            && command::output_only(value)
+            && update.status.or(current) == current
+            && update.content.is_none()
+            && update.terminal_patch.is_none()
+            && update.progress.is_none()
+            && update.raw_output.is_none()
+        {
+            return None;
+        }
+        Some(event)
     }
 
     pub(in crate::acp) fn permission_tool(
@@ -145,6 +176,7 @@ impl Translator {
             value,
             details.kind,
             (!late_start).then_some(&mut state.command),
+            new,
         );
         state.status = update.status.or(state.status);
         if new {
@@ -226,6 +258,7 @@ fn fields(shape: &mut Shape, value: &Value) -> Option<ToolCallUpdate> {
         progress: None,
         content,
         locations,
+        terminal_patch: None,
         raw_input: value
             .get("rawInput")
             .filter(|value| !value.is_null())

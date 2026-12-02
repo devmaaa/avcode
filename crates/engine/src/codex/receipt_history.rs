@@ -1,7 +1,5 @@
 //! Reconciles unknown wake delivery against a bounded page of saved Codex items.
 
-use std::time::Duration;
-
 use avcode_events::WakeId;
 use serde_json::{Value, json};
 
@@ -31,7 +29,7 @@ pub(super) async fn reconcile(
             "threadId":thread, "limit":PAGE_ITEMS, "sortDirection":"desc",
         }),
     );
-    if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_millis(300), request).await {
+    if let Ok(page) = request.await {
         turn.report_wake_receipts(confirmed(&page, candidates));
     }
 }

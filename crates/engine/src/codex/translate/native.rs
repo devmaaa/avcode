@@ -521,11 +521,15 @@ impl Translation {
     pub(super) fn tag(&mut self, id: &str) {
         self.events = std::mem::take(&mut self.events)
             .into_iter()
-            .filter_map(NativeSubagentItem::from_event)
-            .map(|item| ThreadEvent::NativeSubagentEntry {
-                owning_turn_start: None,
-                id: id.to_owned(),
-                item,
+            .filter_map(|event| match event {
+                notice @ ThreadEvent::EngineNotice { .. } => Some(notice),
+                event => NativeSubagentItem::from_event(event).map(|item| {
+                    ThreadEvent::NativeSubagentEntry {
+                        owning_turn_start: None,
+                        id: id.to_owned(),
+                        item,
+                    }
+                }),
             })
             .collect();
     }

@@ -21,6 +21,7 @@ use super::correlation::Correlation;
 use super::error::Error;
 use super::mode::StartupMode;
 use super::protocol;
+use crate::driver::{Turn, reply_wait::ReplyWait};
 use crate::harness_process::{Input, Process, ProcessError, Reader};
 use routing::{RouteStatus, Router};
 
@@ -36,6 +37,7 @@ pub(super) struct Connection {
     terminal: watch::Receiver<Option<Arc<ProcessError>>>,
     initialized: oneshot::Receiver<Option<Value>>,
     replies: watch::Receiver<Option<ControlReply>>,
+    activity: watch::Receiver<()>,
     /// The model choice last sent to this process, accepted or not.
     pub(super) attempted: avcode_events::ModelChoice,
     pub(super) late: crate::late_frames::Receiver<LateOutput>,
@@ -109,6 +111,7 @@ impl Connection {
         let (failed, terminal) = watch::channel(None);
         let (initialize, initialized) = oneshot::channel();
         let (reply_sender, replies) = watch::channel(None);
+        let (received, activity) = watch::channel(());
         let (mode, expected_mode) = watch::channel(mode);
         let (late_sender, late) = crate::late_frames::channel();
         let mut router = Router::new(
@@ -134,7 +137,10 @@ impl Connection {
                         reader.while_routing(router.idle_ready()).await;
                         reader.receive().await
                     } => match line {
-                        Ok(line) => reader.while_routing(router.line(&line)).await,
+                        Ok(line) => {
+                            received.send_replace(());
+                            reader.while_routing(router.line(&line)).await
+                        },
                         Err(error) => Err(error),
                     },
                 };
@@ -167,19 +173,27 @@ impl Connection {
             terminal,
             initialized,
             replies,
+            activity,
             attempted: avcode_events::ModelChoice::default(),
             late,
         }
     }
 
     /// Returns the initialize reply, which can list the harness's models.
-    pub(super) async fn initialize(&mut self) -> Result<Value, Error> {
+    pub(super) async fn initialize(&mut self, turn: Option<&Turn>) -> Result<Value, Error> {
         self.send(protocol::initialize()).await?;
-        match tokio::time::timeout(CONTROL_WAIT, &mut self.initialized).await {
-            Ok(Ok(Some(reply))) => Ok(reply),
-            Ok(Ok(None)) => Err(Error::InitializeRejected),
-            Ok(Err(_)) => Err(self.reader_error()),
-            Err(_) => Err(Error::InitializeTimeout),
+        match wait_for_reader(
+            self.activity.clone(),
+            turn,
+            "Claude Code to initialize",
+            &mut self.initialized,
+        )
+        .await
+        {
+            Some(Ok(Some(reply))) => Ok(reply),
+            Some(Ok(None)) => Err(Error::InitializeRejected),
+            Some(Err(_)) => Err(self.reader_error()),
+            None => Err(Error::InitializeTimeout),
         }
     }
 
@@ -214,10 +228,19 @@ impl Connection {
     pub(super) async fn set_mode_during(
         &self,
         mode: Mode,
-        turn: Option<&crate::driver::Turn>,
+        turn: Option<&Turn>,
     ) -> Result<(), Error> {
         let previous = self.mode.send_replace(mode);
         let result = self.confirm_mode(mode, turn).await;
+        self.mode_result(result, previous)
+    }
+
+    pub(super) fn mode_timeout(&self, previous: Mode) -> Error {
+        self.remember_mode(previous);
+        Error::ModeTimeout
+    }
+
+    fn mode_result(&self, result: Result<(), Error>, previous: Mode) -> Result<(), Error> {
         match result {
             Err(Error::ModeNarrower(reported)) => self.remember_mode(reported),
             Err(_) => self.remember_mode(previous),
@@ -226,19 +249,32 @@ impl Connection {
         result
     }
 
-    async fn confirm_mode(
-        &self,
-        mode: Mode,
-        turn: Option<&crate::driver::Turn>,
-    ) -> Result<(), Error> {
+    async fn confirm_mode(&self, mode: Mode, turn: Option<&Turn>) -> Result<(), Error> {
         let id = format!("{}{}", protocol::MODE_ID_PREFIX, Uuid::new_v4());
         let mut replies = self.replies.clone();
-        self.send(protocol::set_permission_mode(&id, mode)).await?;
+        let message = protocol::set_permission_mode(&id, mode);
+        let written = self
+            .process
+            .input
+            .send_json_while_reading(
+                &message,
+                CONTROL_WAIT,
+                turn.and_then(Turn::output_budget).as_ref(),
+            )
+            .await;
+        if let Err(error) = written {
+            return Err(self.explain_write(error).await);
+        }
         let response = replies.wait_for(|reply| reply.as_ref().is_some_and(|reply| reply.id == id));
-        let reply = tokio::select! {
-            response = response => response.map_err(|_| self.reader_error())?,
-            () = mode_timeout(turn) => return Err(Error::ModeTimeout),
-        };
+        // The live exchange owns its timer and observes routed frames.
+        let reply = if turn.is_some() {
+            response.await
+        } else {
+            wait_for_reader(self.activity.clone(), None, "", response)
+                .await
+                .ok_or(Error::ModeTimeout)?
+        }
+        .map_err(|_| self.reader_error())?;
         let reply = reply.as_ref().ok_or(Error::ModeTimeout)?;
         if !reply.accepted {
             return Err(Error::ModeRejected);
@@ -286,11 +322,7 @@ impl Connection {
         }
     }
 
-    pub(super) async fn send_prompt(
-        &self,
-        value: Value,
-        turn: &crate::driver::Turn,
-    ) -> Result<(), Error> {
+    pub(super) async fn send_prompt(&self, value: Value, turn: &Turn) -> Result<(), Error> {
         match self
             .process
             .input
@@ -332,12 +364,27 @@ impl Connection {
     }
 }
 
-async fn mode_timeout(turn: Option<&crate::driver::Turn>) {
-    if let Some(turn) = turn {
-        turn.silence_until(Some(turn.silence_now() + CONTROL_WAIT))
-            .await;
-    } else {
-        tokio::time::sleep(CONTROL_WAIT).await;
+impl Connection {
+    pub(super) fn activity(&self) -> watch::Receiver<()> {
+        self.activity.clone()
+    }
+}
+
+pub(super) async fn wait_for_reader<T>(
+    mut activity: watch::Receiver<()>,
+    turn: Option<&Turn>,
+    label: &'static str,
+    reply: impl Future<Output = T>,
+) -> Option<T> {
+    let mut wait = ReplyWait::new(turn, CONTROL_WAIT, label);
+    tokio::pin!(reply);
+    loop {
+        tokio::select! {
+            biased;
+            response = &mut reply => return Some(response),
+            Ok(()) = activity.changed() => wait.received(turn),
+            () = wait.expires(turn) => return None,
+        }
     }
 }
 
@@ -379,7 +426,7 @@ mod tests {
             let mode = avcode_events::PermissionMode::Ask;
             let mut connection =
                 Connection::new(process, reader, Mode(mode), "session".into(), None);
-            connection.initialize().await.unwrap();
+            connection.initialize(None).await.unwrap();
             let route = connection.route("prompt-id".into()).await.unwrap();
             let (output, mut events) = mpsc::unbounded_channel();
             let (_cancel, cancel) = watch::channel(false);
@@ -442,7 +489,7 @@ mod tests {
         let mode = avcode_events::PermissionMode::Ask;
         let mut connection =
             Connection::new(process, reader, Mode(mode), "session-id".into(), None);
-        connection.initialize().await.unwrap();
+        connection.initialize(None).await.unwrap();
         let frames = connection.route("prompt-id".into()).await.unwrap();
         let (output, mut events) = mpsc::unbounded_channel();
         let (_cancel, cancel) = watch::channel(false);

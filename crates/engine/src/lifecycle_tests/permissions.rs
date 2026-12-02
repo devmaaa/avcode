@@ -33,7 +33,7 @@ async fn pending(events: &mut EngineEvents) -> PermissionId {
 
 fn answer(engine: &Engine, thread: &ThreadId, id: PermissionId, request: u64) {
     engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             reviewed_through: None,
             thread: thread.clone(),
             id,
@@ -259,17 +259,20 @@ fn answer_review(
     reviewed: Option<Seq>,
     option: &str,
 ) {
-    engine
-        .send(Command::AnswerPermission {
-            thread: thread.clone(),
-            id: id.clone(),
-            request: Some(RequestId(request)),
-            reviewed_through: reviewed,
-            outcome: PermissionOutcome::Selected {
-                option: PermissionOptionId::new(option),
-            },
-        })
-        .unwrap();
+    let command = Command::AnswerPermission {
+        thread: thread.clone(),
+        id: id.clone(),
+        request: Some(RequestId(request)),
+        reviewed_through: reviewed,
+        outcome: PermissionOutcome::Selected {
+            option: PermissionOptionId::new(option),
+        },
+    };
+    if reviewed.is_some() {
+        engine.answer_fixture_permission(command).unwrap();
+    } else {
+        engine.send(command).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -356,7 +359,7 @@ async fn check_closed_permission_reply(outcome: PermissionOutcome) {
     prompt(&engine, &thread, "drop permission reply", 2);
     let id = pending(&mut events).await;
     engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             reviewed_through: None,
             thread: thread.clone(),
             id: id.clone(),

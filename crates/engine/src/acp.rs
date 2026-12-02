@@ -22,6 +22,7 @@ use avcode_events::{StopReason, ThreadEvent};
 use serde_json::json;
 
 use crate::driver::Turn;
+use crate::driver::reply_wait::with_notice;
 use crate::harness_process::ProcessGroups;
 
 pub use self::config::AcpConfig;
@@ -115,9 +116,12 @@ impl AcpSession {
             registration.attach_process(&connection.process);
         }
         let mut inbox = connection.attach().await?;
-        let init = inbox
-            .control(&mut connection, "initialize", protocol::initialize())
-            .await?;
+        let init = with_notice(
+            turn,
+            "Antigravity to initialize",
+            inbox.control(&mut connection, "initialize", protocol::initialize()),
+        )
+        .await?;
         let version = init["protocolVersion"]
             .as_u64()
             .ok_or(Error::InvalidReply("initialize"))?;
@@ -175,7 +179,12 @@ impl AcpSession {
                 false,
             ));
         }
-        self.create(connection, inbox, cwd, &servers).await
+        with_notice(
+            turn,
+            "Antigravity to open its session and report its permission mode",
+            self.create(connection, inbox, cwd, &servers),
+        )
+        .await
     }
 
     async fn create(
@@ -384,16 +393,18 @@ impl AcpSession {
             if turn.is_cancelled() {
                 return Ok(());
             }
-            let actual = live
-                .modes
-                .set(
+            let actual = with_notice(
+                turn,
+                "Antigravity to confirm its permission mode",
+                live.modes.set(
                     &mut live.connection,
                     inbox,
                     &live.session,
                     self.config.harness.modes,
                     target,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             if actual != target.mode {
                 let held = turn.report_permission_fallback(target.mode, actual).await?;
                 if held != actual {
@@ -407,16 +418,18 @@ impl AcpSession {
             {
                 live.verify_pre_prompt_updates(inbox, self.config.harness.modes, actual)?;
                 for kind in [choice::Kind::Model, choice::Kind::Level] {
-                    if let Some(event) = live
-                        .choices
-                        .apply(
+                    if let Some(event) = with_notice(
+                        turn,
+                        "Antigravity to confirm its model settings",
+                        live.choices.apply(
                             &mut live.connection,
                             inbox,
                             &live.session,
                             kind,
                             turn.model_choice(),
-                        )
-                        .await?
+                        ),
+                    )
+                    .await?
                     {
                         turn.emit(event);
                     }

@@ -34,7 +34,7 @@ async fn a_second_engine_cannot_interrupt_the_owner() {
         Store::open(&path).unwrap().read_after(&id, None).unwrap(),
         prefix
     );
-    let _ = owner.send(Command::AnswerPermission {
+    let _ = owner.answer_fixture_permission(Command::AnswerPermission {
         reviewed_through: None,
         request: None,
         thread: id.clone(),
@@ -129,7 +129,7 @@ fn unavailable_databases_have_typed_failures_and_keep_their_bytes() {
         opening_kind(config(&path)),
         DatabaseOpenFailure::NewerSchema {
             found: 100,
-            supported: 14
+            supported: 15
         },
     );
     assert_eq!(fs::read(&path).unwrap(), before);

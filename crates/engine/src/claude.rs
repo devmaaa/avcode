@@ -196,7 +196,7 @@ impl ClaudeSession {
         self
     }
 
-    async fn open(&self, mode: Mode) -> Result<Connection, Error> {
+    async fn open(&self, mode: Mode, turn: &Turn) -> Result<Connection, Error> {
         let (process, reader) = process::spawn(
             &self.config,
             &self.directory,
@@ -219,7 +219,7 @@ impl ClaudeSession {
                 .as_ref()
                 .map(|(registration, _)| registration.name.clone()),
         );
-        let reply = connection.initialize().await?;
+        let reply = connection.initialize(Some(turn)).await?;
         if let Some(reporter) = &self.reporter
             && let Some(catalogue) = catalogue::from_initialize(&reply)
         {
@@ -249,7 +249,7 @@ impl ClaudeSession {
     }
 
     async fn open_compatible(&mut self, mode: Mode, turn: &Turn) -> Result<Connection, Error> {
-        let result = self.open(mode).await;
+        let result = self.open(mode, turn).await;
         if self.tool_server.is_some()
             && result
                 .as_ref()
@@ -257,7 +257,7 @@ impl ClaudeSession {
         {
             self.tool_server = None;
             turn.emit(ThreadEvent::ToolServerUnavailable);
-            return self.open(mode).await;
+            return self.open(mode, turn).await;
         }
         result
     }
@@ -390,7 +390,7 @@ async fn apply_choice(
     if startup && std::mem::take(reasoning_reported) {
         turn.emit(ThreadEvent::ReasoningLevelCleared);
     }
-    match connection.apply_choice(turn.model_choice()).await {
+    match connection.apply_choice(turn.model_choice(), turn).await {
         Ok(events) => {
             for event in events {
                 match &event {

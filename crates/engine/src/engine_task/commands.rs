@@ -17,12 +17,26 @@ mod rebind;
 
 impl EngineTask {
     pub(super) async fn handle(&mut self, incoming: Incoming) {
+        let requestless = incoming.command.request_id().is_none();
+        self.dispatch_incoming(incoming).await;
+        if requestless {
+            self.events.release_admission(None);
+        }
+    }
+
+    async fn dispatch_incoming(&mut self, incoming: Incoming) {
         let Incoming {
             command,
             turn,
             stop_answer,
             start_id,
+            #[cfg(any(test, feature = "test-support"))]
+            fixture_permission,
         } = incoming;
+        #[cfg(any(test, feature = "test-support"))]
+        if fixture_permission {
+            return self.fixture_permission(command).await;
+        }
         let (thread, request, change) = match command {
             Command::RenameThread {
                 thread,
@@ -69,23 +83,18 @@ impl EngineTask {
                 return self.list(request, include_archived).await;
             }
             Command::DeleteThread { thread, request } => {
-                if let Err(rejection) = self.delete(&thread).await {
-                    self.reject(Some(thread), request, rejection).await;
-                }
-                return;
+                let result = self.delete(&thread).await;
+                return self.complete_change(thread, request, result).await;
             }
             Command::RebindWorkingFolder {
                 thread,
                 working_directory,
                 request,
             } => {
-                if let Err(rejection) = self
+                let result = self
                     .rebind_working_folder(&thread, &working_directory)
-                    .await
-                {
-                    self.reject(Some(thread), request, rejection).await;
-                }
-                return;
+                    .await;
+                return self.complete_change(thread, request, result).await;
             }
             Command::SetModelChoice {
                 thread,
@@ -101,8 +110,19 @@ impl EngineTask {
                     .await;
             }
         };
-        if let Err(error) = self.change_thread(&thread, change).await {
-            self.reject(Some(thread), request, error).await;
+        let result = self.change_thread(&thread, change).await;
+        self.complete_change(thread, request, result).await;
+    }
+
+    async fn complete_change(
+        &self,
+        thread: ThreadId,
+        request: Option<RequestId>,
+        result: Result<(), Rejection>,
+    ) {
+        match result {
+            Ok(()) => self.events.complete_command(request),
+            Err(error) => self.reject(Some(thread), request, error).await,
         }
     }
 
@@ -185,6 +205,30 @@ impl EngineTask {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    async fn fixture_permission(&mut self, command: Command) {
+        if let Command::AnswerPermission {
+            thread,
+            id,
+            outcome,
+            reviewed_through,
+            request,
+        } = command
+        {
+            self.forward(
+                thread,
+                request,
+                ThreadAction::AnswerPermission {
+                    id,
+                    outcome,
+                    reviewed_through,
+                    fixture_permission: true,
+                },
+            )
+            .await;
+        }
+    }
+
     async fn dispatch_thread_command(&mut self, command: Command) {
         match command {
             Command::AnswerPermission {
@@ -201,6 +245,8 @@ impl EngineTask {
                         id,
                         outcome,
                         reviewed_through,
+                        #[cfg(any(test, feature = "test-support"))]
+                        fixture_permission: false,
                     },
                 )
                 .await;
@@ -247,6 +293,10 @@ impl EngineTask {
                     .await;
             }
             Command::DiscoverHarnesses => self.refresh_discovery().await,
+            Command::SetHarnessPin {
+                harness,
+                executable,
+            } => self.discovery.pin(harness, executable),
             _ => {
                 self.reject(
                     None,

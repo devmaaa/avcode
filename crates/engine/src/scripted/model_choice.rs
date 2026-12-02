@@ -46,6 +46,8 @@ pub(crate) fn demo_catalogue() -> HarnessCatalogue {
         default_reasoning_level: Some("medium".into()),
         harness_version: None,
         reported_at_ms: 0,
+        installation: None,
+        stale: false,
     }
 }
 

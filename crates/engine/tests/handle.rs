@@ -207,6 +207,7 @@ async fn replaying_the_log_gives_what_was_published_live() {
         let EngineEvent::ThreadReplay {
             thread: of,
             entries,
+            ..
         } = next(&mut events).await
         else {
             panic!("expected a replay");
@@ -384,7 +385,7 @@ async fn a_permission_request_waits_for_its_answer() {
             break id;
         }
     };
-    let _ = engine.send(Command::AnswerPermission {
+    let _ = engine.answer_fixture_permission(Command::AnswerPermission {
         reviewed_through: None,
         request: None,
         thread: thread.clone(),

@@ -34,6 +34,8 @@ mod output;
 pub(crate) mod output_budget;
 pub(crate) mod progress;
 mod prompt_receipt;
+pub(crate) mod reply_wait;
+pub(crate) mod tool_output;
 
 use std::fmt;
 use std::future::Future;

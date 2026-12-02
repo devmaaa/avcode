@@ -4,6 +4,8 @@ mod backend;
 mod catalogues;
 mod delegation;
 pub(crate) mod opening;
+#[cfg(test)]
+mod permission_tests;
 mod updates;
 mod writer;
 
@@ -13,7 +15,7 @@ use std::sync::Arc;
 
 use avcode_events::{EngineEvent, ReplayPage, RequestId, Seq, ThreadId, ThreadLogEntry};
 use avcode_storage::{ThreadChange, ThreadRecord};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::event_delivery::EventSender;
 use crate::thread_log::{LogError, LogStore};
@@ -35,6 +37,7 @@ pub(crate) enum StorageConfig {
 pub(crate) struct ThreadStore {
     sender: mpsc::Sender<Work>,
     durable: bool,
+    permission_io: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -59,14 +62,31 @@ struct Append {
 }
 
 impl ThreadStore {
+    #[cfg(any(test, feature = "snapshots"))]
     pub(crate) fn start(
         config: StorageConfig,
         events: EventSender,
     ) -> std::io::Result<(Self, SavedThreads, Option<StorageThread>)> {
+        Self::start_with_upgrade_notice(config, events, None)
+    }
+
+    pub(crate) fn start_with_upgrade_notice(
+        config: StorageConfig,
+        events: EventSender,
+        notice: Option<opening::StorageUpgradeNotice>,
+    ) -> std::io::Result<(Self, SavedThreads, Option<StorageThread>)> {
         let (sender, inbox) = mpsc::channel(QUEUE_CAPACITY);
         let durable = matches!(config, StorageConfig::Disk(_));
-        let (worker, ids) = StorageThread::start(config, sender.clone(), inbox, events)?;
-        Ok((Self { sender, durable }, ids, Some(worker)))
+        let (worker, ids) = StorageThread::start(config, sender.clone(), inbox, events, notice)?;
+        Ok((
+            Self {
+                sender,
+                durable,
+                permission_io: Arc::new(Semaphore::new(1)),
+            },
+            ids,
+            Some(worker),
+        ))
     }
 
     async fn ask<T: Send + 'static>(
@@ -90,6 +110,30 @@ impl ThreadStore {
     ) -> Result<T, LogError> {
         self.sender.send(work).await.map_err(|_| unavailable())?;
         reply.await.map_err(|_| unavailable())?
+    }
+
+    async fn read_for_permission<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&mut Backend) -> Result<T, LogError> + Send + 'static,
+    ) -> Result<T, LogError> {
+        // Keep the slot with the storage operation, even if the reader times out.
+        let permit = self
+            .permission_io
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| unavailable())?;
+        let (ack, reply) = oneshot::channel();
+        self.send(
+            Work::Operation(Box::new(move |backend| {
+                let _permit = permit;
+                if !ack.is_closed() {
+                    let _ = ack.send(read(backend));
+                }
+            })),
+            reply,
+        )
+        .await
     }
 
     pub(crate) async fn create(
@@ -286,7 +330,7 @@ impl ThreadStore {
         after: Seq,
         through: Seq,
     ) -> Result<avcode_events::ThreadLogPage, LogError> {
-        self.ask(move |store| {
+        self.read_for_permission(move |store| {
             store.read_page(
                 &thread,
                 Some(after),
@@ -304,36 +348,45 @@ impl ThreadStore {
         &self,
         thread: ThreadId,
         addresses: Vec<Seq>,
-    ) -> Result<(Vec<ThreadLogEntry>, bool), LogError> {
-        self.ask(move |store| {
-            let mut entries = Vec::with_capacity(addresses.len());
-            let mut bytes = 0usize;
-            let mut originals_match = true;
-            for seq in addresses {
-                let Some(entry) = store.read_permission_entry(&thread, seq)?.filter(|entry| {
-                    entry.seq == seq
-                        && !matches!(
-                            entry.event,
-                            avcode_events::ThreadEvent::Unknown
-                                | avcode_events::ThreadEvent::LogEntryTooLarge { .. }
-                                | avcode_events::ThreadEvent::LogEntryUnreadable
-                        )
-                }) else {
-                    return Ok((Vec::new(), false));
-                };
-                let size = serde_json::to_vec(&entry)
-                    .map_err(|error| LogError::new(error.to_string()))?
-                    .len();
-                bytes = bytes.saturating_add(size);
-                if bytes > avcode_storage::MAX_PERMISSION_REVIEW_BYTES {
-                    return Ok((Vec::new(), false));
-                }
-                originals_match &= store.permission_original_matches(&thread, &entry)?;
-                entries.push(entry);
-            }
-            Ok((entries, originals_match))
-        })
-        .await
+    ) -> Result<Vec<ThreadLogEntry>, LogError> {
+        let mut entries = Vec::with_capacity(addresses.len());
+        let mut bytes = 0usize;
+        for seq in addresses {
+            let owner = thread.clone();
+            let result = self
+                .read_for_permission(move |store| {
+                    let Some(entry) = store.read_permission_entry(&owner, seq)?.filter(|entry| {
+                        entry.seq == seq
+                            && !matches!(
+                                entry.event,
+                                avcode_events::ThreadEvent::Unknown
+                                    | avcode_events::ThreadEvent::LogEntryTooLarge { .. }
+                                    | avcode_events::ThreadEvent::LogEntryUnreadable
+                            )
+                    }) else {
+                        return Ok(None);
+                    };
+                    let size = serde_json::to_vec(&entry)
+                        .map_err(|error| LogError::new(error.to_string()))?
+                        .len();
+                    if size.saturating_add(bytes) > avcode_storage::MAX_PERMISSION_REVIEW_BYTES {
+                        return Ok(None);
+                    }
+                    if !store.permission_original_matches(&owner, &entry)? {
+                        return Ok(None);
+                    }
+                    Ok(Some((entry, size)))
+                })
+                .await?;
+            let Some((entry, size)) = result else {
+                return Err(LogError::new(
+                    "a permission evidence entry could not be verified",
+                ));
+            };
+            bytes += size;
+            entries.push(entry);
+        }
+        Ok(entries)
     }
 
     pub(crate) async fn read_tool_content(

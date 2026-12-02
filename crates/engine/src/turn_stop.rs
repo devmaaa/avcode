@@ -103,6 +103,8 @@ pub(crate) struct Incoming {
     pub(crate) turn: Option<TurnStop>,
     pub(crate) stop_answer: StopAnswer,
     pub(crate) start_id: Option<ThreadId>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fixture_permission: bool,
 }
 
 impl TurnStops {
@@ -139,7 +141,7 @@ impl TurnStops {
         sender: &mpsc::UnboundedSender<Incoming>,
         command: Command,
         start_id: Option<ThreadId>,
-    ) -> Result<(), crate::EngineStopped> {
+    ) -> Result<(), crate::EngineSendError> {
         let mut targets = lock(&self.0);
         let (turn, stop_answer) = match &command {
             Command::SendPrompt { thread, .. } => {
@@ -179,6 +181,8 @@ impl TurnStops {
             turn,
             stop_answer,
             start_id,
+            #[cfg(any(test, feature = "test-support"))]
+            fixture_permission: false,
         });
         drop(targets);
         sent.map_err(|_| crate::EngineStopped)

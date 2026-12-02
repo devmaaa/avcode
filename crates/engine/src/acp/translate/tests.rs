@@ -1,5 +1,7 @@
 use avcode_events::{PlanEntryPriority, PlanEntryStatus, ToolCallContent, ToolKind, ToolStatus};
 
+use serde_json::json;
+
 use super::*;
 
 #[test]
@@ -463,4 +465,50 @@ fn gap_unanchored_replacement_is_distinct_from_a_file_diff() {
     };
     let content = serde_json::to_value(&call.content[0]).unwrap();
     assert_eq!(content["operation"]["type"], "replacement");
+}
+
+#[test]
+fn cumulative_command_updates_save_only_the_new_suffix() {
+    let changes = [
+        json!({"sessionUpdate":"tool_call","toolCallId":"cmd","kind":"execute","status":"in_progress"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"in_progress","rawOutput":{"combinedOutput":"first"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"in_progress","rawOutput":{"combinedOutput":"first second"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"in_progress","rawOutput":{"combinedOutput":"first second"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed","rawOutput":{"exitCode":0}}),
+    ];
+    let mut translator = Translator::default();
+    let events: Vec<_> = changes
+        .iter()
+        .filter_map(|change| match translator.translate(change).0 {
+            Some(Update::Event(event)) => Some(event),
+            _ => None,
+        })
+        .collect();
+    let [
+        ThreadEvent::ToolCall(call),
+        ThreadEvent::ToolCallUpdate(first),
+        ThreadEvent::ToolCallUpdate(second),
+        ThreadEvent::ToolCallUpdate(done),
+    ] = events.as_slice()
+    else {
+        panic!("expected one call, two increments and completion");
+    };
+    assert_eq!(first.terminal_patch.as_ref().unwrap().text, "first");
+    assert_eq!(second.terminal_patch.as_ref().unwrap().text, " second");
+    assert!(second.raw_output.is_none());
+    let mut call = call.clone();
+    call.apply(first);
+    call.apply(second);
+    assert_eq!(
+        call.content,
+        [ToolCallContent::Terminal {
+            output: "first second".into(),
+            exit_code: None
+        }]
+    );
+    call.apply(done);
+    assert!(call.content.contains(&ToolCallContent::Terminal {
+        output: "first second".into(),
+        exit_code: Some(0)
+    }));
 }

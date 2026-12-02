@@ -300,6 +300,11 @@ fn terminal_updates_name_the_utf8_bytes_left_out_of_the_tail() {
             "item/commandExecution/outputDelta",
             json!({"itemId":"cmd","delta":"work 100%\n"}),
         ),
+        send(
+            &mut translator,
+            "item/completed",
+            json!({"item":{"id":"cmd","type":"commandExecution","status":"completed"}}),
+        ),
     ];
     let content = events(&trace)
         .filter_map(|event| match event {

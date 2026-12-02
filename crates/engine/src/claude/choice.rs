@@ -3,11 +3,12 @@
 //! with `effortLevel` for the reasoning level. Both apply to this process
 //! only; the person's settings files are left alone.
 
+use crate::driver::Turn;
 use avcode_events::{ModelChoice, ModelChoiceRefusal, ThreadEvent};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::connection::{CONTROL_WAIT, Connection};
+use super::connection::{Connection, wait_for_reader};
 use super::error::Error;
 use super::protocol;
 
@@ -27,12 +28,13 @@ impl Connection {
     pub(super) async fn apply_choice(
         &mut self,
         choice: &ModelChoice,
+        turn: &Turn,
     ) -> Result<Vec<ThreadEvent>, Error> {
         let mut events = Vec::new();
         if choice.model != self.attempted.model {
             let model = choice.model.as_deref();
             let answer = self
-                .choice_request(|id| protocol::set_model(id, model))
+                .choice_request(turn, |id| protocol::set_model(id, model))
                 .await?;
             self.attempted.model.clone_from(&choice.model);
             match answer {
@@ -48,7 +50,7 @@ impl Connection {
         {
             let level = choice.reasoning_level.as_deref();
             let answer = self
-                .choice_request(|id| protocol::set_effort(id, level))
+                .choice_request(turn, |id| protocol::set_effort(id, level))
                 .await?;
             self.attempted
                 .reasoning_level
@@ -66,17 +68,23 @@ impl Connection {
         Ok(events)
     }
 
-    async fn choice_request(&self, request: impl FnOnce(&str) -> Value) -> Result<Answer, Error> {
+    async fn choice_request(
+        &self,
+        turn: &Turn,
+        request: impl FnOnce(&str) -> Value,
+    ) -> Result<Answer, Error> {
         let _drop = self.late.allow_bounded_drop();
         let id = format!("{}{}", protocol::CHOICE_ID_PREFIX, Uuid::new_v4());
         let mut replies = self.replies();
         self.send(request(&id)).await?;
-        let reply = tokio::time::timeout(
-            CONTROL_WAIT,
+        let reply = wait_for_reader(
+            self.activity(),
+            Some(turn),
+            "Claude Code to acknowledge its model settings",
             replies.wait_for(|reply| reply.as_ref().is_some_and(|reply| reply.id == id)),
         )
         .await;
-        let Ok(reply) = reply else {
+        let Some(reply) = reply else {
             return Ok(Answer::Refused(ModelChoiceRefusal::NoAnswer));
         };
         let reply = reply.map_err(|_| self.reader_error())?;

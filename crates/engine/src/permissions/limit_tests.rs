@@ -94,8 +94,9 @@ async fn answer(
 ) {
     let id = PermissionId::new(format!("p{}", index + 1));
     assert!(pending.0.iter().any(|waiting| waiting.id == id), "{id:?}");
+    let version = log.fixture_permission_version(&id, None, true);
     pending
-        .answer(log, &id, selected("allow"), None, mode)
+        .answer(log, &id, selected("allow"), version, mode)
         .await
         .unwrap();
 }

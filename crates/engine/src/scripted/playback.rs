@@ -66,7 +66,7 @@ async fn permission_branches_replay_the_chosen_result() {
                         )),
                         "the script waits for the choice"
                     );
-                    let _ = engine.send(Command::AnswerPermission {
+                    let _ = engine.answer_fixture_permission(Command::AnswerPermission {
                         reviewed_through: None,
                         request: None,
                         thread: thread.clone(),
@@ -125,7 +125,7 @@ async fn native_timeline_example_keeps_child_permission_and_outcomes_in_the_thre
         };
         if let ThreadEvent::PermissionRequest { id, subagent, .. } = &entry.event {
             assert_eq!(subagent.as_deref(), Some("review-build"));
-            let _ = engine.send(Command::AnswerPermission {
+            let _ = engine.answer_fixture_permission(Command::AnswerPermission {
                 reviewed_through: None,
                 request: None,
                 thread: thread.clone(),

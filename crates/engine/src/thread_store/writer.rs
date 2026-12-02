@@ -17,7 +17,7 @@ use crate::thread_log::recording::now_ms;
 use crate::thread_recovery::interrupted_entries;
 
 use super::backend::{Backend, MemoryThreads, Tables};
-use super::opening::{DataFolderLease, DatabaseOpenError, lock_database};
+use super::opening::{DataFolderLease, DatabaseOpenError, StorageUpgradeNotice, lock_database};
 use super::{Append, MAX_APPEND_BATCH, SavedThreads, StorageConfig, Work};
 
 #[derive(Debug)]
@@ -34,6 +34,7 @@ impl StorageThread {
         sender: mpsc::Sender<Work>,
         inbox: mpsc::Receiver<Work>,
         events: EventSender,
+        notice: Option<StorageUpgradeNotice>,
     ) -> std::io::Result<(Self, SavedThreads)> {
         let (ready, startup) = std::sync::mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -41,7 +42,7 @@ impl StorageThread {
         let worker =
             thread::Builder::new()
                 .name("avcode-storage".into())
-                .spawn(move || match open(config, events) {
+                .spawn(move || match open(config, events, notice) {
                     Ok((backend, ids, lease)) => {
                         if ready.send(Ok((ids, lease.clone()))).is_ok() {
                             run(backend, inbox, &stop);
@@ -68,6 +69,11 @@ impl StorageThread {
         Ok((guard, ids))
     }
 
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn snapshot_depth(&self) -> usize {
+        self.sender.max_capacity() - self.sender.capacity()
+    }
+
     pub(crate) fn take_lease(&mut self) -> Option<DataFolderLease> {
         self.lease.take()
     }
@@ -90,6 +96,7 @@ impl Drop for StorageThread {
 fn open(
     config: StorageConfig,
     events: EventSender,
+    notice: Option<StorageUpgradeNotice>,
 ) -> Result<(Backend, SavedThreads, Option<DataFolderLease>), DatabaseOpenError> {
     let path = match config {
         StorageConfig::Disk(path) => path,
@@ -100,7 +107,7 @@ fn open(
     };
     let (resolved, lock) = lock_database(&path)?;
     let mut journal = ProcessJournal::open(&resolved);
-    let (backend, mut ids) = load(&resolved, events, &journal)
+    let (backend, mut ids) = load(&resolved, events, &journal, notice)
         .map_err(|error| DatabaseOpenError::storage(&path, error))?;
     journal.clear();
     ids.process_journal = Some(journal);
@@ -111,8 +118,17 @@ fn load(
     path: &Path,
     events: EventSender,
     journal: &ProcessJournal,
+    mut upgrade: Option<StorageUpgradeNotice>,
 ) -> Result<(Backend, SavedThreads), StorageError> {
-    let mut store = retry_locked(|| Store::open(path))?;
+    let mut store = retry_locked(|| {
+        Store::open_with_upgrade_notice(path, || {
+            log::info!("Upgrading the thread database");
+            if let Some(notice) = upgrade.take() {
+                notice.send();
+            }
+        })
+    })?;
+    drop(upgrade);
     let records = retry_locked(|| store.list_threads())?;
     let mut repairs = Vec::new();
     let mut ids = Vec::with_capacity(records.len());

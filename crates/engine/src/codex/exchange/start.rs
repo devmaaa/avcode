@@ -1,7 +1,10 @@
 //! Starts a Codex turn and retains frames until its root identity is confirmed.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
+use crate::driver::reply_wait::ReplyWait;
 use crate::event_delivery::serialized_size;
 use crate::harness_process::{Writes, with_writer};
 use tokio::time::{Instant, timeout_at};
@@ -22,7 +25,7 @@ pub(in crate::codex) async fn request(
     let (id, message) = connection.request(method, params);
     let write = connection.send_turn(message, turn.output_budget());
     let response = wait_response(connection, frames, id, method, None, turn);
-    before_timeout(turn, method, with_writer(write, response)).await
+    with_writer(write, response).await
 }
 
 pub(super) async fn before_timeout<T>(
@@ -47,6 +50,10 @@ async fn wait_response(
     turn: &Turn,
 ) -> Result<Value, Error> {
     let mut notices = Notices::default();
+    let (window, description) = reply_rule(method);
+    let mut wait = ReplyWait::new(Some(turn), window, description);
+    let mut activity = connection.activity.clone();
+    activity.mark_unchanged();
     let mut writes = Writes::new(
         connection.process.input.clone(),
         RPC_WAIT,
@@ -60,7 +67,14 @@ async fn wait_response(
                 return Err(Error::ReaderStopped);
             }
             message = next_output(connection, frames, turn) => message?,
+            Ok(()) = activity.changed() => {
+                wait.received(Some(turn));
+                continue;
+            }
+            () = wait.expires(Some(turn)) => return Err(Error::Timeout(method)),
         };
+        activity.mark_unchanged();
+        wait.received(Some(turn));
         match message {
             Message::Response { id: reply, result } if reply == id => {
                 writes.finish().await?;
@@ -84,6 +98,16 @@ async fn wait_response(
                 }
             }
         }
+    }
+}
+
+fn reply_rule(method: &str) -> (Duration, &'static str) {
+    match method {
+        "turn/start" => (RPC_WAIT, "Codex to confirm the turn"),
+        "thread/start" | "thread/resume" => (RPC_WAIT, "Codex to open its session"),
+        "model/list" => (Duration::from_secs(1), "the Codex model catalogue"),
+        "thread/items/list" => (Duration::from_millis(300), "Codex to check wake receipts"),
+        _ => (RPC_WAIT, "a Codex reply"),
     }
 }
 
@@ -272,7 +296,6 @@ async fn start_once(
             let response = wait_response(connection, frames, id, "turn/start", Some(early), turn);
             with_writer(write, response).await
         };
-        let reply = before_timeout(turn, "turn/start", reply);
         tokio::pin!(reply);
         let mut modes = turn.permission_mode_updates();
         tokio::select! {

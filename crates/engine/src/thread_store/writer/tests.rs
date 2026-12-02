@@ -294,6 +294,7 @@ fn shutdown_drains_appends_already_submitted_to_storage() {
         sender.clone(),
         inbox,
         events,
+        None,
     )
     .unwrap();
     let (entered, reached) = std::sync::mpsc::channel();

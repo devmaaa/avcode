@@ -139,6 +139,7 @@ async fn replay(
     let EngineEvent::ThreadReplay {
         thread: from,
         entries,
+        ..
     } = next(events).await
     else {
         panic!("expected the saved log");
@@ -390,7 +391,7 @@ async fn a_locked_append_stops_the_turn_without_publishing_unsaved_entries() {
     let lock = other
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    let _ = engine.send(Command::AnswerPermission {
+    let _ = engine.answer_fixture_permission(Command::AnswerPermission {
         reviewed_through: None,
         request: None,
         thread: thread.clone(),
@@ -443,7 +444,7 @@ async fn a_saved_thread_rebuilds_grants_and_resumes_its_effective_mode() {
             id, grant: Some(_), ..
         } = entry.event
         {
-            let _ = engine.send(Command::AnswerPermission {
+            let _ = engine.answer_fixture_permission(Command::AnswerPermission {
                 reviewed_through: None,
                 request: None,
                 thread: thread.clone(),

@@ -1,7 +1,7 @@
 //! Services current child updates and callbacks while resume is pending.
 
+use crate::driver::reply_wait::ReplyWait;
 use serde_json::Value;
-use tokio::time::Instant;
 
 use crate::driver::Turn;
 
@@ -21,20 +21,25 @@ impl Setup {
         turn: &Turn,
     ) -> Result<Value, Error> {
         let expected = Id::Number(connection.request(RESUME, params).await?);
-        let mut waiting_until = Instant::now() + CONTROL_WAIT;
+        let mut wait = ReplyWait::new(
+            Some(turn),
+            CONTROL_WAIT,
+            "Antigravity to resume its session",
+        );
         loop {
             let message = tokio::select! {
                 biased;
                 reply = self.decisions.answer(), if !self.decisions.is_empty() => {
                     connection.send(reply).await?;
-                    waiting_until = Instant::now() + CONTROL_WAIT;
+                    wait.received(Some(turn));
                     continue;
                 }
-                () = tokio::time::sleep_until(waiting_until), if self.decisions.is_empty() => {
+                frame = inbox.receive_output(connection, turn) => frame?,
+                () = wait.expires(Some(turn)), if self.decisions.is_empty() => {
                     return Err(Error::TimedOut(RESUME));
                 }
-                frame = inbox.receive(connection) => frame?,
             };
+            wait.received(Some(turn));
             match inbox.frame(&message) {
                 Some(Frame::Response { id, result }) if id == expected => {
                     return result

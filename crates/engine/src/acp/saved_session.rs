@@ -3,6 +3,8 @@
 use avcode_events::ThreadEvent;
 use serde_json::{Value, json};
 
+use crate::driver::reply_wait::with_notice;
+
 mod resume;
 
 use super::connection::{Connection, Inbox};
@@ -81,8 +83,10 @@ async fn restore(
             result => result?,
         }
     } else {
-        inbox
-            .load(
+        with_notice(
+            turn,
+            "Antigravity to finish loading its session",
+            inbox.load(
                 connection,
                 params,
                 |params| {
@@ -97,8 +101,9 @@ async fn restore(
                         text: format!("Discarded {loaded} MiB of replayed harness history."),
                     });
                 },
-            )
-            .await?
+            ),
+        )
+        .await?
     };
     if !result.is_object() {
         return Err(Error::InvalidReply(method));
@@ -117,15 +122,18 @@ async fn restore(
         choices.update(&update);
     }
     if !modes.is_verified() {
-        inbox
-            .await_mode(connection, |params| {
+        with_notice(
+            turn,
+            "Antigravity to report its permission mode",
+            inbox.await_mode(connection, |params| {
                 let ready = observe_mode(root, &mut modes, &mut choices, params)?;
                 if method == RESUME && !ready {
                     state.observe(root, method, params);
                 }
                 Ok(ready)
-            })
-            .await?;
+            }),
+        )
+        .await?;
     }
     Ok(Restored {
         modes,
