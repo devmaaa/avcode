@@ -2,7 +2,10 @@
 
 use std::io::BufReader;
 
-use avcode_events::ToolStatus;
+use avcode_events::{
+    NativeSubagentItem, Seq, ThreadEvent, ToolCall, ToolCallId, ToolCallUpdate, ToolKind,
+    ToolStatus,
+};
 use rusqlite::{Connection, MAIN_DB, params};
 use serde::Deserialize;
 
@@ -14,6 +17,7 @@ struct Event {
     kind: EventKind,
     id: Option<String>,
     item: Option<Item>,
+    owning_turn_start: Option<Seq>,
 }
 
 #[derive(Deserialize)]
@@ -47,19 +51,12 @@ pub(super) fn observe(
     seq: i64,
     rowid: i64,
 ) -> Result<(), StorageError> {
-    let blob = connection.blob_open(MAIN_DB, "thread_log", "event_json", rowid, true)?;
-    // Deserialization skips unknown fields while reading through the blob in
-    // chunks, including payloads that precede the status in the saved JSON.
-    let event: Event = match serde_json::from_reader(BufReader::new(blob)) {
-        Ok(event) => event,
-        Err(error) if error.is_io() => return Err(error.into()),
-        Err(_) => return Ok(()),
-    };
-    let Event {
+    let Some(Event {
         kind: EventKind::NativeSubagentEntry,
         id: Some(scope),
         item: Some(item),
-    } = event
+        ..
+    }) = read(connection, rowid)?
     else {
         return Ok(());
     };
@@ -81,4 +78,45 @@ pub(super) fn observe(
         )?;
     }
     Ok(())
+}
+
+fn read(connection: &Connection, rowid: i64) -> Result<Option<Event>, StorageError> {
+    let blob = connection.blob_open(MAIN_DB, "thread_log", "event_json", rowid, true)?;
+    // Skip the bodies of unknown fields instead of materializing a large output.
+    match serde_json::from_reader(BufReader::new(blob)) {
+        Ok(event) => Ok(Some(event)),
+        Err(error) if error.is_io() => Err(error.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn read_oversized_native(
+    connection: &Connection,
+    rowid: i64,
+) -> Result<Option<ThreadEvent>, StorageError> {
+    let Some(Event {
+        kind: EventKind::NativeSubagentEntry,
+        id: Some(id),
+        item: Some(item),
+        owning_turn_start,
+    }) = read(connection, rowid)?
+    else {
+        return Ok(None);
+    };
+    let item = match (item.kind, item.id, item.status) {
+        (ItemKind::ToolCall, Some(id), status) => {
+            let mut call = ToolCall::new(ToolCallId::new(id), "", ToolKind::Other);
+            call.status = status.unwrap_or_default();
+            NativeSubagentItem::ToolCall(call)
+        }
+        (ItemKind::ToolCallUpdate, Some(id), Some(status)) => NativeSubagentItem::ToolCallUpdate(
+            ToolCallUpdate::new(ToolCallId::new(id)).status(status),
+        ),
+        _ => NativeSubagentItem::Unknown,
+    };
+    Ok(Some(ThreadEvent::NativeSubagentEntry {
+        id,
+        item,
+        owning_turn_start,
+    }))
 }

@@ -47,11 +47,12 @@ fn repairs_a_schema_18_index_that_missed_an_oversized_finish() {
     legacy_store(&path, 9 * 1024 * 1024);
     drop(Store::open(&path).unwrap());
     let db = Connection::open(&path).unwrap();
-    db.execute_batch(
+    db.execute_batch(concat!(
+        include_str!("../../../tests/rewind_control.sql"),
         "DROP TABLE oversized_native_entries;
          INSERT INTO native_restart_work VALUES ('n', 'S', 1, 'x', 2);
-         PRAGMA user_version = 18;",
-    )
+         PRAGMA user_version = 18;"
+    ))
     .unwrap();
     drop(db);
     check_finished(&path, true);

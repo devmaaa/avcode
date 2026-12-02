@@ -4,7 +4,9 @@
 //! successful write means SQLite committed it. Open separate stores at the
 //! same path to read and write from different threads of execution.
 
+mod assignment_scratch;
 mod catalogues;
+mod control;
 mod delegation;
 mod error;
 mod frame;
@@ -20,6 +22,9 @@ mod thread_title;
 mod threads;
 mod tool_payload;
 
+#[cfg(feature = "test-support")]
+pub mod read_counts;
+
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +33,9 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
+pub use assignment_scratch::AssignmentScratch;
+pub use control::delegation::AssignmentResult;
+pub use control::{ControlSummary, MemoryControl, NativeOwner, OpenTool, open_tool_order};
 pub use delegation::{
     DelegationAssignment, DelegationCohort, DelegationLedger, DelegationReceipt, DelegationWrite,
     SavedDelegationLedger,

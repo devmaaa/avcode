@@ -76,7 +76,10 @@ impl Store {
         range: ReplayPage,
     ) -> Result<ThreadLogPage, StorageError> {
         let snapshot = self.connection.unchecked_transaction()?;
-        read_page(&snapshot, thread, after, range)
+        let page = read_page(&snapshot, thread, after, range)?;
+        #[cfg(feature = "test-support")]
+        crate::read_counts::measure(self, &page.entries);
+        Ok(page)
     }
 }
 

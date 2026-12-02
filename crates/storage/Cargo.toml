@@ -17,6 +17,9 @@ tempfile.workspace = true
 unicode-segmentation.workspace = true
 zstd.workspace = true
 
+[features]
+test-support = []
+
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
 

@@ -42,10 +42,13 @@ const COMPACT_VERSION: i32 = 15;
 const CHECKPOINT_VERSION: i32 = 16;
 const DELETION_VERSION: i32 = 17;
 const NATIVE_WORK_VERSION: i32 = 18;
-const CURRENT_VERSION: i32 = 19;
+const OVERSIZED_NATIVE_VERSION: i32 = 19;
+const CURRENT_VERSION: i32 = 20;
 
 #[cfg(test)]
 mod compact_tests;
+#[cfg(test)]
+mod control_tests;
 #[cfg(test)]
 mod frame_tests;
 #[cfg(test)]
@@ -194,9 +197,13 @@ fn migrate_transaction(
     if version < NATIVE_WORK_VERSION {
         transaction.execute_batch(include_str!("schema/018_native_restart_work.sql"))?;
     }
-    if version < CURRENT_VERSION {
+    if version < OVERSIZED_NATIVE_VERSION {
         transaction.execute_batch(include_str!("schema/019_oversized_native_entries.sql"))?;
         crate::native_restart::backfill(transaction, version < NATIVE_WORK_VERSION)?;
+        transaction.pragma_update(None, "user_version", OVERSIZED_NATIVE_VERSION)?;
+    }
+    if version < CURRENT_VERSION {
+        transaction.execute_batch(include_str!("schema/020_thread_control.sql"))?;
         transaction.pragma_update(None, "user_version", CURRENT_VERSION)?;
     }
     if version < 4 {

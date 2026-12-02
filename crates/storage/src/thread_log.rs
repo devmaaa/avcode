@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use avcode_events::{Seq, ThreadActivity, ThreadEvent, ThreadId, ThreadLogEntry};
 use rusqlite::types::ToSqlOutput;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -86,12 +88,25 @@ impl Store {
         entries: &[(&ThreadId, &ThreadLogEntry)],
         checkpoints: &[(&ThreadId, &crate::TerminalCheckpoint)],
     ) -> Result<Vec<Option<ThreadLogEntry>>, StorageError> {
+        self.append_with_results(entries, checkpoints, &[])
+    }
+
+    /// Commits an assignment result with the ending it describes.
+    pub fn append_with_results(
+        &mut self,
+        entries: &[(&ThreadId, &ThreadLogEntry)],
+        checkpoints: &[(&ThreadId, &crate::TerminalCheckpoint)],
+        results: &[(&ThreadId, &crate::AssignmentResult)],
+    ) -> Result<Vec<Option<ThreadLogEntry>>, StorageError> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::terminal_checkpoints::write_latest(&transaction, checkpoints)?;
         let mut previews = Vec::with_capacity(entries.len());
         write_entries(&transaction, entries, |preview| previews.push(preview))?;
+        for (thread, result) in results {
+            crate::control::delegation::save(&transaction, thread, result)?;
+        }
         transaction.commit()?;
         Ok(previews)
     }
@@ -103,18 +118,25 @@ impl Store {
         after: Option<Seq>,
     ) -> Result<Vec<ThreadLogEntry>, StorageError> {
         self.last_seq(thread)?;
-        read_entries(&self.connection, thread, after, false)
+        let entries = read_entries(&self.connection, thread, after, false)?;
+        #[cfg(feature = "test-support")]
+        crate::read_counts::measure(self, &entries);
+        Ok(entries)
     }
 
     /// Reads the live turn for repair. The native work index supplies the tool
     /// states for oversized legacy native entries.
-    pub fn read_for_restart(
+    #[cfg(test)]
+    pub(crate) fn read_for_restart(
         &self,
         thread: &ThreadId,
         after: Option<Seq>,
     ) -> Result<Vec<ThreadLogEntry>, StorageError> {
         self.last_seq(thread)?;
-        read_entries(&self.connection, thread, after, true)
+        let entries = read_entries(&self.connection, thread, after, true)?;
+        #[cfg(feature = "test-support")]
+        crate::read_counts::measure(self, &entries);
+        Ok(entries)
     }
 
     /// Reads one exact permission dependency, independent of the history page limits.
@@ -203,12 +225,23 @@ fn write_entries(
     mut collect_preview: impl FnMut(Option<ThreadLogEntry>),
 ) -> Result<(), StorageError> {
     let mut encoder = Encoder::default();
+    let mut control = HashMap::new();
     for (index, &(thread, entry)) in entries.iter().enumerate() {
         let (preview, original) = crate::tool_payload::prepare_tool_entry(entry);
         let inline = preview.as_ref().unwrap_or(entry);
         EncodedEntry::new(thread, inline)?.insert(transaction, &mut encoder, &inline.event)?;
         crate::terminal_checkpoints::remove_superseded(transaction, thread, entry)?;
-        crate::native_restart::observe(transaction, thread.as_str(), entry)?;
+        let fold = match control.entry(thread) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                crate::control::read(transaction, thread.as_str())?.map(crate::control::Fold::new),
+            ),
+        };
+        if let Some(fold) = fold {
+            fold.observe(transaction, thread.as_str(), inline)?;
+        } else {
+            crate::native_restart::observe(transaction, thread.as_str(), entry)?;
+        }
         if let Some(original) = original {
             crate::tool_payload::retain_original(
                 transaction,
@@ -230,6 +263,11 @@ fn write_entries(
                 entry,
                 immediately_resolved(&entry.event, next),
             )?;
+        }
+    }
+    for (thread, fold) in control {
+        if let Some(fold) = fold {
+            fold.save(transaction, thread.as_str())?;
         }
     }
     Ok(())

@@ -132,6 +132,7 @@ impl Store {
         if reserved == 0 {
             return Err(StorageError::ThreadAlreadyExists(thread.info.id.clone()));
         }
+        crate::control::init(transaction, thread.info.id.as_str())?;
         write_projection(transaction, thread)?;
         advance_activity_order(transaction, &thread.info.id)?;
         let entries: Vec<_> = entries

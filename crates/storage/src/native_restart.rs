@@ -11,6 +11,7 @@ use crate::frame::Decoder;
 use crate::{StorageError, Store};
 
 mod oversized;
+pub(crate) use oversized::read_oversized_native;
 
 #[derive(Debug, Default)]
 pub struct NativeRestartWork {
