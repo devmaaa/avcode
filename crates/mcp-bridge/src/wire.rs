@@ -103,9 +103,14 @@ pub fn initialize(requested: &str) -> Value {
         "serverInfo":{"name":"avcode","version":env!("CARGO_PKG_VERSION")}})
 }
 
-pub fn engine_unavailable() -> Value {
+pub fn engine_unavailable(cancel: bool) -> Value {
+    let message = if cancel {
+        "Tell the person the stop is unconfirmed because avcode is unavailable."
+    } else {
+        "Continue without delegation because avcode is unavailable."
+    };
     tool_result(
-        &json!({"code":"engine_unavailable","message":"Continue without delegation because avcode is unavailable."}),
+        &json!({"code":"engine_unavailable","message":message}),
         true,
     )
 }

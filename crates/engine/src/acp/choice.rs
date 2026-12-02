@@ -227,7 +227,12 @@ impl Choices {
 
     fn default_for(&self, kind: Kind) -> Option<String> {
         match kind {
-            Kind::Model => self.defaults.model.clone(),
+            Kind::Model => self
+                .defaults
+                .model
+                .as_deref()
+                .filter(|model| crate::catalogue::valid_id(model))
+                .map(str::to_owned),
             Kind::Level
                 if self.model.as_ref().and_then(|model| model.current.as_ref())
                     == self.defaults.model.as_ref() =>

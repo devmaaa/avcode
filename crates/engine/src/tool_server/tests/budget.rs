@@ -12,19 +12,19 @@ use serde_json::{Value, json};
 
 use crate::catalogue::MAX_MODELS;
 use crate::delegation::{
-    policy::{LIMITS, MODEL_ID_BYTES, TITLE_CHARS, error, refused},
+    policy::{LIMITS, MODEL_ID_BYTES, ResultDelivery, TITLE_CHARS, error, refused},
     result::{AnswerExcerpt, PREFACE, wake_text},
 };
 use crate::driver::Prompt;
 
 use super::super::{model_result, registration, tools};
 
-const CATALOGUE_BYTES: usize = 1658;
+const CATALOGUE_BYTES: usize = 1675;
 const INITIALIZE_BYTES: usize = 109;
-const CAPABILITIES_BYTES: usize = 9930;
+const CAPABILITIES_BYTES: usize = 9931;
 const DELEGATED_BYTES: usize = 56;
-const STATUS_BYTES: usize = 49;
-const CANCELLED_BYTES: usize = 25;
+const STATUS_BYTES: usize = 120;
+const CANCELLED_BYTES: usize = 120;
 const WAKE_BYTES: usize = 8192;
 const WAKE_FRAMING_BYTES: usize = 53;
 const WAKE_PREFACE_BYTES: usize = 110;
@@ -95,7 +95,26 @@ fn context_stays_within_measured_budgets() {
 }
 
 fn max_size(answers: impl Iterator<Item = DelegationAnswer>) -> usize {
-    answers.map(answer_size).max().unwrap()
+    answers
+        .map(|answer| {
+            [
+                None,
+                Some(ResultDelivery::Delivered),
+                Some(ResultDelivery::Pending),
+                Some(ResultDelivery::Held),
+            ]
+            .into_iter()
+            .map(|delivery| {
+                body_size(&model_result::result_with_delivery(
+                    &Ok(answer.clone()),
+                    delivery,
+                ))
+            })
+            .max()
+            .unwrap()
+        })
+        .max()
+        .unwrap()
 }
 
 fn within_budget<'a>(sizes: impl Iterator<Item = (&'a str, usize, usize)>) {
@@ -107,6 +126,10 @@ fn within_budget<'a>(sizes: impl Iterator<Item = (&'a str, usize, usize)>) {
 }
 
 fn capabilities_size() -> usize {
+    let ceiling = PermissionMode::ALL
+        .into_iter()
+        .max_by_key(|mode| json!(mode).to_string().len())
+        .unwrap();
     let targets = [Harness::Codex, Harness::ClaudeCode, Harness::Antigravity]
         .map(|harness| {
             let models: Vec<_> = (0..MAX_MODELS).map(escaped_model).collect();
@@ -114,7 +137,10 @@ fn capabilities_size() -> usize {
                 harness,
                 default_model: models.last().unwrap().clone(),
                 models,
-                permission_modes: PermissionMode::ALL.into(),
+                permission_modes: PermissionMode::ALL
+                    .into_iter()
+                    .filter(|mode| *mode <= ceiling)
+                    .collect(),
                 remaining: LIMITS.per_harness,
             }
         })
@@ -126,7 +152,7 @@ fn capabilities_size() -> usize {
                 harness: Harness::Codex,
                 model: escaped_model(MAX_MODELS - 1),
             }),
-            permission_ceiling: PermissionMode::FullAccess,
+            permission_ceiling: ceiling,
             limits: LIMITS,
             remaining_root: LIMITS.per_root,
             remaining_app: LIMITS.app_wide,
@@ -141,7 +167,9 @@ fn capabilities_size() -> usize {
         assert_eq!(models[0], escaped_model(MAX_MODELS - 1));
         assert_eq!(target["models_omitted"], MAX_MODELS - models.len());
     }
-    body_size(&answer)
+    let size = body_size(&answer);
+    assert_eq!(size, CAPABILITIES_BYTES);
+    size
 }
 
 fn escaped_model(index: usize) -> String {
@@ -218,38 +246,6 @@ fn body_size(result: &Value) -> usize {
 }
 
 fn error_sizes() -> impl Iterator<Item = (&'static str, usize, usize)> {
-    let invalid = [
-        (
-            registration::DELEGATE,
-            json!({"title":"a","assignment":"b","permission_mode":"missing"}),
-        ),
-        (
-            registration::DELEGATE,
-            json!({"title":"a","assignment":"b","harness":"missing"}),
-        ),
-        (
-            registration::DELEGATE,
-            json!({"title":"a","assignment":"b","model":"x".repeat(MODEL_ID_BYTES + 1)}),
-        ),
-        (registration::DELEGATE, json!({"title":"a","assignment":""})),
-        (
-            registration::DELEGATE,
-            json!({"title":"字".repeat(TITLE_CHARS + 1),"assignment":"b"}),
-        ),
-        (
-            registration::DELEGATE,
-            json!({"title":"a","assignment":"b","request_id":null}),
-        ),
-        (
-            registration::DELEGATE,
-            json!({"title":"\0","assignment":"b"}),
-        ),
-        (registration::STATUS, json!({"delegation_id":null})),
-        (registration::CAPABILITIES, json!({"\0":"x"})),
-        (registration::CAPABILITIES, json!(null)),
-    ]
-    .into_iter()
-    .map(|(name, arguments)| tools::parse(name, Some(&arguments)).unwrap_err());
     let failures = [
         (
             "no_active_turn",
@@ -282,6 +278,11 @@ fn error_sizes() -> impl Iterator<Item = (&'static str, usize, usize)> {
             refused(Code::LimitReached, Refusal::PerHarness),
             134,
         ),
+        (
+            "limit_reached (waiting permission queue)",
+            refused(Code::LimitReached, Refusal::WaitingLimit),
+            136,
+        ),
         ("storage_unavailable", error(Code::StorageUnavailable), 134),
         ("unknown", error(Code::Unknown), 101),
     ]
@@ -293,13 +294,8 @@ fn error_sizes() -> impl Iterator<Item = (&'static str, usize, usize)> {
             budget,
         )
     });
-    let invalid_bytes = invalid
-        .chain(std::iter::once(error(Code::InvalidArgument)))
-        .map(|failure| body_size(&model_result::result(&Err(failure))))
-        .max()
-        .unwrap();
     failures.chain([
-        ("invalid_argument", invalid_bytes, 125),
+        ("invalid_argument", invalid_argument_size(), 125),
         (
             "unknown answer",
             answer_size(DelegationAnswer::Unknown),
@@ -307,10 +303,55 @@ fn error_sizes() -> impl Iterator<Item = (&'static str, usize, usize)> {
         ),
         (
             "engine_unavailable",
-            body_size(&wire::engine_unavailable()),
+            body_size(&wire::engine_unavailable(false)),
             100,
         ),
+        (
+            "engine_unavailable (cancel)",
+            body_size(&wire::engine_unavailable(true)),
+            112,
+        ),
     ])
+}
+
+fn invalid_argument_size() -> usize {
+    let invalid = [
+        (
+            registration::DELEGATE,
+            json!({"title":"a","assignment":"b","permission_mode":"missing"}),
+        ),
+        (
+            registration::DELEGATE,
+            json!({"title":"a","assignment":"b","harness":"missing"}),
+        ),
+        (
+            registration::DELEGATE,
+            json!({"title":"a","assignment":"b","model":"x".repeat(MODEL_ID_BYTES + 1)}),
+        ),
+        (registration::DELEGATE, json!({"title":"a","assignment":""})),
+        (
+            registration::DELEGATE,
+            json!({"title":"字".repeat(TITLE_CHARS + 1),"assignment":"b"}),
+        ),
+        (
+            registration::DELEGATE,
+            json!({"title":"a","assignment":"b","request_id":null}),
+        ),
+        (
+            registration::DELEGATE,
+            json!({"title":"\0","assignment":"b"}),
+        ),
+        (registration::STATUS, json!({"delegation_id":null})),
+        (registration::CAPABILITIES, json!({"\0":"x"})),
+        (registration::CAPABILITIES, json!(null)),
+    ]
+    .into_iter()
+    .map(|(name, arguments)| tools::parse(name, Some(&arguments)).unwrap_err());
+    invalid
+        .chain(std::iter::once(error(Code::InvalidArgument)))
+        .map(|failure| body_size(&model_result::result(&Err(failure))))
+        .max()
+        .unwrap()
 }
 
 fn worst_wake() -> (usize, usize, usize) {

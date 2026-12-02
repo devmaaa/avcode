@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 use crate::delegation::ActiveTurn;
 use crate::delegation::channel::{Invocation, Journal, Notice, Origin};
-use crate::delegation::policy::{error, overview, refused};
+use crate::delegation::policy::{error, overview, refused, result_delivery};
 use crate::driver::PermissionRequest;
 use crate::thread_task::ThreadAction;
 
@@ -66,7 +66,18 @@ impl EngineTask {
             return;
         }
         let result = self.delegation_query(&origin, invocation.call).await;
-        invocation.reply.send(result);
+        let delivery = match &result {
+            Ok(
+                DelegationAnswer::Status { delegation }
+                | DelegationAnswer::Cancelled { delegation },
+            ) => self
+                .delegation
+                .roots
+                .get(&origin.thread)
+                .and_then(|ledger| result_delivery(ledger, &delegation.id)),
+            _ => None,
+        };
+        invocation.reply.send_query(result, delivery);
     }
 
     async fn delegation_query(&mut self, origin: &Origin, call: DelegationCall) -> DelegationReply {

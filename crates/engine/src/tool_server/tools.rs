@@ -9,7 +9,7 @@ use super::registration::{CANCEL, CAPABILITIES, DELEGATE, STATUS};
 
 const CAPABILITIES_TEXT: &str =
     "Choose another harness, model ID or permission mode. Shows remaining child slots.";
-const DELEGATE_TEXT: &str = "Start a child thread on a self-contained assignment that would take long here or needs an independent check. Keep small tasks in this thread. Omit harness, model and permission_mode for defaults. Waits for permission if needed. Results arrive later in a message. Do not poll. Retry delivery with identical arguments.";
+const DELEGATE_TEXT: &str = "Start a child thread on a self-contained assignment that would take long here or needs an independent check. Keep small tasks in this thread. Omit harness, model and permission_mode for defaults. Waits for permission if needed. Results arrive later in a message. Do not poll. Retry delivery in the same turn with identical arguments.";
 const STATUS_TEXT: &str = "Inspect a delegation by ID when asked. Do not poll for results.";
 const CANCEL_TEXT: &str = "Stop an assignment using the ID returned by avcode_delegate.";
 

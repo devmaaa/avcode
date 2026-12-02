@@ -246,10 +246,15 @@ async fn loss_of_the_engine_resolves_a_forwarded_call_and_then_reports_unavailab
     });
     let mut bridge = client::Direct::open(Some(&ticket)).await;
     bridge
-        .send(client::launch(2, "Stop the engine", false))
+        .send(client::tool(
+            2,
+            "cancel",
+            json!({"delegation_id":"child"}),
+            false,
+        ))
         .await;
     let error = bridge.result(2).await;
-    assert_eq!(client::payload(&error)["code"], "engine_unavailable");
+    assert_unconfirmed(&error);
     let offline = bridge.call(3, "capabilities", json!({})).await;
     assert_eq!(client::payload(&offline)["code"], "engine_unavailable");
     bridge.close().await;
@@ -267,7 +272,22 @@ async fn absent_socket_still_negotiates_and_answers_in_stdio() {
         client::payload(&bridge.call(3, "capabilities", json!({})).await)["code"],
         "engine_unavailable"
     );
+    let cancel = bridge
+        .call(4, "cancel", json!({"delegation_id":"child"}))
+        .await;
+    assert_unconfirmed(&cancel);
     bridge.close().await;
+}
+
+fn assert_unconfirmed(result: &Value) {
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        client::payload(result),
+        json!({
+            "code":"engine_unavailable",
+            "message":"Tell the person the stop is unconfirmed because avcode is unavailable."
+        })
+    );
 }
 
 #[tokio::test]
@@ -307,6 +327,20 @@ async fn handshake_overload_has_one_protocol_error_and_keeps_the_live_bridge() {
 #[tokio::test]
 async fn a_retry_while_waiting_reuses_the_launch_and_explicit_conflicts_are_refused() {
     let mut running = Running::start(PermissionMode::Ask, completed_child()).await;
+    running
+        .bridge
+        .send(client::request(6, "tools/list", json!({})))
+        .await;
+    let list = running.bridge.result(6).await;
+    let description = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "avcode_delegate")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("Retry delivery in the same turn with identical arguments."));
     let mut first = client::launch(2, "Retry", false);
     first["params"]["arguments"]["request_id"] = json!("same-request");
     let mut retry = first.clone();

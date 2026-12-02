@@ -8,6 +8,8 @@ use avcode_storage::DelegationWrite;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{PermissionRequest, Prompt};
+
+use super::policy::ResultDelivery;
 use crate::thread_task::ThreadCommand;
 
 pub(crate) type DelegationSender = mpsc::UnboundedSender<Notice>;
@@ -29,7 +31,7 @@ pub(crate) enum Caller {
     Driver(oneshot::Sender<DelegationReply>),
     #[cfg(unix)]
     Bridge {
-        reply: oneshot::Sender<DelegationReply>,
+        reply: oneshot::Sender<crate::tool_server::Reply>,
         progress: Option<oneshot::Sender<()>>,
     },
 }
@@ -44,12 +46,21 @@ impl Caller {
     }
 
     pub(crate) fn send(self, result: DelegationReply) {
-        let reply = match self {
-            Self::Driver(reply) => reply,
+        self.send_query(result, None);
+    }
+
+    pub(crate) fn send_query(self, answer: DelegationReply, delivery: Option<ResultDelivery>) {
+        #[cfg(not(unix))]
+        let _ = delivery;
+        match self {
+            Self::Driver(reply) => {
+                let _ = reply.send(answer);
+            }
             #[cfg(unix)]
-            Self::Bridge { reply, .. } => reply,
-        };
-        let _ = reply.send(result);
+            Self::Bridge { reply, .. } => {
+                let _ = reply.send(crate::tool_server::Reply { answer, delivery });
+            }
+        }
     }
 
     pub(crate) fn accepted(&mut self) {

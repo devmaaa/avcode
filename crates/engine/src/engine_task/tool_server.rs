@@ -97,9 +97,10 @@ impl EngineTask {
             .get(&call.thread)
             .is_none_or(|active| active.turn != call.turn)
         {
-            let _ = call
-                .reply
-                .send(Err(error(DelegationErrorCode::NoActiveTurn)));
+            let _ = call.reply.send(crate::tool_server::Reply {
+                answer: Err(error(DelegationErrorCode::NoActiveTurn)),
+                delivery: None,
+            });
             return;
         }
         let turn = call.turn;

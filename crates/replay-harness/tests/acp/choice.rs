@@ -217,6 +217,15 @@ async fn a_model_reply_or_root_update_cannot_widen_the_mode_before_the_prompt() 
 
 #[tokio::test]
 async fn clearing_a_model_choice_restores_the_initial_reported_value() {
+    assert_model_reset("fast", true).await;
+}
+
+#[tokio::test]
+async fn clearing_an_acp_choice_never_echoes_an_overlong_reported_default() {
+    assert_model_reset(&format!("{}x", "é".repeat(100)), false).await;
+}
+
+async fn assert_model_reset(reported: &str, restores: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut steps = vec![
         initialize(),
@@ -226,7 +235,7 @@ async fn clearing_a_model_choice_restores_the_initial_reported_value() {
             2,
             &json!({"sessionId":SESSION,
                 "modes":{"currentModeId":"default","availableModes":[{"id":"default"}]},
-                "configOptions":options("fast")
+                "configOptions":options(reported)
             }),
         ),
     ];
@@ -238,12 +247,16 @@ async fn clearing_a_model_choice_restores_the_initial_reported_value() {
         completed(5),
     ]);
     steps.extend(legacy_mode(6, "default"));
-    steps.extend([
-        set(7, "model", "fast"),
-        response(7, &json!({"configOptions":options("fast")})),
-        prompt(8, "More."),
-        completed(8),
-    ]);
+    let prompt_id = if restores {
+        steps.extend([
+            set(7, "model", reported),
+            response(7, &json!({"configOptions":options(reported)})),
+        ]);
+        8
+    } else {
+        7
+    };
+    steps.extend([prompt(prompt_id, "More."), completed(prompt_id)]);
     write_plan(directory.path(), &steps);
     let (engine, mut events) = start(config(directory.path())).unwrap();
     let _ = engine.send(Command::StartThread {
@@ -283,7 +296,16 @@ async fn clearing_a_model_choice_restores_the_initial_reported_value() {
     replay.prompt("More.");
     let events = replay.until_end().await;
     assert_eq!(end(&events, StopReason::Completed), None);
-    assert!(events.contains(&ThreadEvent::ThreadModelReported {
-        model: "fast".into()
-    }));
+    assert_eq!(
+        events.contains(&ThreadEvent::ThreadModelReported {
+            model: reported.into()
+        }),
+        restores
+    );
+    let refusal = ThreadEvent::ModelChoiceRefused {
+        model: None,
+        reasoning_level: None,
+        reason: ModelChoiceRefusal::Unsupported,
+    };
+    assert_eq!(events.contains(&refusal), !restores);
 }

@@ -52,7 +52,15 @@ pub(crate) struct Call {
     pub session: tokio::sync::watch::Receiver<process::Harness>,
     pub progress: Option<tokio::sync::oneshot::Sender<()>>,
     pub call: avcode_events::DelegationCall,
-    pub reply: tokio::sync::oneshot::Sender<avcode_events::DelegationReply>,
+    pub reply: tokio::sync::oneshot::Sender<Reply>,
+}
+
+/// The live ledger's delivery state accompanies a tool reply only over MCP.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct Reply {
+    pub answer: avcode_events::DelegationReply,
+    pub delivery: Option<crate::delegation::policy::ResultDelivery>,
 }
 
 #[cfg(not(unix))]

@@ -9,6 +9,8 @@ mod cases;
 mod client;
 #[path = "tool_server/compatibility.rs"]
 mod compatibility;
+#[path = "tool_server/delivery.rs"]
+mod delivery;
 #[path = "tool_server/lifecycle.rs"]
 mod lifecycle;
 #[path = "tool_server/limits.rs"]

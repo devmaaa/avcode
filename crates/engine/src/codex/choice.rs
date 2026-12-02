@@ -46,7 +46,10 @@ pub(super) struct Applied {
 impl Applied {
     pub(super) fn fresh(&mut self, result: &Value) {
         self.defaults = ModelChoice {
-            model: reported_string(&result["model"]),
+            model: result["model"]
+                .as_str()
+                .filter(|model| crate::catalogue::valid_id(model))
+                .map(str::to_owned),
             reasoning_level: reported_string(&result["reasoningEffort"]),
         };
     }

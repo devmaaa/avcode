@@ -200,6 +200,10 @@ pub enum DelegationRefusal {
     StorageUnavailable,
     Person,
     ReadOnly,
+    /// The parent thread already had [`crate::MAX_WAITING_PERMISSIONS`]
+    /// requests waiting, so the launch was never asked; it can be retried
+    /// once one is answered.
+    WaitingLimit,
     #[serde(other)]
     Unknown,
 }

@@ -1006,6 +1006,10 @@ fn stop_facts_declined_requests_and_title_limits_have_a_fixed_shape() {
         serde_json::to_value(RejectionKind::TitleTooLong).unwrap(),
         json!("title_too_long")
     );
+    assert_eq!(
+        serde_json::to_value(avcode_events::DelegationRefusal::WaitingLimit).unwrap(),
+        json!("waiting_limit")
+    );
 
     let mut summary = ThreadSummary::new(
         ThreadInfo {
@@ -1043,4 +1047,28 @@ fn a_thread_title_is_limited_in_characters() {
     assert!(title_fits(&"é".repeat(120)), "240 bytes, 120 characters");
     assert!(!title_fits(&"é".repeat(121)));
     assert!(title_fits(""));
+}
+
+#[test]
+fn a_failed_save_leaves_a_dead_turn_that_neither_waits_nor_stops() {
+    use avcode_events::{DriverSpec, ThreadActivity, ThreadInfo, ThreadSummary};
+
+    let mut summary = ThreadSummary::new(
+        ThreadInfo {
+            id: ThreadId::new("child"),
+            parent: None,
+            driver: DriverSpec::Claude,
+        },
+        "Stopping".into(),
+        10,
+    );
+    summary.activity = ThreadActivity::Running;
+    summary.stop_requested = true;
+    summary.turn_started_at_ms = Some(10);
+    summary.active_step = Some("Read file".into());
+    summary.mark_save_failed();
+    assert_eq!(summary.activity, ThreadActivity::Failed);
+    assert!(!summary.stop_requested);
+    assert_eq!(summary.turn_started_at_ms, None);
+    assert_eq!(summary.active_step, None);
 }

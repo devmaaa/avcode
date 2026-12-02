@@ -311,18 +311,27 @@ async fn a_repeated_catalogue_cursor_keeps_the_first_page_and_opens_the_turn() {
 
 #[tokio::test]
 async fn a_warm_codex_thread_restores_its_reported_defaults() {
+    assert_warm_default("large", true).await;
+}
+
+#[tokio::test]
+async fn clearing_a_codex_choice_never_echoes_an_overlong_reported_default() {
+    assert_warm_default(&format!("{}x", "é".repeat(100)), false).await;
+}
+
+async fn assert_warm_default(reported: &str, restores: bool) {
     // ThreadStartResponse baseline settings and turn/start overrides from v2.
     let directory = tempfile::tempdir().unwrap();
     let chosen = chosen("mini", "low");
     let default = ModelChoice {
-        model: Some("large".into()),
-        reasoning_level: Some("medium".into()),
+        model: restores.then(|| reported.to_owned()),
+        reasoning_level: restores.then(|| "medium".into()),
     };
     let [open, reply] = open("workspace-write", "untrusted", "user", None)
         .try_into()
         .unwrap();
     let mut reply: Value = serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
-    reply["result"]["model"] = json!("large");
+    reply["result"]["model"] = json!(reported);
     reply["result"]["reasoningEffort"] = json!("medium");
     let mut steps = handshake();
     steps.extend([
@@ -347,7 +356,11 @@ async fn a_warm_codex_thread_restores_its_reported_defaults() {
         catalogues: Vec::new(),
     };
     replay.prompt(PROMPT);
-    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    let events = replay.until_end().await;
+    assert_eq!(end(&events, StopReason::Completed), None);
+    assert!(events.contains(&ThreadEvent::ThreadModelReported {
+        model: reported.into()
+    }));
     replay
         .engine
         .send(Command::SetModelChoice {
@@ -357,5 +370,12 @@ async fn a_warm_codex_thread_restores_its_reported_defaults() {
         })
         .unwrap();
     replay.prompt(PROMPT);
-    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    let events = replay.until_end().await;
+    assert_eq!(end(&events, StopReason::Completed), None);
+    let refusal = ThreadEvent::ModelChoiceRefused {
+        model: None,
+        reasoning_level: None,
+        reason: ModelChoiceRefusal::Unsupported,
+    };
+    assert_eq!(events.contains(&refusal), !restores);
 }

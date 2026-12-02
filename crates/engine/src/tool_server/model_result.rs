@@ -8,9 +8,18 @@ use avcode_events::{
 use avcode_mcp_bridge::wire;
 use serde_json::{Value, json};
 
+use crate::delegation::policy::ResultDelivery;
+
 const MODELS_PER_HARNESS: usize = 8;
 
 pub(super) fn result(reply: &DelegationReply) -> Value {
+    result_with_delivery(reply, None)
+}
+
+pub(super) fn result_with_delivery(
+    reply: &DelegationReply,
+    delivery: Option<ResultDelivery>,
+) -> Value {
     match reply {
         Ok(DelegationAnswer::Capabilities(targets)) => {
             wire::tool_result(&capabilities(targets), false)
@@ -20,7 +29,7 @@ pub(super) fn result(reply: &DelegationReply) -> Value {
         }
         Ok(
             DelegationAnswer::Status { delegation } | DelegationAnswer::Cancelled { delegation },
-        ) => wire::tool_result(&status(delegation), false),
+        ) => wire::tool_result(&status(delegation, delivery), false),
         Ok(DelegationAnswer::Unknown) => {
             wire::tool_result(&error(&DelegationError::default()), true)
         }
@@ -65,12 +74,9 @@ fn capabilities(capabilities: &DelegationCapabilities) -> Value {
     value
 }
 
-fn status(delegation: &DelegationStatus) -> Value {
+fn status(delegation: &DelegationStatus, delivery: Option<ResultDelivery>) -> Value {
     match &delegation.state {
-        DelegationState::Settled { result } if result.outcome == DelegationOutcome::Unknown => {
-            json!({"state":"settled"})
-        }
-        DelegationState::Settled { result } => json!({"outcome":result.outcome}),
+        DelegationState::Settled { result } => settled(result.outcome, delivery),
         DelegationState::AwaitingPermission => json!({"state":"awaiting_permission"}),
         DelegationState::Rejected { .. } => json!({"state":"rejected"}),
         DelegationState::Running if !delegation.pending_permissions.is_empty() => {
@@ -80,6 +86,24 @@ fn status(delegation: &DelegationStatus) -> Value {
         DelegationState::Stopping => json!({"state":"stopping"}),
         DelegationState::Unknown => json!({"state":"unknown"}),
     }
+}
+
+fn settled(outcome: DelegationOutcome, delivery: Option<ResultDelivery>) -> Value {
+    let mut value = if outcome == DelegationOutcome::Unknown {
+        json!({"state":"settled"})
+    } else {
+        json!({"outcome":outcome})
+    };
+    match delivery {
+        Some(ResultDelivery::Pending) => value["delivery"] = json!("pending"),
+        Some(ResultDelivery::Held) => {
+            value["delivery"] = json!("held");
+            value["message"] =
+                json!("Ask the person to press \"Deliver results now\" after this turn.");
+        }
+        Some(ResultDelivery::Delivered) | None => {}
+    }
+    value
 }
 
 fn error(failure: &DelegationError) -> Value {

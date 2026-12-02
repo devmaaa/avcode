@@ -1,7 +1,7 @@
 use super::*;
 use avcode_events::{
     DelegationId, DelegationOutcome, DelegationRequest, DelegationResult, DelegationSelection,
-    DelegationStatus, Seq, ThreadId, ToolCallId,
+    DelegationStatus, DelegationWake, Seq, ThreadId, ToolCallId, WakeState,
 };
 
 #[test]
@@ -98,6 +98,37 @@ fn ready_cohorts_require_all_children_and_keep_the_wake_limit_after_restart() {
         item.reported = true;
     }
     assert_eq!(ready_cohort(&ledger, true), None);
+}
+
+#[test]
+fn in_flight_and_reported_results_take_priority_over_the_manual_wake_limit() {
+    let turn = TurnId(Seq(2));
+    let mut ledger = ledger(turn, &[settled(), settled()]);
+    let id = DelegationId("0".into());
+    let other = DelegationId("1".into());
+    let delivery = |ledger: &DelegationLedger| result_delivery(ledger, &id);
+
+    assert_eq!(delivery(&ledger), Some(ResultDelivery::Pending));
+    cohort_mut(&mut ledger, turn).automatic_wakes = LIMITS.wakes_per_cohort;
+    assert_eq!(delivery(&ledger), Some(ResultDelivery::Held));
+    ledger.wakes.push(DelegationWake {
+        cohort: turn,
+        state: WakeState::Claimed,
+        delegations: vec![other],
+        ..Default::default()
+    });
+    assert_eq!(delivery(&ledger), Some(ResultDelivery::Held));
+    ledger.wakes[0].delegations.push(id.clone());
+    assert_eq!(delivery(&ledger), Some(ResultDelivery::Pending));
+    ledger.wakes[0].state = WakeState::Dispatched;
+    assert_eq!(delivery(&ledger), Some(ResultDelivery::Pending));
+    ledger.wakes[0].state = WakeState::Failed;
+    let cohort = cohort_mut(&mut ledger, turn);
+    cohort.automatic_wakes = 0;
+    cohort.manual_delivery = true;
+    assert_eq!(delivery(&ledger), Some(ResultDelivery::Held));
+    ledger.requests[0].assignment.as_mut().unwrap().reported = true;
+    assert_eq!(delivery(&ledger), Some(ResultDelivery::Delivered));
 }
 
 fn settled() -> DelegationState {

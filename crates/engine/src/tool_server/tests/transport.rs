@@ -74,9 +74,12 @@ impl Fixture {
                     }
                     Message::Unregister(id) => server.unregister(id),
                     Message::Call(call) => {
-                        let _ = call.reply.send(Err(crate::delegation::policy::error(
-                            DelegationErrorCode::NoActiveTurn,
-                        )));
+                        let _ = call.reply.send(crate::tool_server::Reply {
+                            answer: Err(crate::delegation::policy::error(
+                                DelegationErrorCode::NoActiveTurn,
+                            )),
+                            delivery: None,
+                        });
                     }
                     Message::Sweep(_) => {}
                 }
