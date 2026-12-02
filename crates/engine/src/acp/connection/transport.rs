@@ -67,7 +67,7 @@ async fn dispatch(
         },
         None => line,
     };
-    let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+    let Ok(message) = crate::permission_contract::decode(&line) else {
         return Ok(());
     };
     match protocol::frame(&message) {

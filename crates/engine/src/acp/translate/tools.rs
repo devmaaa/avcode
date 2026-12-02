@@ -9,13 +9,14 @@ use serde_json::Value;
 use crate::driver::PermissionDetails;
 use crate::driver::tool_output::EditProgress;
 
-use super::{Shape, Translator, Update, block_text, command};
+use super::{Shape, Translator, Update, block_text, command, permission_contract};
 
 const MAX_TOOLS: usize = 128;
 
 #[derive(Debug, Default)]
 pub(super) struct ToolState {
     pub(super) permission: PermissionDetails,
+    evidence: permission_contract::Evidence,
     status: Option<ToolStatus>,
     announced: bool,
     command: command::Output,
@@ -179,7 +180,13 @@ impl Translator {
         shape: &mut Shape,
         value: &Value,
     ) -> Option<(ThreadEvent, ToolCallId, PermissionDetails)> {
-        let update = fields(shape, value)?;
+        let mut update = fields(shape, value)?;
+        let unknown = !crate::permission_contract::keys(value, permission_contract::TOOL_FIELDS)
+            || crate::permission_contract::conflict(value);
+        if unknown || value.get("rawInput").is_some_and(Value::is_null) {
+            update.title = update.title.or_else(|| Some("ACP tool call".into()));
+            update.raw_input = update.raw_input.or_else(|| Some("null".into()));
+        }
         let id = update.id.clone();
         let finished = self
             .tools
@@ -189,8 +196,12 @@ impl Translator {
             self.tools.remove(&id);
         }
         let (event, _) = self.record(update, value, value["sessionUpdate"] == "tool_call", true);
-        let mut details = self.tools.get(&id)?.permission.clone();
+        let state = self.tools.get(&id)?;
+        let mut details = state.permission.clone();
         details.target = permission_target(value, details.kind);
+        let description = state.evidence.describe();
+        shape.drift |= description.is_err();
+        details = details.describe(state.evidence.name(), description);
         Some((event, id, details))
     }
 
@@ -214,6 +225,7 @@ impl Translator {
         let state = self.tools.entry(update.id.clone()).or_default();
         let late_start = start && state.status.is_some_and(ToolStatus::is_finished);
         state.announced |= start;
+        state.evidence.update(value, update.kind);
         let details = &mut state.permission;
         if let Some(kind) = update.kind {
             details.kind = kind;
@@ -294,21 +306,7 @@ fn permission_target(value: &Value, kind: ToolKind) -> Option<avcode_events::Per
 }
 
 fn fields(shape: &mut Shape, value: &Value) -> Option<ToolCallUpdate> {
-    shape.fields(
-        value,
-        &[
-            "sessionUpdate",
-            "toolCallId",
-            "title",
-            "name",
-            "kind",
-            "status",
-            "content",
-            "locations",
-            "rawInput",
-            "rawOutput",
-        ],
-    );
+    shape.fields(value, permission_contract::TOOL_FIELDS);
     let id = shape.parsed(
         value["toolCallId"]
             .as_str()

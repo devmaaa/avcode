@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::permission_sources::Sources;
+use super::permission_sources::{Sources, changes_action};
 
 const RECENT_TOOLS: usize = 512;
 const NATIVE_OWNERS: usize = 64;
@@ -17,8 +17,9 @@ mod tests;
 
 use super::super::retained_output::tool_update;
 use avcode_events::{
-    DelegationId, NativeSubagentItem, PermissionId, PermissionOptionKind, Seq, SubagentStatus,
-    ThreadEvent, ThreadLogEntry, ToolCallId, ToolOutputRetention,
+    DelegationId, NativeSubagentItem, PermissionDescription, PermissionId, PermissionOptionKind,
+    PermissionTarget, Seq, SubagentStatus, ThreadEvent, ThreadLogEntry, ToolCallId,
+    ToolOutputRetention,
 };
 
 #[derive(Default)]
@@ -48,6 +49,7 @@ struct Review {
     sources: Sources,
     uncertain: bool,
     edit_changed: bool,
+    contract_bound: bool,
     scope_start: Seq,
     closed: bool,
     issued: Option<Seq>,
@@ -122,6 +124,7 @@ impl Reviews {
                 options,
                 grant,
                 subagent,
+                target,
                 ..
             } => {
                 let receives_grant = grant.is_some()
@@ -157,6 +160,13 @@ impl Reviews {
                         sources,
                         uncertain: self.turnover.is_some_and(|at| at >= scope_start),
                         edit_changed: false,
+                        contract_bound: matches!(
+                            target,
+                            Some(PermissionTarget::Review {
+                                description: PermissionDescription::Described { .. },
+                                ..
+                            })
+                        ),
                         scope_start,
                         closed: native.is_some_and(|(_, closed)| *closed),
                         issued: None,
@@ -176,8 +186,17 @@ impl Reviews {
             }
             _ => {}
         }
+        self.observe_waiting(entry);
+    }
+
+    fn observe_waiting(&mut self, entry: &ThreadLogEntry) {
+        let seq = entry.seq;
         for review in self.waiting.values_mut() {
             if !review.closed && review.concerns(&entry.event) {
+                if review.contract_bound && changes_action(&entry.event) {
+                    review.edit_changed = true;
+                    review.issued = None;
+                }
                 review.latest = seq;
                 observe_tool(&mut review.sources, seq, &entry.event);
                 match &entry.event {

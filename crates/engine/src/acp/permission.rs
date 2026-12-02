@@ -1,5 +1,6 @@
 //! ACP permission requests offer only unambiguous, one-time outcomes.
 
+use std::borrow::Cow;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::Poll;
@@ -63,7 +64,7 @@ impl Pending {
         let mut shape = Shape::default();
         let options = options(choices, &mut shape.drift);
         let Some((event, tool, mut details)) =
-            translator.permission_tool(&mut shape, &params["toolCall"])
+            translator.permission_tool(&mut shape, &tool_request(params))
         else {
             return (Some(protocol::invalid_params(&id)), true);
         };
@@ -113,8 +114,9 @@ impl Pending {
         })
         .await;
         let request = self.0.swap_remove(index);
-        let declined = matches!(&outcome, PermissionOutcome::Selected { option }
-            if request.refusal_options.contains(option))
+        let declined = (outcome == PermissionOutcome::Cancelled
+            || matches!(&outcome, PermissionOutcome::Selected { option }
+                if request.refusal_options.contains(option)))
         .then_some((request.tool, request.subagent));
         Answer {
             message: protocol::permission_answer(&request.id, &outcome),
@@ -152,6 +154,20 @@ impl Pending {
             .collect::<Vec<_>>()
             .into_iter()
     }
+}
+
+pub(super) fn tool_request(params: &Value) -> Cow<'_, Value> {
+    let tool = &params["toolCall"];
+    if crate::permission_contract::keys(params, &["sessionId", "toolCall", "options"])
+        && !crate::permission_contract::conflict(params)
+    {
+        return Cow::Borrowed(tool);
+    }
+    let mut tool = tool.clone();
+    if let Some(fields) = tool.as_object_mut() {
+        fields.insert("unrecognizedPermissionFields".into(), Value::Bool(true));
+    }
+    Cow::Owned(tool)
 }
 
 pub(super) fn cancelled(id: &Id) -> Value {

@@ -26,6 +26,7 @@ mod harness_version;
 mod late_frames;
 #[cfg(test)]
 mod lifecycle_tests;
+mod permission_contract;
 mod permission_policy;
 mod permission_target;
 mod permissions;

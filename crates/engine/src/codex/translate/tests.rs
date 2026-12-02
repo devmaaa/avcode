@@ -23,6 +23,41 @@ const FOLLOW_UP: &str = include_str!("../../../tests/recorded-sessions/codex/fol
 const RESUME: &str = include_str!("../../../tests/recorded-sessions/codex/resume.ndjson");
 const DRIFT: &str = include_str!("../../../tests/recorded-sessions/codex/protocol-drift.ndjson");
 
+#[test]
+fn explains_an_async_question_once_without_treating_it_as_the_answer() {
+    let trace = replay(
+        include_str!("../../../tests/recorded-sessions/codex/async-question.ndjson"),
+        "turn-1",
+    );
+    assert_eq!(answer(&trace), "");
+    assert_eq!(stop(&trace), (StopReason::Completed, Failure::Other));
+    let questions: Vec<_> = trace
+        .iter()
+        .flat_map(|update| &update.async_questions)
+        .collect();
+    let [
+        crate::codex::async_questions::Update::Offer {
+            offer,
+            repeated: false,
+        },
+        crate::codex::async_questions::Update::Offer { repeated: true, .. },
+    ] = questions.as_slice()
+    else {
+        panic!("expected an original question and its repeated completion");
+    };
+    assert_eq!(offer.item, "branch-question");
+    assert_eq!(
+        offer.request.questions[0].text,
+        "Which branch should I use?"
+    );
+    assert!(
+        offer.request.questions[0]
+            .options
+            .iter()
+            .any(|option| option.label == "dev")
+    );
+}
+
 fn messages(recorded: &str) -> impl Iterator<Item = (Message, bool)> + '_ {
     recorded
         .lines()

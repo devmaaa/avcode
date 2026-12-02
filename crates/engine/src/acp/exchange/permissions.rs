@@ -32,8 +32,13 @@ impl Exchange<'_> {
         let (reply, drift) =
             self.permissions
                 .request(self.turn, translator, id, (params, child), cancelling);
-        if drift || protocol::has_extra(params, &["sessionId", "toolCall", "options"]) {
-            inbox.notice("ignored unknown or invalid permission fields");
+        if (drift || protocol::has_extra(params, &["sessionId", "toolCall", "options"]))
+            && log::log_enabled!(log::Level::Debug)
+        {
+            inbox.notice(&format!(
+                "unknown or invalid permission fields: {}",
+                crate::permission_contract::shape(params)
+            ));
         }
         reply
     }

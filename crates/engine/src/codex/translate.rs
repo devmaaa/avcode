@@ -34,7 +34,7 @@ pub(super) struct Translation {
     pub(super) notice: Option<&'static str>,
     pub(super) tool_progress: bool,
     pub(super) interrupted_children: Vec<String>,
-    pub(super) async_questions: Vec<super::async_questions::Offer>,
+    pub(super) async_questions: Vec<super::async_questions::Update>,
 }
 
 pub(super) enum Action {
@@ -54,6 +54,7 @@ pub(super) enum Action {
 pub(super) struct Translator {
     root: Activity,
     native: Native,
+    working_folder: Option<String>,
 }
 
 struct Activity {
@@ -74,7 +75,13 @@ impl Translator {
         Self {
             root: Activity::new(thread, turn),
             native: Native::default(),
+            working_folder: None,
         }
+    }
+
+    pub(super) fn with_working_folder(mut self, folder: &str) -> Self {
+        self.working_folder = Some(folder.to_owned());
+        self
     }
 
     pub(super) fn turn_id(&self) -> &str {
@@ -145,7 +152,7 @@ impl Activity {
             "thread/compacted" => self.compaction.marker(&self.thread, &self.turn),
             "hook/completed" => self.hook_completed(params),
             "item/fileChange/patchUpdated" => {
-                self.with_tool(params, |tools, id| tools.patch(id, &params["changes"]))
+                self.with_tool(params, |tools, id| tools.patch(id, params))
             }
             "item/plan/delta" => self.with_tool(params, |tools, id| {
                 tools.plan(id, field(params, "delta"), false)
@@ -443,7 +450,7 @@ fn activity_turn(params: &Value) -> Option<&str> {
     identity(params, "turnId").or_else(|| identity(&params["turn"], "id"))
 }
 
-fn tool_id(thread: &str, turn: &str, item: &str) -> ToolCallId {
+pub(super) fn tool_id(thread: &str, turn: &str, item: &str) -> ToolCallId {
     // Prefix with lengths so ids remain distinct across turns and resets.
     ToolCallId::new(format!(
         "{}:{thread}{}:{turn}{item}",

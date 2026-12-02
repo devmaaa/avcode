@@ -1,6 +1,7 @@
 //! Bounded addresses of the committed entries needed to show a permission.
 
-use avcode_events::{Seq, ToolCallUpdate, ToolStatus};
+use super::super::retained_output::tool_update;
+use avcode_events::{NativeSubagentItem, Seq, ThreadEvent, ToolCallUpdate, ToolStatus};
 
 const MAX_PLAN_CHUNKS: usize = 64;
 
@@ -111,4 +112,36 @@ impl Sources {
         addresses.dedup();
         addresses
     }
+}
+
+pub(super) fn changes_action(event: &ThreadEvent) -> bool {
+    use avcode_events::ToolCallContent;
+    if matches!(
+        event,
+        ThreadEvent::ToolCall(_)
+            | ThreadEvent::NativeSubagentEntry {
+                item: NativeSubagentItem::ToolCall(_),
+                ..
+            }
+    ) {
+        return true;
+    }
+    tool_update(event).is_some_and(|(_, update)| {
+        update.kind.is_some()
+            || update.raw_input.is_some()
+            || update.payload.raw_input_bytes.is_some()
+            || update.locations.is_some()
+            || update.content.as_ref().is_some_and(|parts| {
+                parts.is_empty()
+                    || parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            ToolCallContent::Diff(_)
+                                | ToolCallContent::BinaryDiff { .. }
+                                | ToolCallContent::Unknown
+                                | ToolCallContent::Truncated { .. }
+                        )
+                    })
+            })
+    })
 }

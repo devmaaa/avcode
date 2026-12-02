@@ -479,6 +479,9 @@ impl DriverSession for CodexSession {
                 frame = connection.late.next() => {
                     let closed = matches!(frame, crate::late_frames::Frame::Disconnected)
                         || late::thread_closed(&frame, self.harness_session_id.as_deref());
+                    if let Some(offer) = connection.late_async_offer(&frame) {
+                        return offer.into_idle();
+                    }
                     let mut events = connection.retired.apply(frame);
                     if closed {
                         events.extend(connection.async_questions.close());

@@ -73,14 +73,9 @@ impl Translator {
             return;
         }
         out.action = match string(request, "subtype") {
-            Some("can_use_tool") if request["input"].is_object() => self
+            Some("can_use_tool") => self
                 .permission_tool(frame, request_id, out)
                 .map(Action::Permission),
-            Some("can_use_tool") => {
-                out.notices
-                    .push(Notice::MissingData("permission tool input"));
-                None
-            }
             _ => {
                 out.notices
                     .push(Notice::UnknownMessage("control request subtype"));
@@ -138,11 +133,17 @@ impl Translator {
         } else {
             self.root.tools.permission_tool(request, request_id, out)
         }?;
+        let name = string(request, "tool_name").unwrap_or_default();
+        let description = super::permission_contract::describe(request, name);
+        if let Err(reason) = description {
+            out.notices.push(Notice::MissingData(reason));
+        }
         Some(Permission {
+            description,
             request_id: request_id.to_owned(),
             tool_call,
             input: request["input"].clone(),
-            name: string(request, "tool_name").unwrap_or_default().to_owned(),
+            name: name.to_owned(),
             subagent,
             additional_scope: !request["blocked_path"].is_null()
                 || tools::permission_paths(request).next().is_some(),
@@ -167,8 +168,12 @@ impl Translator {
 }
 
 impl Permission {
+    pub(in crate::claude) fn undescribed(&self) -> bool {
+        self.description.is_err()
+    }
+
     pub(in crate::claude) fn avcode_tool(&self, server: Option<&str>) -> Option<&str> {
-        if self.additional_scope || self.subagent.is_some() {
+        if self.description.is_err() || self.additional_scope || self.subagent.is_some() {
             return None;
         }
         crate::tool_server::own_tool(server, &self.name)
@@ -182,6 +187,7 @@ impl Permission {
             target: self.target(),
             ..PermissionDetails::default()
         }
+        .describe(&self.name, self.description)
     }
 
     fn target(&self) -> Option<avcode_events::PermissionTarget> {
@@ -228,7 +234,7 @@ impl Permission {
 }
 
 // Only grant unambiguous HTTP(S) hosts. Unusual URL syntax can still be allowed once.
-fn fetch_host(url: &str) -> Option<String> {
+pub(super) fn fetch_host(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         || url
@@ -284,6 +290,7 @@ mod tests {
             input,
             subagent: None,
             additional_scope: false,
+            description: Ok(()),
         }
         .details()
         .grant

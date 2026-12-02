@@ -98,7 +98,7 @@ impl Router {
                 return Err(ProcessError::SetupBudget);
             }
         }
-        let value = serde_json::from_slice::<Value>(line).ok();
+        let value = crate::permission_contract::decode(line).ok();
         if let Some(value) = &value
             && self.route_activity(value, line).await?
         {

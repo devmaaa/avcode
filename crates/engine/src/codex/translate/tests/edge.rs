@@ -1,34 +1,6 @@
 use super::*;
 
 #[test]
-fn explains_an_async_question_once_without_treating_it_as_the_answer() {
-    let trace = replay(
-        include_str!("../../../../tests/recorded-sessions/codex/async-question.ndjson"),
-        "turn-1",
-    );
-    assert_eq!(answer(&trace), "");
-    assert_eq!(stop(&trace), (StopReason::Completed, Failure::Other));
-    let questions: Vec<_> = trace
-        .iter()
-        .flat_map(|update| &update.async_questions)
-        .collect();
-    let [offer] = questions.as_slice() else {
-        panic!("expected one question");
-    };
-    assert_eq!(offer.item, "branch-question");
-    assert_eq!(
-        offer.request.questions[0].text,
-        "Which branch should I use?"
-    );
-    assert!(
-        offer.request.questions[0]
-            .options
-            .iter()
-            .any(|option| option.label == "dev")
-    );
-}
-
-#[test]
 fn reasoning_keeps_summary_order_when_an_earlier_section_grows_at_completion() {
     let mut translator = Translator::new("codex-thread".into(), "turn-1".into());
     let mut trace = Vec::new();

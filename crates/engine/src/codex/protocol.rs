@@ -52,7 +52,7 @@ pub(super) enum Message {
 
 impl Message {
     pub(super) fn decode(line: &[u8]) -> Option<(Self, bool)> {
-        let value = serde_json::from_slice::<Value>(line).ok()?;
+        let value = crate::permission_contract::decode(line).ok()?;
         let Value::Object(mut fields) = value else {
             return None;
         };

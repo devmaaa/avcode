@@ -140,14 +140,17 @@ impl Decisions {
             None => Some(translator),
         };
         let mut shape = translate::Shape::default();
-        let Some((event, tool_call, mut details)) = translator
-            .and_then(|translator| translator.permission_tool(&mut shape, &params["toolCall"]))
-        else {
+        let Some((event, tool_call, mut details)) = translator.and_then(|translator| {
+            translator.permission_tool(&mut shape, &permission::tool_request(params))
+        }) else {
             return Request::Refuse(protocol::invalid_params(&id), None);
         };
         let options = permission::options(options, &mut shape.drift);
         if shape.drift {
-            log::debug!("ACP: ignored unknown or invalid late permission fields");
+            log::debug!(
+                "ACP: unknown or invalid late permission fields: {}",
+                crate::permission_contract::shape(params)
+            );
         }
         details.subagent = subagent.map(str::to_owned);
         let event = match subagent {

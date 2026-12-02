@@ -175,13 +175,15 @@ impl DriverSession for TestDriver {
                 text.as_str(),
                 "ask" | "drop permission reply" | "unknown failure" | "late tool title"
             ) {
-                let answer = turn.request_permission(
+                let answer = turn.request_permission_with_details(
                     ToolCallId::new("tool"),
                     vec![PermissionOption {
                         id: PermissionOptionId::new("allow"),
                         label: "Allow".into(),
                         kind: PermissionOptionKind::AllowOnce,
                     }],
+                    None,
+                    PermissionDetails::default().prepared(),
                 );
                 if text == "unknown failure" {
                     turn.emit(ThreadEvent::Unknown);

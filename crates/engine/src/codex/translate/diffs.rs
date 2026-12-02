@@ -83,7 +83,9 @@ pub(super) fn approval_paths(changes: &Value) -> Option<Vec<String>> {
     }
     let mut paths = Vec::new();
     for change in changes {
-        change["diff"].as_str()?;
+        if !super::super::approval::contract::patch_shape(change) {
+            return None;
+        }
         paths.push(identity(change, "path")?.to_owned());
         let kind = &change["kind"];
         match field(kind, "type") {

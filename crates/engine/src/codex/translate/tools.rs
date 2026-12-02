@@ -1,7 +1,6 @@
 //! Translates app-server items and their updates into tool calls.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use avcode_events::{
     Location, ThreadEvent, ToolCall, ToolCallContent, ToolCallId, ToolCallUpdate, ToolKind,
@@ -9,23 +8,20 @@ use avcode_events::{
 };
 use serde_json::{Value, json};
 
-use crate::driver::PermissionDetails;
 use crate::driver::tool_output::EditProgress;
-use crate::permission_target as target;
 
-use super::super::approval::Kind;
+use super::super::approval::contract;
 use super::super::protocol::identity;
 use super::diffs;
 use super::{Translation, field, presentation};
 
+mod approvals;
 mod commands;
 mod plan_output;
 mod settlement;
 
 use commands::CommandOutput;
 use plan_output::PlanOutput;
-
-const MAX_GRANT_COMMAND_BYTES: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Tools {
@@ -39,7 +35,7 @@ pub(super) struct Tools {
     edit_progress: HashMap<ToolCallId, EditProgress>,
     plans: HashMap<ToolCallId, PlanOutput>,
     denied: HashMap<ToolCallId, String>,
-    mcp: HashSet<ToolCallId>,
+    mcp: HashMap<ToolCallId, Option<String>>,
 }
 
 impl Tools {
@@ -76,7 +72,7 @@ impl Tools {
             if call.status.is_finished() {
                 self.mcp.remove(&id);
             } else {
-                self.mcp.insert(id.clone());
+                self.mcp.insert(id.clone(), contract::mcp_item(item));
             }
         }
         if call.status.is_finished() {
@@ -132,7 +128,7 @@ impl Tools {
     }
 
     pub(super) fn mcp_progress(&self, id: ToolCallId, message: &str) -> Translation {
-        if !self.mcp.contains(&id) || message.is_empty() {
+        if !self.mcp.contains_key(&id) || message.is_empty() {
             return Translation::default();
         }
         let mut update = ToolCallUpdate::new(id);
@@ -140,11 +136,18 @@ impl Tools {
         Translation::with(ThreadEvent::ToolCallUpdate(update))
     }
 
-    pub(super) fn patch(&mut self, id: ToolCallId, changes: &Value) -> Translation {
+    pub(super) fn patch(&mut self, id: ToolCallId, params: &Value) -> Translation {
         if self.settled.contains(&id) || self.denied.contains_key(&id) {
             return Translation::default();
         }
-        self.track_edits(&id, changes, false);
+        let changes = &params["changes"];
+        if crate::permission_contract::keys(params, &["threadId", "turnId", "itemId", "changes"])
+            && !crate::permission_contract::conflict(params)
+        {
+            self.track_edits(&id, changes, false);
+        } else {
+            self.pending_edits.remove(&id);
+        }
         let (content, locations) = diffs::changes(changes);
         let mut result = Translation::default();
         self.ensure(&id, "Edit files", ToolKind::Edit, &mut result);
@@ -221,132 +224,6 @@ impl Tools {
             .push(ToolCallContent::Text { text: rationale });
         result.events.push(ThreadEvent::ToolCallUpdate(update));
         result
-    }
-
-    pub(super) fn approval(
-        &mut self,
-        id: &ToolCallId,
-        params: &Value,
-        kind: &Kind,
-    ) -> Option<(Translation, PermissionDetails)> {
-        let mut result = Translation::default();
-        let details = match kind {
-            Kind::Command(_) => self.command_approval(id, params, &mut result),
-            Kind::FileChange => {
-                let details = self.file_approval(id, params)?;
-                result.events.extend(
-                    self.edit_progress
-                        .get_mut(id)
-                        .and_then(EditProgress::take)
-                        .map(ThreadEvent::ToolCallUpdate),
-                );
-                details
-            }
-            Kind::AdditionalPermissions => {
-                self.ensure(
-                    id,
-                    "Request additional permissions",
-                    ToolKind::Other,
-                    &mut result,
-                );
-                let mut content = presentation::permission_scope(params);
-                content.push(ToolCallContent::Text {
-                    text: "Allow once continues within the current permission mode.".into(),
-                });
-                let mut update = ToolCallUpdate::new(id.clone()).content(content);
-                update.raw_input = presentation::approval_input(params);
-                result.events.push(ThreadEvent::ToolCallUpdate(update));
-                PermissionDetails::default()
-            }
-            Kind::McpElicitation | Kind::McpQuestion(_) => {
-                let title = identity(&params["_meta"], "tool_name").unwrap_or("MCP tool");
-                self.ensure(id, title, ToolKind::Other, &mut result);
-                PermissionDetails::default()
-            }
-        };
-        Some((result, details))
-    }
-
-    fn file_approval(&self, id: &ToolCallId, params: &Value) -> Option<PermissionDetails> {
-        let paths = self.pending_edits.get(id)?;
-        // The permission still names the exact patch. The target carries an
-        // additional folder grant, if any, independently of later patch updates.
-        let (paths, target) = if params["grantRoot"].is_null() {
-            (paths.clone(), target::diff(id))
-        } else {
-            let target = target::path(params["grantRoot"].as_str()?)?;
-            (Vec::new(), Some(target))
-        };
-        Some(PermissionDetails {
-            kind: ToolKind::Edit,
-            paths,
-            engine_decides: true,
-            target,
-            ..PermissionDetails::default()
-        })
-    }
-
-    fn command_approval(
-        &mut self,
-        id: &ToolCallId,
-        params: &Value,
-        result: &mut Translation,
-    ) -> PermissionDetails {
-        if self.settled.contains(id) {
-            self.restart(id);
-            self.started.remove(id);
-        }
-        let command = params["command"].as_str();
-        let host = params["networkApprovalContext"]["host"].as_str();
-        let network_only = presentation::managed_network_host(params);
-        let title = command.map_or_else(
-            || {
-                network_only.map_or_else(
-                    || "Run command".into(),
-                    |host| format!("Network access to {host}"),
-                )
-            },
-            presentation::bounded,
-        );
-        let mut call = ToolCall::new(id.clone(), title, ToolKind::Execute);
-        call.raw_input = presentation::approval_input(params);
-        let scoped = presentation::command_has_scope(params);
-        if scoped {
-            if let Some(host) = host.filter(|_| network_only.is_none()) {
-                call.title = format!(
-                    "{} · network access to {}",
-                    call.title,
-                    presentation::bounded(host)
-                );
-            }
-            call.status = ToolStatus::Completed;
-            call.content = presentation::permission_scope(params);
-        } else {
-            self.track_open(id);
-        }
-        if self.announced.insert(id.clone()) {
-            result.events.push(ThreadEvent::ToolCall(call));
-        } else {
-            let mut update = update(call);
-            if !scoped {
-                update.status = None;
-            }
-            result.events.push(ThreadEvent::ToolCallUpdate(update));
-        }
-        PermissionDetails {
-            kind: ToolKind::Execute,
-            grant: command_grant(params),
-            target: if let Some(host) = host {
-                target::host(host)
-            } else {
-                // Only a plain command is what its command line says. Older
-                // servers send no kind.
-                command
-                    .filter(|_| params["kind"].is_null() || params["kind"] == "command")
-                    .and_then(target::command)
-            },
-            ..PermissionDetails::default()
-        }
     }
 
     fn track_edits(&mut self, id: &ToolCallId, changes: &Value, finished: bool) {
@@ -553,32 +430,4 @@ fn update(call: ToolCall) -> ToolCallUpdate {
         payload: call.payload,
         ..ToolCallUpdate::new(call.id)
     }
-}
-
-fn command_grant(params: &Value) -> Option<String> {
-    if !(params["kind"].is_null() || params["kind"] == "command")
-        || !(params["environmentId"].is_null() || params["environmentId"] == "local")
-        || params["availableDecisions"] != json!(["accept", "cancel"])
-        || [
-            "networkApprovalContext",
-            "approvalId",
-            "reason",
-            "additionalPermissions",
-            "proposedExecpolicyAmendment",
-            "proposedNetworkPolicyAmendments",
-        ]
-        .iter()
-        .any(|key| !params[*key].is_null())
-    {
-        return None;
-    }
-    let command = params["command"].as_str()?;
-    let cwd = params["cwd"].as_str()?;
-    if command.len() > MAX_GRANT_COMMAND_BYTES
-        || cwd.len() > MAX_GRANT_COMMAND_BYTES
-        || !Path::new(cwd).is_absolute()
-    {
-        return None;
-    }
-    Some(json!(["codex-command", cwd, command]).to_string())
 }

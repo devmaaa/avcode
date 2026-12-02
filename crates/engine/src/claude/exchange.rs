@@ -401,7 +401,7 @@ impl<'a> Exchange<'a> {
         cancelling: bool,
     ) -> Result<Option<(StopReason, Option<crate::driver::DriverError>)>, Error> {
         self.mark_started();
-        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        let Ok(value) = crate::permission_contract::decode(line) else {
             self.notice(format_args!("invalid JSON"));
             return Ok(None);
         };
@@ -432,6 +432,12 @@ impl<'a> Exchange<'a> {
         match action {
             Some(Action::End { reason, detail }) => return Ok(Some((reason, detail))),
             Some(Action::Permission(request)) => {
+                if request.undescribed() && log::log_enabled!(log::Level::Debug) {
+                    self.notice(format_args!(
+                        "undescribed permission request shape: {}",
+                        crate::permission_contract::shape(&value["request"])
+                    ));
+                }
                 if !cancelling && let Some(tool) = request.avcode_tool(self.tool_server) {
                     self.writes.send(protocol::allow_permission(&request))?;
                     self.turn

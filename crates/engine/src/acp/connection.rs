@@ -192,7 +192,7 @@ impl Inbox {
     }
 
     fn decode(&mut self, line: &[u8]) -> Option<Value> {
-        serde_json::from_slice(line).ok().or_else(|| {
+        crate::permission_contract::decode(line).ok().or_else(|| {
             self.notice("discarded malformed JSON");
             None
         })
@@ -378,7 +378,7 @@ impl Inbox {
                     return Err(connection.reader_error());
                 }
             };
-            let Ok(message) = serde_json::from_slice(&line) else {
+            let Ok(message) = crate::permission_contract::decode(&line) else {
                 self.notice("discarded pre-prompt stdout that was not JSON");
                 continue;
             };
@@ -480,7 +480,7 @@ impl Inbox {
     ) -> Result<(), Error> {
         self.lines.close();
         while let Some(line) = self.lines.recv().await {
-            if let Ok(message) = serde_json::from_slice(&line) {
+            if let Ok(message) = crate::permission_contract::decode(&line) {
                 match protocol::frame(&message) {
                     Some(Frame::Notification {
                         method: protocol::UPDATE | protocol::WITHDRAW,

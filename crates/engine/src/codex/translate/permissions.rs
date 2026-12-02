@@ -10,21 +10,19 @@ use super::{Action, Activity, Translation, Translator, identity, presentation, t
 
 impl Activity {
     pub(super) fn completed_message(&mut self, id: &str, item: &Value) -> Translation {
-        if item["delivery"] == "async"
-            && item["questions"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty())
-        {
-            if !self.text.finish_answer(id) {
-                return Translation::default();
-            }
+        if item["delivery"] == "async" {
+            use super::super::async_questions::{Offer, Update};
+            let repeated = !self.text.finish_answer(id);
             let tool = tool_id(&self.thread, &self.turn, id);
-            return match super::super::async_questions::Offer::from_item(item, id, tool) {
+            return match Offer::from_item(item, id, tool) {
                 Ok(offer) => Translation {
-                    async_questions: vec![offer],
+                    async_questions: vec![Update::Offer { offer, repeated }],
                     ..Translation::default()
                 },
-                Err(problem) => Translation::with(problem.notice("Codex", None)),
+                Err(problem) => Translation {
+                    async_questions: vec![Update::Withdraw(id.into())],
+                    ..Translation::with(problem.notice("Codex", None))
+                },
             };
         }
         item["text"].as_str().map_or_else(
@@ -41,7 +39,20 @@ impl Translator {
         method: &str,
         params: &Value,
     ) -> Translation {
+        let inherited_folder = self.inherited_working_folder(method, params);
+        let inherited = inherited_folder.is_some();
+        let mut resolved;
+        let params = if let Some(folder) = inherited_folder {
+            resolved = params.clone();
+            resolved["cwd"] = Value::String(folder.to_owned());
+            &resolved
+        } else {
+            params
+        };
         let kind = Kind::for_request(method, params);
+        if kind.is_none() && approval::looks_like_mcp_approval(method, params) {
+            return self.decline(&id, method, params);
+        }
         if matches!(method, question::USER_INPUT | question::ELICITATION)
             && (kind.is_none() || question::protected(method, params).is_some())
         {
@@ -49,11 +60,6 @@ impl Translator {
         }
         if let Some((thread, turn)) = self.permission_turn(method, params)
             && let Some(kind) = kind
-            && (!matches!(kind, Kind::Command(_))
-                || presentation::managed_network_host(params).is_some()
-                || params["command"]
-                    .as_str()
-                    .is_some_and(|command| !command.trim().is_empty()))
         {
             let synthetic_id = format!("permission:{}", id.key());
             let item = identity(params, "itemId")
@@ -76,15 +82,21 @@ impl Translator {
                 } else {
                     Some(&mut self.root)
                 };
-                if let Some(activity) = activity
-                    && let Some((mut update, mut details)) =
-                        activity.tools.approval(&tool, params, &kind)
-                {
+                if let Some(activity) = activity {
+                    let (mut update, mut details) =
+                        activity.tools.approval(&tool, params, &kind, inherited);
                     if child {
                         details.subagent = Some(thread.to_owned());
                         update.tag(thread);
                     }
                     result.append(update);
+                    if let Some(avcode_events::PermissionTarget::Review {
+                        description: avcode_events::PermissionDescription::Undescribed { .. },
+                        ..
+                    }) = &details.target
+                    {
+                        result.notice = Some("undescribed app-server permission request");
+                    }
                     result.action = Some(Action::Approve(Approval {
                         id,
                         thread: thread.to_owned(),
@@ -97,6 +109,16 @@ impl Translator {
             }
         }
         self.decline(&id, method, params)
+    }
+
+    fn inherited_working_folder(&self, method: &str, params: &Value) -> Option<&str> {
+        (params.get("cwd").is_none()
+            && params["threadId"] == self.root.thread
+            && (params["environmentId"].is_null() || params["environmentId"] == "local")
+            && crate::permission_contract::text(&params["command"])
+            && method == "item/commandExecution/requestApproval")
+            .then_some(self.working_folder.as_deref())
+            .flatten()
     }
 
     pub(in crate::codex) fn permission_turn<'a>(

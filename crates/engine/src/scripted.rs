@@ -501,7 +501,14 @@ async fn play_step(
 async fn permissions(turn: &Turn, requests: &[(ToolCallId, Vec<PermissionOption>)]) -> bool {
     let replies: Vec<_> = requests
         .iter()
-        .map(|(tool, options)| turn.request_permission(tool.clone(), options.clone()))
+        .map(|(tool, options)| {
+            turn.request_permission_with_details(
+                tool.clone(),
+                options.clone(),
+                None,
+                described_permission(PermissionDetails::default()),
+            )
+        })
         .collect();
     for reply in replies {
         tokio::select! {
@@ -513,13 +520,29 @@ async fn permissions(turn: &Turn, requests: &[(ToolCallId, Vec<PermissionOption>
     true
 }
 
+fn described_permission(details: PermissionDetails) -> PermissionDetails {
+    if matches!(
+        details.target,
+        Some(avcode_events::PermissionTarget::Review { .. })
+    ) {
+        details
+    } else {
+        details.prepared()
+    }
+}
+
 async fn permission(
     turn: &Turn,
     call: &ToolCallId,
     options: &[PermissionOption],
     details: PermissionDetails,
 ) -> Option<bool> {
-    let reply = turn.request_permission_with_details(call.clone(), options.to_vec(), None, details);
+    let reply = turn.request_permission_with_details(
+        call.clone(),
+        options.to_vec(),
+        None,
+        described_permission(details),
+    );
     let outcome = tokio::select! {
         biased;
         () = turn.cancelled() => return None,

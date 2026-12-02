@@ -333,7 +333,7 @@ pub(super) struct Notices {
 }
 
 impl Notices {
-    pub(super) fn log(&mut self, notice: &'static str) {
+    pub(super) fn log(&mut self, notice: &str) {
         self.count = self.count.saturating_add(1);
         if self.count <= MAX_NOTICES {
             log::debug!("Codex: {notice}");

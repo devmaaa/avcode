@@ -195,11 +195,9 @@ impl ToolCalls {
         request_id: &str,
         out: &mut Translation,
     ) -> Option<ToolCallId> {
-        let Some(name) = string(request, "tool_name").filter(|name| !name.is_empty()) else {
-            out.notices
-                .push(Notice::MissingData("permission tool name"));
-            return None;
-        };
+        let name = string(request, "tool_name")
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Unknown tool");
         let input = &request["input"];
         let id = string(request, "tool_use_id")
             .filter(|id| !id.is_empty())

@@ -107,9 +107,22 @@ impl Connection {
         }
     }
 
+    pub(super) fn late_async_offer(
+        &mut self,
+        frame: &Frame<Activity>,
+    ) -> Option<super::async_questions::RetiredOffer> {
+        let Frame::Activity(Activity::Protocol(message)) = frame else {
+            return None;
+        };
+        self.async_questions.changed_late(message, None)
+    }
+
     pub(super) fn drain_late(&mut self, turn: &Turn) {
         while let Some(frame) = self.late.take() {
             let closed = matches!(frame, Frame::Disconnected);
+            if let Some(offer) = self.late_async_offer(&frame) {
+                offer.publish(turn);
+            }
             for event in self.retired.apply(frame) {
                 turn.emit(event);
             }

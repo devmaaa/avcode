@@ -5,6 +5,7 @@ mod background;
 mod conversation;
 mod late;
 mod permission;
+mod permission_contract;
 mod plan;
 mod restored;
 pub(super) mod result;
@@ -114,6 +115,7 @@ pub(super) struct Permission {
     name: String,
     pub subagent: Option<String>,
     additional_scope: bool,
+    description: Result<(), &'static str>,
 }
 
 impl Translator {

@@ -11,13 +11,21 @@ use avcode_events::{
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::driver::{Prompt, Turn};
+use crate::driver::{IdleOutput, Prompt, Turn};
 use crate::question_notice::{QuestionProblem, looks_secret};
 use crate::questions::bounded_request;
+
+use super::protocol::{Message, identity};
+use super::translate::tool_id;
 
 const MAX_PENDING: usize = 16;
 const MAX_QUESTIONS: usize = 8;
 const MAX_OPTIONS: usize = 16;
+
+pub(super) enum Update {
+    Offer { offer: Offer, repeated: bool },
+    Withdraw(String),
+}
 
 pub(super) struct Offer {
     pub(super) item: String,
@@ -26,6 +34,27 @@ pub(super) struct Offer {
 
 #[derive(Default)]
 pub(super) struct Pending(Vec<(Offer, oneshot::Receiver<QuestionOutcome>)>);
+
+pub(super) enum RetiredOffer {
+    Withdraw(String),
+    AnswerSaved { dismissed: bool },
+}
+
+impl RetiredOffer {
+    pub(super) fn publish(self, turn: &Turn) {
+        match self {
+            Self::Withdraw(key) => turn.withdraw_question(key),
+            Self::AnswerSaved { dismissed } => turn.emit(not_sent(dismissed)),
+        }
+    }
+
+    pub(super) fn into_idle(self) -> IdleOutput {
+        match self {
+            Self::Withdraw(key) => IdleOutput::WithdrawDecision(key),
+            Self::AnswerSaved { dismissed } => IdleOutput::Events(vec![not_sent(dismissed)]),
+        }
+    }
+}
 
 pub(super) struct Reply {
     pub(super) text: String,
@@ -38,8 +67,14 @@ impl Offer {
         id: &str,
         tool: ToolCallId,
     ) -> Result<Self, QuestionProblem> {
+        if crate::permission_contract::conflict(item) {
+            return Err(QuestionProblem::Shape);
+        }
         let questions = item["questions"].as_array().ok_or(QuestionProblem::Shape)?;
-        if questions.len() > MAX_QUESTIONS || reply_key(id, MAX_QUESTIONS).len() > 512 {
+        if questions.is_empty()
+            || questions.len() > MAX_QUESTIONS
+            || reply_key(id, MAX_QUESTIONS).len() > 512
+        {
             return Err(QuestionProblem::Shape);
         }
         let questions = questions
@@ -114,17 +149,72 @@ impl Offer {
 }
 
 impl Pending {
-    pub(super) fn open(&mut self, turn: &Turn, offer: Offer) {
-        if self.0.iter().any(|(prior, _)| prior.item == offer.item) {
+    pub(super) fn update(&mut self, turn: &Turn, update: Update) {
+        match update {
+            Update::Offer { offer, repeated } => self.open(turn, offer, repeated),
+            Update::Withdraw(item) => self.withdraw(turn, &item),
+        }
+    }
+
+    fn open(&mut self, turn: &Turn, offer: Offer, repeated: bool) {
+        let prior = self.0.iter().find(|(prior, _)| prior.item == offer.item);
+        if prior.map_or(repeated, |(prior, _)| prior.request == offer.request) {
             return;
         }
+        self.withdraw(turn, &offer.item);
         if self.0.len() >= MAX_PENDING {
             turn.emit(QuestionProblem::Shape.notice("Codex", None));
             return;
         }
-        let receiver =
-            turn.ask_async_question(format!("codex:async:{}", offer.item), offer.request.clone());
+        let receiver = turn.ask_async_question(key(&offer.item), offer.request.clone());
         self.0.push((offer, receiver));
+    }
+
+    fn withdraw(&mut self, turn: &Turn, item: &str) {
+        if let Some(index) = self.0.iter().position(|(prior, _)| prior.item == item) {
+            self.retire(index).publish(turn);
+        }
+    }
+
+    pub(super) fn changed_late(
+        &mut self,
+        message: &Message,
+        active_turn: Option<&str>,
+    ) -> Option<RetiredOffer> {
+        let Message::Notification { method, params } = message else {
+            return None;
+        };
+        let item = &params["item"];
+        if method != "item/completed" || item["type"] != "agentMessage" {
+            return None;
+        }
+        let thread = identity(params, "threadId")?;
+        let turn = identity(params, "turnId")?;
+        let id = identity(item, "id")?;
+        let asynchronous = item["delivery"] == "async";
+        if active_turn == Some(turn) && asynchronous {
+            return None;
+        }
+        let tool = tool_id(thread, turn, id);
+        let index = self.0.iter().position(|(offer, _)| {
+            offer.item == id && offer.request.tool_call.as_ref() == Some(&tool)
+        })?;
+        let (offer, _) = &self.0[index];
+        if asynchronous
+            && Offer::from_item(item, id, tool).is_ok_and(|new| new.request == offer.request)
+        {
+            return None;
+        }
+        Some(self.retire(index))
+    }
+
+    fn retire(&mut self, index: usize) -> RetiredOffer {
+        let (offer, mut receiver) = self.0.remove(index);
+        match receiver.try_recv() {
+            Ok(QuestionOutcome::Answered { .. }) => RetiredOffer::AnswerSaved { dismissed: false },
+            Ok(QuestionOutcome::Declined) => RetiredOffer::AnswerSaved { dismissed: true },
+            _ => RetiredOffer::Withdraw(key(&offer.item)),
+        }
     }
 
     pub(super) async fn next(&mut self) -> Reply {
@@ -213,6 +303,10 @@ fn options(value: &Value) -> Result<Vec<QuestionOption>, QuestionProblem> {
         .collect()
 }
 
+fn key(item: &str) -> String {
+    format!("codex:async:{item}")
+}
+
 fn reply_key(item: &str, index: usize) -> String {
     json!(["request_user_input_async", item, index]).to_string()
 }
@@ -246,4 +340,72 @@ fn closing_unwritten_answers_explains_they_were_not_sent() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn a_changed_offer_withdraws_the_old_choices_before_opening_new_ones() {
+    use crate::driver::TurnOutput;
+    use tokio::sync::{mpsc, watch};
+
+    let offer = |label: &str| {
+        Offer::from_item(
+            &json!({"questions":[{"title":"Choose","options":[label]}]}),
+            "same-item",
+            ToolCallId::new("same-tool"),
+        )
+        .unwrap()
+    };
+    let (output, mut events) = mpsc::unbounded_channel();
+    let (_cancel, cancelled) = watch::channel(false);
+    let (_mode, mode) = watch::channel(avcode_events::PermissionMode::Ask);
+    let turn = Turn::new(output, cancelled, mode);
+    let mut pending = Pending::default();
+
+    pending.open(&turn, offer("old"), false);
+    let TurnOutput::AsyncQuestion(first) = events.try_recv().unwrap() else {
+        panic!("expected first offer")
+    };
+    pending.open(&turn, offer("old"), true);
+    assert!(events.try_recv().is_err());
+    pending.open(&turn, offer("new"), true);
+    assert!(
+        matches!(events.try_recv().unwrap(), TurnOutput::QuestionWithdrawn(key) if key == first.key)
+    );
+    let TurnOutput::AsyncQuestion(second) = events.try_recv().unwrap() else {
+        panic!("expected new offer")
+    };
+    assert_eq!(second.question.questions[0].options[0].label, "new");
+    assert!(first.reply.send(QuestionOutcome::Declined).is_err());
+}
+
+#[test]
+fn changed_late_completions_withdraw_only_the_matching_scope() {
+    let item = |choice: &str| {
+        json!({
+            "id":"item","type":"agentMessage","delivery":"async",
+            "questions":[{"title":"Choose","options":[choice]}]
+        })
+    };
+    let repeat = |owner: &str, choice: &str| Message::Notification {
+        method: "item/completed".into(),
+        params: json!({"threadId": owner, "turnId": "turn", "item": item(choice)}),
+    };
+    let (send, receiver) = oneshot::channel();
+    let offer = Offer::from_item(&item("old"), "item", tool_id("thread", "turn", "item")).unwrap();
+    let mut pending = Pending(vec![(offer, receiver)]);
+    assert!(
+        pending
+            .changed_late(&repeat("other", "new"), None)
+            .is_none()
+    );
+    assert!(
+        pending
+            .changed_late(&repeat("thread", "old"), None)
+            .is_none()
+    );
+    assert!(
+        matches!(pending.changed_late(&repeat("thread", "new"), None),
+        Some(RetiredOffer::Withdraw(key)) if key == "codex:async:item")
+    );
+    assert!(send.send(QuestionOutcome::Declined).is_err());
 }

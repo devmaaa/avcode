@@ -4,6 +4,7 @@ mod checklist;
 mod command;
 mod compaction;
 pub(super) mod native;
+mod permission_contract;
 mod tools;
 
 use std::collections::{HashMap, HashSet};

@@ -48,7 +48,8 @@ async fn update(turn: &Turn, owner: Option<&str>) -> bool {
         PermissionDetails {
             subagent: owner.map(str::to_owned),
             ..Default::default()
-        },
+        }
+        .prepared(),
     );
     let mut update = ToolCallUpdate::new(id);
     update.raw_input = Some(r#"{"command":"printf replacement"}"#.into());
@@ -75,7 +76,8 @@ async fn grant(turn: &Turn) -> bool {
             PermissionDetails {
                 grant: Some("mcp__files__lookup".into()),
                 ..Default::default()
-            },
+            }
+            .prepared(),
         )
     };
     let first = request("first");

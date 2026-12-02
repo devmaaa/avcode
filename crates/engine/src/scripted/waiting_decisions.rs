@@ -19,7 +19,8 @@ pub(super) async fn play(turn: &Turn, entries: usize) -> Result<bool, DriverErro
         PermissionDetails {
             kind: ToolKind::Execute,
             ..Default::default()
-        },
+        }
+        .prepared(),
     );
     let question = turn.request_question(
         "review-question".into(),

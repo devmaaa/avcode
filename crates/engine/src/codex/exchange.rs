@@ -98,7 +98,7 @@ pub(super) async fn run(
         frames,
         thread,
         client_input: client_input.filter(|_| !acknowledged),
-        translator: Translator::new(thread.to_owned(), turn_id),
+        translator: Translator::new(thread.to_owned(), turn_id).with_working_folder(limits.cwd),
         permissions: Permissions::default(),
         questions: QuestionReplies::default(),
         notices: Notices::default(),
@@ -368,8 +368,7 @@ impl Exchange<'_> {
         {
             return Err(Error::ReaderStopped);
         }
-        if let Some(events) = self.connection.retired.route(&message) {
-            self.turn.emit_frame(events);
+        if self.retired_activity(&message) {
             return Ok(None);
         }
         if let Message::Request { id, .. } = &message
@@ -394,7 +393,7 @@ impl Exchange<'_> {
                 });
             return Ok(None);
         }
-        let mut update = self.translator.translate(message);
+        let mut update = self.translate_message(message);
         let interrupted = std::mem::take(&mut update.interrupted_children);
         let action = self.publish(update);
         for child in interrupted {
@@ -424,6 +423,38 @@ impl Exchange<'_> {
         Ok(None)
     }
 
+    fn retired_activity(&mut self, message: &Message) -> bool {
+        if let Some(offer) = self
+            .async_questions
+            .changed_late(message, Some(self.translator.turn_id()))
+        {
+            offer.publish(self.turn);
+        }
+        if let Some(events) = self.connection.retired.route(message) {
+            self.turn.emit_frame(events);
+            return true;
+        }
+        false
+    }
+
+    fn translate_message(&mut self, message: Message) -> Translation {
+        let request_shape = match &message {
+            Message::Request { params, .. } if log::log_enabled!(log::Level::Debug) => {
+                Some(crate::permission_contract::shape(params))
+            }
+            _ => None,
+        };
+        let mut update = self.translator.translate(message);
+        if update.notice == Some("undescribed app-server permission request")
+            && let Some(shape) = request_shape
+        {
+            self.notices
+                .log(&format!("undescribed permission request shape: {shape}"));
+            update.notice = None;
+        }
+        update
+    }
+
     fn publish(&mut self, update: Translation) -> Option<Action> {
         if update.tool_progress
             || !update.async_questions.is_empty()
@@ -444,7 +475,7 @@ impl Exchange<'_> {
         self.turn.emit_frame(update.events);
         if self.cancel_deadline.is_none() {
             for offer in update.async_questions {
-                self.async_questions.open(self.turn, offer);
+                self.async_questions.update(self.turn, offer);
             }
         }
         update.action
