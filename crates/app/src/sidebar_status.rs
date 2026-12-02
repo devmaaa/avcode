@@ -21,12 +21,14 @@ pub(crate) enum Status {
 
 impl Status {
     pub(crate) fn of(thread: &ThreadSummary) -> Self {
-        if !thread.pending_permissions.is_empty() || !thread.pending_questions.is_empty() {
-            return Self::Waiting;
-        }
-        // The summary keeps the fact only while the turn runs.
+        // The summary keeps the fact only while the turn runs. A stop
+        // cancels its turn's decisions and the engine answers none while it
+        // stops, so one still listed cannot be answered: Stopping wins.
         if thread.stop_requested {
             return Self::Stopping;
+        }
+        if !thread.pending_permissions.is_empty() || !thread.pending_questions.is_empty() {
+            return Self::Waiting;
         }
         match thread.activity {
             ThreadActivity::WaitingForPermission | ThreadActivity::WaitingForQuestion => {
@@ -78,7 +80,11 @@ impl Status {
     }
 }
 
+/// Decisions in `thread` the person can still answer: none while it stops.
 pub(crate) fn waiting_count(thread: &ThreadSummary) -> usize {
+    if thread.stop_requested {
+        return 0;
+    }
     (thread.pending_permissions.len() + thread.pending_questions.len())
         .max(usize::from(Status::of(thread) == Status::Waiting))
 }
@@ -182,6 +188,41 @@ mod tests {
         );
         assert_eq!(Status::of(&threads[4]), Status::Stalled);
         assert_eq!(Status::Stalled.label(), "Stalled");
+    }
+
+    /// A stop cancels every decision of its turn and the engine answers
+    /// none of them while it stops: a decision still in the summary cannot
+    /// be answered, so the turn reads Stopping and nothing counts as
+    /// waiting. Without the stop the decision wins: it needs the person.
+    #[test]
+    fn a_stop_outranks_decisions_it_made_unanswerable() {
+        let mut thread = ThreadSummary::new(
+            ThreadInfo {
+                id: ThreadId::new("test"),
+                parent: None,
+                driver: DriverSpec::Codex,
+            },
+            "Review".into(),
+            0,
+        );
+        thread.activity = ThreadActivity::WaitingForPermission;
+        thread
+            .pending_permissions
+            .push(avcode_events::PendingPermissionSummary {
+                id: avcode_events::PermissionId::new("p1"),
+                tool_call: avcode_events::ToolCallId::new("t1"),
+                title: "Edit".into(),
+                seq: avcode_events::Seq(2),
+                subagent: None,
+                options: Vec::new(),
+            });
+        assert_eq!(Status::of(&thread), Status::Waiting);
+        assert_eq!(waiting_count(&thread), 1);
+        thread.stop_requested = true;
+        assert_eq!(Status::of(&thread), Status::Stopping);
+        assert_eq!(waiting_count(&thread), 0);
+        let rollup = Rollup::from_threads(std::iter::once(&thread));
+        assert_eq!((rollup.urgent, rollup.waiting), (Status::Stopping, 0));
     }
 
     #[test]

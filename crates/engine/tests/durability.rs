@@ -11,6 +11,8 @@ use avcode_engine::{Engine, EngineConfig, EngineEvents, Script, start};
 mod permissions;
 #[path = "durability/persistence.rs"]
 mod persistence;
+#[path = "durability/stop_save.rs"]
+mod stop_save;
 use avcode_events::{
     Command, DriverSpec, EngineEvent, PermissionId, PermissionMode, PermissionModeCause,
     PermissionOption, PermissionOptionId, PermissionOptionKind, PermissionOutcome,

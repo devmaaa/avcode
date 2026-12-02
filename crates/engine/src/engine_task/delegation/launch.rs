@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use crate::delegation::GRANT;
 use crate::delegation::channel::{Caller, Notice, Origin, PermissionAnswer};
 use crate::delegation::policy::{
-    TITLE_CHARS, canonical_task, capacity, cohort_mut, error, refused, refused_task, validate,
+    TITLE_CHARS, canonical_task, capacity, cohort_mut, error, refused_task, validate,
 };
 use crate::delegation::result::preview;
 use crate::driver::{PermissionDetails, PermissionRequest};
@@ -254,17 +254,9 @@ impl EngineTask {
         );
         let result = match answer {
             PermissionAnswer::Allow => self.launch(&parent, ledger, index).await,
-            PermissionAnswer::Refuse => {
-                let cause = self
-                    .person_or_mode_refusal(&parent, &ledger.requests[index])
-                    .await;
-                let code = if cause == avcode_events::DelegationRefusal::Person {
-                    Code::PersonRefused
-                } else {
-                    Code::PermissionCeiling
-                };
-                Err(refused(code, cause))
-            }
+            PermissionAnswer::Refuse => Err(self
+                .permission_refusal(&parent, &ledger.requests[index])
+                .await),
             PermissionAnswer::TurnEnded => Err(error(Code::NoActiveTurn)),
         };
         if let Err(failure) = &result

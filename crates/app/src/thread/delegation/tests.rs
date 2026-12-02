@@ -192,6 +192,15 @@ fn refusals_describe_each_known_launch_problem() {
         };
         assert_eq!(refusal(&error, PermissionMode::ReadOnly), expected);
     }
+    let at_limit = DelegationError {
+        refusal: Some(avcode_events::DelegationRefusal::WaitingLimit),
+        code: Code::LimitReached,
+        message: String::new(),
+    };
+    assert_eq!(
+        refusal(&at_limit, PermissionMode::Ask),
+        "64 requests were already waiting for you, so this launch was not asked."
+    );
     assert_eq!(
         Delegations::waiting_line(2).as_deref(),
         Some("Waiting for 2 delegated threads")
@@ -298,6 +307,22 @@ fn one_stop_fact_reads_stopping_in_the_sidebar_the_shelf_and_the_well() {
             assert_eq!(well.card_state(Some(&child)), CardState::Stopping);
             assert!(!well.cancellable(Some(&child)), "no Cancel beside Stopping");
         }
+        // A decision the stop made unanswerable does not hold the three on
+        // "Waiting for you".
+        child
+            .pending_questions
+            .push(avcode_events::PendingQuestionSummary {
+                id: avcode_events::QuestionId::default(),
+                title: "Which file?".into(),
+                seq: Seq(2),
+                subagent: None,
+            });
+        assert_eq!(CardState::of_summary(&child), CardState::Stopping);
+        assert_eq!(
+            record(DelegationState::Running).card_state(Some(&child)),
+            CardState::Stopping
+        );
+        child.pending_questions.clear();
         // Without the fact the three agree it works, whatever the parent's
         // record says.
         child.stop_requested = false;

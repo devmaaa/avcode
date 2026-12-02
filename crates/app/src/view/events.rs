@@ -177,10 +177,7 @@ impl WorkspaceView {
         let Some(mut summary) = self.summary(thread).cloned() else {
             return open;
         };
-        summary.activity = ThreadActivity::Failed;
-        summary.pending_permissions.clear();
-        summary.pending_questions.clear();
-        summary.turn_started_at_ms = None;
+        summary.mark_save_failed();
         self.permissions_in_summary(&summary);
         self.shell.apply_summary(summary);
         true

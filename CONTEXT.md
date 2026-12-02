@@ -148,7 +148,7 @@ A command line, path, diff reference or network host reported for a permission r
 The part of a waiting permission request's tool payload that its log entry left out for size. The app reads it back from the saved original before the request can be allowed; until then, and when it cannot be read back, the request can only be refused.
 
 **Waiting limit**:
-At most 64 permission requests wait in one thread. One more is refused at once with the harness's refusing answer and recorded; the thread shows one line counting the requests declined in the turn.
+At most 64 permission requests wait in one thread. One more is refused at once with the harness's refusing answer and recorded; the thread shows one line counting the requests declined in the turn. A delegated launch refused this way tells the parent's model it hit a limit, not that the person declined.
 
 **Allow rule**:
 The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.

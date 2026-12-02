@@ -3,8 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use avcode_events::{
-    EngineEvent, PermissionMode, ThreadActivity, ThreadEvent, ThreadId, ThreadLogEntry,
-    ThreadSummary,
+    EngineEvent, PermissionMode, ThreadEvent, ThreadId, ThreadLogEntry, ThreadSummary,
 };
 use avcode_storage::{StorageError, ThreadChange, ThreadRecord, affects_summary};
 
@@ -101,11 +100,7 @@ impl Backend {
     fn summary_with_save_status(&self, record: &ThreadRecord) -> ThreadSummary {
         let mut summary = record.summary();
         if self.stopped_on_save.contains(&record.info.id) {
-            summary.activity = ThreadActivity::Failed;
-            summary.pending_permissions.clear();
-            summary.pending_questions.clear();
-            summary.turn_started_at_ms = None;
-            summary.active_step = None;
+            summary.mark_save_failed();
         }
         summary
     }

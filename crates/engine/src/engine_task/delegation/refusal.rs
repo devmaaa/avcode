@@ -1,14 +1,14 @@
 //! Records refusals even when a thread's delegation ledger is unavailable.
 
 use avcode_events::{
-    DelegationError, DelegationId, DelegationRefusal as Refusal, DelegationState,
-    PermissionResolver, ThreadEvent, ThreadId,
+    DelegationError, DelegationErrorCode as Code, DelegationId, DelegationRefusal as Refusal,
+    DelegationState, PermissionResolver, ThreadEvent, ThreadId, ThreadLogEntry, ToolCallId,
 };
 use avcode_storage::{DelegationLedger, DelegationReceipt};
 use tokio::sync::oneshot;
 
 use crate::delegation::channel::Origin;
-use crate::delegation::policy::error;
+use crate::delegation::policy::{error, refused};
 use crate::thread_log::recording::ThreadLogRecorder;
 use crate::thread_task::ThreadAction;
 
@@ -69,34 +69,21 @@ impl EngineTask {
         }
     }
 
-    pub(super) async fn person_or_mode_refusal(
+    /// The error for a launch whose permission request was refused: by the
+    /// person, by the permission mode, or by the waiting limit.
+    pub(super) async fn permission_refusal(
         &self,
         parent: &ThreadId,
         receipt: &DelegationReceipt,
-    ) -> Refusal {
-        let Some(assignment) = &receipt.assignment else {
-            return Refusal::PermissionCeiling;
+    ) -> DelegationError {
+        let cause = match &receipt.assignment {
+            Some(assignment) => match self.store.read_after(parent, Some(receipt.turn.0)).await {
+                Ok(entries) => refusal_cause(&entries, &assignment.request.tool_call),
+                Err(_) => Refusal::PermissionCeiling,
+            },
+            None => Refusal::PermissionCeiling,
         };
-        let Ok(entries) = self.store.read_after(parent, Some(receipt.turn.0)).await else {
-            return Refusal::PermissionCeiling;
-        };
-        let id = entries.iter().rev().find_map(|entry| match &entry.event {
-            ThreadEvent::PermissionRequest { id, tool_call, .. }
-                if *tool_call == assignment.request.tool_call =>
-            {
-                Some(id)
-            }
-            _ => None,
-        });
-        if entries.iter().any(|entry| {
-            matches!(&entry.event,
-            ThreadEvent::PermissionResolved { id: resolved, by: PermissionResolver::Mode, .. }
-                if id == Some(resolved))
-        }) {
-            Refusal::ReadOnly
-        } else {
-            Refusal::Person
-        }
+        refusal_error(cause)
     }
 
     pub(super) async fn recover_logged_refusals(
@@ -142,3 +129,52 @@ impl EngineTask {
         Ok(changed)
     }
 }
+
+/// Why a launch's permission request was refused, from the parent's log
+/// since its turn opened: declined at the waiting limit (it never waited),
+/// refused by the permission mode, or else by the person.
+pub(super) fn refusal_cause(entries: &[ThreadLogEntry], tool_call: &ToolCallId) -> Refusal {
+    let mut asked = None;
+    for entry in entries.iter().rev() {
+        match &entry.event {
+            ThreadEvent::PermissionDeclinedAtLimit {
+                tool_call: declined,
+                ..
+            } if declined == tool_call => return Refusal::WaitingLimit,
+            ThreadEvent::PermissionRequest {
+                id,
+                tool_call: for_call,
+                ..
+            } if for_call == tool_call => {
+                asked = Some(id);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let by_mode = entries.iter().any(|entry| {
+        matches!(&entry.event,
+            ThreadEvent::PermissionResolved { id, by: PermissionResolver::Mode, .. }
+                if asked == Some(id))
+    });
+    if by_mode {
+        Refusal::ReadOnly
+    } else {
+        Refusal::Person
+    }
+}
+
+/// The error the parent's model gets: the waiting limit is capacity, so the
+/// model may retry once a request is answered, and it is never the
+/// person's refusal that holds for the rest of the turn.
+pub(super) fn refusal_error(cause: Refusal) -> DelegationError {
+    let code = match cause {
+        Refusal::Person => Code::PersonRefused,
+        Refusal::WaitingLimit => Code::LimitReached,
+        _ => Code::PermissionCeiling,
+    };
+    refused(code, cause)
+}
+
+#[cfg(test)]
+mod tests;

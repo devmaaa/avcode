@@ -104,6 +104,18 @@ impl ThreadSummary {
             last_turn_end: None,
         }
     }
+
+    /// The summary once saving the thread's turn failed: the turn is dead,
+    /// so nothing in it waits, runs or is stopping. The log is unchanged;
+    /// the repair at the next start closes the turn.
+    pub fn mark_save_failed(&mut self) {
+        self.activity = ThreadActivity::Failed;
+        self.stop_requested = false;
+        self.pending_permissions.clear();
+        self.pending_questions.clear();
+        self.turn_started_at_ms = None;
+        self.active_step = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

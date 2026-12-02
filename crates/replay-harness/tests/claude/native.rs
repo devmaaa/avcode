@@ -104,8 +104,15 @@ async fn native_permission_keeps_the_child_tool_and_original_control_request() {
                 });
                 break;
             }
-            ThreadEvent::TurnEnd { reason, .. } => {
-                panic!("turn ended before child permission: {reason:?}")
+            ThreadEvent::TurnEnd {
+                reason,
+                failure,
+                detail,
+                ..
+            } => {
+                panic!(
+                    "turn ended before child permission: {reason:?}, failure {failure:?}, detail {detail:?}"
+                )
             }
             _ => {}
         }

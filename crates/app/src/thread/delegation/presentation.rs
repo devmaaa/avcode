@@ -225,6 +225,7 @@ fn typed_refusal(cause: DelegationRefusal) -> Option<&'static str> {
         StorageUnavailable => "avcode could not save the delegation.",
         Person => "You declined to start this delegated thread.",
         ReadOnly => "Read only mode does not allow delegation.",
+        WaitingLimit => "64 requests were already waiting for you, so this launch was not asked.",
         Unknown => return None,
     })
 }
