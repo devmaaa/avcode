@@ -79,6 +79,8 @@ pub enum EngineEvent {
     /// A turn stopped because the engine could not save its progress.
     /// The thread log contains only the entries already saved.
     ThreadSaveFailed { thread: ThreadId, reason: String },
+    /// Current threads with visible preparation notices.
+    ThreadPreparation { threads: Vec<ThreadId> },
     /// The person's prompt is durable at this sequence number.
     PromptAccepted {
         thread: ThreadId,
@@ -180,6 +182,8 @@ pub enum RejectionKind {
     TurnRunning,
     /// No turn is running, so there is nothing to cancel.
     NoTurnRunning,
+    /// Stop cancelled a queued message before it reached the thread task.
+    PromptStopped,
     /// The driver has returned and its final output is being saved.
     TurnFinishing,
     /// The permission request is not waiting any more, or the option was not

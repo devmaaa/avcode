@@ -39,10 +39,26 @@ pub enum PermissionDescription {
     Prepared,
     Undescribed {
         tool: String,
-        reason: String,
+        reason: PermissionIssue,
     },
     #[serde(other)]
     Unknown,
+}
+
+/// Why the driver cannot show a complete action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionIssue {
+    MissingCommand,
+    MissingFolder,
+    MissingFile,
+    MissingToolName,
+    MissingToolCall,
+    MissingInput,
+    MissingUrl,
+    Invalid,
+    #[serde(other)]
+    Unsupported,
 }
 
 impl PermissionDescription {
@@ -88,4 +104,18 @@ pub enum PermissionOutcome {
     /// An outcome written by a newer avcode; read as [`PermissionOutcome::Cancelled`].
     #[serde(other)]
     Unknown,
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_permission_reasons_still_read_as_undescribed() {
+    let saved =
+        r#"{"status":"undescribed","tool":"Bash","reason":"missing or invalid tool input"}"#;
+    assert_eq!(
+        serde_json::from_str::<PermissionDescription>(saved).unwrap(),
+        PermissionDescription::Undescribed {
+            tool: "Bash".into(),
+            reason: PermissionIssue::Unsupported,
+        }
+    );
 }

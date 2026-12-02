@@ -69,8 +69,8 @@ pub use ids::{PermissionId, PermissionOptionId, RequestId, Seq, ThreadId, ToolCa
 pub use native_subagent::{NativeSubagentItem, NativeTimelineGapReason};
 pub use permission_mode::{PermissionMode, PermissionModeCause, PermissionResolver};
 pub use permission_request::{
-    PermissionDescription, PermissionOption, PermissionOptionKind, PermissionOutcome,
-    PermissionTarget,
+    PermissionDescription, PermissionIssue, PermissionOption, PermissionOptionKind,
+    PermissionOutcome, PermissionTarget,
 };
 pub use plan::{PlanEntry, PlanEntryPriority, PlanEntryStatus};
 pub use probe_failure::{ProbeFailure, ProbeIoKind};
