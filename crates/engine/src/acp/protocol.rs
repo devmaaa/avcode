@@ -148,6 +148,7 @@ pub(super) fn initialize() -> Value {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
             "subagents": {},
+            "session": {"compaction": {}},
             "elicitation": { "form": {} }
         }
     })

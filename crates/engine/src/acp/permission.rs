@@ -158,7 +158,7 @@ pub(super) fn cancelled(id: &Id) -> Value {
     protocol::permission_answer(id, &PermissionOutcome::Cancelled)
 }
 
-fn options(choices: &[Value], drift: &mut bool) -> Vec<PermissionOption> {
+pub(super) fn options(choices: &[Value], drift: &mut bool) -> Vec<PermissionOption> {
     use std::collections::HashMap;
 
     let mut counts = HashMap::new();

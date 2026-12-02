@@ -72,6 +72,21 @@ impl AcpConfig {
         self
     }
 
+    pub(super) fn update_needed(&self) -> bool {
+        use crate::harness_version::{MIN_ANTIGRAVITY_VERSION, supported};
+
+        self.launch.as_ref().is_some_and(LaunchGuard::update_needed)
+            || self
+                .version
+                .as_deref()
+                .and_then(|version| supported(version, MIN_ANTIGRAVITY_VERSION))
+                == Some(false)
+    }
+
+    pub(super) fn allows(&self, requested: avcode_events::PermissionMode) -> bool {
+        requested >= avcode_events::PermissionMode::Ask
+    }
+
     pub(super) fn launch(
         &self,
         folder: &Path,

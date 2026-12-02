@@ -5,13 +5,13 @@ use std::time::Duration;
 use avcode_events::{PermissionMode, StopReason, ThreadEvent, Usage};
 use serde_json::Value;
 use tokio::sync::watch;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::Instant;
 
 use crate::driver::{Turn, progress::Progress};
 use crate::question_replies::QuestionReplies;
 
 use super::choice::Choices;
-use super::connection::{CONTROL_WAIT, Connection, Inbox, inactive};
+use super::connection::{CONTROL_WAIT, Connection, Inbox};
 use super::error::Error;
 use super::mode::{Change, Names, Offer};
 use super::permission::Pending;
@@ -23,6 +23,7 @@ use super::translate::{Translator, Update};
 mod elicitation;
 mod permissions;
 mod receipt;
+mod settlement;
 
 pub(super) struct Exchange<'a> {
     session: &'a str,
@@ -38,6 +39,7 @@ pub(super) struct Exchange<'a> {
     reporter: Option<&'a crate::catalogue::Reporter>,
     mode_request: Option<(Change, Instant)>,
     cancel_at: Option<Instant>,
+    prompt_at: Option<Instant>,
     prompt_accepted: bool,
     progress: Progress,
     usage: Usage,
@@ -67,11 +69,55 @@ impl<'a> Exchange<'a> {
             reporter,
             mode_request: None,
             cancel_at: None,
+            prompt_at: None,
             prompt_accepted: false,
             progress: Progress::new(),
             usage: Usage::default(),
             last_usage: Usage::default(),
         }
+    }
+
+    pub(super) fn with_translator(mut self, translator: Translator) -> Self {
+        self.translator = translator;
+        self
+    }
+
+    pub(super) fn into_translator(mut self, keep: bool, turn: &Turn) -> Translator {
+        if keep {
+            for event in self.translator.mark_background() {
+                turn.emit(event);
+            }
+            turn.keep_root_tools_open(self.translator.running_tools());
+            let ids = self.subagents.running();
+            if !ids.is_empty() {
+                turn.emit(ThreadEvent::NativeWorkContinues { ids: ids.clone() });
+                turn.keep_native_tools_open(ids);
+            }
+        }
+        self.translator
+    }
+
+    pub(super) async fn run_deferred(
+        &mut self,
+        connection: &mut Connection,
+        inbox: &mut Inbox,
+        prompt: &str,
+        grace: Duration,
+        deferred: &mut std::collections::VecDeque<Value>,
+    ) -> Result<StopReason, Error> {
+        while let Some(message) = deferred.pop_front() {
+            self.message(connection, inbox, None, &message).await?;
+        }
+        while !self.permissions.is_empty()
+            || !self.questions.is_empty()
+            || self.mode_request.is_some()
+        {
+            self.read_prompt(connection, inbox, None, grace).await?;
+            if self.cancel_at.is_some() {
+                return Ok(StopReason::Cancelled);
+            }
+        }
+        self.run(connection, inbox, prompt, grace).await
     }
 
     pub(super) async fn run(
@@ -81,11 +127,24 @@ impl<'a> Exchange<'a> {
         prompt: &str,
         cancel_grace: Duration,
     ) -> Result<StopReason, Error> {
-        let prompt = Self::start_prompt(connection, self.session, prompt).await?;
+        self.translator.begin_prompt();
+        self.turn.may_write_prompt().await.map_err(Error::Engine)?;
+        if self.turn.is_cancelled() {
+            self.turn.prompt_not_written();
+            return Ok(StopReason::Cancelled);
+        }
+        let prompt = Self::start_prompt(connection, self.session, prompt)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, Error::PromptUnsent(_)) {
+                    self.turn.prompt_not_written();
+                }
+            })?;
         self.progress.received(self.turn);
+        self.prompt_at = Some(Instant::now() + Duration::from_secs(60 * 60));
         loop {
             if let Some(reason) = self
-                .read_prompt(connection, inbox, &prompt, cancel_grace)
+                .read_prompt(connection, inbox, Some(&prompt), cancel_grace)
                 .await?
             {
                 return self
@@ -99,7 +158,7 @@ impl<'a> Exchange<'a> {
         &mut self,
         connection: &mut Connection,
         inbox: &mut Inbox,
-        prompt: &Id,
+        prompt: Option<&Id>,
         grace: Duration,
     ) -> Result<Option<StopReason>, Error> {
         let quiet_at = self.progress.deadline(
@@ -114,6 +173,9 @@ impl<'a> Exchange<'a> {
             }
             () = deadline(quiet_at), if self.cancel_at.is_none() => self.progress.stalled(self.turn),
             () = deadline(self.cancel_at) => return Err(Error::CancelTimeout),
+            () = deadline(self.prompt_at), if self.cancel_at.is_none() => {
+                return Err(Error::CompletionUnconfirmed);
+            }
             () = deadline(mode_at), if self.cancel_at.is_none() => {
                 return Err(Error::TimedOut("permission mode"));
             }
@@ -128,7 +190,10 @@ impl<'a> Exchange<'a> {
                 Self::send_question(connection, &id, reply, outcome).await?;
             }
             message = inbox.receive(connection) => {
-                return self.message(connection, inbox, prompt, &message?).await;
+                let message = message.map_err(|error| {
+                    if error.exited_at_usage_limit() { Error::UsageLimit(None) } else { error }
+                })?;
+                return self.message(connection, inbox, prompt, &message).await;
             }
         }
         Ok(None)
@@ -152,112 +217,23 @@ impl<'a> Exchange<'a> {
             })
     }
 
-    async fn finish_prompt(
-        &mut self,
-        connection: &mut Connection,
-        inbox: &mut Inbox,
-        reason: StopReason,
-        grace: Duration,
-    ) -> Result<StopReason, Error> {
-        let turn = self.turn;
-        let cancelled_at = self.cancel_at;
-        let settle = async {
-            self.close_requests(connection).await?;
-            self.settle_mode(connection, inbox).await
-        };
-        tokio::pin!(settle);
-        if let Some(at) = cancelled_at {
-            timeout_at(at, &mut settle)
-                .await
-                .map_err(|_| Error::CancelTimeout)??;
-        } else {
-            tokio::select! {
-                result = &mut settle => result?,
-                () = turn.cancelled() => {
-                    timeout(grace, &mut settle).await.map_err(|_| Error::CancelTimeout)??;
-                }
-            }
-        }
-        Ok(reason)
-    }
-
-    async fn settle_mode(
-        &mut self,
-        connection: &mut Connection,
-        inbox: &mut Inbox,
-    ) -> Result<(), Error> {
-        while let Some((_, at)) = &self.mode_request {
-            let message = tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(*at) => return Err(Error::TimedOut("permission mode")),
-                message = inbox.receive(connection) => message?,
-            };
-            match inbox.frame(&message) {
-                Some(Frame::Response { id, result }) => {
-                    self.mode_response(connection, inbox, &id, result).await?;
-                }
-                Some(Frame::Notification {
-                    method: protocol::UPDATE,
-                    params,
-                }) if matches!(
-                    params["update"]["sessionUpdate"].as_str(),
-                    Some("current_mode_update" | "config_option_update")
-                ) =>
-                {
-                    self.notification(connection, inbox, protocol::UPDATE, params)
-                        .await?;
-                }
-                Some(frame) => {
-                    if let Some(reply) = inactive(frame, inbox) {
-                        connection.send(reply).await?;
-                    }
-                }
-                None if let Some(error) = self.invalid_mode_reply(&message) => return Err(error),
-                None => {
-                    if let Some(reply) = protocol::invalid_callback(&message) {
-                        connection.send(reply).await?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn cancel(&mut self, connection: &Connection, grace: Duration) -> Result<(), Error> {
-        let deadline = Instant::now() + grace;
-        self.cancel_at = Some(deadline);
-        timeout_at(deadline, async {
-            connection.send(protocol::cancel(self.session)).await?;
-            self.close_requests(connection).await
-        })
-        .await
-        .map_err(|_| Error::CancelTimeout)?
-    }
-
-    async fn close_requests(&mut self, connection: &Connection) -> Result<(), Error> {
-        self.close_questions(connection).await?;
-        for reply in self.permissions.cancel(self.turn) {
-            connection.send(reply).await?;
-        }
-        Ok(())
-    }
-
     async fn message(
         &mut self,
         connection: &mut Connection,
         inbox: &mut Inbox,
-        prompt: &Id,
+        prompt: Option<&Id>,
         message: &Value,
     ) -> Result<Option<StopReason>, Error> {
         match inbox.frame(message) {
-            Some(Frame::Response { id, result }) if id == *prompt => {
+            Some(Frame::Response { id, result }) if Some(&id) == prompt => {
                 if result == Err(protocol::REQUEST_CANCELLED) && self.cancel_at.is_some() {
-                    self.acknowledge_prompt();
                     return Ok(Some(StopReason::Cancelled));
                 }
                 let result = result.map_err(|code| Error::rpc(PROMPT, code, message))?;
                 let reason = self.prompt_response(inbox, result)?;
-                self.acknowledge_prompt();
+                if reason != StopReason::Cancelled {
+                    self.acknowledge_prompt();
+                }
                 return Ok(Some(reason));
             }
             Some(Frame::Response { id, result }) => {
@@ -291,16 +267,10 @@ impl<'a> Exchange<'a> {
                     .await?;
             }
             Some(Frame::Notification { method, params }) => {
-                if method == protocol::UPDATE
-                    && session_id(params) == Some(self.session)
-                    && receipt::belongs_to_prompt(&params["update"])
-                {
-                    self.acknowledge_prompt();
-                    self.progress.received(self.turn);
-                }
+                self.observe_prompt_update(method, params);
                 self.notification(connection, inbox, method, params).await?;
             }
-            None if protocol::addresses_response(message, prompt) => {
+            None if prompt.is_some_and(|id| protocol::addresses_response(message, id)) => {
                 return Err(Error::InvalidReply(PROMPT));
             }
             None if let Some(error) = self.invalid_mode_reply(message) => return Err(error),
@@ -327,9 +297,8 @@ impl<'a> Exchange<'a> {
             total_tokens: usage["totalTokens"].as_u64(),
             ..Usage::default()
         });
-        if result["stopReason"] == "error" {
-            inbox.notice("ACP prompt reported a failure");
-            return Err(Error::PromptFailed);
+        if let Some(error) = super::error::prompt_failure(result) {
+            return Err(error);
         }
         let reason = protocol::stop_reason(result).ok_or(Error::InvalidReply(PROMPT))?;
         if reason == StopReason::Unknown
@@ -404,6 +373,11 @@ impl<'a> Exchange<'a> {
             Some(Update::Event(ThreadEvent::Usage(usage))) => {
                 self.record_usage(&usage);
                 self.emit_usage();
+                false
+            }
+            Some(Update::Addressed { item, chunk }) => {
+                self.turn.emit(item);
+                self.turn.emit(chunk);
                 false
             }
             Some(Update::Event(event)) => {

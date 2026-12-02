@@ -25,6 +25,8 @@ pub(super) struct Choices {
     reported: ModelChoice,
     defaults: ModelChoice,
     legacy: Vec<String>,
+    legacy_model: Option<Select>,
+    attempted_level: Option<LevelAttempt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,27 +36,34 @@ struct Select {
     values: Vec<Value>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct LevelAttempt {
+    model: Option<String>,
+    offer: Option<Select>,
+    value: String,
+}
+
 #[derive(Clone, Copy)]
-enum Kind {
+pub(super) enum Kind {
     Model,
     Level,
 }
 
 impl Choices {
-    pub(super) fn parse(result: &Value) -> Self {
-        let mut choices = Self::default();
-        choices.update(result);
-        choices.defaults = ModelChoice {
-            model: choices
-                .model
-                .as_ref()
-                .and_then(|model| model.current.clone()),
-            reasoning_level: choices
-                .level
-                .as_ref()
-                .and_then(|level| level.current.clone()),
-        };
+    #[cfg(test)]
+    fn parse(result: &Value) -> Self {
+        let mut choices = Self::restored(result);
+        choices.capture_defaults();
         choices
+    }
+
+    pub(super) fn capture_defaults(&mut self) {
+        self.defaults = ModelChoice {
+            model: self
+                .configured(Kind::Model)
+                .and_then(|model| model.current.clone()),
+            reasoning_level: self.level.as_ref().and_then(|level| level.current.clone()),
+        };
     }
 
     pub(super) fn restored(result: &Value) -> Self {
@@ -75,7 +84,12 @@ impl Choices {
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             });
-        let legacy_changed = variants
+        let legacy_model = legacy_select(result);
+        let mut legacy_changed = legacy_model.is_some() && legacy_model != self.legacy_model;
+        if legacy_model.is_some() {
+            self.legacy_model = legacy_model;
+        }
+        legacy_changed |= variants
             .as_ref()
             .is_some_and(|variants| *variants != self.legacy);
         if let Some(variants) = variants {
@@ -85,6 +99,9 @@ impl Choices {
             let model = select(result, "model");
             let level = select(result, "thought_level");
             let changed = self.model != model || self.level != level;
+            if changed {
+                self.attempted_level = None;
+            }
             self.model = model;
             self.level = level;
             changed || legacy_changed
@@ -95,11 +112,11 @@ impl Choices {
 
     /// The catalogue a fresh session offers, when it offers a model or level.
     pub(super) fn catalogue(&self) -> Option<HarnessCatalogue> {
-        if self.model.is_none() && self.level.is_none() {
+        if self.configured(Kind::Model).is_none() && self.level.is_none() {
             return None;
         }
         let mut catalogue = HarnessCatalogue::empty(CatalogueKey::Unknown);
-        if let Some(model) = &self.model {
+        if let Some(model) = self.configured(Kind::Model) {
             catalogue.models = model
                 .values
                 .iter()
@@ -127,7 +144,9 @@ impl Choices {
                     })
                 })
                 .collect();
-            if self.model.as_ref().and_then(|model| model.current.as_ref())
+            if self
+                .configured(Kind::Model)
+                .and_then(|model| model.current.as_ref())
                 == self.defaults.model.as_ref()
             {
                 catalogue
@@ -196,33 +215,48 @@ impl Choices {
         }
     }
 
-    /// Sends what changed since the last choice sent to this session and returns refusals.
+    /// Applies one choice against the latest offer and reports a refusal.
     pub(super) async fn apply(
         &mut self,
         connection: &mut Connection,
         inbox: &mut Inbox,
         session: &str,
+        kind: Kind,
         choice: &ModelChoice,
-    ) -> Result<Vec<ThreadEvent>, Error> {
-        let mut events = Vec::new();
-        for kind in [Kind::Model, Kind::Level] {
-            let (chosen, attempted) = match kind {
-                Kind::Model => (&choice.model, &mut self.attempted.model),
-                Kind::Level => (&choice.reasoning_level, &mut self.attempted.reasoning_level),
-            };
-            if chosen == attempted {
-                continue;
-            }
-            attempted.clone_from(chosen);
-            let value = chosen.clone().or_else(|| self.default_for(kind));
-            let outcome = if let Some(value) = &value {
-                self.set(connection, inbox, session, kind, value).await?
-            } else {
-                Some(ModelChoiceRefusal::Unsupported)
-            };
-            events.extend(outcome.map(|reason| refused(kind, chosen.as_deref(), reason)));
+    ) -> Result<Option<ThreadEvent>, Error> {
+        let (chosen, attempted) = match kind {
+            Kind::Model => (&choice.model, &mut self.attempted.model),
+            Kind::Level => (&choice.reasoning_level, &mut self.attempted.reasoning_level),
+        };
+        if chosen == attempted && (matches!(kind, Kind::Model) || chosen.is_none()) {
+            return Ok(None);
         }
-        Ok(events)
+        attempted.clone_from(chosen);
+        let value = chosen.clone().or_else(|| self.default_for(kind));
+        let outcome = match (kind, value) {
+            (Kind::Level, Some(value)) => {
+                let attempt = LevelAttempt {
+                    model: self
+                        .configured(Kind::Model)
+                        .and_then(|model| model.current.clone()),
+                    offer: self.level.clone(),
+                    value,
+                };
+                if self.attempted_level.as_ref() == Some(&attempt) {
+                    return Ok(None);
+                }
+                let outcome = self
+                    .set(connection, inbox, session, kind, &attempt.value)
+                    .await?;
+                self.attempted_level = outcome.is_some().then_some(attempt);
+                outcome
+            }
+            (Kind::Model, Some(value)) => {
+                self.set(connection, inbox, session, kind, &value).await?
+            }
+            (_, None) => Some(ModelChoiceRefusal::Unsupported),
+        };
+        Ok(outcome.map(|reason| refused(kind, chosen.as_deref(), reason)))
     }
 
     fn default_for(&self, kind: Kind) -> Option<String> {
@@ -234,7 +268,9 @@ impl Choices {
                 .filter(|model| crate::catalogue::valid_id(model))
                 .map(str::to_owned),
             Kind::Level
-                if self.model.as_ref().and_then(|model| model.current.as_ref())
+                if self
+                    .configured(Kind::Model)
+                    .and_then(|model| model.current.as_ref())
                     == self.defaults.model.as_ref() =>
             {
                 self.defaults.reasoning_level.clone()
@@ -245,7 +281,7 @@ impl Choices {
 
     fn configured(&self, kind: Kind) -> Option<&Select> {
         match kind {
-            Kind::Model => self.model.as_ref(),
+            Kind::Model => self.model.as_ref().or(self.legacy_model.as_ref()),
             Kind::Level => self.level.as_ref(),
         }
     }
@@ -263,6 +299,14 @@ impl Choices {
         };
         if option.current.as_deref() == Some(value) {
             return Ok(None);
+        }
+        if matches!(kind, Kind::Model) && self.model.is_none() {
+            if !option.values.iter().any(|option| option["value"] == value) {
+                return Ok(Some(ModelChoiceRefusal::UnknownValue));
+            }
+            return self
+                .set_legacy_model(connection, inbox, session, value)
+                .await;
         }
         let params = json!({ "sessionId": session, "configId": option.id, "value": value });
         let mut update = None;
@@ -296,12 +340,35 @@ impl Choices {
         }
     }
 
+    async fn set_legacy_model(
+        &mut self,
+        connection: &mut Connection,
+        inbox: &mut Inbox,
+        session: &str,
+        value: &str,
+    ) -> Result<Option<ModelChoiceRefusal>, Error> {
+        let params = json!({ "sessionId": session, "modelId": value });
+        match inbox.control(connection, "session/set_model", params).await {
+            Ok(result) if result.is_object() => {
+                if let Some(option) = &mut self.legacy_model {
+                    option.current = Some(value.to_owned());
+                }
+                Ok(None)
+            }
+            Err(Error::Rpc {
+                code: INVALID_PARAMS,
+                ..
+            }) => Ok(Some(ModelChoiceRefusal::UnknownValue)),
+            Err(Error::Rpc { .. }) | Ok(_) => Ok(Some(ModelChoiceRefusal::Refused)),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The model and level the session reports in use, when they changed.
     pub(super) fn reports(&mut self) -> Vec<ThreadEvent> {
         let mut events = Vec::new();
         let model = self
-            .model
-            .as_ref()
+            .configured(Kind::Model)
             .and_then(|option| option.current.clone());
         if model.is_some() && model != self.reported.model {
             self.reported.model.clone_from(&model);
@@ -317,6 +384,30 @@ impl Choices {
         }
         events
     }
+}
+
+fn legacy_select(result: &Value) -> Option<Select> {
+    let models = &result["models"];
+    let values: Vec<_> = models["availableModels"]
+        .as_array()?
+        .iter()
+        .take(256)
+        .filter_map(|model| {
+            let id = model["modelId"]
+                .as_str()
+                .filter(|id| crate::catalogue::valid_id(id))?;
+            Some(json!({"value": id, "name": model["name"], "description": model["description"]}))
+        })
+        .collect();
+    let current = models["currentModelId"]
+        .as_str()
+        .filter(|id| values.iter().any(|model| model["value"] == *id))
+        .map(str::to_owned);
+    (!values.is_empty()).then_some(Select {
+        id: String::new(),
+        current,
+        values,
+    })
 }
 
 fn select(result: &Value, category: &str) -> Option<Select> {
@@ -455,5 +546,22 @@ mod association_tests {
         assert_eq!(levels("fast"), ["low"]);
         assert_eq!(levels("deep"), ["medium", "high"]);
         assert!(levels("plain").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn gap_legacy_offer_preserves_selectable_model_ids() {
+        let choices = Choices::parse(&json!({"models":{
+            "currentModelId":"deep-high",
+            "availableModels":[{"modelId":"deep-high","name":"Deep High"},{"modelId":"fast","name":"Fast"}]
+        }}));
+        let catalogue = choices.catalogue().expect("legacy catalogue");
+        assert_eq!(catalogue.default_model.as_deref(), Some("deep-high"));
+        assert_eq!(catalogue.models[0].id, "deep-high");
+        assert_eq!(catalogue.models[1].label, "Fast");
     }
 }

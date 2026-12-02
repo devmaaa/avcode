@@ -14,11 +14,13 @@ use crate::questions::bounded_request;
 
 use super::protocol::Id;
 
+#[derive(Debug)]
 pub(super) struct Reply {
     pub(super) session: String,
     kind: ReplyKind,
 }
 
+#[derive(Debug)]
 enum ReplyKind {
     Form(QuestionForm),
     Choice(HashMap<String, PermissionOptionId>),

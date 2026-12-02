@@ -237,3 +237,62 @@ async fn a_full_pre_prompt_drain_requires_an_empty_open_inbox() {
     drop(send);
     assert!(inbox.ready_updates(&connection).await.is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn gap_reply_without_prompt_response_stops_uncertain() {
+    let _clock = manually_advance_clock();
+    let (mut connection, mut inbox, sender) = transport().unwrap();
+    let (_stop, cancelled) = watch::channel(false);
+    let (_mode, mode) = watch::channel(PermissionMode::Ask);
+    let (output, mut events) = mpsc::unbounded_channel();
+    let turn = Turn::new(output, cancelled, mode);
+    let mut offer = Offer::parse(&json!({}));
+    let mut choices = Choices::default();
+    let mut subagents = crate::acp::translate::native::Subagents::default();
+    let mut exchange = Exchange::new(
+        "acp-thread",
+        ANTIGRAVITY.modes,
+        (&mut offer, &mut choices),
+        &mut subagents,
+        &turn,
+        None,
+    );
+    let mut run =
+        std::pin::pin!(exchange.run(&mut connection, &mut inbox, "Work.", Duration::from_secs(1)));
+    sender.send(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}"#.to_vec()).await.unwrap();
+    tokio::select! {
+        event = events.recv() => assert!(matches!(event, Some(TurnOutput::Event(ThreadEvent::MessageChunk { .. })))),
+        result = &mut run => panic!("ended while activity was arriving: {result:?}"),
+    }
+    advance(Duration::from_secs(60 * 60 + 1)).await;
+    tokio::select! {
+        biased;
+        result = &mut run => assert!(format!("{result:?}").contains("CompletionUnconfirmed")),
+        () = tokio::task::yield_now() => panic!("missing response left the turn open"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gap_continuous_load_replay_has_a_wall_deadline() {
+    let _clock = manually_advance_clock();
+    let (mut connection, mut inbox, sender) = transport().unwrap();
+    let mut run = std::pin::pin!(inbox.control(
+        &mut connection,
+        protocol::LOAD,
+        json!({"sessionId":"acp-thread"}),
+    ));
+    let line = lines(LOAD).next().unwrap();
+    for _ in 0..12 {
+        sender.send(line.clone()).await.unwrap();
+        tokio::select! {
+            result = &mut run => panic!("load ended before the wall deadline: {result:?}"),
+            permit = sender.reserve() => drop(permit.unwrap()),
+        }
+        advance(Duration::from_secs(10)).await;
+    }
+    tokio::select! {
+        biased;
+        result = &mut run => assert!(format!("{result:?}").contains("ReplayDeadline")),
+        () = tokio::task::yield_now() => panic!("continuous replay exceeded its wall deadline"),
+    }
+}

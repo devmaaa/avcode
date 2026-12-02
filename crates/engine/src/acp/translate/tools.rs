@@ -10,6 +10,8 @@ use crate::driver::PermissionDetails;
 
 use super::{Shape, Translator, block_text, command};
 
+const MAX_TOOLS: usize = 128;
+
 #[derive(Debug, Default)]
 pub(super) struct ToolState {
     pub(super) permission: PermissionDetails,
@@ -19,6 +21,47 @@ pub(super) struct ToolState {
 }
 
 impl Translator {
+    pub(in crate::acp) fn running_tools(&self) -> Vec<ToolCallId> {
+        self.tools
+            .iter()
+            .filter(|(_, tool)| {
+                matches!(
+                    tool.status,
+                    Some(ToolStatus::InProgress | ToolStatus::Background)
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(in crate::acp) fn mark_background(&mut self) -> Vec<ThreadEvent> {
+        let mut events = Vec::new();
+        for (id, state) in &mut self.tools {
+            if state.status == Some(ToolStatus::InProgress) {
+                state.status = Some(ToolStatus::Background);
+                events.push(ThreadEvent::ToolCallUpdate(
+                    ToolCallUpdate::new(id.clone()).status(ToolStatus::Background),
+                ));
+            }
+        }
+        events
+    }
+
+    fn remember_tool(&mut self, id: &ToolCallId) {
+        if self.tools.contains_key(id) || self.tools.len() < MAX_TOOLS {
+            return;
+        }
+        let victim = self
+            .tools
+            .iter()
+            .find(|(_, tool)| tool.status.is_some_and(ToolStatus::is_finished))
+            .or_else(|| self.tools.iter().next())
+            .map(|(id, _)| id.clone());
+        if let Some(victim) = victim {
+            self.tools.remove(&victim);
+        }
+    }
+
     pub(in crate::acp) fn decline_tool(&mut self, id: ToolCallId) -> Option<ThreadEvent> {
         let tool = self.tools.get_mut(&id)?;
         if tool.status.is_some_and(ToolStatus::is_finished) {
@@ -66,6 +109,7 @@ impl Translator {
             self.tools.remove(&update.id);
         }
         let new = !self.tools.contains_key(&update.id);
+        self.remember_tool(&update.id);
         let state = self.tools.entry(update.id.clone()).or_default();
         let late_start = start && state.status.is_some_and(ToolStatus::is_finished);
         state.announced |= start;
@@ -80,6 +124,8 @@ impl Translator {
         {
             details.paths = locations
                 .iter()
+                .take(32)
+                .filter(|location| location.path.len() <= 4096)
                 .map(|location| location.path.clone())
                 .collect();
         } else if !value["locations"].is_null() || update.raw_input.is_some() {
@@ -107,6 +153,7 @@ impl Translator {
                 title: update.title.unwrap_or_else(|| "Tool call".into()),
                 kind: update.kind.unwrap_or_default(),
                 status: update.status.unwrap_or_default(),
+                progress: update.progress,
                 content: update.content.unwrap_or_default(),
                 locations: update.locations.unwrap_or_default(),
                 raw_input: update.raw_input,
@@ -172,10 +219,11 @@ fn fields(shape: &mut Shape, value: &Value) -> Option<ToolCallUpdate> {
         .and_then(|_| serde_json::from_value(value["status"].clone()).ok());
     shape.drift |= !value["status"].is_null() && status.is_none();
     Some(ToolCallUpdate {
-        id: ToolCallId::new(id),
+        id: super::compaction::tool_id(id),
         title: shape.optional_text(&value["title"]),
         kind,
         status,
+        progress: None,
         content,
         locations,
         raw_input: value
@@ -241,7 +289,7 @@ fn contents(shape: &mut Shape, value: &Value) -> Option<ToolCallContent> {
             let old_text = shape.optional_text(&value["oldText"]);
             let operation = match &value["oldText"] {
                 Value::Null => DiffOperation::Created,
-                Value::String(_) => DiffOperation::Modified,
+                Value::String(_) => DiffOperation::Replacement,
                 _ => DiffOperation::Unknown,
             };
             Some(ToolCallContent::Diff(Diff {

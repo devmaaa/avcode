@@ -94,7 +94,7 @@ impl Names {
     pub(super) fn select(self, requested: PermissionMode, offered: &[String]) -> Option<Selection> {
         use PermissionMode as Mode;
         let mode = match requested {
-            Mode::Unknown | Mode::ReadOnly => Mode::ReadOnly,
+            Mode::Unknown | Mode::ReadOnly => return None,
             _ if requested >= Mode::AutoReview && offered.iter().any(|id| id == self.auto) => {
                 Mode::AutoReview
             }
@@ -159,8 +159,27 @@ impl Offer {
             .is_some_and(|value| self.available.contains(value))
     }
 
-    pub(super) fn agrees_with(&self, other: &Self) -> bool {
-        self.is_verified() && other.is_verified() && self.current == other.current
+    pub(super) fn observe_setup(&mut self, update: &Value) -> Result<(), Error> {
+        match update["sessionUpdate"].as_str() {
+            Some("current_mode_update") if self.config.is_none() => {
+                let id = update["currentModeId"]
+                    .as_str()
+                    .filter(|id| crate::catalogue::valid_id(id))
+                    .ok_or(Error::ModeMismatch)?;
+                if self.available.is_empty() {
+                    self.available.push(id.to_owned());
+                }
+                if !self.available.iter().any(|mode| mode == id) {
+                    return Err(Error::ModeMismatch);
+                }
+                self.announce_legacy(id.to_owned());
+            }
+            Some("config_option_update") => {
+                self.apply_configuration(update)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn verify_before_prompt(
@@ -187,9 +206,7 @@ impl Offer {
             None
         };
         if let Some(id) = id
-            && names
-                .announced(id)
-                .is_none_or(|mode| mode > held.max(PermissionMode::Ask))
+            && names.announced(id).is_none_or(|mode| mode > held)
         {
             return Err(Error::ModeMismatch);
         }
@@ -352,8 +369,8 @@ mod tests {
     fn each_mode_uses_the_closest_narrower_advertised_option() {
         let names = crate::acp::config::ANTIGRAVITY.modes;
         for (requested, offered, expected) in [
-            (ReadOnly, &["default"][..], Some((ReadOnly, "default"))),
-            (Unknown, &["default"], Some((ReadOnly, "default"))),
+            (ReadOnly, &["default"][..], None),
+            (Unknown, &["default"], None),
             (Ask, &["default", "auto"], Some((Ask, "default"))),
             (
                 AcceptEdits,

@@ -65,8 +65,10 @@ fn translated(recording: &str) -> (Vec<ThreadEvent>, usize) {
         {
             let (update, unexpected) = translator.translate(&params["update"]);
             drift += usize::from(unexpected);
-            if let Some(Update::Event(event)) = update {
-                events.push(event);
+            match update {
+                Some(Update::Event(event)) => events.push(event),
+                Some(Update::Addressed { item, chunk }) => events.extend([item, chunk]),
+                _ => {}
             }
         }
     }
@@ -314,7 +316,7 @@ fn terminal_references_get_a_visible_fallback_and_inline_output_stays_readable()
             "delete",
             serde_json::json!({"type":"diff","path":"old","oldText":"before","newText":""}),
             ToolCallContent::Diff(avcode_events::Diff {
-                operation: Some(avcode_events::DiffOperation::Modified),
+                operation: Some(avcode_events::DiffOperation::Replacement),
                 unified_patch: None,
                 path: "old".into(),
                 old_text: Some("before".into()),
@@ -401,4 +403,64 @@ fn a_second_announcement_replaces_even_an_unfinished_acp_call() {
     assert!(matches!(event, ThreadEvent::ToolCall(call)
         if call.title == "Read the replacement" && call.locations.is_empty()));
     assert!(details.paths.is_empty());
+}
+
+#[test]
+fn gap_distinct_acp_message_ids_open_distinct_items() {
+    let (events, _) = translated(
+        r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"first","content":{"type":"text","text":"One"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"second","content":{"type":"text","text":"Two"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","messageId":"reason","content":{"type":"text","text":"Think"}}}}
+"#,
+    );
+    assert_eq!(
+        events,
+        [
+            ThreadEvent::MessageItem { id: "first".into() },
+            ThreadEvent::MessageChunk { text: "One".into() },
+            ThreadEvent::MessageItem {
+                id: "second".into()
+            },
+            ThreadEvent::MessageChunk { text: "Two".into() },
+            ThreadEvent::ThoughtItem {
+                id: "reason".into()
+            },
+            ThreadEvent::ThoughtChunk {
+                text: "Think".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn gap_compaction_has_a_persistent_row_and_summary() {
+    let (events, _) = translated(
+        r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"compaction_update","compactionId":"c","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"compaction_summary_chunk","compactionId":"c","content":{"type":"text","text":"Retained context"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"compaction_update","compactionId":"c","status":"completed"}}}
+"#,
+    );
+    assert!(matches!(&events[..], [
+        ThreadEvent::ToolCall(start),
+        ThreadEvent::ToolCallUpdate(chunk),
+        ThreadEvent::ToolCallUpdate(done),
+    ] if start.id == chunk.id && start.id == done.id
+        && done.status == Some(ToolStatus::Completed)
+        && chunk.content.as_deref() == Some(&[ToolCallContent::Text { text: "Retained context".into() }])));
+}
+
+#[test]
+fn gap_unanchored_replacement_is_distinct_from_a_file_diff() {
+    let (events, _) = translated(
+        r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"replace","title":"Replace","kind":"edit","status":"completed","locations":[{"path":"/repo/file","line":200}],"content":[{"type":"diff","path":"/repo/file","oldText":"old","newText":"new"}]}}}
+"#,
+    );
+    let [ThreadEvent::ToolCall(call)] = &events[..] else {
+        panic!("expected one tool call")
+    };
+    let content = serde_json::to_value(&call.content[0]).unwrap();
+    assert_eq!(content["operation"]["type"], "replacement");
 }

@@ -15,6 +15,7 @@ pub(super) enum Error {
     InvalidReply(&'static str),
     TimedOut(&'static str),
     ProtocolVersion(u64),
+    UpdateNeeded,
     ToolServerUnsupported,
     Authentication,
     ContextLimit,
@@ -23,7 +24,12 @@ pub(super) enum Error {
     Rpc { method: &'static str, code: i64 },
     OutputBudget,
     ReplayBudget,
+    ReplayDeadline,
+    ResumeAfterActivity,
     CancelTimeout,
+    CompletionUnconfirmed,
+    ReadOnlyUnavailable,
+    UsageLimit(Option<u64>),
     NoPermissionMode,
     NoSavedPermissionModes,
     ModeMismatch,
@@ -67,6 +73,15 @@ impl Error {
         }
     }
 
+    pub(super) fn exited_at_usage_limit(&self) -> bool {
+        if let Self::Process(error) = self
+            && let ProcessError::Exit { stderr, .. } = error.as_ref()
+        {
+            return !is_signed_out(&stderr.text()) && is_usage_limited(&stderr.text());
+        }
+        false
+    }
+
     pub(super) fn prompt_unsent(&self) -> bool {
         matches!(self, Self::Process(error)
             if matches!(error.as_ref(), ProcessError::Write(write)
@@ -76,6 +91,12 @@ impl Error {
     pub(super) fn into_driver_error(self, name: &str) -> DriverError {
         let failure = match &self {
             Self::Authentication => Some(avcode_events::TurnFailure::SignIn),
+            Self::UpdateNeeded => Some(avcode_events::TurnFailure::UpdateNeeded),
+            Self::PromptFailed
+            | Self::Rpc {
+                method: protocol::PROMPT,
+                code: protocol::INTERNAL_ERROR,
+            } => Some(avcode_events::TurnFailure::Provider),
             Self::Process(error) => process_failure(error),
             _ => None,
         };
@@ -84,10 +105,17 @@ impl Error {
             Self::PromptUnsent(error) => return error.into_driver_error(name),
             Self::ReaderStopped => format!("{name}'s ACP reader stopped"),
             Self::InvalidReply(method) => format!("{name} sent an invalid ACP {method} response"),
+            Self::TimedOut(protocol::LOAD) => format!(
+                "{name} stopped making progress while replaying history. The saved harness session was kept."
+            ),
             Self::TimedOut(method) => format!("{name} timed out waiting for ACP {method}"),
             Self::ProtocolVersion(version) => {
                 format!("{name} returned ACP version {version}. avcode requires ACP version 1.")
             }
+            Self::UpdateNeeded => format!(
+                "Update {name} to {} or later to use model choices through ACP.",
+                crate::harness_version::MIN_ANTIGRAVITY_VERSION,
+            ),
             Self::ToolServerUnsupported => {
                 format!("{name} rejected the local tool server registration")
             }
@@ -102,9 +130,18 @@ impl Error {
             Self::CancelTimeout => {
                 format!("{name} did not finish the ACP prompt after cancellation")
             }
+            Self::CompletionUnconfirmed => format!("{name} did not confirm that the prompt ended."),
+            Self::ReadOnlyUnavailable => format!("{name} does not verify read-only enforcement."),
+            Self::UsageLimit(_) => format!("{name} reached a usage or rate limit."),
             Self::OutputBudget => format!("{name} exceeded the stdout budget for one turn"),
             Self::ReplayBudget => format!(
-                "{name} exceeded the stdout budget while replaying the saved harness session"
+                "{name} exceeded the 128 MiB replay limit. The saved harness session was kept. Try again with a harness release that supports resume without replay."
+            ),
+            Self::ReplayDeadline => format!(
+                "{name} exceeded the two-minute replay limit. The saved harness session was kept. Try again with a harness release that supports resume without replay."
+            ),
+            Self::ResumeAfterActivity => format!(
+                "{name} did not finish reopening after reporting live child activity. The saved harness session was kept."
             ),
             Self::NoPermissionMode => {
                 format!("{name} did not offer the requested permission mode or a narrower one")
@@ -198,7 +235,59 @@ fn classify_rpc(method: &'static str, code: i64, error: &Value) -> Error {
             return Error::MissingSession;
         }
     }
+    if method == protocol::PROMPT {
+        if let Some(outcome) = prompt_failure(error) {
+            return outcome;
+        }
+        if contains(&[
+            "quota_exhausted",
+            "resource_exhausted",
+            "quota exceeded",
+            "quota has been exhausted",
+            "too many requests",
+        ]) {
+            return Error::UsageLimit(None);
+        }
+    }
     Error::Rpc { method, code }
+}
+
+pub(super) fn prompt_failure(value: &Value) -> Option<Error> {
+    let data = &value["data"];
+    let cases = [value, &value["error"], data, &data["error"]];
+    for case in cases {
+        let status = case["status"].as_str().or_else(|| case["code"].as_str());
+        let code = case["code"]
+            .as_u64()
+            .or_else(|| case["httpStatus"].as_u64());
+        if matches!(
+            status,
+            Some("QUOTA_EXHAUSTED" | "RESOURCE_EXHAUSTED" | "RATE_LIMITED")
+        ) || code == Some(429)
+        {
+            let reset = case["resetAtMs"]
+                .as_u64()
+                .or_else(|| data["resetAtMs"].as_u64());
+            return Some(Error::UsageLimit(reset));
+        }
+    }
+    for case in cases {
+        if case["code"]
+            .as_u64()
+            .is_some_and(|code| (500..600).contains(&code))
+            || matches!(
+                case["status"].as_str(),
+                Some("UNAVAILABLE" | "INTERNAL" | "DEADLINE_EXCEEDED")
+            )
+        {
+            return Some(Error::PromptFailed);
+        }
+    }
+    match value["stopReason"].as_str() {
+        Some("error") => Some(Error::PromptFailed),
+        Some("quota_exhausted" | "rate_limit" | "usage_limit") => Some(Error::UsageLimit(None)),
+        _ => None,
+    }
 }
 
 fn process_failure(error: &ProcessError) -> Option<avcode_events::TurnFailure> {
@@ -246,19 +335,23 @@ fn is_signed_out(stderr: &str) -> bool {
     .any(|phrase| text.contains(phrase))
 }
 
-fn exit_detail(name: &str, status: Option<std::process::ExitStatus>, stderr: &str) -> String {
+fn is_usage_limited(stderr: &str) -> bool {
     let text = stderr.to_ascii_lowercase();
-    if is_signed_out(stderr) {
-        sign_in(name)
-    } else if [
+    [
         "usage limit",
         "rate limit",
         "quota exceeded",
         "too many requests",
+        "quota_exhausted",
     ]
     .iter()
     .any(|phrase| text.contains(phrase))
-    {
+}
+
+fn exit_detail(name: &str, status: Option<std::process::ExitStatus>, stderr: &str) -> String {
+    if is_signed_out(stderr) {
+        sign_in(name)
+    } else if is_usage_limited(stderr) {
         format!("{name} reached a usage or rate limit. Try again when the limit resets.")
     } else {
         status.map_or_else(
@@ -311,5 +404,21 @@ mod tests {
             );
             assert_eq!(format!("{error:?}"), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gap_structured_provider_error_has_a_typed_ending() {
+        let message = json!({"error":{"code":-32603,"message":"Prompt failed",
+            "data":{"error":{"code":503,"status":"UNAVAILABLE"}}}});
+        let failure = Error::rpc(protocol::PROMPT, -32603, &message)
+            .into_driver_error("Antigravity")
+            .failure;
+        assert_eq!(serde_json::to_value(failure).unwrap(), json!("provider"));
     }
 }

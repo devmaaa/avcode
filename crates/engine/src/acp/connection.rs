@@ -8,14 +8,18 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::harness_process::{Input, MAX_TURN_BYTES, Process, ProcessError, Reader};
+use crate::harness_process::{MAX_TURN_BYTES, Process, ProcessError, Reader};
 
+mod transport;
+
+use self::transport::{read, send};
 use super::error::Error;
 use super::protocol::{self, Frame, Id};
 
 pub(super) const CONTROL_WAIT: Duration = Duration::from_secs(15);
+const MAX_REPLAY_TIME: Duration = Duration::from_secs(120);
+const SETUP_MODE_WAIT: Duration = Duration::from_millis(500);
 const MAX_REPLAY_BYTES: usize = 128 * 1024 * 1024;
-const WRITE_WAIT: Duration = Duration::from_secs(5);
 const QUEUE: usize = 16;
 const MAX_NOTICES: usize = 10;
 type Attachment = (mpsc::Sender<Vec<u8>>, oneshot::Sender<()>);
@@ -35,6 +39,7 @@ pub(super) struct Inbox {
     bytes: usize,
     notices: usize,
     mode_updates: Vec<Value>,
+    deferred: Vec<Value>,
     mode_updates_lost: bool,
 }
 
@@ -73,6 +78,11 @@ impl Connection {
             .map_err(|_| self.reader_error())?;
         attached.await.map_err(|_| self.reader_error())?;
         Ok(Inbox::new(lines))
+    }
+
+    pub(super) fn send_background(&self, message: Value) -> JoinHandle<Result<(), Error>> {
+        let input = self.process.input.clone();
+        tokio::spawn(async move { send(&input, &message).await.map_err(Error::from) })
     }
 
     pub(super) async fn send(&self, message: Value) -> Result<(), Error> {
@@ -114,6 +124,7 @@ impl Inbox {
             bytes: 0,
             notices: 0,
             mode_updates: Vec::new(),
+            deferred: Vec::new(),
             mode_updates_lost: false,
         }
     }
@@ -171,15 +182,47 @@ impl Inbox {
         params: Value,
         mut observe: impl FnMut(&Value) + Send,
     ) -> Result<Value, Error> {
-        let root = (method == protocol::LOAD)
-            .then(|| params["sessionId"].as_str().map(str::to_owned))
-            .flatten();
+        let root = params["sessionId"].as_str().map(str::to_owned);
+        self.control_with(
+            connection,
+            method,
+            params,
+            |params| {
+                observe(params);
+                root.as_ref()
+                    .is_some_and(|root| params["sessionId"] == *root)
+            },
+            |_| {},
+        )
+        .await
+    }
+
+    pub(super) async fn load(
+        &mut self,
+        connection: &mut Connection,
+        params: Value,
+        observe: impl FnMut(&Value) -> bool + Send,
+        progress: impl FnMut(usize) + Send,
+    ) -> Result<Value, Error> {
+        self.control_with(connection, protocol::LOAD, params, observe, progress)
+            .await
+    }
+
+    async fn control_with(
+        &mut self,
+        connection: &mut Connection,
+        method: &'static str,
+        params: Value,
+        mut observe: impl FnMut(&Value) -> bool + Send,
+        mut progress: impl FnMut(usize) + Send,
+    ) -> Result<Value, Error> {
         let id = Id::Number(connection.request(method, params).await?);
         self.bytes = 0;
-        let reply = self.control_reply(connection, &id, (method, root.as_deref()), &mut observe);
+        let reply = self.control_reply(connection, &id, method, &mut observe, &mut progress);
         let result = if method == protocol::LOAD {
-            // Replay may take a long time, but there must be progress.
-            reply.await
+            timeout(MAX_REPLAY_TIME, reply)
+                .await
+                .unwrap_or(Err(Error::ReplayDeadline))
         } else {
             timeout(CONTROL_WAIT, reply)
                 .await
@@ -193,10 +236,12 @@ impl Inbox {
         &mut self,
         connection: &Connection,
         expected: &Id,
-        (method, root): (&'static str, Option<&str>),
-        observe: &mut impl FnMut(&Value),
+        method: &'static str,
+        observe: &mut impl FnMut(&Value) -> bool,
+        progress: &mut impl FnMut(usize),
     ) -> Result<Value, Error> {
         let mut replay_at = (method == protocol::LOAD).then(|| Instant::now() + CONTROL_WAIT);
+        let mut last_report = 0;
         loop {
             let message = self.receive_message(connection, replay_at).await?;
             match self.frame(&message) {
@@ -209,15 +254,33 @@ impl Inbox {
                     method: protocol::UPDATE,
                     params,
                 }) => {
-                    observe(params);
+                    let owned = observe(params);
                     if let Some(at) = &mut replay_at
-                        && root.is_some_and(|root| replay_progress(root, params))
+                        && owned
+                        && replay_progress(params)
                     {
                         *at = Instant::now() + CONTROL_WAIT;
+                        let mib = self.bytes / (1024 * 1024);
+                        if mib >= last_report + 16 {
+                            last_report = mib;
+                            progress(mib);
+                        }
                     }
-                    if matches!(method, "session/set_mode" | "session/set_config_option") {
-                        self.remember_mode_update(params);
+                    if is_setting(method) {
+                        self.remember_setup_frame(&message);
                     }
+                }
+                Some(
+                    Frame::Request {
+                        method: protocol::PERMISSION | protocol::ELICITATION,
+                        ..
+                    }
+                    | Frame::Notification {
+                        method: protocol::WITHDRAW,
+                        ..
+                    },
+                ) if is_setting(method) => {
+                    self.remember_setup_frame(&message);
                 }
                 Some(frame) => {
                     if let Some(reply) = inactive(frame, self) {
@@ -236,6 +299,41 @@ impl Inbox {
         }
     }
 
+    /// A sparse setup reply can precede its first mode report.
+    pub(super) async fn await_mode(
+        &mut self,
+        connection: &Connection,
+        mut observe: impl FnMut(&Value) -> Result<bool, Error> + Send,
+    ) -> Result<(), Error> {
+        timeout(SETUP_MODE_WAIT, async {
+            loop {
+                let message = self.receive(connection).await?;
+                match self.frame(&message) {
+                    Some(Frame::Notification {
+                        method: protocol::UPDATE,
+                        params,
+                    }) => {
+                        if observe(params)? {
+                            return Ok(());
+                        }
+                    }
+                    Some(frame) => {
+                        if let Some(reply) = inactive(frame, self) {
+                            connection.send(reply).await?;
+                        }
+                    }
+                    None => {
+                        if let Some(reply) = protocol::invalid_callback(&message) {
+                            connection.send(reply).await?;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(Err(Error::NoSavedPermissionModes))
+    }
+
     /// Processes frames already queued at the final pre-prompt boundary.
     pub(super) async fn ready_updates(&mut self, connection: &Connection) -> Result<(), Error> {
         for _ in 0..QUEUE {
@@ -251,11 +349,17 @@ impl Inbox {
                 continue;
             };
             match self.frame(&message) {
-                Some(Frame::Notification {
-                    method: protocol::UPDATE,
-                    params,
-                }) => {
-                    self.remember_mode_update(params);
+                Some(
+                    Frame::Notification {
+                        method: protocol::UPDATE | protocol::WITHDRAW,
+                        ..
+                    }
+                    | Frame::Request {
+                        method: protocol::PERMISSION | protocol::ELICITATION,
+                        ..
+                    },
+                ) => {
+                    self.remember_setup_frame(&message);
                 }
                 Some(frame) => {
                     if let Some(reply) = inactive(frame, self) {
@@ -286,6 +390,28 @@ impl Inbox {
         }
     }
 
+    fn remember_setup_frame(&mut self, message: &Value) {
+        if self.deferred.len() + self.mode_updates.len() >= crate::late_frames::CAPACITY {
+            self.mode_updates_lost = true;
+            return;
+        }
+        let params = &message["params"];
+        if message["method"] == protocol::UPDATE
+            && matches!(
+                params["update"]["sessionUpdate"].as_str(),
+                Some("config_option_update" | "current_mode_update")
+            )
+        {
+            self.remember_mode_update(params);
+        } else {
+            self.deferred.push(message.clone());
+        }
+    }
+
+    pub(super) fn take_deferred(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.deferred)
+    }
+
     fn remember_mode_update(&mut self, params: &Value) {
         if self.mode_updates.len() < crate::late_frames::CAPACITY {
             self.mode_updates.push(params.clone());
@@ -302,7 +428,15 @@ impl Inbox {
     }
 
     pub(super) async fn finish(&mut self, connection: &Connection) -> Result<(), Error> {
-        self.finish_observing(connection, |_| {}).await
+        let mut queued = Vec::new();
+        self.finish_observing(connection, |message| queued.push(message.clone()))
+            .await?;
+        for message in queued {
+            if let Some(reply) = self.inactive_message(&message) {
+                connection.send(reply).await?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn finish_observing(
@@ -313,14 +447,20 @@ impl Inbox {
         self.lines.close();
         while let Some(line) = self.lines.recv().await {
             if let Ok(message) = serde_json::from_slice(&line) {
-                if let Some(Frame::Notification {
-                    method: protocol::UPDATE,
-                    params,
-                }) = protocol::frame(&message)
-                {
-                    observe(params);
-                } else if let Some(reply) = self.inactive_message(&message) {
-                    connection.send(reply).await?;
+                match protocol::frame(&message) {
+                    Some(Frame::Notification {
+                        method: protocol::UPDATE | protocol::WITHDRAW,
+                        ..
+                    })
+                    | Some(Frame::Request {
+                        method: protocol::PERMISSION | protocol::ELICITATION,
+                        ..
+                    }) => observe(&message),
+                    _ => {
+                        if let Some(reply) = self.inactive_message(&message) {
+                            connection.send(reply).await?;
+                        }
+                    }
                 }
             }
         }
@@ -359,104 +499,30 @@ impl Inbox {
     }
 }
 
-fn replay_progress(root: &str, params: &Value) -> bool {
-    params["sessionId"] == root
-        && matches!(
-            params["update"]["sessionUpdate"].as_str(),
-            Some(
-                "user_message_chunk"
-                    | "agent_message_chunk"
-                    | "agent_thought_chunk"
-                    | "tool_call"
-                    | "tool_call_update"
-                    | "plan"
-                    | "config_option_update"
-                    | "current_mode_update"
-                    | "subagent_update"
-            )
+fn is_setting(method: &str) -> bool {
+    matches!(
+        method,
+        "session/set_mode" | "session/set_config_option" | "session/set_model"
+    )
+}
+
+fn replay_progress(params: &Value) -> bool {
+    matches!(
+        params["update"]["sessionUpdate"].as_str(),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "config_option_update"
+                | "current_mode_update"
+                | "subagent_update"
+                | "compaction_update"
+                | "compaction_summary_chunk"
         )
-}
-
-async fn read(
-    mut reader: Reader,
-    input: Input,
-    mut attachments: mpsc::Receiver<Attachment>,
-    failed: watch::Sender<Option<Arc<ProcessError>>>,
-    late: crate::late_frames::Sender<Value>,
-) {
-    let mut active = None;
-    let mut notices = 0;
-    loop {
-        let result = tokio::select! {
-            biased;
-            attachment = attachments.recv() => {
-                let Some((sender, ready)) = attachment else { return };
-                active = Some(sender);
-                let _ = ready.send(());
-                continue;
-            }
-            line = reader.receive() => match line {
-                Ok(line) => dispatch(&input, active.as_ref(), line, &mut notices, &late).await,
-                Err(error) => Err(error),
-            }
-        };
-        if let Err(error) = result {
-            if let ProcessError::Exit { stderr, .. } = &error {
-                log::debug!(
-                    "ACP harness exited with {} bytes of retained stderr",
-                    stderr.text().len()
-                );
-            } else {
-                reader.stop().await;
-            }
-            failed.send_replace(Some(Arc::new(error)));
-            return;
-        }
-    }
-}
-
-async fn dispatch(
-    input: &Input,
-    active: Option<&mpsc::Sender<Vec<u8>>>,
-    line: Vec<u8>,
-    notices: &mut usize,
-    late: &crate::late_frames::Sender<Value>,
-) -> Result<(), ProcessError> {
-    let line = match active {
-        Some(sender) => match sender.send(line).await {
-            Ok(()) => return Ok(()),
-            Err(closed) => closed.0,
-        },
-        None => line,
-    };
-    let Ok(message) = serde_json::from_slice::<Value>(&line) else {
-        return Ok(());
-    };
-    match protocol::frame(&message) {
-        Some(Frame::Request { id, method, .. }) => send(input, &inactive_reply(&id, method)).await,
-        Some(Frame::UnsupportedRequestId(id)) => {
-            send(input, &protocol::unsupported_request_id(id)).await
-        }
-        Some(Frame::Notification {
-            method: protocol::UPDATE,
-            params,
-        }) => {
-            late.offer(params.clone());
-            Ok(())
-        }
-        Some(Frame::Response { .. }) if *notices < MAX_NOTICES => {
-            *notices += 1;
-            log::debug!("ACP: discarded a response without a pending request");
-            Ok(())
-        }
-        None => {
-            if let Some(reply) = protocol::invalid_callback(&message) {
-                send(input, &reply).await?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    )
 }
 
 pub(super) fn inactive(frame: Frame<'_>, inbox: &mut Inbox) -> Option<Value> {
@@ -490,11 +556,3 @@ fn inactive_reply(id: &Id, method: &str) -> Value {
 
 #[cfg(all(test, unix))]
 mod tests;
-
-async fn send(input: &Input, value: &Value) -> Result<(), ProcessError> {
-    let line = serde_json::to_vec(value).map_err(|error| ProcessError::Encode(error.into()))?;
-    timeout(WRITE_WAIT, input.send_line(line))
-        .await
-        .map_err(|_| ProcessError::WriteTimeout)?
-        .map_err(ProcessError::Write)
-}

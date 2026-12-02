@@ -7,6 +7,8 @@ use serde_json::Value;
 
 use super::{Shape, Translator, Update};
 
+const MAX_CHILDREN: usize = 128;
+
 #[derive(Debug, Default)]
 pub(in crate::acp) struct Subagents {
     children: HashMap<String, Child>,
@@ -28,6 +30,21 @@ pub(in crate::acp) struct Activity {
 }
 
 impl Subagents {
+    pub(in crate::acp) fn running(&self) -> Vec<String> {
+        self.children
+            .iter()
+            .filter(|(_, child)| {
+                matches!(
+                    child.status,
+                    SubagentStatus::Started
+                        | SubagentStatus::Running
+                        | SubagentStatus::RequiresAction
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub(in crate::acp) fn incomplete(&self, reason: NativeTimelineGapReason) -> Vec<ThreadEvent> {
         self.children
             .iter()
@@ -100,6 +117,13 @@ impl Subagents {
             shape.drift = true;
             return;
         }
+        if !self.children.contains_key(id) && self.children.len() >= MAX_CHILDREN {
+            out.events.push(ThreadEvent::NativeTimelineGap {
+                id: id.to_owned(),
+                reason: NativeTimelineGapReason::OutputLimit,
+            });
+            return;
+        }
         let agent = self
             .children
             .entry(id.to_owned())
@@ -142,8 +166,15 @@ impl Subagents {
         };
         let (activity, drift) = child.translator.translate(update);
         out.drift |= drift;
-        if let Some(Update::Event(event)) = activity
-            && let Some(item) = NativeSubagentItem::from_event(event)
+        let events = match activity {
+            Some(Update::Event(event)) => [Some(event), None],
+            Some(Update::Addressed { item, chunk }) => [Some(item), Some(chunk)],
+            _ => return,
+        };
+        for item in events
+            .into_iter()
+            .flatten()
+            .filter_map(NativeSubagentItem::from_event)
         {
             out.events.push(ThreadEvent::NativeSubagentEntry {
                 owning_turn_start: None,
@@ -161,7 +192,10 @@ impl Subagents {
         let (Some(parent), Some(id)) = (session_id(params), session_id(&params["update"])) else {
             return;
         };
-        if id != root && (parent == root || self.contains(parent)) && self.valid_parent(id, parent)
+        if self.children.len() < MAX_CHILDREN
+            && id != root
+            && (parent == root || self.contains(parent))
+            && self.valid_parent(id, parent)
         {
             self.children.entry(id.to_owned()).or_insert_with(|| Child {
                 parent: Some(parent.to_owned()),

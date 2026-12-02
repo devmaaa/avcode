@@ -2,6 +2,7 @@
 
 mod checklist;
 mod command;
+mod compaction;
 pub(super) mod native;
 mod tools;
 
@@ -19,12 +20,19 @@ use super::protocol;
 pub(super) struct Translator {
     tools: HashMap<ToolCallId, ToolState>,
     checklists: HashSet<String>,
+    compactions: compaction::Compactions,
+    last_message: Option<String>,
+    last_thought: Option<String>,
 }
 
 // The event is moved directly to the turn, avoiding a heap allocation for each chunk.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Update {
     Event(ThreadEvent),
+    Addressed {
+        item: ThreadEvent,
+        chunk: ThreadEvent,
+    },
     Mode(String),
     Configuration,
 }
@@ -72,6 +80,12 @@ impl Shape {
 }
 
 impl Translator {
+    pub(super) fn begin_prompt(&mut self) {
+        self.checklists.clear();
+        self.last_message = None;
+        self.last_thought = None;
+    }
+
     pub(super) fn translate(&mut self, value: &Value) -> (Option<Update>, bool) {
         let mut shape = Shape::default();
         let update = self.update(&mut shape, value);
@@ -83,11 +97,38 @@ impl Translator {
             Some("agent_message_chunk" | "agent_thought_chunk") => {
                 shape.fields(value, &["sessionUpdate", "content", "messageId"]);
                 let text = block_text(shape, &value["content"])?;
-                if value["sessionUpdate"] == "agent_message_chunk" {
+                let answer = value["sessionUpdate"] == "agent_message_chunk";
+                let chunk = if answer {
                     ThreadEvent::MessageChunk { text }
                 } else {
                     ThreadEvent::ThoughtChunk { text }
+                };
+                let id = if value["messageId"].is_null() {
+                    None
+                } else {
+                    shape.parsed(
+                        value["messageId"]
+                            .as_str()
+                            .filter(|id| crate::thread_log::bounded_harness_id(id)),
+                    )
+                };
+                let last = if answer {
+                    &mut self.last_message
+                } else {
+                    &mut self.last_thought
+                };
+                if id != last.as_deref() {
+                    *last = id.map(str::to_owned);
+                    if let Some(id) = id {
+                        let item = if answer {
+                            ThreadEvent::MessageItem { id: id.into() }
+                        } else {
+                            ThreadEvent::ThoughtItem { id: id.into() }
+                        };
+                        return Some(Update::Addressed { item, chunk });
+                    }
                 }
+                chunk
             }
             Some("tool_call" | "tool_call_update") => {
                 if let Some(plan) = self.checklist(shape, value) {
@@ -101,6 +142,9 @@ impl Translator {
                 ThreadEvent::Plan {
                     entries: shape.list(&value["entries"], plan_entry)?,
                 }
+            }
+            Some("compaction_update" | "compaction_summary_chunk") => {
+                self.compactions.update(shape, value)?
             }
             Some("usage_update") => {
                 shape.fields(
@@ -139,8 +183,6 @@ impl Translator {
                 | "notice"
                 | "plan_update"
                 | "plan_removed"
-                | "compaction_update"
-                | "compaction_summary_chunk"
                 | "subagent_update"
                 | "session_message"
                 | "session_message_chunk",
