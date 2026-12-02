@@ -47,6 +47,9 @@ pub(crate) enum Item {
     Thought {
         text: String,
     },
+    WithdrawnMessage {
+        text: String,
+    },
     Tool(ToolCall),
     Permission {
         id: PermissionId,
@@ -77,6 +80,7 @@ pub(crate) enum Item {
     /// because [`avcode_events::MAX_WAITING_PERMISSIONS`] were waiting.
     PermissionsDeclined(usize),
     QuestionNotice(String),
+    EngineNotice(String),
     WorkingFolderRebound(String),
     HistoryNotice(replay::HistoryNotice),
     TurnEnd {
@@ -386,15 +390,7 @@ impl Thread {
                     cause: *cause,
                 })
             }
-            ThreadEvent::Plan { entries } => {
-                if let Some(index) = self.plan {
-                    self.items[index] = Item::Plan(entries.clone());
-                    Applied::Changed(index)
-                } else {
-                    self.plan = Some(self.items.len());
-                    self.push(Item::Plan(entries.clone()))
-                }
-            }
+            ThreadEvent::Plan { entries } => self.apply_plan(entries),
             ThreadEvent::Usage(_)
             | ThreadEvent::UsageLimits(_)
             | ThreadEvent::TurnProgress { .. }
@@ -405,6 +401,10 @@ impl Thread {
                     .report_model(Some(model))
                     .map_or(Applied::Other, Applied::Changed)
             }
+            ThreadEvent::TurnModelRerouted { model } => self
+                .turns
+                .reroute(model)
+                .map_or(Applied::Other, Applied::Changed),
             ThreadEvent::TurnContext {
                 working_directory,
                 model,
@@ -426,6 +426,11 @@ impl Thread {
                 self.turns.report_model(None);
                 self.push(Item::HarnessSessionReset)
             }
+            ThreadEvent::HarnessConversationCleared => self.push(Item::EngineNotice(
+                "Claude Code cleared its conversation. Earlier messages are still in this thread."
+                    .into(),
+            )),
+            ThreadEvent::EngineNotice { text } => self.push(Item::EngineNotice(text.clone())),
             ThreadEvent::ToolServerUnavailable => self.push(Item::ToolServerUnavailable),
             ThreadEvent::ToolServerPermissionAllowed { tool } => {
                 self.push(Item::ToolServerPermissionAllowed(tool.clone()))
@@ -459,6 +464,16 @@ impl Thread {
                 })
             }
             _ => Applied::Skipped,
+        }
+    }
+
+    fn apply_plan(&mut self, entries: &[PlanEntry]) -> Applied {
+        if let Some(index) = self.plan {
+            self.items[index] = Item::Plan(entries.to_vec());
+            Applied::Changed(index)
+        } else {
+            self.plan = Some(self.items.len());
+            self.push(Item::Plan(entries.to_vec()))
         }
     }
 

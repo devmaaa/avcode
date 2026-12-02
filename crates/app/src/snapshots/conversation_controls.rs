@@ -15,6 +15,7 @@ mod paste;
 mod retry;
 
 pub(super) fn run() -> Result<()> {
+    sending_a_recalled_prompt_keeps_the_draft()?;
     recall_and_search()?;
     permission_and_stop()?;
     busy::return_while_running()?;
@@ -48,14 +49,22 @@ fn recall_and_search() -> Result<()> {
         window.press("cmd-left", cx);
         window.press("up", cx);
     })?;
-    wait_draft(&mut fixture, "Check log entry **500**.")?;
+    expect_editor(&mut fixture, "Check log entry **500**.")?;
+    wait_draft(&mut fixture, "Unsent thought")?;
     fixture.window(|window, cx| window.press("up", cx))?;
-    wait_draft(&mut fixture, "Check log entry **499**.")?;
+    expect_editor(&mut fixture, "Check log entry **499**.")?;
     fixture.window(|window, cx| {
         window.press("down", cx);
         window.press("down", cx);
     })?;
-    wait_draft(&mut fixture, "Unsent thought")?;
+    expect_editor(&mut fixture, "Unsent thought")?;
+    fixture.window(|window, cx| {
+        window.press("cmd-left", cx);
+        window.press("up", cx);
+        window.press("escape", cx);
+    })?;
+    expect_editor(&mut fixture, "Unsent thought")?;
+    log::info!("Prompt recall navigation keeps the edited draft");
     find(&mut fixture)?;
     fixture.window(|window, cx| window.press("escape", cx))?;
     let (first, next) = fixture
@@ -80,6 +89,45 @@ fn recall_and_search() -> Result<()> {
         &mut fixture,
         "What happens if the next recorded entry is missing?",
     )
+}
+
+fn sending_a_recalled_prompt_keeps_the_draft() -> Result<()> {
+    let mut fixture = Fixture::with_config(
+        avcode_engine::EngineConfig::default().script_delay_factor(0.0),
+        size(px(670.), px(440.)),
+        ThemeMode::Light,
+    )?;
+    fixture.window(|window, cx| window.press("cmd-n", cx))?;
+    fixture.frame()?;
+    fixture.prompt("An earlier message")?;
+    fixture.wait("the earlier turn to end", |view| {
+        scenes::ended(view) && view.active_tab().is_some_and(|tab| !tab.sending())
+    })?;
+    fixture.window(|window, cx| {
+        window.input("Keep this draft", cx);
+        window.press("cmd-left", cx);
+        window.press("up", cx);
+    })?;
+    expect_editor(&mut fixture, "An earlier message")?;
+    wait_draft(&mut fixture, "Keep this draft")?;
+    fixture.window(|window, cx| window.press("enter", cx))?;
+    fixture.wait("the recalled send receipt", |view| {
+        view.active_tab()
+            .is_some_and(|tab| !tab.sending() && tab.recall.preview().is_none())
+    })?;
+    expect_editor(&mut fixture, "Keep this draft")?;
+    wait_draft(&mut fixture, "Keep this draft")?;
+    fixture.window(|window, cx| {
+        window.press("cmd-left", cx);
+        window.press("up", cx);
+        window.press("cmd-right", cx);
+        window.input(" with an edit", cx);
+    })?;
+    wait_draft(&mut fixture, "An earlier message with an edit")?;
+    log::info!(
+        "A recalled prompt preserves the draft through send and becomes the draft when edited"
+    );
+    Ok(())
 }
 
 fn inactive_stream(fixture: &mut Fixture, thread: &ThreadId, seq: Seq) -> Result<()> {
@@ -115,17 +163,27 @@ fn inactive_stream(fixture: &mut Fixture, thread: &ThreadId, seq: Seq) -> Result
 }
 
 pub(super) fn find(fixture: &mut Fixture) -> Result<()> {
+    let (count, previous) = fixture
+        .read(|view| {
+            let tab = view.active_tab()?;
+            let shown = tab.conversation_copy();
+            let copy = shown.borrow();
+            let prompts = copy.timeline.prompts();
+            Some((prompts.len(), *prompts.iter().rev().nth(1)?))
+        })
+        .ok_or("the reading window has fewer than two prompts to find")?;
+    let expected = format!("{count} of {count}");
     fixture.window(|window, cx| window.press("cmd-f", cx))?;
     fixture.frame()?;
     fixture.window(|window, cx| window.input("log entry", cx))?;
     fixture.wait("find results", |view| {
         view.active_tab()
-            .is_some_and(|tab| tab.conversation.search.count() == "500 of 500")
+            .is_some_and(|tab| tab.conversation.search.count() == expected)
     })?;
     fixture.window(|window, cx| window.press("shift-enter", cx))?;
     fixture.wait("previous find result", |view| {
         view.active_tab()
-            .is_some_and(|tab| tab.conversation.search.current_item() == Some(996))
+            .is_some_and(|tab| tab.conversation.search.current_item() == Some(previous))
     })
 }
 
@@ -216,6 +274,15 @@ fn pending(fixture: &mut Fixture) -> Result<()> {
         view.active_tab()
             .is_some_and(|tab| tab.copy.borrow().pending_count() > 0)
     })
+}
+
+fn expect_editor(fixture: &mut Fixture, wanted: &str) -> Result<()> {
+    fixture.frame()?;
+    let value = fixture.update(|view, _, cx| view.snapshot_editor_value(cx))?;
+    if value.as_ref() != wanted {
+        return Err(format!("expected {wanted:?} in the editor, saw {value:?}").into());
+    }
+    Ok(())
 }
 
 fn wait_draft(fixture: &mut Fixture, wanted: &str) -> Result<()> {

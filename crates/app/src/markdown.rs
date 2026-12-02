@@ -1,20 +1,31 @@
 use gpui_kit::base::text::{CodeBlock, Link, SelectionFormat, TextView, TextViewStyle};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use self::streamed::Streamed;
 use crate::conversation::file_target;
 use crate::surface::texture_button::{Tone, adopt};
 use crate::theme::scale::{column, radius, space, typography};
 pub(crate) mod drawn;
+pub(crate) mod literal;
 mod long;
+mod mend;
 mod parts;
 pub(crate) mod search_mark;
 pub(crate) mod shown;
+#[cfg(feature = "snapshots")]
+pub(crate) mod snapshot_stream;
 mod source;
+mod stream;
+mod streamed;
+mod syntax;
 pub(crate) mod terminal;
 #[cfg(feature = "snapshots")]
 pub(crate) use search_mark::inspect as snapshot_states;
+#[cfg(feature = "snapshots")]
+pub(crate) use stream::replies as stream_replies;
 
 /// How many parts a message is read in.
 #[cfg(feature = "snapshots")]
@@ -99,11 +110,6 @@ pub(crate) struct Message<'a> {
 }
 
 pub(crate) fn message(message: Message<'_>, window: &mut Window, cx: &mut App) -> Div {
-    let id = if message.user {
-        "user-message"
-    } else {
-        "answer"
-    };
     let long = source::needs_parts(message.text).then(|| {
         long::shown(
             message.text,
@@ -139,27 +145,58 @@ pub(crate) fn message(message: Message<'_>, window: &mut Window, cx: &mut App) -
         source
     };
     let shortened = footer.is_some();
-    let document = source::needs_document(&text);
-    let view = if hit.is_some() || document {
-        search_mark::view(&text, hit, document, window, cx)
-    } else {
-        TextView::markdown(id, text.as_ref())
+    let look = Look {
+        streaming: message.streaming && !shortened,
+        copy_code: !shortened && message.opening.is_empty(),
+        prose: !message.user,
     };
     let wrap = window.use_keyed_state("wrap-answer", cx, |_, _| true);
+    let streamed = window.use_keyed_state(("streamed-message", message.revision), cx, |_, cx| {
+        Streamed::new(cx)
+    });
+    streamed.update(cx, |streamed, cx| {
+        streamed.update(&text, message.streaming, cx);
+    });
+    let whole = streamed.read(cx).whole(cx).map(str::to_owned);
+    let body = match (hit, whole) {
+        (Some(hit), Some(whole)) => {
+            let document = source::needs_document(&whole);
+            let view = search_mark::view(&whole, Some(hit), document, window, cx);
+            decorate(view, look, Some(wrap), message.root, cx).into_any_element()
+        }
+        _ => draw(&streamed, look, wrap, message.root, cx),
+    };
+    v_flex().min_w_0().child(body).children(footer)
+}
+
+/// The finished blocks' view and, while a reply streams, the tail's view
+/// under it, spaced as one text view spaces two blocks.
+fn draw(
+    streamed: &Entity<Streamed>,
+    look: Look,
+    wrap: Entity<bool>,
+    root: Option<&str>,
+    cx: &mut App,
+) -> AnyElement {
+    let views = streamed.update(cx, |streamed, cx| streamed.views(cx));
+    let gap = views.settled.is_some();
     v_flex()
         .min_w_0()
-        .child(decorate(
-            view,
-            Look {
-                streaming: message.streaming && !shortened,
-                copy_code: !shortened && message.opening.is_empty(),
-                prose: !message.user,
-            },
-            Some(wrap),
-            message.root,
-            cx,
-        ))
-        .children(footer)
+        .children(
+            views
+                .settled
+                .map(|state| decorate(TextView::new(&state), look, Some(wrap.clone()), root, cx)),
+        )
+        .children(views.tail.map(|state| {
+            div().when(gap, |this| this.pt(views.gap)).child(decorate(
+                TextView::new(&state),
+                look,
+                Some(wrap),
+                root,
+                cx,
+            ))
+        }))
+        .into_any_element()
 }
 
 fn decorate(
@@ -226,7 +263,7 @@ fn decorate(
         .style(style)
         .selectable(true)
         .selection_format(SelectionFormat::Plain)
-        .markdown_extensions(crate::chart::extensions(streaming))
+        .markdown_extensions(crate::chart::extensions(streaming).raw_html(false))
         .image_source(|_| ImageSource::from("blocked-markdown-image"))
         .link(move |link, _| destination_link(link, link_root.as_deref()))
         .on_link_click(move |url, _, _, cx| file_target::activate(url, root.as_deref(), cx));

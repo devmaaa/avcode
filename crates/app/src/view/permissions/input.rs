@@ -9,6 +9,10 @@ use super::{WorkspaceView, selected};
 
 impl WorkspaceView {
     pub(in crate::view) fn load_decision_history(&mut self, index: usize) {
+        if self.tabs[index].history.detached() {
+            self.load_permission_input(index);
+            return;
+        }
         if self.visible_thread_index() != Some(index) {
             if self.attention_needs_older_page(index) && self.tabs[index].history.retry().is_none()
             {

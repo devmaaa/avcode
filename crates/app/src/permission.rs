@@ -179,6 +179,7 @@ pub(crate) mod allow_rule;
 pub(crate) mod full_input;
 mod grant;
 mod review;
+pub(crate) mod rows;
 pub(crate) mod scroll;
 pub(crate) mod subject;
 mod version;

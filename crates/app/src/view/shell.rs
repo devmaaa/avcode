@@ -425,6 +425,7 @@ impl WorkspaceView {
         {
             return;
         }
+        self.persist_first_editor(window, cx);
         self.leave_new_thread();
         self.shell.actions = None;
         self.shell.apply(Change::Page(page));

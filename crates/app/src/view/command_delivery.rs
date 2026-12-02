@@ -24,6 +24,7 @@ impl WorkspaceView {
 
     pub(super) fn engine_stopped(&mut self) {
         self.conversation.disconnected = true;
+        self.dock.model_picks.clear();
         self.pending_list = None;
         self.list_failed = false;
         self.shell.connection_lost();

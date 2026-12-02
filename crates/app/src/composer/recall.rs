@@ -8,51 +8,66 @@ pub(crate) struct Recall {
 }
 
 struct Recalled {
-    item: usize,
+    item: Option<usize>,
     text: String,
-    original: String,
 }
 
 impl Recall {
+    pub(crate) fn preview(&self) -> Option<&str> {
+        self.active.as_ref().map(|r| r.text.as_str())
+    }
+
+    pub(crate) fn showing(&self, text: &str) -> bool {
+        self.preview() == Some(text)
+    }
+
+    pub(crate) fn dismiss(&mut self) -> bool {
+        self.active.take().is_some()
+    }
+
+    pub(crate) fn history_changed(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.item = None;
+        }
+    }
+
     pub(crate) fn step(
         &mut self,
         items: &[Item],
         prompts: &[usize],
-        text: &str,
+        draft: &str,
         back: bool,
     ) -> Option<String> {
-        let active = self.active.take().filter(|recalled| recalled.text == text);
-        let original = active
+        let at = self
+            .active
             .as_ref()
-            .map_or_else(|| text.to_owned(), |r| r.original.clone());
-        let at = active
-            .as_ref()
-            .and_then(|r| prompts.binary_search(&r.item).ok());
+            .and_then(|r| r.item)
+            .and_then(|item| prompts.binary_search(&item).ok());
         let next = if back {
-            at.unwrap_or(prompts.len()).checked_sub(1)
+            at.unwrap_or(prompts.len()).checked_sub(1)?
         } else {
-            Some(at? + 1)
-        };
-        let Some(next) = next else {
-            self.active = active;
-            return None;
+            self.active.as_ref()?;
+            at.map_or(prompts.len(), |at| at + 1)
         };
         let Some(&item) = prompts.get(next) else {
-            return Some(original);
+            self.dismiss();
+            return Some(draft.to_owned());
         };
-        let Item::User { text } = &items[item] else {
+        let Some(Item::User { text }) = items.get(item) else {
             return None;
         };
+        if text.len() > super::drafts::MAX_DRAFT_BYTES {
+            return None;
+        }
         self.active = Some(Recalled {
-            item,
+            item: Some(item),
             text: text.clone(),
-            original,
         });
         Some(text.clone())
     }
 
     pub(crate) fn at_edge(&self, text: &str, cursor: usize, back: bool) -> bool {
-        let recalling = self.active.as_ref().is_some_and(|r| r.text == text);
+        let recalling = self.showing(text);
         (cursor == 0 && (back || recalling)) || (cursor == text.len() && (!back || recalling))
     }
 }
@@ -88,15 +103,15 @@ mod tests {
         );
         assert!(recall.at_edge("second", 6, true));
         assert_eq!(
-            recall.step(&items, &[0, 1], "second", true).as_deref(),
+            recall.step(&items, &[0, 1], "draft", true).as_deref(),
             Some("first")
         );
         assert_eq!(
-            recall.step(&items, &[0, 1], "first", false).as_deref(),
+            recall.step(&items, &[0, 1], "draft", false).as_deref(),
             Some("second")
         );
         assert_eq!(
-            recall.step(&items, &[0, 1], "second", false).as_deref(),
+            recall.step(&items, &[0, 1], "draft", false).as_deref(),
             Some("draft")
         );
     }
@@ -108,10 +123,11 @@ mod tests {
         }];
         let mut recall = Recall::default();
         recall.step(&items, &[0], "draft", true);
+        assert!(recall.dismiss());
         assert_eq!(recall.step(&items, &[0], "edited", false), None);
         recall.step(&items, &[0], "edited", true);
         assert_eq!(
-            recall.step(&items, &[0], "sent", false).as_deref(),
+            recall.step(&items, &[0], "edited", false).as_deref(),
             Some("edited")
         );
     }

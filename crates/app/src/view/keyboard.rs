@@ -54,7 +54,7 @@ impl WorkspaceView {
             && !key.modifiers.platform
             && !key.modifiers.control
             && let Some(text) = &key.key_char
-            && !self.allow_draft_edit(text.len(), cx)
+            && !self.allow_draft_edit(text.len(), window, cx)
         {
             cx.stop_propagation();
             return;
@@ -76,7 +76,7 @@ impl WorkspaceView {
         {
             return;
         }
-        if !self.allow_draft_edit(text.len(), cx) {
+        if !self.allow_draft_edit(text.len(), window, cx) {
             cx.stop_propagation();
             return;
         }

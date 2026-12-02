@@ -39,15 +39,101 @@ pub(super) fn restore(
     }
 }
 
+/// Keep measurements for the common sequence range. A boundary can change
+/// a retained row, for example when a tool settles or an answer is corrected.
+pub(super) fn splice(previous: &Thread, copy: &Thread, list: &ListState) {
+    let old = previous.timeline.rows();
+    let new = copy.timeline.rows();
+    if old.len() != list.item_count() {
+        list.reset(new.len());
+        return;
+    }
+    let keys = |thread: &Thread, rows: &[usize]| {
+        rows.iter()
+            .map(|&item| thread.item_seq(item))
+            .collect::<Vec<_>>()
+    };
+    let old_keys = keys(previous, old);
+    let new_keys = keys(copy, new);
+    let old_start = old_keys.partition_point(|seq| Some(seq) < new_keys.first());
+    let new_start = new_keys.partition_point(|seq| Some(seq) < old_keys.first());
+    let overlap = old_keys[old_start..]
+        .iter()
+        .zip(&new_keys[new_start..])
+        .take_while(|(old, new)| old == new)
+        .count();
+    if overlap == 0 {
+        list.splice(0..old.len(), new.len());
+        return;
+    }
+    let old_end = old_start + overlap;
+    let new_end = new_start + overlap;
+    if old_end != old.len() || new_end != new.len() {
+        list.splice(old_end..old.len(), new.len() - new_end);
+    }
+    if old_start != 0 || new_start != 0 {
+        list.splice(0..old_start, new_start);
+    }
+    for offset in 0..overlap {
+        let before = old[old_start + offset];
+        let after = new[new_start + offset];
+        if offset == 0 || offset + 1 == overlap || !same_row(previous, before, copy, after) {
+            let row = new_start + offset;
+            list.remeasure_items(row..row + 1);
+        }
+    }
+}
+
+fn same_row(previous: &Thread, old: usize, copy: &Thread, new: usize) -> bool {
+    if previous.items()[old] != copy.items()[new]
+        || previous.reply_metadata(old) != copy.reply_metadata(new)
+        || previous.timeline.rule(old) != copy.timeline.rule(new)
+        || !previous.native.at(old).is_empty()
+        || !copy.native.at(new).is_empty()
+    {
+        return false;
+    }
+    if let crate::thread::Item::Message { text } = &copy.items()[new]
+        && previous.answers.display_parts(old, text) != copy.answers.display_parts(new, text)
+    {
+        return false;
+    }
+    match (previous.timeline.group(old), copy.timeline.group(new)) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.label == right.label
+                && left.items.len() == right.items.len()
+                && left.items.iter().zip(&right.items).all(|(&old, &new)| {
+                    previous.item_seq(old) == copy.item_seq(new)
+                        && previous.items()[old] == copy.items()[new]
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn remap(
     previous: &Thread,
     copy: &Thread,
     position: &mut Position,
     expanded: &RefCell<HashSet<usize>>,
 ) {
-    let map = |old| previous.item_seq(old).and_then(|seq| copy.item_at_seq(seq));
-    for set in [expanded, &position.expanded_activity] {
-        let new = set.borrow().iter().copied().filter_map(map).collect();
+    let locate = |seq| {
+        copy.item_at_seq(seq)
+            .filter(|&item| copy.item_seq(item) == Some(seq))
+    };
+    let map = |old| previous.item_seq(old).and_then(locate);
+    for (set, remembered) in [
+        (expanded, &position.open_items),
+        (&*position.expanded_activity, &position.open_groups),
+    ] {
+        let new = set
+            .borrow()
+            .iter()
+            .copied()
+            .filter_map(map)
+            .chain(remembered.sequences().filter_map(locate))
+            .collect();
         set.replace(new);
     }
     position

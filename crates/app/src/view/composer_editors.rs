@@ -63,7 +63,7 @@ impl WorkspaceView {
             return;
         };
         let plan = crate::composer::paste::plan(clipboard.entries());
-        if thread && !self.allow_draft_edit(plan.inserted, cx) {
+        if thread && !self.allow_draft_edit(plan.inserted, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -100,13 +100,17 @@ impl WorkspaceView {
         if thread {
             self.changed_draft(window, cx);
         } else {
-            let value = editor.read(cx).value();
-            self.conversation.drafts.set_new_thread(value);
+            self.changed_first_message(&editor, window, cx);
         }
         cx.notify();
     }
 
-    pub(super) fn allow_draft_edit(&mut self, inserted: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn allow_draft_edit(
+        &mut self,
+        inserted: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let input = self.input.read(cx);
         if crate::composer::drafts::accepts_edit(
             input.text().len(),
@@ -115,14 +119,10 @@ impl WorkspaceView {
         ) {
             return true;
         }
+        // GPUI can dispatch the next input before the previous Change is handled.
+        self.changed_draft(window, cx);
         if let Some(index) = self.active_index() {
-            let draft = input.value();
-            let tab = &mut self.tabs[index];
-            tab.draft_limit_notice = true;
-            if draft.len() <= crate::composer::drafts::MAX_DRAFT_BYTES && draft != tab.draft {
-                tab.draft = draft;
-                self.save_draft(index);
-            }
+            self.tabs[index].draft_limit_notice = true;
             cx.notify();
         }
         false

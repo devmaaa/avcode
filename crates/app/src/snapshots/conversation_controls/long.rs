@@ -24,9 +24,9 @@ pub(super) fn parts() -> Result<()> {
     }
     reply.push_str("The conclusion is the closing-marker.\n");
     let count = crate::markdown::snapshot_part_count(&reply);
-    // A term split between two parts of one long line, one only in a
-    // link's destination and one in an HTML comment: none is drawn, so
-    // Find counts none.
+    // A term split between two parts of one long line and one only in a
+    // link's destination are not drawn, so Find counts neither; an HTML
+    // comment is drawn as written, so Find counts it.
     let hidden = format!(
         "{}split-term{}\nSee [the docs](https://hidden-term.test).\n<!-- comment-term -->\n",
         "c".repeat(24 * 1024 - 4),
@@ -90,7 +90,11 @@ pub(super) fn parts() -> Result<()> {
     )?;
     fixture.window(|window, cx| window.press("cmd-f", cx))?;
     fixture.frame()?;
-    for term in ["split-term", "hidden-term", "comment-term"] {
+    for (term, drawn) in [
+        ("split-term", "No matches"),
+        ("hidden-term", "No matches"),
+        ("comment-term", "1 of 1"),
+    ] {
         fixture.window(|window, cx| {
             window.press("cmd-a", cx);
             window.input(term, cx);
@@ -101,8 +105,8 @@ pub(super) fn parts() -> Result<()> {
                 .map(|tab| tab.conversation.search.count())
                 .unwrap_or_default()
         });
-        if found != "No matches" {
-            return Err(format!("Find counted {term:?}, which no part draws: {found}").into());
+        if found != drawn {
+            return Err(format!("Find counted {term:?} as {found}, not {drawn}").into());
         }
     }
     fixture.window(|window, cx| window.press("escape", cx))

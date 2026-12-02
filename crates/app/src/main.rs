@@ -6,6 +6,7 @@ mod assets;
 mod catalogues;
 mod chart;
 mod clipboard;
+mod codex_diagnostic;
 mod composer;
 mod context_fill;
 mod conversation;
@@ -41,6 +42,12 @@ mod view;
 use gpui_kit::{WindowBounds, WindowOptions, px, size};
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(codex_diagnostic::COMMAND))
+    {
+        codex_diagnostic::run(std::env::args_os().skip(2));
+        return;
+    }
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(avcode_mcp_bridge::COMMAND))
     {

@@ -24,7 +24,7 @@ impl ThreadTab {
     }
 
     pub(crate) fn permission_needs_history(&self, id: &PermissionId) -> bool {
-        self.history.has_older() && self.copy.borrow().permission_call_before_window(id)
+        self.history.live_has_older() && self.copy.borrow().permission_call_before_window(id)
     }
 
     pub(crate) fn permission_presented(&self, id: &PermissionId) -> Option<Presented> {

@@ -7,7 +7,10 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
 
 use super::WorkspaceView;
+use crate::composer::drafts::first::Place;
 use crate::new_thread::{Draft, Edit, StartState};
+
+mod first_message;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
@@ -53,7 +56,7 @@ impl WorkspaceView {
     /// Saves the first message as it is edited. An edit past the draft
     /// limit that reached the editor another way than a paste is undone, so
     /// what is shown is always what is saved.
-    fn changed_first_message(
+    pub(super) fn changed_first_message(
         &mut self,
         input: &Entity<TextareaState>,
         window: &mut Window,
@@ -61,7 +64,7 @@ impl WorkspaceView {
     ) {
         let value = input.read(cx).value();
         if value.len() > crate::composer::drafts::MAX_DRAFT_BYTES {
-            let saved = SharedString::from(self.conversation.drafts.new_thread().to_owned());
+            let saved = SharedString::from(self.first_message().to_owned());
             input.update(cx, |input, cx| input.set_value(saved, window, cx));
             self.change_draft(
                 Edit::InputNotice(Some(crate::composer::drafts::LIMIT_NOTICE.into())),
@@ -69,7 +72,7 @@ impl WorkspaceView {
             );
             return;
         }
-        if value.as_ref() != self.conversation.drafts.new_thread() {
+        if value.as_ref() != self.first_message() {
             if self
                 .new_thread
                 .draft
@@ -78,7 +81,21 @@ impl WorkspaceView {
             {
                 self.change_draft(Edit::InputNotice(None), cx);
             }
-            self.conversation.drafts.set_new_thread(value);
+            self.save_first_message(&value);
+        }
+    }
+
+    /// Save the visible text before changing its working folder or parent,
+    /// even when the editor's Change event is still queued.
+    pub(super) fn persist_first_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .new_thread
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.busy())
+        {
+            let input = self.draft_input.entity.clone();
+            self.changed_first_message(&input, window, cx);
         }
     }
 
@@ -88,6 +105,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .new_thread
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.parent == parent)
+        {
+            self.focus_draft(window, cx);
+            return;
+        }
         let folder = parent
             .as_ref()
             .or(self.active.as_ref())
@@ -103,22 +129,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .new_thread
-            .draft
-            .as_ref()
-            .is_some_and(|draft| !draft.busy())
-        {
-            let driver = self.discovery.draft_driver(
-                folder
-                    .as_ref()
-                    .and_then(|path| self.shell.preferences.value.last_driver.get(path)),
-            );
-            self.change_draft(
-                Edit::Retarget(folder.clone().map(PathBuf::from), driver),
-                cx,
-            );
-        }
         self.open_draft(None, folder, window, cx);
     }
 
@@ -129,10 +139,19 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.new_thread.draft.is_some() {
+        let place = Place::new(folder.as_deref(), parent.as_ref());
+        if self.new_thread.draft.as_ref().is_some_and(Draft::busy)
+            || self.first_place().as_ref() == Some(&place)
+        {
             self.focus_draft(window, cx);
             return;
         }
+        self.persist_first_editor(window, cx);
+        let return_focus = if self.new_thread.draft.is_none() {
+            window.focused(cx)
+        } else {
+            self.new_thread_return_focus.take()
+        };
         let prefs = &self.shell.preferences.value;
         let remembered = folder
             .as_ref()
@@ -149,11 +168,8 @@ impl WorkspaceView {
         self.new_thread.apply(Edit::Open(parent, limit));
         self.new_thread
             .apply(Edit::Defaults(folder.map(PathBuf::from), driver));
-        self.new_thread_return_focus = window.focused(cx);
-        let saved = SharedString::from(self.conversation.drafts.new_thread().to_owned());
-        self.draft_input
-            .entity
-            .update(cx, |input, cx| input.set_value(saved, window, cx));
+        self.new_thread_return_focus = return_focus;
+        self.load_first_message(&place, limit, window, cx);
         self.focus_draft(window, cx);
         cx.notify();
     }
@@ -162,13 +178,6 @@ impl WorkspaceView {
         self.draft_input
             .entity
             .update(cx, |input, cx| input.focus(window, cx));
-    }
-
-    pub(super) fn recent_folder(&mut self, folder: String, cx: &mut Context<Self>) {
-        let driver = self
-            .discovery
-            .draft_driver(self.shell.preferences.value.last_driver.get(&folder));
-        self.change_draft(Edit::Defaults(Some(folder.into()), driver), cx);
     }
 
     pub(super) fn remember_new_thread(&mut self) {
@@ -197,6 +206,7 @@ impl WorkspaceView {
         if self.new_thread.draft.as_ref().is_some_and(Draft::busy) {
             return;
         }
+        self.persist_first_editor(window, cx);
         let return_focus = self.new_thread_return_focus.take();
         self.leave_new_thread();
         return_focus
@@ -233,7 +243,12 @@ impl WorkspaceView {
         if self.new_thread.draft.as_ref().is_some_and(Draft::busy) {
             return;
         }
+        let settings_changed = matches!(event, Edit::Driver(_) | Edit::Model(_, _) | Edit::Mode(_));
         self.new_thread.apply(event);
+        if settings_changed && !self.first_message().is_empty() {
+            let text = self.first_message().to_owned();
+            self.save_first_message(&text);
+        }
         cx.notify();
     }
 
@@ -246,6 +261,7 @@ impl WorkspaceView {
         {
             return;
         }
+        self.persist_first_editor(window, cx);
         self.change_draft(Edit::ChooseFolder, cx);
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -266,7 +282,10 @@ impl WorkspaceView {
                         view.new_thread.draft.as_ref().map(|draft| &draft.state),
                         Some(StartState::ChoosingFolder)
                     ) {
-                        view.new_thread.apply(event);
+                        match event {
+                            Edit::Folder(folder) => view.change_first_folder(folder, window, cx),
+                            event => view.new_thread.apply(event),
+                        }
                         view.dock.folder_trigger.focus(window, cx);
                         cx.notify();
                     }
@@ -318,6 +337,7 @@ impl WorkspaceView {
             );
             return;
         }
+        self.persist_first_editor(window, cx);
         self.send_start(Some(value.to_string()), cx);
     }
 

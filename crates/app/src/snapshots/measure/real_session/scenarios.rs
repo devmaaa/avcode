@@ -82,6 +82,7 @@ fn open(fixture: &mut Fixture, session: &Session, case: Option<&str>) -> Result<
     if let Some(case) = case {
         sample.settle(fixture)?;
         let tabs = fixture.read(WorkspaceView::snapshot_tab_count);
+        let held = fixture.read(WorkspaceView::loaded_history);
         let rows = list(fixture)?.item_count();
         let pages = if cached { &[][..] } else { newest(session)? };
         sample.finish(
@@ -90,6 +91,7 @@ fn open(fixture: &mut Fixture, session: &Session, case: Option<&str>) -> Result<
             pages,
             json!({
                 "ready_ms": ready_ms, "rows": rows, "loaded_tabs": tabs,
+                "held_bytes": held.bytes, "held_entries": held.entries,
             }),
         )?;
     }
@@ -172,6 +174,7 @@ fn switch(data: &Data, sessions: &[Session]) -> Result<()> {
             let ready_ms = ms(sample.elapsed());
             sample.settle(&mut fixture)?;
             let after = loaded(&mut fixture, sessions);
+            let held = fixture.read(WorkspaceView::loaded_history);
             let pages = if before.contains(&id) {
                 &[][..]
             } else {
@@ -180,6 +183,7 @@ fn switch(data: &Data, sessions: &[Session]) -> Result<()> {
             sample.finish("switch", "select", pages, json!({
                 "pass": pass, "thread": session.index, "ready_ms": ready_ms, "loaded": after.len(),
                 "evicted": before.iter().filter(|id| !after.contains(id)).count(),
+                "held_bytes": held.bytes, "held_entries": held.entries,
             }))?;
         }
     }

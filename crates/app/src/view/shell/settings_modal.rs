@@ -3,7 +3,6 @@
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::WorkspaceView;
@@ -239,12 +238,12 @@ impl WorkspaceView {
                     }
                     _ => None,
                 };
-                // The path discovery found, or what the harness needs.
-                let detail = match (&choice.status, &choice.path) {
-                    (Availability::Ready(_), Some(path)) => path.clone(),
-                    (Availability::Ready(_), None) => String::new(),
-                    _ => choice.status.detail(),
-                };
+                let detail = (!choice.status.ready()).then(|| choice.settings_detail());
+                let path = choice.path.as_ref().map(|path| crate::permission::visible_controls(&path.to_string_lossy()).into_owned());
+                let command = choice.sign_in_command();
+                let install = matches!(choice.status, Availability::Missing)
+                    .then(|| discovery::instructions(&choice.driver))
+                    .flatten();
                 let (kind, word) = match &choice.status {
                     Availability::Ready(_) => (StateKind::Success, "Signed in"),
                     Availability::SignedOut => (StateKind::Attention, "Sign in needed"),
@@ -252,8 +251,7 @@ impl WorkspaceView {
                     Availability::Unsupported => (StateKind::Attention, "Update needed"),
                     Availability::Unchecked(_) => (StateKind::Attention, "Unchecked"),
                 };
-                let path = matches!(choice.status, Availability::Ready(_));
-                provider_card((label, version), (detail, path), (kind, word), cx)
+                provider_card((label, version), (detail, path), (kind, word), (command, install), cx)
             }))
     }
 
@@ -443,8 +441,9 @@ fn setting_group<const N: usize>(
 /// raised tile, its name, what discovery says, and the state in words.
 fn provider_card(
     (label, version): (&'static str, Option<String>),
-    (detail, path): (String, bool),
+    (detail, path): (Option<String>, Option<String>),
     (kind, word): (StateKind, &'static str),
+    (command, install): (Option<String>, Option<&'static str>),
     cx: &Context<WorkspaceView>,
 ) -> Div {
     let palette = Palette::of(cx);
@@ -505,17 +504,23 @@ fn provider_card(
                                 .child(version)
                         })),
                 )
-                .child(
+                .children(path.map(|path| {
                     div()
                         .truncate()
-                        .when(path, |line| {
-                            line.font_family(cx.theme().mono_font_family.clone())
-                        })
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_size(typography::MICRO.size)
                         .line_height(typography::MICRO.line_height)
                         .text_color(palette.text.muted)
-                        .child(detail),
-                ),
+                        .child(path)
+                }))
+                .children(detail.map(|detail| {
+                    div()
+                        .text_size(typography::MICRO.size)
+                        .line_height(typography::MICRO.line_height)
+                        .text_color(palette.text.muted)
+                        .child(detail)
+                }))
+                .children(provider_help(label, command, install, cx)),
         )
         .child(
             h_flex()
@@ -530,4 +535,38 @@ fn provider_card(
                 .child(div().size(overlay::DOT).rounded(radius::PILL).bg(tone.mark))
                 .child(word),
         )
+}
+
+fn provider_help(
+    label: &'static str,
+    command: Option<String>,
+    install: Option<&'static str>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let button = if let Some(command) = command {
+        let tooltip = command.clone();
+        Button::new("copy-sign-in-command")
+            .small()
+            .label("Copy sign-in command")
+            .tooltip(tooltip)
+            .on_click(move |_, _, cx| {
+                crate::clipboard::write(cx, ClipboardItem::new_string(command.clone()));
+            })
+    } else {
+        let url = install?;
+        Button::new("harness-install-instructions")
+            .small()
+            .label("Installation instructions")
+            .on_click(move |_, _, cx| cx.open_url(url))
+    };
+    Some(
+        texture_button::adopt(
+            format!("harness-help-{label}"),
+            button,
+            Tone::Ghost,
+            radius::SM,
+            cx,
+        )
+        .into_any_element(),
+    )
 }

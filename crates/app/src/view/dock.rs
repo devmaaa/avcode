@@ -3,6 +3,8 @@
 //! measured of itself when it was last drawn. The decisions themselves live
 //! in `composer::dock` and `composer::deck`.
 
+use std::collections::HashMap;
+
 use avcode_events::ThreadId;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -40,6 +42,7 @@ pub(super) struct Filter {
 pub(super) struct Dock {
     owner: Option<Owner>,
     pub(super) open: Option<Shelf>,
+    pub(super) model_picks: HashMap<ThreadId, harness_pick::PendingPick>,
     pub(super) row: Option<usize>,
     agent_row: Option<ThreadId>,
     agent_scroll: UniformListScrollHandle,
@@ -75,6 +78,7 @@ impl Dock {
         Self {
             owner: None,
             open: None,
+            model_picks: HashMap::new(),
             row: None,
             agent_row: None,
             agent_scroll: UniformListScrollHandle::new(),
@@ -276,7 +280,7 @@ impl WorkspaceView {
                 self.close_shelf(window, cx);
             }
             Pick::Folder(folder) => {
-                self.recent_folder(folder, cx);
+                self.change_first_folder(Some(folder.into()), window, cx);
                 self.close_shelf(window, cx);
             }
             Pick::AddFolder => {

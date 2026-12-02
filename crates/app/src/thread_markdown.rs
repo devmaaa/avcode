@@ -24,10 +24,12 @@ pub(crate) fn thread(title: &str, items: &[Item]) -> String {
         match item {
             Item::User { text } => section(&mut markdown, "You", text),
             Item::Engine { text, .. } => section(&mut markdown, "avcode", text),
+            Item::EngineNotice(text) => section(&mut markdown, "avcode", text),
             Item::Delegation(_) | Item::Question { .. } | Item::QuestionNotice(_) => {}
             Item::WorkingFolderRebound(path) => {
                 section(&mut markdown, "Working folder changed", path);
             }
+            Item::WithdrawnMessage { .. } => {}
             Item::Message { text } if text.is_empty() => {}
             Item::Message { .. } => {
                 if !answers.is_continuation(index)
@@ -70,18 +72,7 @@ pub(crate) fn thread(title: &str, items: &[Item]) -> String {
             Item::PermissionMode(mode) => {
                 let _ = writeln!(markdown, "{}\n", mode.line());
             }
-            Item::Plan(steps) => {
-                markdown.push_str("## Plan\n\n");
-                for step in steps {
-                    let marker = if step.status == avcode_events::PlanEntryStatus::Completed {
-                        'x'
-                    } else {
-                        ' '
-                    };
-                    let _ = writeln!(markdown, "- [{marker}] {}", step.content);
-                }
-                markdown.push('\n');
-            }
+            Item::Plan(steps) => plan(&mut markdown, steps),
             Item::Subagent { title, status, .. } => {
                 section(
                     &mut markdown,
@@ -122,6 +113,19 @@ pub(crate) fn thread(title: &str, items: &[Item]) -> String {
 
 fn section(markdown: &mut String, label: &str, text: &str) {
     let _ = writeln!(markdown, "## {label}\n\n{text}\n");
+}
+
+fn plan(markdown: &mut String, steps: &[avcode_events::PlanEntry]) {
+    markdown.push_str("## Plan\n\n");
+    for step in steps {
+        let marker = if step.status == avcode_events::PlanEntryStatus::Completed {
+            'x'
+        } else {
+            ' '
+        };
+        let _ = writeln!(markdown, "- [{marker}] {}", step.content);
+    }
+    markdown.push('\n');
 }
 
 fn tool(markdown: &mut String, call: &ToolCall) {

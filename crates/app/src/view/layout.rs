@@ -26,8 +26,9 @@ impl Render for WorkspaceView {
         if let Some(index) = index {
             let tab = &mut self.tabs[index];
             tab.flush_streamed_search();
+            let shown = tab.conversation_copy();
             if let Some(open) = &mut tab.native {
-                open.sync(&tab.copy.borrow());
+                open.sync(&shown.borrow());
             } else {
                 tab.sync_list();
             }
@@ -348,7 +349,7 @@ impl WorkspaceView {
             return None;
         }
         let (id, button) = match tab.history.retry() {
-            Some(PageKind::CatchUp | PageKind::Older) => (
+            Some(kind) if kind != PageKind::Newest => (
                 "retry-history",
                 Button::new("retry-history")
                     .label("Couldn’t load history. Retry")

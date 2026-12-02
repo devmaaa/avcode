@@ -237,9 +237,10 @@ mod tests {
             ("[label](https://example.test/(part)needle)\n", 0),
             // A double-backtick span draws its comment as written.
             ("``<!-- needle -->``\n", 1),
-            ("<!-- needle -->\n", 0),
-            ("before <!-- a\nneedle\n--> after needle\n", 1),
-            ("<span title=\"needle\">needle</span>\n", 1),
+            // Tags and comments are drawn as written.
+            ("<!-- needle -->\n", 1),
+            ("before <!-- a\nneedle\n--> after needle\n", 2),
+            ("<span title=\"needle\">needle</span>\n", 2),
             ("[ref]: https://example.test/needle\n", 0),
             ("```html\n<!-- needle -->\n```\n", 1),
             ("<https://needle.test>\n", 1),

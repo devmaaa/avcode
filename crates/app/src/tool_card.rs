@@ -23,6 +23,7 @@ pub(crate) struct Call<'a> {
     pub(crate) call: &'a ToolCall,
     pub(crate) full_content: Option<&'a [ToolCallContent]>,
     pub(crate) expanded: bool,
+    pub(crate) acp: bool,
     pub(crate) running: bool,
     pub(crate) working_directory: Option<&'a str>,
     /// Changes whenever the call's content is replaced; views prepared from
@@ -52,6 +53,7 @@ pub(crate) fn render(
         call,
         full_content,
         expanded,
+        acp,
         running,
         working_directory,
         revision,
@@ -79,6 +81,7 @@ pub(crate) fn render(
                 full_content.unwrap_or(&call.content),
                 (
                     working_directory,
+                    acp,
                     revision * 2 + usize::from(full_content.is_some()),
                     owner,
                 ),
@@ -134,6 +137,7 @@ fn status(status: ToolStatus, running: bool) -> Status {
         ToolStatus::Pending | ToolStatus::InProgress if !running => Status::Quiet(NOT_REPORTED),
         ToolStatus::Pending => Status::Pill(StateKind::Attention, "Waiting"),
         ToolStatus::InProgress => Status::Pill(StateKind::Working, "Running"),
+        ToolStatus::Background => Status::Pill(StateKind::Working, "Running in background"),
         ToolStatus::Completed => Status::None,
         ToolStatus::Failed => Status::Pill(StateKind::Failure, "Failed"),
         ToolStatus::Stopped => Status::Quiet("Stopped"),
@@ -163,6 +167,7 @@ pub(crate) const fn kind_icon(kind: ToolKind) -> &'static str {
 /// revision and the call's owner (see [`Call`]).
 type Details<'a> = (
     Option<&'a str>,
+    bool,
     usize,
     (&'a avcode_events::ThreadId, Option<&'a str>),
 );
@@ -170,14 +175,18 @@ type Details<'a> = (
 fn details(
     call: &ToolCall,
     content: &[ToolCallContent],
-    (working_directory, revision, (thread, native)): Details<'_>,
+    at: Details<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
+    let (working_directory, _, _, _) = at;
     let palette = Palette::of(cx);
     let exit = terminal::reported_exit(content);
     let raw = raw_payload::details(call, cx);
-    let empty = call.locations.is_empty() && content.is_empty() && raw.is_empty();
+    let empty = call.locations.is_empty()
+        && content.is_empty()
+        && raw.is_empty()
+        && call.progress.is_none();
     let quiet = |text: SharedString| {
         div()
             .text_size(typography::SMALL.size)
@@ -189,6 +198,11 @@ fn details(
         .gap(space::SM)
         .px(column::CARD_INSET)
         .pb(column::CARD_INSET)
+        .children(
+            call.progress
+                .as_ref()
+                .map(|text| quiet(text.clone().into()).px(space::XS)),
+        )
         .children(locations(call, working_directory, cx))
         .children(content.iter().enumerate().filter_map(|(index, detail)| {
             let code = exit
@@ -211,16 +225,7 @@ fn details(
                         ))
                         .into_any_element()
                 }
-                ToolCallContent::Diff(diff) => {
-                    let at = diff_view::Source {
-                        thread,
-                        native,
-                        tool: &call.id,
-                        index,
-                        revision,
-                    };
-                    diff_view::render(at, diff, working_directory, window, cx).into_any_element()
-                }
+                ToolCallContent::Diff(diff) => diff_detail(call, diff, index, at, window, cx),
                 ToolCallContent::Terminal { output, exit_code } => {
                     if output.is_empty() && exit_code.is_some() {
                         return code.map(|code| {
@@ -273,6 +278,25 @@ fn details(
         .when(empty, |details| {
             details.child(quiet("No output yet".into()).px(space::XS))
         })
+}
+
+fn diff_detail(
+    call: &ToolCall,
+    diff: &avcode_events::Diff,
+    index: usize,
+    (working_directory, acp, revision, (thread, native)): Details<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let at = diff_view::Source {
+        thread,
+        native,
+        tool: &call.id,
+        index,
+        revision,
+        acp,
+    };
+    diff_view::render(at, diff, working_directory, window, cx).into_any_element()
 }
 
 fn text_detail(

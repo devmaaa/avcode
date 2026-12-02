@@ -2,6 +2,7 @@
 
 mod children;
 mod history;
+mod history_check;
 mod messages;
 mod shell;
 mod tools;
@@ -99,6 +100,10 @@ pub(super) fn play(case: Case, mode: ThemeMode, samples: &mut Samples) -> Result
 
 pub(super) fn check_work() -> Result<()> {
     messages::check_reading_work()
+}
+
+pub(super) fn check_history() -> Result<()> {
+    history_check::check()
 }
 
 fn list(fixture: &mut Fixture) -> Result<ListState> {

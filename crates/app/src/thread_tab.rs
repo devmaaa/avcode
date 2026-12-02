@@ -22,7 +22,9 @@ use crate::{rejection, theme};
 pub(crate) mod copy_notice;
 mod permissions;
 mod replay;
-pub(crate) use replay::PageKind;
+pub(crate) use replay::{PageKind, Preparation, Prepared};
+#[cfg(feature = "snapshots")]
+pub(crate) use replay::{Size as HistorySize, WINDOW_BYTES, WINDOW_ENTRIES};
 mod submission;
 mod visibility;
 
@@ -153,23 +155,7 @@ impl ThreadTab {
                 self.dirty.insert(index);
                 self.dirty
                     .extend(self.copy.borrow().permissions_changed_by(index));
-                // Text that grows or is replaced is counted again once
-                // per batch, when the text settles.
-                if matches!(
-                    entry.event,
-                    ThreadEvent::MessageChunk { .. }
-                        | ThreadEvent::ThoughtChunk { .. }
-                        | ThreadEvent::ProposedPlanChunk { .. }
-                        | ThreadEvent::MessageCorrected { .. }
-                        | ThreadEvent::ThoughtCorrected { .. }
-                        | ThreadEvent::ModelRefusalRetried { .. }
-                ) {
-                    self.conversation.search.defer_streamed(index);
-                } else {
-                    self.conversation
-                        .search
-                        .update_item(index, &self.copy.borrow());
-                }
+                self.note_search(index, &entry.event);
                 if matches!(entry.event, ThreadEvent::MessageChunk { .. })
                     && !self.list.is_following_tail()
                 {
@@ -188,7 +174,7 @@ impl ThreadTab {
         {
             let copy = self.copy.borrow();
             self.dirty.extend(copy.native_dirty());
-            if let Some(open) = &mut self.native {
+            if let Some(open) = self.native.as_mut().filter(|_| !self.history.detached()) {
                 open.note(&copy, entry);
             }
         }
@@ -205,7 +191,6 @@ impl ThreadTab {
                     .copy_status
                     .and_then(copy_notice::CopyNotice::after_prompt);
                 self.save_failed = false;
-                self.recall = Recall::default();
             }
             ThreadEvent::TurnEnd {
                 reason: StopReason::Completed,
@@ -228,13 +213,37 @@ impl ThreadTab {
         true
     }
 
+    fn note_search(&mut self, index: usize, event: &ThreadEvent) {
+        if self.history.detached() {
+            return;
+        }
+        // The search corpus tracks the mounted conversation. Count text
+        // that changes once per batch, when the text settles.
+        if matches!(
+            event,
+            ThreadEvent::MessageChunk { .. }
+                | ThreadEvent::ThoughtChunk { .. }
+                | ThreadEvent::ProposedPlanChunk { .. }
+                | ThreadEvent::MessageCorrected { .. }
+                | ThreadEvent::ThoughtCorrected { .. }
+                | ThreadEvent::ModelRefusalRetried { .. }
+                | ThreadEvent::AnswerRetracted { .. }
+        ) {
+            self.conversation.search.defer_streamed(index);
+        } else {
+            self.conversation
+                .search
+                .update_item(index, &self.copy.borrow());
+        }
+    }
+
     fn apply_to_copy(&mut self, entry: &ThreadLogEntry) -> Applied {
         self.copy.borrow_mut().apply(entry)
     }
 
     fn settling_items(&mut self) -> Vec<usize> {
         let copy = self.copy.borrow();
-        if let Some(open) = &mut self.native {
+        if let Some(open) = self.native.as_mut().filter(|_| !self.history.detached()) {
             open.note_turn_end(&copy);
         }
         let native = copy
@@ -316,7 +325,9 @@ impl ThreadTab {
     }
 
     pub(crate) fn parent_list_changed(&self) -> bool {
-        !self.dirty.is_empty() || self.list.item_count() != self.copy.borrow().timeline.rows().len()
+        !self.history.detached()
+            && (!self.dirty.is_empty()
+                || self.list.item_count() != self.copy.borrow().timeline.rows().len())
     }
 
     /// Settles the text a batch changed, once: reflows the answers a
@@ -326,7 +337,9 @@ impl ThreadTab {
         let changed = self.copy.borrow_mut().take_changed_text();
         for index in changed.root {
             self.dirty.insert(index);
-            self.conversation.search.defer_streamed(index);
+            if !self.history.detached() {
+                self.conversation.search.defer_streamed(index);
+            }
         }
         {
             let copy = self.copy.borrow();
@@ -337,17 +350,20 @@ impl ThreadTab {
                     .filter_map(|(id, _)| copy.native.slot(id)),
             );
         }
-        if let Some(open) = &mut self.native {
+        if let Some(open) = self.native.as_mut().filter(|_| !self.history.detached()) {
             open.note_text(&changed.native);
         }
-        self.conversation.search.flush_streamed(&self.copy.borrow());
+        if !self.history.detached() {
+            self.conversation.search.flush_streamed(&self.copy.borrow());
+        }
     }
 
     /// Remeasures the row of the tool whose saved content at `seq` was
     /// loaded or let go, in the thread's list and in an open native
     /// subagent's list: one row each, found by the saved entry.
     pub(crate) fn remeasure_tool_review(&self, seq: avcode_events::Seq) {
-        let copy = self.copy.borrow();
+        let shown = self.conversation_copy();
+        let copy = shown.borrow();
         if let Some(row) = copy
             .saved_content_item(seq)
             .and_then(|index| copy.timeline.row(index))
@@ -363,6 +379,10 @@ impl ThreadTab {
     }
 
     pub(crate) fn sync_list(&mut self) {
+        if self.history.detached() {
+            self.dirty.clear();
+            return;
+        }
         let count = self.list.item_count();
         let copy = self.copy.borrow();
         let updated = copy.timeline.rows().len();

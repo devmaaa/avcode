@@ -212,6 +212,7 @@ impl WorkspaceView {
         {
             return;
         }
+        self.persist_first_editor(window, cx);
         self.leave_new_thread();
         self.dismiss_cancel_delegation(cx);
         let index = match self.tab_index(id) {
@@ -238,10 +239,7 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        if let Some(previous) = self.active_index() {
-            self.tabs[previous].draft = self.input.read(cx).value();
-            self.save_draft(previous);
-        }
+        self.park_draft_preview(window, cx);
         self.tabs[index].clear_save_failure();
         self.active = Some(id.clone());
         self.thread_selected(id, cx);
@@ -257,16 +255,25 @@ impl WorkspaceView {
     }
 
     pub(crate) fn toggle_item(&mut self, id: &ThreadId, index: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab_index(id).and_then(|index| self.tabs.get(index)) else {
+        let Some(tab) = self
+            .tab_index(id)
+            .and_then(|index| self.tabs.get_mut(index))
+        else {
             return;
         };
         let mut expanded = tab.expanded.borrow_mut();
-        if !expanded.remove(&index) {
+        let open = !expanded.remove(&index);
+        if open {
             expanded.insert(index);
             // Keep the clicked disclosure in view if its content fills the viewport.
             tab.list.pause_following_tail();
         }
-        if let Some(row) = tab.copy.borrow().timeline.row(index) {
+        let shown = tab.conversation_copy();
+        let shown = shown.borrow();
+        if let Some(seq) = shown.item_seq(index) {
+            tab.conversation.open_items.set(seq, open);
+        }
+        if let Some(row) = shown.timeline.row(index) {
             tab.list.remeasure_items(row..row + 1);
         }
         cx.notify();
@@ -276,7 +283,8 @@ impl WorkspaceView {
         let Some(tab) = self.tab_index(id).map(|index| &self.tabs[index]) else {
             return;
         };
-        let copy = tab.copy.borrow();
+        let shown = tab.conversation_copy();
+        let copy = shown.borrow();
         if let Some(text) = copy
             .items()
             .get(index)
@@ -299,6 +307,11 @@ impl WorkspaceView {
 
     fn input_is_focused(&self, window: &Window, cx: &App) -> bool {
         self.input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    pub(crate) fn uses_acp(&self, id: &ThreadId) -> bool {
+        self.tab_index(id)
+            .is_some_and(|index| self.tabs[index].info.driver == DriverSpec::Antigravity)
     }
 
     fn tab_index(&self, id: &ThreadId) -> Option<usize> {
@@ -370,11 +383,19 @@ impl WorkspaceView {
                 return;
             }
         }
+        if self.model_pick_waiting(index, cx) {
+            return;
+        }
+        let tab = &self.tabs[index];
+        let preview = tab.recall.showing(&text);
         let request = self.request_id();
-        if let Some(command) = self.tabs[index].prepare_prompt(text.to_string(), Some(request))
-            && self.send_command(command)
-        {
-            self.tabs[index].list.set_follow_mode(FollowMode::Tail);
+        if let Some(command) = self.tabs[index].prepare_prompt(text.to_string(), Some(request)) {
+            if preview {
+                self.tabs[index].submission.keep_draft();
+            }
+            if self.send_command(command) {
+                self.tabs[index].list.set_follow_mode(FollowMode::Tail);
+            }
         }
         self.focus_input(window, cx);
         cx.notify();

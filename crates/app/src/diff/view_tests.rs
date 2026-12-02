@@ -23,6 +23,7 @@ impl Render for Host {
             tool: &tool,
             index: 0,
             revision: 0,
+            acp: false,
         };
         div()
             .w(px(360.))

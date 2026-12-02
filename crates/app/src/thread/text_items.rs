@@ -64,6 +64,9 @@ impl Thread {
                 retracted,
                 continued,
             } => self.retract_messages(retracted, *continued),
+            ThreadEvent::AnswerRetracted { id } => {
+                self.retract_messages(std::slice::from_ref(id), true)
+            }
             ThreadEvent::ThoughtChunk { text } => self.append_thought(text),
             ThreadEvent::ThoughtItem { id } => self.announce_thought(id),
             ThreadEvent::ThoughtCorrected {
@@ -153,16 +156,26 @@ impl Thread {
         Applied::Changed(index)
     }
 
-    /// Empties every retracted item, then reflows the answers once from the
+    /// Keeps withdrawn text in its own row and reflows the answers once from the
     /// earliest one. A long retraction arrives in several entries; only the
     /// first says that the harness tried again.
     fn retract_messages(&mut self, ids: &[String], continued: bool) -> Applied {
         let earliest = ids
             .iter()
             .filter_map(|id| {
-                let first = *self.message_items.rows.get(id)?.first()?;
-                let head = self.answers.head_of(first);
-                self.replace_message(id, "").map(|_| head)
+                let rows = self.message_items.rows.remove(id)?;
+                let head = self.answers.head_of(*rows.first()?);
+                for index in rows {
+                    if let Some(item @ Item::Message { .. }) = self.items.get_mut(index)
+                        && let Item::Message { text } = item
+                    {
+                        *item = Item::WithdrawnMessage {
+                            text: std::mem::take(text),
+                        };
+                        *self.revisions.entry(index).or_default() += 1;
+                    }
+                }
+                Some(head)
             })
             .min();
         if let Some(head) = earliest {

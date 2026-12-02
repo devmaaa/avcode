@@ -124,6 +124,7 @@ fn delivery_requires_a_ready_cohort_and_no_claimed_wake() {
     owner.delegations = Some(DelegationOverview {
         unfinished: 0,
         results_waiting: 1,
+        resend_may_repeat: false,
     });
     apply(
         &mut parent,

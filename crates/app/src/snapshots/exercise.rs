@@ -84,16 +84,16 @@ pub(super) fn selection() -> Result<()> {
         ThemeMode::Light,
     )?;
     scenes::history(&mut fixture)?;
-    scenes::scroll_to(&mut fixture, 20)?;
-    message_and_thread_copy(&mut fixture)?;
+    let (item, user_key, answer_key) = scenes::scroll_history_to(&mut fixture, 11)?;
+    message_and_thread_copy(&mut fixture, item)?;
     let started = Instant::now();
     let (within, cross) = fixture.window(|window, cx| {
         let user = window
-            .within(("thread-row", 20_usize))
+            .within(("thread-row", user_key))
             .find("user-bubble")
             .bounds();
         let answer = window
-            .within(("thread-row", 21_usize))
+            .within(("thread-row", answer_key))
             .find("answer-body")
             .bounds();
         let answer_start = point(answer.left() + px(3.), answer.top() + px(8.));
@@ -158,8 +158,8 @@ pub(super) fn selection() -> Result<()> {
         },
     )?;
     log::info!("typing from a selected answer focused the composer and sent the first character");
-    scenes::scroll_to(&mut fixture, 20)?;
-    past_viewport(&mut fixture)
+    let (_, user_key, _) = scenes::scroll_history_to(&mut fixture, 11)?;
+    past_viewport(&mut fixture, user_key)
 }
 
 /// Copy thread, waiting for the Markdown its background task writes.
@@ -177,8 +177,8 @@ fn copy_thread(fixture: &mut Fixture) -> Result<String> {
     Err("Copy thread wrote no Markdown".into())
 }
 
-fn message_and_thread_copy(fixture: &mut Fixture) -> Result<()> {
-    fixture.click(("copy-message", 20_usize))?;
+fn message_and_thread_copy(fixture: &mut Fixture, item: usize) -> Result<()> {
+    fixture.click(("copy-message", item))?;
     let message = fixture.window(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
     if message.as_deref() != Some("Check log entry **011**.") {
         return Err(
@@ -197,12 +197,12 @@ fn message_and_thread_copy(fixture: &mut Fixture) -> Result<()> {
     Ok(())
 }
 
-fn past_viewport(fixture: &mut Fixture) -> Result<()> {
+fn past_viewport(fixture: &mut Fixture, user_key: usize) -> Result<()> {
     let marker = "selection probe";
     fixture.window(|window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(marker.into()));
         let user = window
-            .within(("thread-row", 20_usize))
+            .within(("thread-row", user_key))
             .find("user-bubble")
             .bounds();
         let from = point(user.left() + px(14.), user.center().y);
@@ -210,10 +210,10 @@ fn past_viewport(fixture: &mut Fixture) -> Result<()> {
         window.pointer_down(from, MouseButton::Left, cx);
         window.pointer_move(point(from.x, from.y + px(20.)), Some(MouseButton::Left), cx);
     })?;
-    scenes::scroll_to(fixture, 500)?;
+    let (_, _, answer_key) = scenes::scroll_history_to(fixture, 251)?;
     let selection = fixture.window(|window, cx| {
         let answer = window
-            .within(("thread-row", 501_usize))
+            .within(("thread-row", answer_key))
             .find("answer-body")
             .bounds();
         let to = point(answer.left() + px(150.), answer.center().y);

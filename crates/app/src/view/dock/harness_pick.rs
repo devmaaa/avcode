@@ -2,7 +2,7 @@
 //! New Thread screen a pick edits the draft; in an open thread it sends the
 //! engine the thread's new choice, which takes effect with the next turn.
 
-use avcode_events::{Command, DriverSpec, ModelChoice};
+use avcode_events::{Command, DriverSpec, ModelChoice, RequestId, ThreadId};
 use gpui_kit::*;
 
 use super::super::WorkspaceView;
@@ -12,7 +12,50 @@ use crate::composer::dock::meter::Meter;
 use crate::new_thread::Edit;
 use crate::preferences;
 
+const SAVING: &str = "Saving the model choice. Send again in a moment.";
+
+pub(in crate::view) struct PendingPick {
+    pub(in crate::view) choice: ModelChoice,
+    request: RequestId,
+}
+
 impl WorkspaceView {
+    pub(in crate::view) fn finish_model_pick(
+        &mut self,
+        thread: &ThreadId,
+        request: RequestId,
+    ) -> bool {
+        if !self
+            .dock
+            .model_picks
+            .get(thread)
+            .is_some_and(|pick| pick.request == request)
+        {
+            return false;
+        }
+        self.dock.model_picks.remove(thread);
+        if let Some(index) = self.tab_index(thread)
+            && self.tabs[index].notice.as_deref() == Some(SAVING)
+        {
+            self.tabs[index].notice = None;
+        }
+        true
+    }
+
+    pub(in crate::view) fn model_pick_waiting(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tab = &mut self.tabs[index];
+        if !self.dock.model_picks.contains_key(&tab.info.id) {
+            return false;
+        }
+        tab.notice = Some(SAVING.into());
+        cx.notify();
+        true
+    }
+
     /// Choose a model of `tab`'s catalogue, keeping the level asked for
     /// when the model takes it.
     pub(in crate::view) fn pick_model(
@@ -100,6 +143,13 @@ impl WorkspaceView {
             Some(thread) if place.own == tab && place.usable => {
                 if place.choice != picked {
                     let request = self.request_id();
+                    self.dock.model_picks.insert(
+                        thread.clone(),
+                        PendingPick {
+                            choice: picked.clone(),
+                            request,
+                        },
+                    );
                     self.send_command(Command::SetModelChoice {
                         thread,
                         choice: picked,

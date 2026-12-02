@@ -129,6 +129,9 @@ impl WorkspaceView {
     /// The note for the dock's thread, and whether it tells of a refusal.
     pub(in crate::view) fn model_note(&self, place: &DockModels) -> Option<(String, bool)> {
         place.thread.as_ref()?;
+        if place.saving {
+            return Some(("Saving the model choice…".into(), false));
+        }
         let catalogue = self.tab_catalogue(place.own, Some(place));
         let harness = self
             .dock_driver()

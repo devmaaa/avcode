@@ -21,6 +21,7 @@ pub(super) struct Turns {
 #[derive(Debug, Default)]
 struct Open {
     started_at: Option<u64>,
+    rerouted: bool,
     first_reply: Option<usize>,
     model: Option<Arc<str>>,
     working_directory: Option<Arc<str>>,
@@ -30,6 +31,7 @@ impl Turns {
     pub(super) fn open(&mut self, started_at: Option<u64>) {
         self.current = Some(Open {
             started_at,
+            rerouted: false,
             first_reply: None,
             model: self.model.clone(),
             working_directory: self.working_directory.clone(),
@@ -41,7 +43,9 @@ impl Turns {
         self.model = model.filter(|model| !model.is_empty()).map(Arc::from);
         let open = self.current.as_mut()?;
         open.working_directory.clone_from(&self.working_directory);
-        open.model.clone_from(&self.model);
+        if !open.rerouted {
+            open.model.clone_from(&self.model);
+        }
         let first = open.first_reply?;
         let reply = self.replies.get_mut(&first)?;
         reply.model.clone_from(&open.model);
@@ -52,7 +56,22 @@ impl Turns {
     pub(super) fn report_model(&mut self, model: Option<&str>) -> Option<usize> {
         self.model = model.filter(|model| !model.is_empty()).map(Arc::from);
         let open = self.current.as_mut()?;
+        if open.rerouted {
+            return None;
+        }
         open.model.clone_from(&self.model);
+        let first = open.first_reply?;
+        self.replies.get_mut(&first)?.model.clone_from(&open.model);
+        Some(first)
+    }
+
+    pub(super) fn reroute(&mut self, model: &str) -> Option<usize> {
+        if self.current.is_none() {
+            self.open(None);
+        }
+        let open = self.current.as_mut()?;
+        open.rerouted = true;
+        open.model = Some(Arc::from(model));
         let first = open.first_reply?;
         self.replies.get_mut(&first)?.model.clone_from(&open.model);
         Some(first)
@@ -102,5 +121,25 @@ impl Turns {
 
     pub(super) fn get(&self, index: usize) -> Option<&ReplyMetadata> {
         self.replies.get(&index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reroute_wins_within_its_turn_and_keeps_later_turns_independent() {
+        let mut turns = Turns::default();
+        turns.open(Some(1));
+        turns.context(Some("/project"), Some("original"));
+        turns.reply(1);
+        assert_eq!(turns.reroute("routed"), Some(1));
+        turns.report_model(Some("usual"));
+        assert_eq!(turns.get(1).unwrap().model.as_deref(), Some("routed"));
+        turns.close(3);
+        turns.open(Some(4));
+        turns.reply(2);
+        assert_eq!(turns.get(2).unwrap().model.as_deref(), Some("usual"));
     }
 }

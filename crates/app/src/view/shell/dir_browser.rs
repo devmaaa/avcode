@@ -1,6 +1,7 @@
 //! Pure directory-navigation state and filesystem listing for the in-app
 //! working folder navigator (`⌘O`).
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// One navigable subdirectory shown inside the directory navigator.
@@ -111,34 +112,29 @@ impl DirBrowser {
 }
 
 /// Read immediate subdirectories of `dir`, sorted case-insensitively.
-/// Unreadable directories return an empty list rather than failing.
-pub(super) fn read_subdirectories(dir: &Path) -> Vec<DirEntry> {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<DirEntry> = read
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_dir() {
-                return None;
-            }
-            let name = entry.file_name().to_str()?.to_owned();
-            let has_children = has_subdirectory(&path);
-            Some(DirEntry {
-                name,
+pub(super) fn read_subdirectories(dir: &Path) -> io::Result<Vec<DirEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if path.is_dir()
+            && let Some(name) = name.to_str()
+        {
+            entries.push(DirEntry {
+                name: name.to_owned(),
+                has_children: has_subdirectory(&path),
                 path,
-                has_children,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     entries.sort_by(|left, right| {
         left.name
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.name.cmp(&right.name))
     });
-    entries
+    Ok(entries)
 }
 
 fn has_subdirectory(dir: &Path) -> bool {
@@ -167,6 +163,14 @@ mod tests {
                 has_children: name == "dev",
             })
             .collect()
+    }
+
+    #[test]
+    fn a_failed_read_is_distinct_from_an_empty_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let listing = read_subdirectories(&root.path().join("missing"));
+        assert_eq!(listing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(read_subdirectories(root.path()).unwrap().is_empty());
     }
 
     #[test]

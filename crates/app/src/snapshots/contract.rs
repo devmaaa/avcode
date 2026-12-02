@@ -201,6 +201,7 @@ fn wake(fixture: &mut Fixture, deferral: Option<WakeDeferral>) -> Result<()> {
     summary.delegations = Some(DelegationOverview {
         unfinished: 0,
         results_waiting: 1,
+        resend_may_repeat: false,
     });
     fixture.update(|view, window, cx| {
         view.apply_batch(

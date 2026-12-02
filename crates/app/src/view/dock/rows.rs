@@ -1,7 +1,7 @@
 //! The rows of each shelf, built from the window's state: the same list is
 //! drawn and walked by the keyboard, so a key always picks the row it shows.
 
-use avcode_events::{PermissionMode, ThreadId};
+use avcode_events::{DriverSpec, PermissionMode, ThreadId};
 
 use super::super::WorkspaceView;
 use crate::composer::dock::shelf::{Pick, Row, Shelf};
@@ -43,16 +43,31 @@ impl WorkspaceView {
             return Vec::new();
         };
         let selected = permission_mode::displayed(mode);
+        let antigravity = matches!(self.dock_driver(), Some(DriverSpec::Antigravity));
         permission_mode::choices(limit)
-            .map(|choice| Row {
-                selected: choice == selected,
-                caution: choice == PermissionMode::FullAccess,
-                ..Row::plain(
-                    format!("mode-{}", permission_mode::label(choice)),
-                    permission_mode::label(choice),
-                    permission_mode::meaning(choice),
-                    Pick::Mode(choice, thread.clone()),
-                )
+            .map(|choice| {
+                if antigravity && choice == PermissionMode::ReadOnly {
+                    return Row {
+                        enabled: false,
+                        selected: selected == choice,
+                        ..Row::plain(
+                            "mode-Read only",
+                            "Read only",
+                            "Unavailable · avcode cannot verify read-only enforcement in Antigravity.",
+                            Pick::Nothing,
+                        )
+                    };
+                }
+                Row {
+                    selected: choice == selected,
+                    caution: choice == PermissionMode::FullAccess,
+                    ..Row::plain(
+                        format!("mode-{}", permission_mode::label(choice)),
+                        permission_mode::label(choice),
+                        permission_mode::meaning(choice),
+                        Pick::Mode(choice, thread.clone()),
+                    )
+                }
             })
             .collect()
     }

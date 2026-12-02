@@ -60,6 +60,7 @@ impl WorkspaceView {
                     applied != super::shell::Applied::Same || resumed
                 }
                 EngineEvent::ThreadDeleted { thread } => {
+                    self.dock.model_picks.remove(&thread);
                     self.forget_questions(&thread);
                     self.forget_rebind(&thread);
                     check_folders |= self
@@ -194,6 +195,7 @@ impl WorkspaceView {
         if self.tab_index(&info.id).is_some() {
             return;
         }
+        let place = self.first_place();
         let Some((prompt, stop)) = self.new_thread.take_start(request) else {
             return;
         };
@@ -210,13 +212,16 @@ impl WorkspaceView {
         }
         let command = tab.prepare_seed();
         let index = self.insert_tab(tab);
-        self.save_draft(index);
-        self.conversation.drafts.set_new_thread("");
+        self.remember_new_thread();
+        if let Some(place) = place.filter(|_| self.tabs[index].opening) {
+            self.conversation
+                .drafts
+                .start_first(&place, &id, self.tabs[index].draft.clone());
+        }
+        self.leave_new_thread();
         self.draft_input
             .entity
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.remember_new_thread();
-        self.leave_new_thread();
         self.select_thread(&id, window, cx);
         if let Some(command) = command {
             self.send_command(command);
@@ -289,6 +294,15 @@ impl WorkspaceView {
                 .is_some_and(|index| self.tabs[index].command_rejected(kind));
             return changed;
         };
+        if let Some(thread) = thread
+            && self.finish_model_pick(thread, request)
+        {
+            if let Some(index) = self.tab_index(thread) {
+                self.tabs[index].notice =
+                    Some("Couldn’t save the model choice. Choose it again to retry.".into());
+            }
+            return true;
+        }
         if thread.is_some_and(|thread| self.finish_tool_content(thread, request, None, None))
             || self.finish_delegation_command(thread, request, Some(kind))
         {

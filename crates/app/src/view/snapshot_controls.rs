@@ -45,6 +45,24 @@ impl WorkspaceView {
         self.draft_input.entity.read(cx).value()
     }
 
+    pub(crate) fn snapshot_editor_value(&self, cx: &gpui_kit::App) -> gpui_kit::SharedString {
+        self.input.read(cx).value()
+    }
+
+    pub(crate) fn snapshot_open_folder(
+        &mut self,
+        folder: &str,
+        move_current_draft: bool,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        if move_current_draft {
+            self.change_first_folder(Some(folder.into()), window, cx);
+        } else {
+            self.open_in_folder(Some(folder.into()), window, cx);
+        }
+    }
+
     pub(crate) fn snapshot_composer_notice(&self) -> Option<gpui_kit::SharedString> {
         self.active_tab().and_then(|tab| self.composer_notice(tab))
     }
@@ -57,7 +75,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn snapshot_new_thread_saved(&self) -> &str {
-        self.conversation.drafts.new_thread()
+        self.first_message()
     }
 
     pub(crate) fn snapshot_new_thread_notice(&self) -> Option<&str> {
@@ -265,6 +283,23 @@ impl WorkspaceView {
 
 impl WorkspaceView {
     /// The open thread's recorded model choice.
+    pub(crate) fn snapshot_pick_model(
+        &mut self,
+        tab: crate::composer::dock::harness_tab::HarnessTab,
+        model: &str,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        // Check the reasoning meter when it follows the chosen model.
+        self.dock.row = None;
+        self.pick_model(tab, model, cx);
+    }
+
+    pub(crate) fn snapshot_model_pick_pending(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|id| self.dock.model_picks.contains_key(id))
+    }
+
     pub(crate) fn snapshot_choice(&self) -> Option<avcode_events::ModelChoice> {
         self.active_tab()
             .and_then(|tab| tab.copy.borrow().models().choice.clone())

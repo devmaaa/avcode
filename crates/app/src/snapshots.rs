@@ -11,6 +11,7 @@ mod dock;
 mod engine_events;
 mod exercise;
 mod large_messages;
+mod markdown_stream;
 pub(crate) mod measure;
 mod motion;
 mod native_timelines;
@@ -150,6 +151,7 @@ fn scene_check(scene: &str) -> Option<fn() -> Result<()>> {
         "permission-review-checks" => permission_review::check,
         "motion-checks" => motion::check,
         "tree-checks" => well::check,
+        "markdown-stream-checks" => markdown_stream::check,
         _ => return None,
     })
 }

@@ -37,6 +37,11 @@ pub(in crate::conversation) fn engine_message(
             results(text).unwrap_or_else(|| text.to_owned()),
             "results",
         ),
+        EngineMessageSource::AsyncQuestionAnswer => (
+            "Answer to an asynchronous question".into(),
+            text.to_owned(),
+            "answer",
+        ),
         EngineMessageSource::Unknown => ("Engine message".into(), text.to_owned(), "message"),
     };
     let kind = match source {

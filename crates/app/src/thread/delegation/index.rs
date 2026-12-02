@@ -193,7 +193,7 @@ impl Delegations {
         if wake.state.in_flight() {
             self.index.in_flight += 1;
         }
-        if matches!(wake.state, WakeState::Deferred | WakeState::Failed) {
+        if wake.state.held() {
             self.index.held.insert(wake.id.clone());
         } else {
             self.index.held.remove(&wake.id);

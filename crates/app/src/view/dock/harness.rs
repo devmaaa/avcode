@@ -24,6 +24,7 @@ pub(in crate::view) struct DockModels {
     pub(in crate::view) reported_model: Option<String>,
     pub(in crate::view) reported_level: Option<String>,
     pub(in crate::view) refusal: Option<Refusal>,
+    pub(in crate::view) saving: bool,
     /// A turn began since the choice was recorded.
     pub(in crate::view) offered: bool,
     /// The open thread, or none on the New Thread screen.
@@ -71,6 +72,7 @@ impl WorkspaceView {
                 reported_model: None,
                 reported_level: None,
                 refusal: None,
+                saving: false,
                 offered: false,
                 thread: None,
                 usable: true,
@@ -80,15 +82,21 @@ impl WorkspaceView {
         let summary = self.summary(&tab.info.id);
         let copy = tab.copy.borrow();
         let state = copy.models();
+        let pending = self.dock.model_picks.get(&tab.info.id);
         Some(DockModels {
             own: HarnessTab::of(&tab.info.driver),
             key: catalogues::key_for(
                 &tab.info.driver,
                 summary.and_then(|thread| thread.delegated_harness),
             ),
-            choice: state
-                .choice
-                .clone()
+            choice: pending
+                .map(|pick| pick.choice.clone())
+                .or_else(|| {
+                    state
+                        .choice
+                        .clone()
+                        .filter(|_| tab.history.is_current(copy.last_seq()))
+                })
                 .or_else(|| summary.map(|thread| thread.model_choice.clone()))
                 .unwrap_or_default(),
             reported_model: copy
@@ -99,7 +107,12 @@ impl WorkspaceView {
                 .reported_level
                 .clone()
                 .or_else(|| summary.and_then(|thread| thread.reasoning_level.clone())),
-            refusal: state.refusal.clone(),
+            refusal: if pending.is_none() {
+                state.refusal.clone()
+            } else {
+                None
+            },
+            saving: pending.is_some(),
             offered: state.offered,
             thread: Some(tab.info.id.clone()),
             usable: tab.ready()

@@ -145,7 +145,7 @@ impl StartupView {
             return true;
         };
         if view.read(cx).allow_quit() {
-            view.update(cx, |view, cx| view.quit_after_saving(cx));
+            view.update(cx, |view, cx| view.quit_after_saving(window, cx));
         } else {
             view.update(cx, |view, cx| view.confirm_quit(window, cx));
         }

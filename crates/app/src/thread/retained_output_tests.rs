@@ -306,6 +306,15 @@ fn refusing_a_reply_keeps_the_completed_tool_and_accepts_new_text() {
     assert!(copied.contains("Raw output") && copied.contains(r#"{"answer":"kept"}"#));
     assert!(!copied.contains("Superseded text") && !copied.contains("Second superseded"));
     assert_eq!(copied.matches("withdrew its first answer").count(), 1);
+    let withdrawn: Vec<_> = thread
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::WithdrawnMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn, ["Superseded text", "Second superseded"]);
 }
 
 #[test]

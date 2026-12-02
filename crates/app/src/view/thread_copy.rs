@@ -94,6 +94,7 @@ impl WorkspaceView {
             page: Some(ReplayPage {
                 before,
                 limit: PAGE_ENTRIES,
+                forward: false,
             }),
             request: Some(request),
         };

@@ -260,6 +260,7 @@ fn a_result_waits_while_its_own_well_still_works() {
     owner.delegations = Some(DelegationOverview {
         unfinished: 2,
         results_waiting: 1,
+        resend_may_repeat: false,
     });
     // "b" still works in the same well: nothing can be delivered yet.
     assert!(!thread.delegations.ready_to_deliver(&owner, false));
@@ -267,6 +268,7 @@ fn a_result_waits_while_its_own_well_still_works() {
     owner.delegations = Some(DelegationOverview {
         unfinished: 1,
         results_waiting: 2,
+        resend_may_repeat: false,
     });
     // The first well is whole; "c" working in another well does not hold it.
     assert!(thread.delegations.ready_to_deliver(&owner, false));

@@ -32,6 +32,13 @@ pub(in crate::snapshots) fn first_draft() -> Result<()> {
     fixture.update(|view, window, cx| view.select_thread(&thread, window, cx))?;
     fixture.frame()?;
     expect_kept(&mut fixture, "after selecting another thread")?;
+    keys(&mut fixture, &["escape"])?;
+    fixture.update(|view, window, cx| view.open_new_thread(Some(thread.clone()), window, cx))?;
+    let child = fixture.update(|view, _, cx| view.snapshot_draft_value(cx))?;
+    if !child.is_empty() {
+        return Err("New Thread loaded a root draft under a different parent".into());
+    }
+    keys(&mut fixture, &["escape", "cmd-n"])?;
     fixture.prompt("")?;
     fixture.wait("the kept message to start a thread", |view| {
         view.active_tab()
@@ -43,7 +50,47 @@ pub(in crate::snapshots) fn first_draft() -> Result<()> {
     if !left.is_empty() || !shown.is_empty() {
         return Err("a started first message stayed on the New Thread screen".into());
     }
+    folder_drafts(&mut fixture)?;
     log::info!("The unsent first message survived leaving New Thread");
+    Ok(())
+}
+
+fn folder_drafts(fixture: &mut Fixture) -> Result<()> {
+    let a = "/Projects/first";
+    let b = "/Projects/second";
+    let choose = |fixture: &mut Fixture, folder: &str, move_draft| {
+        fixture.update(|view, window, cx| view.snapshot_open_folder(folder, move_draft, window, cx))
+    };
+    let text = |fixture: &mut Fixture| fixture.update(|view, _, cx| view.snapshot_draft_value(cx));
+    choose(fixture, a, false)?;
+    let view = fixture.view.clone();
+    fixture.window(|window, cx| {
+        window.input("First folder draft", cx);
+        view.update(cx, |view, cx| {
+            view.snapshot_open_folder(b, false, window, cx)
+        });
+    })?;
+    if !text(fixture)?.is_empty() {
+        return Err("the first message followed a different working folder".into());
+    }
+    fixture.window(|window, cx| window.input("Second folder draft", cx))?;
+    choose(fixture, a, false)?;
+    choose(fixture, b, true)?;
+    if text(fixture)? != "First folder draft" {
+        return Err("an explicit working-folder change overwrote a draft".into());
+    }
+    choose(fixture, "/Projects/third", true)?;
+    if text(fixture)? != "First folder draft" {
+        return Err("an explicit working-folder change lost the first draft".into());
+    }
+    choose(fixture, a, false)?;
+    if !text(fixture)?.is_empty() {
+        return Err("moving the first message left a copy in the old folder".into());
+    }
+    choose(fixture, b, false)?;
+    if text(fixture)? != "Second folder draft" {
+        return Err("the second working folder lost its draft".into());
+    }
     Ok(())
 }
 
@@ -84,10 +131,10 @@ fn expect_unchanged(fixture: &mut Fixture, edit: &str) -> Result<()> {
 }
 
 fn expect_kept(fixture: &mut Fixture, when: &str) -> Result<()> {
+    keys(fixture, &["cmd-n"])?;
     if fixture.read(|view| view.snapshot_new_thread_saved() != UNSENT) {
         return Err(format!("the unsent first message was not saved {when}").into());
     }
-    keys(fixture, &["cmd-n"])?;
     let shown = fixture.update(|view, _, cx| view.snapshot_draft_value(cx))?;
     if shown.as_ref() != UNSENT {
         return Err(format!("New Thread opened empty {when}: {shown:?}").into());

@@ -28,6 +28,7 @@ pub(crate) struct Source<'a> {
     pub(crate) tool: &'a ToolCallId,
     pub(crate) index: usize,
     pub(crate) revision: usize,
+    pub(crate) acp: bool,
 }
 
 pub(crate) fn render(
@@ -38,6 +39,7 @@ pub(crate) fn render(
     cx: &mut App,
 ) -> impl IntoElement {
     let index = at.index;
+    let unanchored = unanchored(source, at.acp);
     let path = patch_path(&source.path, working_directory);
     let key = Key {
         thread: at.thread.clone(),
@@ -67,17 +69,23 @@ pub(crate) fn render(
         .rounded(column::WELL_RADIUS)
         .flat()
         .child(
-            header(index, card, source, working_directory, cx)
+            header(index, card, source, working_directory, unanchored, cx)
                 .border_b(hairline)
                 .border_color(Palette::of(cx).surface.divider),
         )
         .child(match &card.ready {
-            Some(ready) => body(index, &entity, ready, hairline, cx),
+            Some(ready) => body(index, &entity, ready, hairline, unanchored, cx),
             None => note("Preparing diff…", cx)
                 .id(("diff-preparing", index))
                 .test_support()
                 .into_any_element(),
         })
+}
+
+fn unanchored(source: &Change, acp: bool) -> bool {
+    source.unified_patch.is_none()
+        && (source.operation == Some(DiffOperation::Replacement)
+            || acp && source.old_text.is_some())
 }
 
 fn patch_path<'a>(path: &'a str, working_directory: Option<&str>) -> &'a str {
@@ -94,6 +102,7 @@ fn header(
     card: &Card,
     source: &Change,
     working_directory: Option<&str>,
+    unanchored: bool,
     cx: &App,
 ) -> Div {
     let colors = cx.theme();
@@ -116,12 +125,19 @@ fn header(
                         .text_color(Palette::of(cx).text.secondary)
                         .child(crate::permission::visible_controls(&source.path).into_owned()),
                 )
-                .children(operation(source.operation.as_ref()).map(|text| {
-                    div()
-                        .text_size(typography::SMALL.size)
-                        .text_color(Palette::of(cx).text.muted)
-                        .child(text)
-                })),
+                .children(
+                    (if unanchored {
+                        Some("Replacement snippet".into())
+                    } else {
+                        operation(source.operation.as_ref())
+                    })
+                    .map(|text| {
+                        div()
+                            .text_size(typography::SMALL.size)
+                            .text_color(Palette::of(cx).text.muted)
+                            .child(text)
+                    }),
+                ),
         )
         .children(working_directory.map(|root| {
             crate::conversation::file_target::open_button(
@@ -143,7 +159,7 @@ fn header(
         .children(
             card.ready
                 .as_ref()
-                .filter(|ready| !ready.prepared.patch.is_empty())
+                .filter(|ready| !unanchored && !ready.prepared.patch.is_empty())
                 .map(|ready| {
                     let patch = ready.prepared.patch.clone();
                     let button = Button::new(("copy-diff", index))
@@ -165,12 +181,13 @@ fn body(
     entity: &Entity<Card>,
     ready: &Ready,
     hairline: Pixels,
+    replacement: bool,
     cx: &App,
 ) -> AnyElement {
     let prepared = &ready.prepared;
     let separator = if prepared.source.unified_patch.is_some() {
         DiffHunkSeparator::Metadata
-    } else if prepared.sparse {
+    } else if prepared.sparse && !replacement {
         DiffHunkSeparator::LineInfo
     } else {
         DiffHunkSeparator::Simple
@@ -202,11 +219,14 @@ fn body(
             card.child(
                 Diff::new(&ready.state)
                     .header_visible(false)
+                    .line_number(!replacement)
                     .hunk_separator(separator)
                     .h(height),
             )
         })
-        .children(context_view::render(index, entity, ready, cx))
+        .when(!replacement, |card| {
+            card.children(context_view::render(index, entity, ready, cx))
+        })
         .child(copy_sides(index, &prepared.source, hairline, cx))
         .into_any_element()
 }
@@ -254,6 +274,7 @@ fn copy_sides(index: usize, source: &Arc<Change>, hairline: Pixels, cx: &App) ->
 pub(crate) fn operation(operation: Option<&DiffOperation>) -> Option<String> {
     Some(match operation? {
         DiffOperation::Created => "Created".into(),
+        DiffOperation::Replacement => "Replacement snippet".into(),
         DiffOperation::Deleted => "Deleted".into(),
         DiffOperation::Renamed { from_path } => format!(
             "Renamed from {}",

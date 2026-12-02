@@ -1,7 +1,7 @@
 //! Local reading position and disclosures, independent of the thread log.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
 use super::{delegation::command::Commands, search::Search};
@@ -34,4 +34,28 @@ pub(crate) struct Position {
             )>,
         >,
     >,
+    pub(crate) open_items: Disclosures,
+    pub(crate) open_groups: Disclosures,
+}
+
+/// Remember recently opened rows by their saved sequence when they leave
+/// the loaded window. A disclosure stores only its address.
+#[derive(Default)]
+pub(crate) struct Disclosures(VecDeque<avcode_events::Seq>);
+
+impl Disclosures {
+    pub(crate) fn set(&mut self, seq: avcode_events::Seq, open: bool) {
+        self.0.retain(|&known| known != seq);
+        if open {
+            const REMEMBERED: usize = 256;
+            if self.0.len() == REMEMBERED {
+                self.0.pop_front();
+            }
+            self.0.push_back(seq);
+        }
+    }
+
+    pub(crate) fn sequences(&self) -> impl Iterator<Item = avcode_events::Seq> + '_ {
+        self.0.iter().copied()
+    }
 }

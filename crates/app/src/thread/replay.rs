@@ -1,6 +1,6 @@
 //! Reduces saved windows and missing ranges in the same sequence as live entries.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, io};
 
 use avcode_events::{ReplayGap, Seq, ThreadEvent, ThreadLogEntry, ThreadLogPage};
 
@@ -61,6 +61,7 @@ impl Window {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push(&mut self, entry: &ThreadLogEntry) {
         match &entry.event {
             event if event.opens_turn() => self.trailing_turn = Some(entry.seq),
@@ -75,48 +76,68 @@ impl Window {
         self.entries.is_empty() && self.gaps.is_empty()
     }
 
-    pub(crate) fn store_gap(&mut self, gap: ReplayGap) {
-        self.gaps.push_back(gap);
-    }
-
     pub(crate) fn entries(&self) -> impl Iterator<Item = Record<'_>> {
-        let mut entries = self.entries.iter().peekable();
-        let mut gaps = self.gaps.iter().copied().peekable();
-        std::iter::from_fn(move || {
-            if gaps
-                .peek()
-                .is_some_and(|gap| entries.peek().is_none_or(|entry| gap.first < entry.seq))
-            {
-                gaps.next().map(Record::Gap)
-            } else {
-                entries.next().map(Record::Entry)
-            }
-        })
+        records(self.entries.iter(), self.gaps.iter().copied())
     }
 
     pub(crate) fn replay(&self, thread: &mut Thread) {
-        let mut entries = self.entries().peekable();
-        if let Some(first) = entries.peek().map(Record::first)
-            && first > Seq::FIRST
+        replay_records(
+            thread,
+            self.entries(),
+            self.leading_turn,
+            self.trailing_turn,
+        );
+    }
+}
+
+pub(crate) fn records<'a>(
+    entries: impl Iterator<Item = &'a ThreadLogEntry>,
+    gaps: impl Iterator<Item = ReplayGap> + 'a,
+) -> impl Iterator<Item = Record<'a>> {
+    let mut entries = entries.peekable();
+    let mut gaps = gaps.peekable();
+    std::iter::from_fn(move || {
+        if gaps
+            .peek()
+            .is_some_and(|gap| entries.peek().is_none_or(|entry| gap.first < entry.seq))
         {
-            thread.last_seq = Some(Seq(first.0 - 1));
+            gaps.next().map(Record::Gap)
+        } else {
+            entries.next().map(Record::Entry)
         }
-        if let Some(start) = self.leading_turn {
-            thread.start_partial_turn(start);
-        }
-        for record in entries {
-            match record {
-                Record::Entry(entry) => {
-                    thread.apply(entry);
-                }
-                Record::Gap(gap) => {
-                    thread.apply_gap(gap);
-                }
+    })
+}
+
+pub(crate) fn replay_records<'a>(
+    thread: &mut Thread,
+    entries: impl Iterator<Item = Record<'a>>,
+    leading_turn: Option<Seq>,
+    trailing_turn: Option<Seq>,
+) -> usize {
+    let mut entries = entries.peekable();
+    if let Some(first) = entries.peek().map(Record::first)
+        && first > Seq::FIRST
+    {
+        thread.last_seq = Some(Seq(first.0 - 1));
+    }
+    if let Some(start) = leading_turn {
+        thread.start_partial_turn(start);
+    }
+    let mut reduced = 0;
+    for record in entries {
+        match record {
+            Record::Entry(entry) => {
+                thread.apply(entry);
+            }
+            Record::Gap(gap) => {
+                thread.apply_gap(gap);
             }
         }
-        thread.take_changed_text();
-        thread.finish_window(self.trailing_turn);
+        reduced += 1;
     }
+    thread.take_changed_text();
+    thread.finish_window(trailing_turn);
+    reduced
 }
 
 impl Thread {
@@ -176,4 +197,21 @@ impl Thread {
             .partition_point(|&item| item <= seq)
             .checked_sub(1)
     }
+}
+
+pub(crate) fn encoded_size(value: &impl serde::Serialize) -> usize {
+    #[derive(Default)]
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count::default();
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }

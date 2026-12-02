@@ -20,6 +20,7 @@ use crate::theme::scale::typography;
 use crate::thread::questions::DecisionId;
 
 pub(in crate::snapshots::dock) mod grant;
+mod review_rows;
 
 const SCRIPT: &str = "deck-limit";
 const FOLDER: &str = "/prepared/replay/calibration reports and deployment notes";
@@ -43,7 +44,14 @@ pub(super) const SCENES: &[&str] = &[
     "limit-question-prompt",
     "limit-question-option",
     "limit-launch",
+    "limit-input-line",
+    "limit-input-line-16k",
 ];
+
+/// The one-line inputs are checked at the smallest window and at 1280×800.
+pub(super) fn sized(scene: &str, label: &str) -> bool {
+    !scene.starts_with("limit-input-line") || matches!(label, "670x440" | "1280x800")
+}
 
 pub(super) fn exercise(scene: &str, dimensions: Size<Pixels>) -> Result<()> {
     if scene == "limit-grant-attention" {
@@ -60,8 +68,14 @@ pub(super) fn exercise(scene: &str, dimensions: Size<Pixels>) -> Result<()> {
     super::stable(&mut fixture)?;
     check_geometry(&mut fixture, card, body, &refuse, px(1.))?;
     if !is_question {
-        open_folded(&mut fixture)?;
-        super::stable(&mut fixture)?;
+        if scene.starts_with("limit-input-line") {
+            let opening = review_rows::open(&mut fixture)?;
+            super::stable(&mut fixture)?;
+            review_rows::responsive(&mut fixture, scene, opening)?;
+        } else {
+            open_folded(&mut fixture)?;
+            super::stable(&mut fixture)?;
+        }
     }
     let four_lines = typography::BODY.line_height * 4.;
     check_geometry(&mut fixture, card, body, &refuse, four_lines)?;
@@ -198,6 +212,8 @@ fn prepared(scene: &str, dimensions: Size<Pixels>, theme: ThemeMode) -> Result<F
 fn permission_script(scene: &str) -> Script {
     let (kind, input) = match scene {
         "limit-command" => (ToolKind::Execute, Some(raw_command())),
+        "limit-input-line" => (ToolKind::Execute, Some(review_rows::one_line(TOOL_TEXT))),
+        "limit-input-line-16k" => (ToolKind::Execute, Some(review_rows::one_line(16 * 1024))),
         "limit-path" => (ToolKind::Read, Some(path_input())),
         "limit-url" => (ToolKind::Fetch, Some(url_input())),
         _ => (ToolKind::Execute, Some(r#"{"command":"ls"}"#.into())),

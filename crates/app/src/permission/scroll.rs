@@ -11,30 +11,19 @@ use gpui_kit::{App, Bounds, Pixels, ScrollHandle, Window, px};
 use super::allow_rule::SETTLING_TIME;
 use super::version::Version;
 
-/// Whether all text elements in this frame already hold the current input.
-/// A literal view may initially lay out an empty, still-parsing document.
-#[derive(Clone)]
+/// Whether any text element in this frame drew less than all of its part
+/// of the input. The review rows lay out in the frame they are given, so
+/// nothing waits for a parse.
+#[derive(Clone, Default)]
 pub(crate) struct ReviewPaint {
-    parsed: Rc<Cell<bool>>,
     shortened: Rc<Cell<bool>>,
 }
 
-impl Default for ReviewPaint {
-    fn default() -> Self {
-        Self {
-            parsed: Rc::new(Cell::new(true)),
-            shortened: Rc::default(),
-        }
-    }
-}
-
 impl ReviewPaint {
-    pub(crate) fn waiting_for_text(&self) {
-        self.parsed.set(false);
-    }
-
+    /// Whether the text elements hold the current input: always, since
+    /// the review rows lay out in the frame they are given.
     pub(crate) fn ready(&self) -> bool {
-        self.parsed.get()
+        true
     }
 
     pub(crate) fn cut_text(&self) {

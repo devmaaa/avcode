@@ -44,7 +44,6 @@ pub(crate) enum StartState {
 pub(crate) enum Edit {
     Open(Option<ThreadId>, PermissionMode),
     Defaults(Option<PathBuf>, DriverSpec),
-    Retarget(Option<PathBuf>, DriverSpec),
     Close,
     Driver(DriverSpec),
     /// A model or level picked on the harness shelf, with its harness.
@@ -103,13 +102,6 @@ impl NewThread {
             Edit::Defaults(folder, driver) => {
                 self.folder = folder;
                 draft.set_driver(driver);
-                StartState::Editing
-            }
-            Edit::Retarget(folder, driver) => {
-                draft.parent = None;
-                draft.mode = PermissionMode::Ask;
-                draft.set_driver(driver);
-                self.folder = folder;
                 StartState::Editing
             }
             Edit::Mode(mode) => {

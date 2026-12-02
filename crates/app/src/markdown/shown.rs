@@ -4,12 +4,14 @@
 //! text ends with a line break, table cells are joined with a space, soft
 //! line breaks and runs of spaces fold to one space. Find counts and finds
 //! occurrences in this text, so it counts only what is drawn: a link's
-//! destination, a comment or a tag's markup is not, and code is drawn as
-//! written. The off-screen checks compare it with the view's own rendered
-//! text over generated documents.
+//! destination is not, and code, tags, comments and character references
+//! are drawn as written (`syntax`). The off-screen checks compare it with
+//! the view's own rendered text over generated documents.
 
 use markdown::ParseOptions;
 use markdown::mdast::Node;
+
+use super::syntax;
 
 /// The rendered text of `source`, as the view draws it whole.
 pub(crate) fn text(source: &str) -> String {
@@ -25,10 +27,11 @@ pub(crate) fn text(source: &str) -> String {
     out
 }
 
+/// The view's dialect, reading a character reference as the text it is
+/// written as, as the view draws the source `literal` marks.
 fn options() -> ParseOptions {
-    let mut options = ParseOptions::gfm();
-    options.constructs.math_text = true;
-    options.constructs.math_flow = true;
+    let mut options = syntax::options();
+    options.constructs.character_reference = false;
     options
 }
 
@@ -72,14 +75,6 @@ fn push_block(source: &str, node: &Node, out: &mut String) {
         Node::Table(table) => push_table(source, table, out),
         Node::Code(code) => out.push_str(&code_text(source, node, code)),
         Node::Math(math) => out.push_str(&math.value),
-        Node::Html(html) => {
-            // Drawn as a nested document: its own block, then this one's end.
-            let text = html_block_text(&html.value);
-            if !text.is_empty() {
-                out.push_str(&text);
-                out.push('\n');
-            }
-        }
         Node::FootnoteDefinition(definition) => {
             out.push_str(&format!("[{}]: ", definition.identifier));
             out.push_str(&inline_text(source, &definition.children));
@@ -141,7 +136,7 @@ enum Run {
     Text(String),
     /// Inline code keeps its white space.
     Code(String),
-    /// A hard line break or `<br>`.
+    /// A hard line break.
     Break,
     /// An image: drawn as an object, no text.
     Object,
@@ -170,18 +165,11 @@ fn push_inline(source: &str, nodes: &[Node], runs: &mut Vec<Run>) {
                     .and_then(|at| source.get(at.start.offset..at.end.offset))
                     .map_or_else(|| math.value.clone(), str::to_owned),
             )),
-            Node::Html(html) if line_break(&html.value) => runs.push(Run::Break),
             Node::FootnoteReference(note) => runs.push(Run::Text(format!("[{}]", note.identifier))),
             Node::Image(_) | Node::ImageReference(_) => runs.push(Run::Object),
             _ => {}
         }
     }
-}
-
-fn line_break(html: &str) -> bool {
-    let inner = html.trim().trim_start_matches('<').trim_end_matches('>');
-    let inner = inner.trim_end_matches('/').trim();
-    inner.eq_ignore_ascii_case("br")
 }
 
 /// Soft line breaks become spaces and each run of spaces and tabs one space.
@@ -241,95 +229,6 @@ fn normalize(runs: &[Run]) -> String {
     text
 }
 
-/// The text of a raw HTML block as the view's HTML reader draws it: each
-/// piece of text between tags and comments, trimmed, with runs of spaces
-/// folded and character references read.
-fn html_block_text(html: &str) -> String {
-    let mut text = String::new();
-    let mut piece = String::new();
-    let mut rest = html;
-    while let Some(open) = rest.find('<') {
-        let after = &rest[open..];
-        let markup = if after.starts_with("<!--") {
-            Some(after.find("-->").map_or(after.len(), |end| end + 3))
-        } else if tag_start(after) {
-            Some(after.find('>').map_or(after.len(), |end| end + 1))
-        } else {
-            None
-        };
-        let Some(end) = markup else {
-            // A `<` that opens no tag is text.
-            piece.push_str(&rest[..=open]);
-            rest = &rest[open + 1..];
-            continue;
-        };
-        piece.push_str(&rest[..open]);
-        text.push_str(piece.trim());
-        piece.clear();
-        rest = &after[end..];
-    }
-    piece.push_str(rest);
-    text.push_str(piece.trim());
-    decode_references(&fold_spaces(&text))
-}
-
-/// Each run of spaces as one space; tabs stay as they are.
-fn fold_spaces(text: &str) -> String {
-    let mut folded = String::with_capacity(text.len());
-    for character in text.chars() {
-        if !(character == ' ' && folded.ends_with(' ')) {
-            folded.push(character);
-        }
-    }
-    folded
-}
-
-/// Whether `text` starts a start or end tag: `<` or `</` and a letter.
-fn tag_start(text: &str) -> bool {
-    let name = text.strip_prefix("</").or_else(|| text.strip_prefix('<'));
-    name.is_some_and(|name| name.starts_with(|character: char| character.is_ascii_alphabetic()))
-}
-
-/// Reads the character references HTML text commonly holds.
-fn decode_references(text: &str) -> String {
-    let mut decoded = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        decoded.push_str(&rest[..at]);
-        let after = &rest[at..];
-        let reference = after.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let name = &after[1..end];
-            let character = match name {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some('\u{a0}'),
-                _ => name
-                    .strip_prefix("#x")
-                    .or_else(|| name.strip_prefix("#X"))
-                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    .or_else(|| name.strip_prefix('#').and_then(|dec| dec.parse().ok()))
-                    .and_then(char::from_u32),
-            };
-            character.map(|character| (character, end + 1))
-        });
-        match reference {
-            Some((character, length)) => {
-                decoded.push(character);
-                rest = &after[length..];
-            }
-            None => {
-                decoded.push('&');
-                rest = &after[1..];
-            }
-        }
-    }
-    decoded.push_str(rest);
-    decoded
-}
-
 #[cfg(test)]
 mod tests {
     use super::text;
@@ -341,8 +240,15 @@ mod tests {
             ("*a*  **b**\nnext", "a b next\n"),
             ("[label](https://example.test/(part)needle)", "label\n"),
             ("``<!-- needle -->``", "<!-- needle -->\n"),
-            ("before <!-- needle --> after", "before after\n"),
-            ("<span title=\"needle\">x</span>", "x\n"),
+            (
+                "before <!-- needle --> after",
+                "before <!-- needle --> after\n",
+            ),
+            (
+                "<span title=\"needle\">x</span>",
+                "<span title=\"needle\">x</span>\n",
+            ),
+            ("<br>", "<br>\n"),
             (
                 "[ref]: https://example.test/needle\n\nSee [it][ref].",
                 "See it.\n",
@@ -352,7 +258,7 @@ mod tests {
             ("```rust\nlet x = 1;\n```\n", "let x = 1;\n"),
             ("| a | b |\n|---|---|\n| c | d |\n", "a b\nc d\n\n"),
             ("line  \nbreak", "line\nbreak\n"),
-            ("&amp; \\* `x`", "& * x\n"),
+            ("&amp; \\* `x`", "&amp; * x\n"),
         ] {
             assert_eq!(text(source), drawn, "{source:?}");
         }

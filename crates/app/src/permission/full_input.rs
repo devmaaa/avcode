@@ -146,6 +146,7 @@ impl FullInput {
             title: call.title.clone(),
             kind: call.kind,
             status: call.status,
+            progress: call.progress.clone(),
             content: Vec::new(),
             locations: call.locations.clone(),
             raw_input: None,

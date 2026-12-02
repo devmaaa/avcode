@@ -164,7 +164,8 @@ pub(crate) fn render(
     permission: Option<AnyElement>,
     cx: &Context<WorkspaceView>,
 ) -> AnyElement {
-    let root = tab.copy.borrow();
+    let shown = tab.conversation_copy();
+    let root = shown.borrow();
     let Some(agent) = root.native.get(&open.id) else {
         return div().into_any_element();
     };

@@ -22,6 +22,7 @@ const BALANCED: &str = "model-demos-prepared-balanced";
 
 pub(super) fn check() -> Result<()> {
     choosing()?;
+    rapid_picks()?;
     fewer_levels()?;
     filter()?;
     pins_across_restart()?;
@@ -78,7 +79,7 @@ fn choosing() -> Result<()> {
     fixture.click(DEEP)?;
     let wanted = choice(Some("prepared-deep"), Some("high"));
     fixture.wait("the recorded choice", |view| {
-        view.snapshot_choice().as_ref() == Some(&wanted)
+        !view.snapshot_model_pick_pending() && view.snapshot_choice().as_ref() == Some(&wanted)
     })?;
     let note = fixture.read(|view| view.snapshot_model_note());
     if note != Some(("Deep · High takes effect with the next turn.".into(), false)) {
@@ -100,6 +101,68 @@ fn choosing() -> Result<()> {
         return Err("a confirmed choice still read as waiting".into());
     }
     log::info!("Choosing a model passed");
+    Ok(())
+}
+
+fn rapid_picks() -> Result<()> {
+    use crate::composer::dock::harness_tab::HarnessTab;
+    let mut fixture = new_fixture()?;
+    thread_with_shelf(&mut fixture)?;
+    fixture.click(DEEP)?;
+    fixture.wait("the saved Deep choice", |view| {
+        view.snapshot_choice() == Some(choice(Some("prepared-deep"), Some("high")))
+    })?;
+    fixture.update(|view, _, cx| {
+        view.snapshot_pick_model(HarnessTab::Demos, "prepared-balanced", cx);
+        view.snapshot_pick_model(HarnessTab::Demos, "prepared-deep", cx);
+    })?;
+    fixture.wait("both rapid picks to settle", |view| {
+        !view.snapshot_model_pick_pending()
+    })?;
+    press(&mut fixture, &["escape"])?;
+    reports_choice(&mut fixture, "Return to Deep.", ("Deep", "High"))?;
+    fixture.click("thread-model")?;
+    fixture.update(|view, _, cx| {
+        view.snapshot_pick_model(HarnessTab::Demos, "prepared-balanced", cx);
+        view.pick_level("max", cx);
+    })?;
+    fixture.wait("Balanced with the latest level", |view| {
+        !view.snapshot_model_pick_pending()
+            && view.snapshot_choice() == Some(choice(Some("prepared-balanced"), Some("max")))
+    })?;
+    press(&mut fixture, &["escape"])?;
+    reports_choice(
+        &mut fixture,
+        "Use the latest model choice.",
+        ("Balanced", "Max"),
+    )?;
+    log::info!("Rapid model and reasoning-level picks passed");
+    Ok(())
+}
+
+fn reports_choice(fixture: &mut Fixture, prompt: &str, expected: (&str, &str)) -> Result<()> {
+    fixture.prompt(prompt)?;
+    fixture.wait(prompt, |view| {
+        scenes::ended(view)
+            && view.active_tab().is_some_and(|tab| {
+                let copy = tab.copy.borrow();
+                copy.timeline
+                    .prompts()
+                    .last()
+                    .and_then(|&index| copy.items().get(index))
+                    .is_some_and(
+                        |item| matches!(item, crate::thread::Item::User { text } if text == prompt),
+                    )
+            })
+    })?;
+    let (model, level) = fixture.read(|view| view.snapshot_model_control());
+    if (model.as_deref(), level.as_deref()) != (Some(expected.0), Some(expected.1)) {
+        return Err(format!(
+            "the turn reported {model:?} · {level:?}, expected {} · {}",
+            expected.0, expected.1
+        )
+        .into());
+    }
     Ok(())
 }
 

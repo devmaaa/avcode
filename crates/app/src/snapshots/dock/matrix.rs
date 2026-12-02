@@ -49,7 +49,6 @@ const GEOMETRY: &[&str] = &[
     "question-decision",
     "deck-header",
     "deck-choices",
-    "permission-review-scrollbox",
     "question-scrollbox",
     "permission-prev",
     "permission-next",
@@ -103,9 +102,10 @@ pub(in crate::snapshots) fn check(mut args: impl Iterator<Item = String>) -> Res
         }
         if label != "1080x440" {
             for &scene in limits::SCENES.iter().filter(|scene| {
-                scene_filter
-                    .as_ref()
-                    .is_none_or(|wanted| scene.contains(wanted))
+                limits::sized(scene, label)
+                    && scene_filter
+                        .as_ref()
+                        .is_none_or(|wanted| scene.contains(wanted))
             }) {
                 let name = format!("{scene} {label}");
                 cases += 1;
@@ -526,18 +526,26 @@ fn require_unavailable(fixture: &mut Fixture, allow: &str) -> Result<()> {
 fn stable(fixture: &mut Fixture) -> Result<bool> {
     let read = |fixture: &mut Fixture| {
         fixture.window(|window, _| {
-            GEOMETRY
+            let deck = GEOMETRY
                 .iter()
                 .map(|&id| window.try_find(id).map(|node| node.bounds()))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // Needs you can draw a review scrollbox in each request card.
+            let reviews = window
+                .find_all("permission-review-scrollbox")
+                .into_iter()
+                .map(|node| node.bounds())
+                .collect::<Vec<_>>();
+            (deck, reviews)
         })
     };
-    let first = read(fixture)?;
+    let initial = read(fixture)?;
+    let first = &initial.0;
     let title =
         fixture.window(|window, _| window.try_find("title-bar-main").map(|node| node.bounds()))?;
     let card = first[1].or(first[2]);
     let deck = first[0];
-    let composer = first[11];
+    let composer = first[10];
     let decision = first[3].is_some() || first[4].is_some();
     if decision {
         let (Some(title), Some(card), Some(deck), Some(composer), Some(header), Some(choices)) =
@@ -565,7 +573,7 @@ fn stable(fixture: &mut Fixture) -> Result<bool> {
             window.draw(cx).clear(cx);
             callbacks
         })?;
-        if read(fixture)? != first {
+        if read(fixture)? != initial {
             return Err(format!("deck geometry changed without input on frame {step}").into());
         }
         if decision && frames != 0 {

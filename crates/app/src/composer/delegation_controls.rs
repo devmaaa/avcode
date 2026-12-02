@@ -63,9 +63,13 @@ pub(crate) fn render(
     let held = can_deliver
         .then(|| copy.delegations.held_wake_label())
         .flatten();
+    let may_repeat = can_deliver && overview.resend_may_repeat;
     let reopened = can_deliver && held.is_none() && copy.delegations.has_recovered_results();
-    let explanation =
-        held.or(reopened.then_some("Delegated results are waiting after avcode reopened."));
+    let explanation = if may_repeat {
+        Some("Resending may give the harness the results twice.")
+    } else {
+        held.or(reopened.then_some("Delegated results are waiting after avcode reopened."))
+    };
     let label = waiting.clone().or_else(|| {
         can_deliver.then(|| {
             if explanation.is_some() {
@@ -82,7 +86,12 @@ pub(crate) fn render(
             tab,
             view,
             Operation::Deliver,
-            "Deliver results now".into(),
+            if may_repeat {
+                "Resend results"
+            } else {
+                "Deliver results now"
+            }
+            .into(),
             cx,
         )
     });
@@ -107,16 +116,7 @@ pub(crate) fn render(
                     .children(deliver)
                     .children(stop),
             )
-            // Why the results wait, under the strip's word: the strip's
-            // mark already carries the tone.
-            .children(explanation.map(|text| {
-                div()
-                    .pl(column::NOTE_INDENT)
-                    .text_size(typography::SMALL.size)
-                    .line_height(typography::SMALL.line_height)
-                    .text_color(Palette::of(cx).text.muted)
-                    .child(text)
-            }))
+            .children(explanation.map(|text| explanation_line(text, cx)))
             .children(
                 commands
                     .notice
@@ -124,6 +124,17 @@ pub(crate) fn render(
                     .map(|notice| command_notice(notice, cx)),
             ),
     })
+}
+
+/// Why the results wait, under the strip's word: the strip's mark already
+/// carries the tone.
+fn explanation_line(text: &'static str, cx: &Context<WorkspaceView>) -> Div {
+    div()
+        .pl(column::NOTE_INDENT)
+        .text_size(typography::SMALL.size)
+        .line_height(typography::SMALL.line_height)
+        .text_color(Palette::of(cx).text.muted)
+        .child(text)
 }
 
 fn stop_button(

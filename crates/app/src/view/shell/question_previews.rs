@@ -51,6 +51,7 @@ impl WorkspaceView {
                 page: Some(ReplayPage {
                     before: Some(seq.next()),
                     limit: 1,
+                    forward: false,
                 }),
                 request: Some(request),
             };

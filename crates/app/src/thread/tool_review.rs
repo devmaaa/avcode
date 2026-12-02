@@ -4,6 +4,7 @@ use avcode_events::{RequestId, Seq, ToolCallContent};
 #[derive(Default)]
 pub(crate) struct ToolReview {
     selected: Option<(Seq, Review)>,
+    bytes: usize,
 }
 
 enum Review {
@@ -15,6 +16,7 @@ impl ToolReview {
     /// Starts loading `seq`, letting go of the entry open before, which is
     /// returned so its row can shrink back.
     pub(crate) fn begin(&mut self, seq: Seq, request: RequestId) -> Option<Seq> {
+        self.bytes = 0;
         self.selected
             .replace((seq, Review::Loading(request)))
             .map(|(previous, _)| previous)
@@ -33,8 +35,24 @@ impl ToolReview {
         if request != pending || seq.is_some_and(|seq| seq != selected) {
             return false;
         }
+        self.bytes = content.as_ref().map_or(0, super::replay::encoded_size);
         self.selected = Some((selected, Review::Loaded(content)));
         true
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn retain(&mut self, in_window: impl FnOnce(Seq) -> bool) {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|(seq, _)| !in_window(*seq))
+        {
+            self.selected = None;
+            self.bytes = 0;
+        }
     }
 
     pub(crate) fn content(&self, seq: Seq) -> Option<&[ToolCallContent]> {

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -36,7 +36,15 @@ pub(super) struct DirPicker {
     /// The list's scroll; the keyboard keeps the highlighted row in view.
     scroll: ScrollHandle,
     return_focus: Option<FocusHandle>,
+    load: Listing,
+
     _input_events: Subscription,
+}
+
+enum Listing {
+    Loaded,
+    Loading { _task: Task<()> },
+    Unreadable(PathBuf),
 }
 
 impl WorkspaceView {
@@ -46,14 +54,18 @@ impl WorkspaceView {
             self.close_dir_picker(window, cx);
             return;
         }
+        if self
+            .new_thread
+            .draft
+            .as_ref()
+            .is_some_and(crate::new_thread::Draft::busy)
+        {
+            return;
+        }
         self.shell.settings_modal = None;
         let return_focus = window.focused(cx);
         let home = std::env::home_dir();
-        let initial = home
-            .clone()
-            .filter(|dir| dir.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let entries = read_subdirectories(&initial);
+        let initial = home.clone().unwrap_or_else(|| PathBuf::from("/"));
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("filter…"));
         let events = cx.subscribe_in(&input, window, |this, input, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -65,14 +77,15 @@ impl WorkspaceView {
             }
         });
         self.shell.dir_picker = Some(DirPicker {
-            browser: DirBrowser::new(initial, home, entries),
+            browser: DirBrowser::new(initial.clone(), home, Vec::new()),
             input: input.clone(),
             scroll: ScrollHandle::new(),
             return_focus,
+            load: Listing::Loaded,
             _input_events: events,
         });
         input.update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
+        self.navigate_dir_picker(initial, window, cx);
     }
 
     pub(super) fn close_dir_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -102,6 +115,7 @@ impl WorkspaceView {
                     has_children,
                 })
                 .collect();
+            picker.load = Listing::Loaded;
             picker.browser = DirBrowser::new(home.clone(), Some(home), entries);
             cx.notify();
         }
@@ -113,17 +127,45 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = read_subdirectories(&target);
-        if let Some(picker) = &mut self.shell.dir_picker {
-            picker.browser.navigate(target, entries);
-            picker.scroll = ScrollHandle::new();
-            let input = picker.input.clone();
-            input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.focus(window, cx);
-            });
-            cx.notify();
+        let Some(picker) = &mut self.shell.dir_picker else {
+            return;
+        };
+        if matches!(picker.load, Listing::Loading { .. }) {
+            return;
         }
+        let path = target.clone();
+        let result = cx.background_spawn(async move { read_subdirectories(&path) });
+        picker.load = Listing::Loading {
+            _task: cx.spawn_in(window, async move |view, cx| {
+                let result = result.await;
+                let _ = cx.update(|window, cx| {
+                    view.update(cx, |view, cx| {
+                        let Some(picker) = &mut view.shell.dir_picker else {
+                            return;
+                        };
+                        match result {
+                            Ok(entries) => {
+                                picker.load = Listing::Loaded;
+                                let query = (picker.browser.current == target)
+                                    .then(|| picker.browser.query.clone());
+                                picker.browser.navigate(target, entries);
+                                picker.scroll = ScrollHandle::new();
+                                if let Some(query) = query {
+                                    picker.browser.set_query(query);
+                                } else {
+                                    picker
+                                        .input
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                }
+                            }
+                            Err(_) => picker.load = Listing::Unreadable(target),
+                        }
+                        cx.notify();
+                    })
+                });
+            }),
+        };
+        cx.notify();
     }
 
     fn confirm_dir_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -131,12 +173,15 @@ impl WorkspaceView {
             .shell
             .dir_picker
             .as_ref()
+            .filter(|picker| matches!(picker.load, Listing::Loaded))
             .map(|picker| picker.browser.target_to_add())
         else {
             return;
         };
         self.close_dir_picker(window, cx);
-        if let Some(path) = target.to_str() {
+        if self.new_thread.draft.is_some() {
+            self.change_first_folder(Some(target), window, cx);
+        } else if let Some(path) = target.to_str() {
             self.open_in_folder(Some(path.to_owned()), window, cx);
         }
     }
@@ -160,12 +205,22 @@ impl WorkspaceView {
                 picker
                     .browser
                     .move_selection(if key.key == "up" { -1 } else { 1 });
-                // The section label is the list's first child.
-                picker.scroll.scroll_to_item(picker.browser.selected + 1);
+                let header = 1 + usize::from(matches!(picker.load, Listing::Unreadable(_)));
+                picker
+                    .scroll
+                    .scroll_to_item(picker.browser.selected + header);
                 cx.notify();
             }
             "enter" => {
-                if let Some(next) = picker.browser.selected_entry().map(|e| e.path.clone()) {
+                let next = picker
+                    .browser
+                    .selected_entry()
+                    .map(|entry| entry.path.clone())
+                    .or_else(|| match &picker.load {
+                        Listing::Unreadable(path) => Some(path.clone()),
+                        _ => None,
+                    });
+                if let Some(next) = next {
                     self.navigate_dir_picker(next, window, cx);
                 } else {
                     self.confirm_dir_picker(window, cx);
@@ -242,6 +297,7 @@ fn dir_top_bar(picker: &DirPicker, cx: &Context<WorkspaceView>) -> Div {
     let palette = Palette::of(cx);
     let parent = picker.browser.parent();
     let prefix = picker.browser.display_prefix();
+    let can_add = matches!(picker.load, Listing::Loaded);
     h_flex()
         .w_full()
         .h(TOP_BAR_HEIGHT)
@@ -256,7 +312,7 @@ fn dir_top_bar(picker: &DirPicker, cx: &Context<WorkspaceView>) -> Div {
                 "Parent directory · ⌫",
             )
             .compact()
-            .disabled(parent.is_none())
+            .disabled(parent.is_none() || matches!(picker.load, Listing::Loading { .. }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(parent) = parent.clone() {
                     this.navigate_dir_picker(parent, window, cx);
@@ -293,6 +349,7 @@ fn dir_top_bar(picker: &DirPicker, cx: &Context<WorkspaceView>) -> Div {
             )
             .flex_none()
             .accessibility_label("Add")
+            .disabled(!can_add)
             .tooltip("Add working folder · ⌘↵")
             .child(
                 h_flex()
@@ -302,7 +359,7 @@ fn dir_top_bar(picker: &DirPicker, cx: &Context<WorkspaceView>) -> Div {
                     .child(KeyCap::new("⌘↵")),
             )
             .on_click(cx.listener(|this, _, window, cx| this.confirm_dir_picker(window, cx))),
-            Dress::new(Tone::Raised, Scale::Small),
+            Dress::new(Tone::Raised, Scale::Small).unavailable(!can_add),
             cx,
         ))
 }
@@ -313,12 +370,30 @@ fn dir_body(
     cx: &Context<WorkspaceView>,
 ) -> impl StatefulInteractiveElement + Styled + IntoElement + 'static {
     let palette = Palette::of(cx);
-    let list = picker.browser.filtered();
+    let list = if matches!(picker.load, Listing::Loading { .. }) {
+        Vec::new()
+    } else {
+        picker.browser.filtered()
+    };
     let selected = picker.browser.selected.min(list.len().saturating_sub(1));
     let recent = &view.shell.preferences.value.recent_folders;
+    let notice = match &picker.load {
+        Listing::Loading { .. } => Some("Reading directories…".into()),
+        Listing::Unreadable(path) => {
+            let hint = if list.is_empty() {
+                " Press Return to retry."
+            } else {
+                ""
+            };
+            Some(format!("Couldn’t read {}.{hint}", path.display()))
+        }
+        Listing::Loaded if list.is_empty() => {
+            Some("No matching subdirectories — press ⌘↵ to add this folder.".into())
+        }
+        Listing::Loaded => None,
+    };
     let body = v_flex()
         .id("dir-picker-list")
-        .test_support()
         .w_full()
         .max_h(LIST_MAX_HEIGHT)
         .p(space::XS + space::XXS)
@@ -332,17 +407,28 @@ fn dir_body(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text.muted)
                 .child("Directories"),
-        );
-    if list.is_empty() {
-        return body.child(
-            div()
-                .px(space::MD)
-                .py(space::LG)
-                .text_size(typography::SMALL.size)
-                .text_color(palette.text.muted)
-                .child("No matching subdirectories — press ⌘↵ to add this folder."),
-        );
-    }
+        )
+        .children(notice.map(|notice| dir_status(notice, palette)));
+    dir_rows(body, list, selected, recent, view, cx).test_support()
+}
+
+fn dir_status(message: impl Into<SharedString>, palette: &Palette) -> Div {
+    div()
+        .px(space::MD)
+        .py(space::LG)
+        .text_size(typography::SMALL.size)
+        .text_color(palette.text.muted)
+        .child(message.into())
+}
+
+fn dir_rows(
+    body: Stateful<Div>,
+    list: Vec<&super::dir_browser::DirEntry>,
+    selected: usize,
+    recent: &[String],
+    view: &WorkspaceView,
+    cx: &Context<WorkspaceView>,
+) -> Stateful<Div> {
     list.into_iter()
         .enumerate()
         .fold(body, |body, (idx, entry)| {
@@ -492,7 +578,9 @@ fn dir_footer(cx: &Context<WorkspaceView>) -> Div {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.close_dir_picker(window, cx);
-                    this.open_new_thread(None, window, cx);
+                    if this.new_thread.draft.is_none() {
+                        this.open_new_thread(None, window, cx);
+                    }
                     this.choose_folder(window, cx);
                 })),
             radius::SM,

@@ -8,10 +8,13 @@ use gpui_kit::{App, ListOffset};
 use super::WorkspaceView;
 use crate::composer::editors::Cursor;
 use crate::composer::submission::Submission;
+#[cfg(feature = "snapshots")]
+use crate::thread_tab::HistorySize;
 use crate::thread_tab::{PageKind, Replay};
 
 /// Maximum number of full thread copies kept by the app.
 const LOADED_THREADS: usize = 16;
+const LOADED_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Loaded {
@@ -22,12 +25,9 @@ pub(super) struct Loaded {
 }
 
 impl Loaded {
-    fn show(&mut self, id: &ThreadId) -> Option<ThreadId> {
+    fn show(&mut self, id: &ThreadId) {
         self.recent.retain(|known| known != id);
         self.recent.push_back(id.clone());
-        (self.recent.len() > LOADED_THREADS)
-            .then(|| self.recent.pop_front())
-            .flatten()
     }
 
     pub(super) fn forget(&mut self, id: &ThreadId) {
@@ -40,13 +40,90 @@ impl Loaded {
 
 impl WorkspaceView {
     pub(super) fn thread_cache_has_room(&self) -> bool {
-        self.tabs.len() < LOADED_THREADS
+        self.tabs.len() < LOADED_THREADS && self.history_charge() < LOADED_HISTORY_BYTES
     }
 
     pub(super) fn trim_loaded_threads(&mut self, shown: &ThreadId, cx: &App) {
-        if let Some(evicted) = self.loaded_threads.show(shown) {
+        self.loaded_threads.show(shown);
+        self.enforce_loaded_history(cx);
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn loaded_history(&self) -> HistorySize {
+        let mut size = HistorySize::default();
+        for tab in &self.tabs {
+            size.add(tab.history.held());
+        }
+        size
+    }
+
+    fn history_charge(&self) -> usize {
+        self.tabs
+            .iter()
+            .map(|tab| {
+                let held = tab.history.held();
+                // Charge source, reduced payloads, and loaded Find text. The
+                // per-entry charge includes item/index and virtual-list storage.
+                3 * held.bytes + 1024 * held.entries + tab.tool_review.borrow().held_bytes()
+            })
+            .sum()
+    }
+
+    pub(super) fn enforce_loaded_history(&mut self, cx: &App) {
+        while self.tabs.len() > LOADED_THREADS || self.history_charge() > LOADED_HISTORY_BYTES {
+            let evicted = self
+                .loaded_threads
+                .recent
+                .iter()
+                .find(|id| {
+                    self.active.as_ref() != Some(*id)
+                        && self.tab_index(id).is_some_and(|index| {
+                            let tab = &self.tabs[index];
+                            !tab.running()
+                                && !tab.opening
+                                && !self.summary(id).is_some_and(|summary| {
+                                    use avcode_events::ThreadActivity::*;
+                                    matches!(
+                                        summary.activity,
+                                        Running
+                                            | Stalled
+                                            | WaitingForPermission
+                                            | WaitingForQuestion
+                                            | WaitingForChildren
+                                    )
+                                })
+                        })
+                })
+                .cloned();
+            let Some(evicted) = evicted else {
+                if self.release_offscreen_history() {
+                    continue;
+                }
+                return;
+            };
+            self.loaded_threads.recent.retain(|id| id != &evicted);
             self.evict(&evicted, cx);
         }
+    }
+
+    fn release_offscreen_history(&mut self) -> bool {
+        for id in &self.loaded_threads.recent {
+            if self.active.as_ref() == Some(id) {
+                continue;
+            }
+            let Some(&index) = self.tab_indices.get(id) else {
+                continue;
+            };
+            let tab = &mut self.tabs[index];
+            let anchor = tab.saved_reading_position();
+            if tab.release_cached_history() {
+                if let Some(anchor) = anchor {
+                    self.loaded_threads.reading.insert(id.clone(), anchor);
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// Drops a thread's copy, keeping its reading anchor, a prompt still
@@ -87,10 +164,17 @@ impl WorkspaceView {
         let Some(&anchor) = self.loaded_threads.reading.get(&id) else {
             return;
         };
-        if tab.restore_reading_position(anchor) || !tab.history.has_older() {
+        if tab.history.needs_room_after(anchor.0) && tab.history.retry().is_none() {
+            self.request_history(index, PageKind::Newer);
+            return;
+        }
+        if tab.restore_reading_position(anchor)
+            || tab.history.detached()
+            || !tab.history.has_older()
+        {
             self.loaded_threads.reading.remove(&id);
         } else if tab.history.retry().is_none() {
-            self.request_history(index, PageKind::Older);
+            self.request_history(index, PageKind::Around(anchor.0));
         }
     }
 }
@@ -117,21 +201,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_visit_retains_the_selected_thread_and_the_recent_fifteen() {
+    fn each_visit_moves_the_selected_thread_to_the_recent_end() {
         let mut loaded = Loaded::default();
         let ids: Vec<_> = (0..=LOADED_THREADS + 1)
             .map(|id| ThreadId::new(id.to_string()))
             .collect();
         for id in &ids[..LOADED_THREADS] {
-            assert_eq!(loaded.show(id), None);
+            loaded.show(id);
         }
-        assert_eq!(loaded.show(&ids[0]), None);
-        assert_eq!(loaded.show(&ids[16]), Some(ids[1].clone()));
-        assert_eq!(loaded.show(&ids[2]), None);
-        assert_eq!(loaded.show(&ids[17]), Some(ids[3].clone()));
+        loaded.show(&ids[0]);
         assert_eq!(loaded.recent.len(), LOADED_THREADS);
-        assert_eq!(loaded.recent.back(), Some(&ids[17]));
-        loaded.forget(&ids[17]);
-        assert_eq!(loaded.show(&ids[1]), None);
+        assert_eq!(loaded.recent.front(), Some(&ids[1]));
+        assert_eq!(loaded.recent.back(), Some(&ids[0]));
+        loaded.forget(&ids[0]);
+        assert_eq!(loaded.recent.back(), Some(&ids[15]));
     }
 }

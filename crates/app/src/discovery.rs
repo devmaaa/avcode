@@ -1,5 +1,7 @@
 //! Projects discovery results into choices for the new thread.
 
+use std::path::PathBuf;
+
 use avcode_events::{
     DiscoveryResult, DriverSpec, Harness, HarnessDiscovery, LoginState, ProbeFailure, VersionState,
 };
@@ -123,7 +125,46 @@ pub(crate) struct HarnessChoice {
     pub(crate) status: Availability,
     /// Where the installation avcode would launch lives, as discovery
     /// found it.
-    pub(crate) path: Option<String>,
+    pub(crate) path: Option<PathBuf>,
+}
+
+impl HarnessChoice {
+    pub(crate) fn settings_detail(&self) -> String {
+        match self.status {
+            Availability::Missing => format!("Install {}, then refresh.", label(&self.driver)),
+            Availability::SignedOut if self.driver == DriverSpec::Antigravity => {
+                "Open the Antigravity CLI in Terminal and follow its sign-in steps, then refresh."
+                    .into()
+            }
+            Availability::SignedOut => format!(
+                "Sign in to {} in Terminal, then refresh.",
+                label(&self.driver)
+            ),
+            _ => self.status.detail(),
+        }
+    }
+
+    pub(crate) fn sign_in_command(&self) -> Option<String> {
+        if self.status != Availability::SignedOut {
+            return None;
+        }
+        let path = self
+            .path
+            .as_ref()
+            .filter(|path| path.is_absolute())?
+            .to_str()?;
+        if path.chars().any(char::is_control) {
+            return None;
+        }
+        let suffix = match self.driver {
+            DriverSpec::Claude => " auth login",
+            DriverSpec::Codex => " login",
+            DriverSpec::Antigravity => "",
+            _ => return None,
+        };
+        let quoted = path.replace('\'', "'\\''");
+        Some(format!("'{quoted}'{suffix}"))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,7 +232,7 @@ fn choice(found: &HarnessDiscovery) -> HarnessChoice {
     };
     let path = found
         .preferred()
-        .map(|installation| installation.executable.display().to_string());
+        .map(|installation| installation.executable.clone());
     HarnessChoice {
         driver,
         status,
@@ -221,8 +262,6 @@ pub(crate) fn label(driver: &DriverSpec) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use avcode_events::Installation;
 
     use super::*;
@@ -238,6 +277,24 @@ mod tests {
                 },
                 login,
             }],
+        }
+    }
+
+    #[test]
+    fn signed_out_guidance_names_the_harness() {
+        for (harness, name, suffix) in [
+            (Harness::Codex, "Codex", " login"),
+            (Harness::ClaudeCode, "Claude Code", " auth login"),
+            (Harness::Antigravity, "Antigravity", ""),
+        ] {
+            let mut discovery = installed(harness, LoginState::NotSignedIn);
+            discovery.installations[0].executable = PathBuf::from("/Tools/O'Neil Tools/harness");
+            let signed_out = choice(&discovery);
+            assert!(signed_out.settings_detail().contains(name));
+            assert_eq!(
+                signed_out.sign_in_command(),
+                Some(format!(r"'/Tools/O'\''Neil Tools/harness'{suffix}"))
+            );
         }
     }
 

@@ -35,6 +35,7 @@ pub(crate) struct NativeSubagent {
     pub(crate) title: String,
     status: SubagentStatus,
     ended_with_turn: Option<State>,
+    continues: bool,
     marker: usize,
     owning_turn_start: Option<Seq>,
     pub(crate) gap: Option<NativeTimelineGapReason>,
@@ -49,6 +50,10 @@ pub(crate) struct NativeSubagent {
 }
 
 impl NativeTimelines {
+    pub(crate) fn has_background(&self) -> bool {
+        self.agents.values().any(|agent| agent.continues)
+    }
+
     pub(crate) fn get(&self, id: &str) -> Option<&NativeSubagent> {
         self.agents.get(id)
     }
@@ -95,6 +100,7 @@ impl NativeSubagent {
             title: "Native subagent".to_owned(),
             status: SubagentStatus::Unknown,
             ended_with_turn: None,
+            continues: false,
             marker,
             owning_turn_start: None,
             gap: None,
@@ -135,6 +141,7 @@ impl NativeSubagent {
             self.status = lifecycle.status;
         }
         if summary::finished(self.status) {
+            self.continues = false;
             self.ended_with_turn = None;
         }
         if !finished && summary::finished(self.status) {
@@ -217,6 +224,15 @@ impl Thread {
             State::Stopped
         };
         for agent in self.native.agents.values_mut() {
+            if agent.continues
+                && !matches!(
+                    reason,
+                    StopReason::Cancelled | StopReason::Interrupted | StopReason::Failed
+                )
+            {
+                continue;
+            }
+            agent.continues = false;
             agent.end_with_turn(state, time);
         }
     }
@@ -265,10 +281,23 @@ impl Thread {
                 item,
                 owning_turn_start,
             } => self.record_native_activity(id, item, *owning_turn_start, time),
+            ThreadEvent::NativeWorkContinues { ids } => {
+                for id in ids {
+                    if let Some(agent) = self.native.agents.get_mut(id) {
+                        agent.continues = true;
+                        agent.ended_with_turn = None;
+                    }
+                }
+                Some(Applied::Other)
+            }
             ThreadEvent::NativeTimelineGap { id, reason } => {
                 self.ensure_native(id, time);
                 let agent = self.native.agents.get_mut(id)?;
                 agent.gap = Some(*reason);
+                if *reason == NativeTimelineGapReason::DriverDisconnected && agent.continues {
+                    agent.continues = false;
+                    agent.end_with_turn(State::Interrupted, time);
+                }
                 agent.changed = None;
                 Some(Applied::Changed(agent.marker))
             }

@@ -25,7 +25,7 @@ pub(crate) fn local_config(directory: &Path, harnesses: bool) -> io::Result<Loca
     Ok(LocalData {
         engine,
         preferences: PreferenceFile::open(directory.join("preferences")),
-        drafts: crate::composer::drafts::DraftFile::open(directory.join("drafts")),
+        drafts: crate::composer::drafts::DraftFile::open(&directory.join("drafts")),
     })
 }
 

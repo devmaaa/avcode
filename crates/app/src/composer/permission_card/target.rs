@@ -17,7 +17,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::composer::deck::fit::{self, Fit};
-use crate::markdown;
 use crate::permission::allow_rule::{Blocked, Presented};
 use crate::permission::scroll::{OpenReview, ReviewPaint};
 use crate::permission::{LaunchContext, ReviewDetails};
@@ -322,7 +321,7 @@ pub(super) fn block(
     let text = parts.join("\n");
     div()
         .id(id)
-        .child(code(id, &text, line_height, paint.clone(), cx))
+        .child(code(id, text.clone(), line_height, paint.clone(), cx))
         .test_support()
         .role(Role::Group)
         .aria_label(text)
@@ -414,19 +413,18 @@ pub(super) fn scroll_input(
     }
 }
 
-/// The input in the code face, on the well's colour.
-fn code(id: &'static str, text: &str, line_height: Pixels, paint: ReviewPaint, cx: &App) -> Div {
-    let well = Palette::of(cx).surface.sunken.background;
+/// The input in the code face, drawn by rows in a window.
+fn code(id: &'static str, text: String, line_height: Pixels, paint: ReviewPaint, cx: &App) -> Div {
     div()
         .w_full()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(typography::CODE_SMALL.size)
         .line_height(line_height)
         .text_color(Palette::of(cx).text.primary)
-        .child(super::literal::Literal {
+        .child(super::rows::Review {
             id,
-            html: markdown::preformatted(text).into(),
-            well: well.into(),
+            text: text.into(),
+            line_height,
             paint,
         })
 }

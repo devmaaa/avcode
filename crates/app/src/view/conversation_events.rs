@@ -1,6 +1,8 @@
 //! Routes thread receipts and replay pages without touching another thread’s editor.
 
-use avcode_events::{EngineEvent, RejectionKind, RequestId, ThreadEvent, ThreadId, ThreadLogEntry};
+use avcode_events::{
+    EngineEvent, RejectionKind, RequestId, ThreadEvent, ThreadId, ThreadLogEntry, ThreadLogPage,
+};
 use gpui_kit::*;
 
 use super::WorkspaceView;
@@ -28,12 +30,14 @@ impl WorkspaceView {
                     content,
                     raw_input,
                 };
-                match self.finish_permission_input(&thread, answer) {
+                let changed = match self.finish_permission_input(&thread, answer) {
                     Ok(()) => true,
                     Err(answer) => {
                         self.finish_tool_content(&thread, request, Some(seq), answer.content)
                     }
-                }
+                };
+                self.enforce_loaded_history(cx);
+                changed
             }
             EngineEvent::Thread { thread, entry } => {
                 if let ThreadEvent::TurnEnd {
@@ -54,33 +58,7 @@ impl WorkspaceView {
                 thread,
                 request,
                 page,
-            } => {
-                if self.awaits_copy_page(&thread, request) {
-                    self.receive_copy_page(page, cx);
-                    return false;
-                }
-                if self.receive_question_preview(&thread, request, &page) {
-                    return true;
-                }
-                let rebound = self.finish_rebind(&thread, &page.entries);
-                let Some(index) = self.tab_index(&thread) else {
-                    return rebound;
-                };
-                let mut commands = Vec::new();
-                if !self.tabs[index].receive_page(request, page, |command| commands.push(command)) {
-                    return rebound;
-                }
-                self.permission_history_applied(&thread);
-                if self.summary(&thread).is_some_and(|summary| {
-                    summary.activity == avcode_events::ThreadActivity::Failed
-                }) {
-                    self.tabs[index].end_unsaved_turn();
-                }
-                self.thread_entries_applied(index, &thread, commands);
-                self.restore_reading_position(index);
-                self.focus_delegated_permission(&thread, window, cx);
-                rebound || self.active_index() == Some(index) || self.attention_follows(&thread)
-            }
+            } => self.apply_replay_page(thread, request, page, window, cx),
             EngineEvent::ThreadStreamLagged => {
                 for tab in &mut self.tabs {
                     tab.history.lagged();
@@ -95,6 +73,9 @@ impl WorkspaceView {
                 self.load_attention_reviews(cx);
                 true
             }
+            EngineEvent::ModelChoiceAccepted { thread, request } => {
+                self.finish_model_pick(&thread, request)
+            }
             EngineEvent::PromptAccepted {
                 thread, request, ..
             } => self.prompt_accepted(&thread, request, window, cx),
@@ -102,6 +83,93 @@ impl WorkspaceView {
                 self.stop_accepted(thread.as_ref(), request)
             }
             event => self.acknowledge_delegation(&event),
+        }
+    }
+
+    fn apply_replay_page(
+        &mut self,
+        thread: ThreadId,
+        request: Option<RequestId>,
+        page: ThreadLogPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(feature = "snapshots")]
+        let started = std::time::Instant::now();
+        if self.awaits_copy_page(&thread, request) {
+            self.receive_copy_page(page, cx);
+            return false;
+        }
+        if self.receive_question_preview(&thread, request, &page) {
+            return true;
+        }
+        let rebound = self.finish_rebind(&thread, &page.entries);
+        let Some(index) = self.tab_index(&thread) else {
+            return rebound;
+        };
+        let page = match self.tabs[index].prepare_reading_page(request, page) {
+            Ok(preparation) => {
+                self.reduce_reading_page(thread, preparation, window, cx);
+                return rebound;
+            }
+            Err(page) => page,
+        };
+        let mut commands = Vec::new();
+        if !self.tabs[index].receive_page(request, page, |command| commands.push(command)) {
+            return rebound;
+        }
+        self.permission_history_applied(&thread);
+        if self
+            .summary(&thread)
+            .is_some_and(|summary| summary.activity == avcode_events::ThreadActivity::Failed)
+        {
+            self.tabs[index].end_unsaved_turn();
+        }
+        self.thread_entries_applied(index, &thread, commands);
+        self.restore_reading_position(index);
+        self.focus_delegated_permission(&thread, window, cx);
+        let visible = self.active_index() == Some(index) || self.attention_follows(&thread);
+        #[cfg(feature = "snapshots")]
+        self.tabs[index].history.note_main_step(started.elapsed());
+        self.enforce_loaded_history(cx);
+        rebound || visible
+    }
+
+    fn reduce_reading_page(
+        &mut self,
+        thread: ThreadId,
+        preparation: crate::thread_tab::Preparation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = cx.background_spawn(async move { preparation.reduce() });
+        cx.spawn_in(window, async move |view, cx| {
+            let page = pending.await;
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |view, cx| view.finish_reading_page(&thread, page, cx))
+            });
+        })
+        .detach();
+    }
+
+    fn finish_reading_page(
+        &mut self,
+        thread: &ThreadId,
+        page: crate::thread_tab::Prepared,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(feature = "snapshots")]
+        let started = std::time::Instant::now();
+        let Some(index) = self.tab_index(thread) else {
+            return;
+        };
+        if self.tabs[index].apply_reading_page(page) {
+            self.recover_thread(index);
+            self.restore_reading_position(index);
+            #[cfg(feature = "snapshots")]
+            self.tabs[index].history.note_main_step(started.elapsed());
+            self.enforce_loaded_history(cx);
+            cx.notify();
         }
     }
 
@@ -183,11 +251,13 @@ impl WorkspaceView {
         };
         self.thread_entries_applied(index, thread, commands);
         self.focus_delegated_permission(thread, window, cx);
-        rebound
+        let visible = rebound
             || self.attention_follows(thread)
             || ((changed || permission_stale)
                 && self.visible_thread_index() == Some(index)
-                && !offscreen_reply)
+                && !offscreen_reply);
+        self.enforce_loaded_history(cx);
+        visible
     }
 
     fn thread_entries_applied(
@@ -251,6 +321,20 @@ impl WorkspaceView {
         }
     }
 
+    pub(crate) fn load_newer_near_bottom(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .active_index()
+            .filter(|&index| &self.tabs[index].info.id == id)
+        else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        if tab.native.is_none() && tab.history.has_newer() && tab.history.retry().is_none() {
+            self.request_history(index, PageKind::Newer);
+            cx.notify();
+        }
+    }
+
     pub(super) fn retry_history(&mut self, cx: &mut Context<Self>) {
         if let Some(index) = self.active_index()
             && let Some(kind) = self.tabs[index].history.retry()
@@ -284,7 +368,9 @@ impl WorkspaceView {
         let Some((sent, keep)) = self.tabs[index].submission.accept(request) else {
             return false;
         };
-        if !keep && self.draft_value(index, cx).as_ref() == sent {
+        if keep && self.active_index() == Some(index) && self.tabs[index].recall.showing(&sent) {
+            self.dismiss_draft_preview(window, cx);
+        } else if !keep && self.tabs[index].draft.as_ref() == sent {
             self.set_thread_draft(index, SharedString::default(), window, cx);
         }
         true
@@ -313,18 +399,10 @@ impl WorkspaceView {
                 .unwrap_or("Couldn’t send the message. Try again.")
                 .into()
         });
-        if self.draft_value(index, cx).is_empty() {
+        if self.tabs[index].draft.is_empty() && self.tabs[index].recall.preview().is_none() {
             self.set_thread_draft(index, sent.into(), window, cx);
         }
         true
-    }
-
-    fn draft_value(&self, index: usize, cx: &App) -> SharedString {
-        if self.active_index() == Some(index) {
-            self.input.read(cx).value()
-        } else {
-            self.tabs[index].draft.clone()
-        }
     }
 
     fn set_thread_draft(
@@ -336,7 +414,7 @@ impl WorkspaceView {
     ) {
         self.tabs[index].draft = text.clone();
         self.tabs[index].draft_cursor = None;
-        if self.active_index() == Some(index) {
+        if self.active_index() == Some(index) && self.tabs[index].recall.preview().is_none() {
             self.input
                 .update(cx, |input, cx| input.set_value(text, window, cx));
         }
@@ -347,7 +425,7 @@ impl WorkspaceView {
         if let Some(id) = thread {
             return self
                 .tab_index(id)
-                .is_some_and(|index| self.tabs[index].stop.accept(request));
+                .is_some_and(|index| self.tabs[index].accept_stop(request));
         }
         self.new_thread
             .opening_stop()

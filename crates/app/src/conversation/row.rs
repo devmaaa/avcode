@@ -56,7 +56,12 @@ impl Row<'_> {
         ) {
             return div().into_any_element();
         }
-        let key = ("thread-row", self.index);
+        let key = (
+            "thread-row",
+            self.thread
+                .item_seq(self.index)
+                .map_or(self.index, |seq| seq.0 as usize),
+        );
         div()
             .id(key)
             .test_support()
@@ -137,6 +142,7 @@ impl Row<'_> {
             | Item::Permission { .. }
             | Item::Question { .. }
             | Item::QuestionNotice(_)
+            | Item::EngineNotice(_)
             | Item::WorkingFolderRebound(_)
             | Item::HarnessSessionReset
             | Item::ToolServerUnavailable
@@ -198,7 +204,12 @@ impl Row<'_> {
             Item::User { text } => self.user(text, window, cx).into_any_element(),
             Item::Message { text } if text.is_empty() => div().into_any_element(),
             Item::Message { text } => self.message(text, window, cx).into_any_element(),
-            Item::Thought { text } => self.thought(text, expanded, cx).into_any_element(),
+            Item::Thought { text } => self
+                .disclosed_text("Reasoning", text, expanded, cx)
+                .into_any_element(),
+            Item::WithdrawnMessage { text } => self
+                .disclosed_text("Withdrawn answer", text, expanded, cx)
+                .into_any_element(),
             Item::Tool(call) => self.tool(call, expanded, window, cx),
             Item::Question {
                 request, outcome, ..
@@ -228,6 +239,15 @@ impl Row<'_> {
             )
             .into_any_element(),
             Item::HarnessSessionReset => self.session_reset(cx).into_any_element(),
+            Item::EngineNotice(text) => note::line(
+                note::Kind::new("icons/triangle-alert.svg", StateKind::Attention),
+                text.clone(),
+                cx,
+            )
+            .id("engine-notice")
+            .test_support()
+            .role(Role::Status)
+            .into_any_element(),
             Item::ToolServerUnavailable => note::line(
                 note::Kind::new("icons/info.svg", StateKind::Neutral),
                 "This harness could not be given avcode’s tools.",
@@ -365,13 +385,13 @@ impl Row<'_> {
             })
     }
 
-    fn thought(&self, text: &str, expanded: bool, cx: &App) -> Div {
+    fn disclosed_text(&self, label: &'static str, text: &str, expanded: bool, cx: &App) -> Div {
         v_flex()
             .w_full()
             .items_start()
             .child(disclosure::pressed(
                 ("disclose", self.index),
-                disclosure::line(self.disclosure(), expanded, None, "Reasoning", cx),
+                disclosure::line(self.disclosure(), expanded, None, label, cx),
                 cx,
             ))
             .when(expanded, |area| {

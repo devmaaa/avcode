@@ -112,6 +112,9 @@ impl NativeSubagent {
             MissingTurnStart => {
                 "Part of this subagent’s activity is missing because the harness did not identify its turn."
             }
+            MissingTaskHistory => {
+                "Part of this subagent’s activity is missing because avcode could not restore its earlier task."
+            }
             DriverDisconnected => {
                 "Part of this subagent’s activity is missing because the harness disconnected."
             }

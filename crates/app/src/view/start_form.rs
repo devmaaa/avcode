@@ -62,6 +62,7 @@ impl WorkspaceView {
                 ),
             )
             .children(self.start_notice(draft, cx))
+            .children(self.recover_first_button(draft, cx))
             .child(self.start_heading(draft, cx))
             .child(
                 v_flex()
@@ -95,6 +96,31 @@ impl WorkspaceView {
                         },
                     )),
             )
+    }
+
+    fn recover_first_button(&self, draft: &Draft, cx: &Context<Self>) -> Option<Div> {
+        if draft.busy()
+            || !self.first_message().is_empty()
+            || self.conversation.drafts.unplaced_first().is_empty()
+        {
+            return None;
+        }
+        let button = Button::new("recover-first-message")
+            .small()
+            .label("Restore earlier draft here")
+            .on_click(cx.listener(|this, _, window, cx| this.recover_first_message(window, cx)));
+        Some(
+            h_flex()
+                .px(space::LG)
+                .py(space::SM)
+                .child(texture_button::adopt(
+                    "recover-first-message",
+                    button,
+                    Tone::Ghost,
+                    radius::SM,
+                    cx,
+                )),
+        )
     }
 
     /// The middle of the screen: where the thread will run and what to do.

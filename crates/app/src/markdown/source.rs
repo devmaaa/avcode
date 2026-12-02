@@ -29,9 +29,10 @@ pub(super) fn needs_parts(text: &str) -> bool {
     false
 }
 
-/// Reference definitions and raw HTML can change the meaning of earlier blocks.
+/// Reference and footnote definitions can change the meaning of earlier
+/// blocks. (avcode draws no raw HTML, so a tag cannot.)
 pub(super) fn needs_document(text: &str) -> bool {
-    text.contains("]:") || text.contains('<')
+    text.contains("]:")
 }
 
 /// Keep Markdown in drafts, but treat standalone indented prose as prose.

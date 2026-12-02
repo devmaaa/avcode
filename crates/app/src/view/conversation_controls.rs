@@ -71,7 +71,8 @@ impl WorkspaceView {
         let Some(tab) = self.tab_index(thread).map(|index| &self.tabs[index]) else {
             return false;
         };
-        let copy = tab.copy.borrow();
+        let shown = tab.conversation_copy();
+        let copy = shown.borrow();
         let Some(text) = copy.answers.text(index, copy.items()) else {
             return false;
         };
@@ -80,7 +81,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn use_drafts(&mut self, drafts: DraftFile, cx: &App) {
-        drafts.flush_on_quit(cx);
+        drafts.flush_on_shutdown(cx);
         self.conversation.drafts = drafts;
     }
 
@@ -91,13 +92,20 @@ impl WorkspaceView {
         let tab = &mut self.tabs[index];
         if self.input.read(cx).text().len() > crate::composer::drafts::MAX_DRAFT_BYTES {
             tab.draft_limit_notice = true;
-            let previous = tab.draft.clone();
+            let previous = tab
+                .recall
+                .preview()
+                .map_or_else(|| tab.draft.clone(), |text| text.to_owned().into());
             self.input
                 .update(cx, |input, cx| input.set_value(previous, window, cx));
             cx.notify();
             return;
         }
         let value = self.input.read(cx).value();
+        if tab.recall.showing(&value) {
+            return;
+        }
+        tab.recall.dismiss();
         if value != tab.draft {
             tab.draft_limit_notice = false;
             // A changed draft is not the one Return was refused for.
@@ -106,6 +114,29 @@ impl WorkspaceView {
             self.save_draft(index);
             cx.notify();
         }
+    }
+
+    pub(super) fn park_draft_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.changed_draft(window, cx);
+        self.dismiss_draft_preview(window, cx);
+    }
+
+    pub(super) fn dismiss_draft_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        if !self.tabs[index].recall.dismiss() {
+            return false;
+        }
+        let draft = self.tabs[index].draft.clone();
+        self.input
+            .update(cx, |input, cx| input.set_value(draft, window, cx));
+        cx.notify();
+        true
     }
 
     pub(super) fn save_draft(&mut self, index: usize) {
@@ -125,14 +156,20 @@ impl WorkspaceView {
     }
 
     pub(crate) fn toggle_activity(&mut self, id: &ThreadId, item: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab_index(id).map(|index| &self.tabs[index]) else {
+        let Some(tab) = self.tab_index(id).map(|index| &mut self.tabs[index]) else {
             return;
         };
         let mut expanded = tab.conversation.expanded_activity.borrow_mut();
-        if !expanded.remove(&item) {
+        let open = !expanded.remove(&item);
+        if open {
             expanded.insert(item);
         }
-        if let Some(row) = tab.copy.borrow().timeline.row(item) {
+        let shown = tab.conversation_copy();
+        let shown = shown.borrow();
+        if let Some(seq) = shown.item_seq(item) {
+            tab.conversation.open_groups.set(seq, open);
+        }
+        if let Some(row) = shown.timeline.row(item) {
             tab.list.remeasure_items(row..row + 1);
         }
         cx.notify();
@@ -149,7 +186,8 @@ impl WorkspaceView {
             return;
         };
         let tab = &mut self.tabs[index];
-        let copy = tab.copy.borrow();
+        let shown = tab.conversation_copy();
+        let copy = shown.borrow();
         let Some(row) = copy.timeline.row(item) else {
             return;
         };
@@ -196,6 +234,12 @@ impl WorkspaceView {
 
     pub(crate) fn latest_reply(&mut self, cx: &mut Context<Self>) {
         if let Some(index) = self.active_index() {
+            if self.tabs[index].history.needs_latest() {
+                self.tabs[index].history.cancel_read_request();
+                self.request_history(index, crate::thread_tab::PageKind::Latest);
+                cx.notify();
+                return;
+            }
             let tab = &self.tabs[index];
             tab.list.set_follow_mode(FollowMode::Tail);
             tab.conversation.new_reply.set(false);
@@ -217,12 +261,15 @@ impl WorkspaceView {
         else {
             return;
         };
-        let copy = tab.copy.borrow();
+        let shown = tab.conversation_copy();
+        let copy = shown.borrow();
         let Some(text) = copy.turn_prompt(item) else {
             return;
         };
-        let current = self.input.read(cx).value();
+        let current = tab.draft.clone();
         let text = crate::composer::recall::restore(text, &current);
+        drop(copy);
+        self.dismiss_draft_preview(window, cx);
         if current.as_ref() == text {
             self.focus_input(window, cx);
             return;
@@ -231,7 +278,6 @@ impl WorkspaceView {
             input.set_value(text, window, cx);
             input.focus(window, cx);
         });
-        drop(copy);
         self.changed_draft(window, cx);
     }
 
@@ -281,6 +327,9 @@ impl WorkspaceView {
         if !input.focus_handle(cx).is_focused(window) || !input.selected_range().is_empty() {
             return false;
         }
+        // The editor can still have a queued Change when Up follows a keystroke.
+        self.changed_draft(window, cx);
+        let input = self.input.read(cx);
         let text = input.value();
         let tab = &mut self.tabs[index];
         if !tab.recall.at_edge(&text, input.cursor(), back) {
@@ -289,14 +338,14 @@ impl WorkspaceView {
         let copy = tab.copy.borrow();
         let Some(text) = tab
             .recall
-            .step(copy.items(), copy.timeline.prompts(), &text, back)
+            .step(copy.items(), copy.timeline.prompts(), &tab.draft, back)
         else {
             return false;
         };
         drop(copy);
         self.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
-        self.changed_draft(window, cx);
+        cx.notify();
         true
     }
 
@@ -388,9 +437,10 @@ impl WorkspaceView {
             return;
         };
         let tab = &mut self.tabs[index];
+        let shown = tab.conversation_copy();
         let search = &mut tab.conversation.search;
         let query = self.conversation.search.read(cx).value().to_string();
-        if search.open && search.set_query(query, &tab.copy.borrow()) {
+        if search.open && search.set_query(query, &shown.borrow()) {
             self.reveal_search(cx);
         }
     }

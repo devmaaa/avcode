@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use avcode_engine::{EngineConfig, Script};
 use avcode_events::{
-    Diff, StopReason, ThreadEvent, ToolCall, ToolCallContent, ToolCallId, ToolKind, ToolStatus,
+    Diff, ThreadEvent, ThreadId, ToolCall, ToolCallContent, ToolCallId, ToolKind, ToolStatus,
 };
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::TestWindowExt as _;
@@ -22,6 +22,7 @@ pub(super) fn config(name: &str) -> Option<EngineConfig> {
             "\tnew 🦀\r\n\r\nfirst\nlast".into(),
         )],
         "diff-regions" => vec![regions(90)],
+        "diff-large" => vec![regions(LARGE_ROWS)],
         "diff-empty" => vec![
             change("new.txt", None, String::new()),
             change("cleared.txt", Some("previous\n".into()), String::new()),
@@ -108,42 +109,43 @@ fn visible(fixture: &mut Fixture, id: impl Into<ElementId>) -> Result<bool> {
     fixture.window(|window, _| window.try_find(id).is_some_and(|element| element.visible()))
 }
 
-/// Exercise large rendering in isolation. The engine replaces oversized
-/// inline tool payloads with a truncation marker before publishing the log.
-pub(super) fn apply_large(fixture: &mut Fixture) -> Result<()> {
-    super::thread_setup::timeline::apply(
-        fixture,
-        vec![
-            ThreadEvent::UserMessage {
-                text: "Review the generated replay log.".into(),
-            },
-            tool("diff-large", vec![regions(55_000)]),
-            ThreadEvent::MessageChunk {
-                text: "The fixture is ready for review.".into(),
-            },
-            ThreadEvent::TurnEnd {
-                failure: None,
-                reason: StopReason::Completed,
-                detail: None,
-                stop_origin: None,
-            },
-        ],
-    )?;
+const LARGE_ROWS: usize = 55_000;
+
+fn save_large(fixture: &mut Fixture) -> Result<()> {
+    fixture.prompt("Review the generated replay log.")?;
+    fixture.wait("the turn with the large diff to finish", scenes::ended)
+}
+
+// Open the saved original through the normal review path. The thread log
+// retains only its bounded preview in the history window.
+fn open_large(fixture: &mut Fixture, thread: &ThreadId) -> Result<()> {
+    fixture.update(|view, _, cx| view.reveal_conversation_item(thread, 1, true, cx))?;
     fixture.frame()?;
-    Ok(())
+    fixture.click(("load-tool-content", 1usize))
+}
+
+pub(super) fn play_large(fixture: &mut Fixture) -> Result<()> {
+    let thread = active_thread(fixture)?;
+    save_large(fixture)?;
+    open_large(fixture, &thread)?;
+    wait_ready(fixture)
+}
+
+fn active_thread(fixture: &mut Fixture) -> Result<ThreadId> {
+    fixture
+        .read(|view| view.active_tab().map(|tab| tab.info.id.clone()))
+        .ok_or_else(|| "no thread for the large diff".into())
+}
+
+fn large_fixture() -> Result<Fixture> {
+    let config = config("diff-large").ok_or("missing large diff script")?;
+    Fixture::with_config(config, size(px(1080.), px(760.)), ThemeMode::Light)
 }
 
 pub(super) fn measure() -> Result<()> {
-    let mut fixture = Fixture::new(
-        "markdown-tour",
-        1.,
-        size(px(1080.), px(760.)),
-        ThemeMode::Light,
-    )?;
-    let id = fixture
-        .read(|view| view.active_tab().map(|tab| tab.info.id.clone()))
-        .ok_or("no thread for the large diff")?;
-    apply_large(&mut fixture)?;
+    let mut fixture = large_fixture()?;
+    let id = fixture.start("diff-large", None)?;
+    save_large(&mut fixture)?;
     let burst = fixture.start("burst", None)?;
     fixture.prompt("Show me how the replay checks work.")?;
     fixture.wait("other thread to begin streaming", |view| {
@@ -151,14 +153,12 @@ pub(super) fn measure() -> Result<()> {
     })?;
     let before = fixture.read(scenes::answer_len);
     let start = Instant::now();
-    fixture.update(|view, window, cx| {
-        view.select_thread(&id, window, cx);
-        view.reveal_conversation_item(&id, 1, true, cx);
-    })?;
-    log::info!("large diff first frame {:.2} ms (including reveal)", {
-        draw_frame(&mut fixture)?;
+    fixture.update(|view, window, cx| view.select_thread(&id, window, cx))?;
+    open_large(&mut fixture, &id)?;
+    log::info!(
+        "opened the large diff review in {:.2} ms",
         start.elapsed().as_secs_f64() * 1000.
-    });
+    );
     wait_ready(&mut fixture)?;
     fixture.update(|view, window, cx| view.select_thread(&burst, window, cx))?;
     fixture.frame()?;
@@ -172,21 +172,14 @@ pub(super) fn measure() -> Result<()> {
 /// A large diff reaches its worker a bounded step a frame: drawing it never
 /// copies the whole source in one frame on the window thread.
 pub(super) fn check_handover() -> Result<()> {
-    let mut fixture = Fixture::new(
-        "markdown-tour",
-        0.,
-        size(px(1080.), px(760.)),
-        ThemeMode::Light,
-    )?;
-    let id = fixture
-        .read(|view| view.active_tab().map(|tab| tab.info.id.clone()))
-        .ok_or("no thread for the large diff")?;
+    let mut fixture = large_fixture()?;
+    let id = fixture.start("diff-large", None)?;
+    save_large(&mut fixture)?;
     let (before, _) = crate::diff::snapshot_steps();
-    apply_large(&mut fixture)?;
-    fixture.update(|view, _, cx| view.reveal_conversation_item(&id, 1, true, cx))?;
+    open_large(&mut fixture, &id)?;
     wait_ready(&mut fixture)?;
     let (after, largest) = crate::diff::snapshot_steps();
-    let source = regions(55_000);
+    let source = regions(LARGE_ROWS);
     let bytes = source.new_text.len() + source.old_text.as_ref().map_or(0, String::len);
     let least = bytes / crate::diff::STEP_BYTES;
     if after - before < least || largest > crate::diff::STEP_BYTES {

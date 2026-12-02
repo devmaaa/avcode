@@ -106,7 +106,10 @@ pub(super) fn shown_text_is_drawn_text() -> Result<()> {
     let states: Vec<Entity<TextViewState>> = fixture.window(|_, cx| {
         documents
             .iter()
-            .map(|text| cx.new(|cx| TextViewState::markdown(text, cx)))
+            .map(|text| {
+                let given = crate::markdown::literal::source(text);
+                cx.new(|cx| TextViewState::markdown(&given, cx))
+            })
             .collect()
     })?;
     let mut differing = Vec::new();
@@ -119,7 +122,8 @@ pub(super) fn shown_text_is_drawn_text() -> Result<()> {
                 .filter_map(|(text, state)| {
                     let drawn = state.read(cx).rendered_text();
                     let find = crate::markdown::shown::text(text);
-                    (drawn.source() != text || drawn.as_str() != find)
+                    let given = crate::markdown::literal::source(text);
+                    (drawn.source() != given.as_ref() || drawn.as_str() != find)
                         .then(|| format!("{text:?}\n  view {:?}\n  find {find:?}", drawn.as_str()))
                 })
                 .collect()

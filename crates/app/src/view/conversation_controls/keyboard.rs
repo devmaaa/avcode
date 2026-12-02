@@ -70,6 +70,7 @@ impl WorkspaceView {
                 base::TextSelection::clear(window, cx);
                 true
             }
+            "escape" if composer_focused => self.dismiss_draft_preview(window, cx),
             "up" | "down" => self.recall_prompt(index, key.key == "up", window, cx),
             _ => false,
         }

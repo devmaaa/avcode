@@ -28,6 +28,10 @@ impl Row<'_> {
                         .content_at
                         .and_then(|seq| self.tool_review.content(seq)),
                     expanded,
+                    acp: self
+                        .view
+                        .upgrade()
+                        .is_some_and(|view| view.read(cx).uses_acp(self.tab)),
                     running: self.running,
                     working_directory: self.working_directory,
                     revision: self.thread.text_revision(self.index),

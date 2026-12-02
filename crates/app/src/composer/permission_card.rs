@@ -24,8 +24,10 @@ use crate::view::permissions::Availability;
 
 pub(super) mod actions;
 mod delegation;
-mod literal;
 mod note;
+mod rows;
+#[cfg(feature = "snapshots")]
+pub(crate) use rows::take_shaped;
 pub(crate) mod target;
 
 pub(crate) fn render(

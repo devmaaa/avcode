@@ -32,6 +32,9 @@ impl WorkspaceView {
         if tab.running() || tab.sending() || !tab.ready() {
             return;
         }
+        if self.model_pick_waiting(index, cx) {
+            return;
+        }
         let request = self.request_id();
         if let Some(command) = self.tabs[index].prepare_prompt(text, Some(request)) {
             // The composer's draft is the person's own, even when it

@@ -35,6 +35,7 @@ impl ModelState {
             ThreadEvent::ReasoningLevelReported { level } => {
                 self.reported_level = Some(level.clone()).filter(|level| !level.is_empty());
             }
+            ThreadEvent::ReasoningLevelCleared => self.reported_level = None,
             ThreadEvent::ModelChoiceRefused {
                 model,
                 reasoning_level,

@@ -35,7 +35,32 @@ impl ThreadTab {
     }
 
     pub(crate) fn can_stop(&self) -> bool {
-        self.sending() || self.running() || self.stop.active()
+        self.sending() || self.running() || self.stop.active() || self.background_can_stop()
+    }
+
+    fn background_can_stop(&self) -> bool {
+        use crate::thread::Item;
+        use avcode_events::{DriverSpec, ToolStatus};
+
+        if self.engine_gone || self.save_failed || self.info.driver != DriverSpec::Antigravity {
+            return false;
+        }
+        let copy = self.copy.borrow();
+        copy.native.has_background()
+            || copy.items().iter().any(|item| match item {
+                Item::Tool(call) => call.status == ToolStatus::Background,
+                Item::Permission { outcome, .. } => outcome.is_none(),
+                Item::Question { outcome, .. } => outcome.is_none(),
+                _ => false,
+            })
+    }
+
+    pub(crate) fn accept_stop(&mut self, request: RequestId) -> bool {
+        let accepted = self.stop.accept(request);
+        if accepted && !self.running() && !self.sending() {
+            self.stop.end();
+        }
+        accepted
     }
 
     /// Whether the turn is stopping: this window asked to stop it, or the

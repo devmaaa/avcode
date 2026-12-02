@@ -58,7 +58,7 @@ fn padded_list(
 ) -> impl IntoElement {
     let state = native.map_or_else(|| tab.list.clone(), |open| open.list.clone());
     watch_scroll(&state, tab, native.is_some(), &view);
-    let copy = tab.copy.clone();
+    let copy = tab.conversation_copy();
     let tool_review = tab.tool_review.clone();
     let expanded = native.map_or_else(|| tab.expanded.clone(), |open| open.expanded.clone());
     let focused_item = native.map_or_else(
@@ -181,14 +181,22 @@ fn watch_scroll(
 ) {
     let following = state.is_following_tail();
     let may_load_older = !native && tab.history.has_older();
+    let may_load_newer = !native && tab.history.has_newer();
+    let may_follow = !native && tab.history.needs_latest() && !may_load_newer;
+    let count = state.item_count();
     let view = view.clone();
     let id = tab.info.id.clone();
     state.set_scroll_handler(move |event, _, cx| {
         let near_top = may_load_older && !event.is_following_tail && event.visible_range.start < 3;
-        if event.is_following_tail != following || near_top {
+        let near_bottom = may_load_newer && event.visible_range.end.saturating_add(2) >= count;
+        if event.is_following_tail != following || near_top || near_bottom {
             let _ = view.update(cx, |view, cx| {
                 if near_top {
                     view.load_older_near_top(&id, cx);
+                } else if near_bottom {
+                    view.load_newer_near_bottom(&id, cx);
+                } else if may_follow && !following && event.is_following_tail {
+                    view.latest_reply(cx);
                 }
                 cx.notify();
             });
