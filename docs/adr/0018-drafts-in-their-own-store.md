@@ -22,19 +22,39 @@ Typing saves once per batch, at most 300 ms after its first edit, with up
 to 50 ms of retries for SQLite contention. A crash can lose an edit that
 has yet to commit. A failed save leaves the text in avcode and offers a
 retry. Send in an existing thread and navigation start a save attempt and
-continue without waiting for it; no save runs on the window's thread
-except at platform shutdown. A first message requires its start record on
-disk; if that save fails or has not answered within 350 ms, the message
-stays ready to send. Normal quit saves pending edits and waits for that
-save at most 350 ms: past it, or on a failed save, the person chooses to
-keep avcode open, retry, or quit without saving, and the text stays in
-memory meanwhile; a second quit request while one waits brings the same
-choice. Quitting without saving requires an explicit choice and never
-waits on the writer. Deleting a thread saves the drafts first within the
-same bound; from confirmation until the engine answers, the composers of
-the thread and its children are closed, so no text typed meanwhile can be
-erased. A draft that changed in that interval (restored from disk) is
-kept in the recovery slot instead of being deleted with the thread.
+continue without waiting for it. A first message requires its start record
+on disk; if that save fails or has not answered within 350 ms, the message
+stays ready to send.
+
+A quit is one tracked operation through two waits of at most 350 ms each,
+the drafts' and the preferences'. It ends the app only when the latest
+draft revision is saved and no preference that decides what runs (an
+installation pin, the harness chosen for a folder) is unsaved, or when the
+person chose to quit without saving. Past a bound, on a failed save, or on
+a second quit request, the person chooses to keep avcode open, retry, or
+quit without saving; the choice names an unsaved preference. Text accepted
+while it waits is saved before the app ends. Quitting without saving never
+waits on the writer. The menu, ⌘Q and closing the last window all take
+this path. The platform's own termination (the Dock's Quit, logout or
+restart) cannot be refused by avcode in this GPUI build: it waits for the
+store at most 350 ms, then writes the unsaved drafts once, atomically and
+readable only by the person, to `drafts.unsaved` beside the store. The next
+start puts its rows the store does not hold into the recovery slot, with
+their sources, and removes the file once they are committed; the recovery
+slot then offers them until the person restores or copies them.
+
+Deleting a thread saves the drafts first within the same bound. From
+confirmation until the thread list shows the outcome, the composers of the
+thread and its children are closed, so nothing typed meanwhile can be
+taken by the deletion. A receipt decides nothing alone, because the event
+stream can drop a removal while it keeps the receipt: the thread is gone
+when its removal arrives or a list no longer has it, and stays when a list
+asked for after a refusal still has it. Past the bound with no outcome, the
+composer says avcode has not confirmed the deletion and offers Check again,
+which asks for a list. A deleted thread's draft is kept in the recovery
+slot, and at every full thread list a draft whose thread is gone, or a row
+whose kind avcode does not know, moves to the recovery slot: no draft is
+erased with its thread or left where nothing shows it.
 
 The first database version imports the old flat file once and keeps the
 file intact. Its first message has no known folder or parent and can be
