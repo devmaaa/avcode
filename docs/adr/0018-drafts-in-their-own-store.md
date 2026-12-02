@@ -21,9 +21,14 @@ absent, the first message stays in its form and can be sent.
 Typing saves once per batch, at most 300 ms after its first edit, with up
 to 50 ms of retries for SQLite contention. A crash can lose an edit that
 has yet to commit. A failed save leaves the text in avcode and offers a
-retry. Normal quit saves pending edits. Quitting without saving requires
-an explicit choice.
+retry. Send in an existing thread and navigation continue after the save
+attempt. A first message requires its start record on disk. Normal quit
+saves pending edits. Quitting without saving requires an explicit choice.
 
 The first database version imports the old flat file once and keeps the
 file intact. Its first message has no known folder or parent and can be
-restored explicitly. A draft never moves to another place by itself.
+restored explicitly. If the store was unreadable at startup, editors
+stay available. Reopening saves the current edits and preserves any
+conflicting earlier text and its source together in one transaction.
+New Thread offers those earlier drafts in the same recovery slot as the
+imported first message. A draft never moves to another place by itself.

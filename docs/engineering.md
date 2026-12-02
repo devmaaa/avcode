@@ -61,9 +61,11 @@ A pattern is used where its problem exists. Global state, a builder for a three-
 
 ## Drafts
 
-The first accepted edit in a batch starts a 300 ms save interval that continued typing cannot extend. SQLite lock contention adds at most 50 ms of retries, so the writer attempts to settle the edit within 350 ms, plus disk and scheduler time. A crash can lose edits still in that window. If the save fails, avcode reports it and keeps the unsaved text in memory until the disk is writable or the person explicitly quits without saving. Normal quit, closing a form, switching threads and Send wait for a successful save of pending edits.
+The first accepted edit in a batch starts a 300 ms save interval that continued typing cannot extend. SQLite lock contention adds at most 50 ms of retries, so the writer attempts to settle the edit within 350 ms, plus disk and scheduler time. A crash can lose edits still in that window. If the save fails, avcode reports it and keeps the unsaved text in memory until the disk is writable or the person explicitly quits without saving. Switching threads, leaving an editor, opening Needs you and Send in an existing thread continue after a save attempt. Normal quit waits for pending edits, and dispatching a first message waits for its durable start record. Editors stay available when the store fails to open. On reopening, an unseen draft that conflicts with an edit or a cleared composer is kept with its source and offered in New Thread for explicit recovery.
 
 ## Seeing the interface
+
+Permission review copies preserve the selected source bytes. Each copy can prepare at most 4 MiB of text within the 32 MiB peak clipboard budget, including platform conversions (ADR 0017). Larger selections leave the clipboard untouched and show a note.
 
 The app can draw itself to image files without a window, so an interface change is checked by looking at it, by people and by coding agents alike.
 

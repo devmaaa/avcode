@@ -19,8 +19,14 @@ A harness signed in with the person's own consumer or team plan, as opposed to a
 _Avoid_: OAuth, account, credentials
 
 **Discovery**:
-Finding the harnesses already installed on the machine and checking that each is signed in, without asking the person for anything.
+Finding installed copies of the enabled harnesses and checking whether avcode can use each one.
 _Avoid_: setup, detection, onboarding
+
+**Readiness**:
+The engine’s current decision about whether avcode can launch a harness, with the selected installation and its release, required release, and sign-in state when known.
+
+**Installation pin**:
+The person’s choice to use a particular harness installation at its absolute launcher path.
 
 **Model**:
 The language model a harness runs a thread on, named by the id the harness takes back. avcode knows only the models a harness reported.
@@ -31,7 +37,7 @@ How long a harness lets its model think, as one of the steps the harness offers,
 _Avoid_: effort (except when quoting a harness's own field), thinking budget, thought level
 
 **Harness catalogue**:
-The models and reasoning levels one harness offers, its defaults and which levels each model takes, exactly as the harness reported them through its protocol. It is empty until the harness reports, and dropped when discovery finds a different release. avcode ships no list of a provider's models.
+The models and reasoning levels one harness offers, its defaults and which levels each model takes, exactly as the harness reported them through its protocol. It is empty until the harness reports. A change in the selected file, release or observed sign-in can make the saved choices stale. avcode ships no list of a provider's models.
 _Avoid_: model list, model registry
 
 **Model choice**:
@@ -133,6 +139,12 @@ _Avoid_: message, update, notification
 The ordered, numbered record of every thread event in a thread. It is what avcode saves and what a thread is redrawn from.
 _Avoid_: history, transcript
 
+**Row frame**:
+The independently compressed body of one saved thread event or tool original. Its codec and decoded size let the store verify and read it on its own.
+
+**Store compaction**:
+The one SQLite rebuild that returns free pages to the filesystem after a thread store upgrade.
+
 **Projected item**:
 The current committed form of one item derived from a thread log, such as an answer segment, a tool call or a question request. It keeps the address where the item first appeared.
 
@@ -185,7 +197,7 @@ The part of a waiting permission request's tool payload that its log entry left 
 At most 64 permission requests wait in one thread. One more is refused at once with the harness's refusing answer and recorded; the thread shows one line counting the requests declined in the turn. A delegated launch refused this way tells the parent's model it hit a limit, not that the person declined.
 
 **Allow rule**:
-The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.
+The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A scrollable review is shown when it holds the whole input and the person reaches the last row in the current layout. An end jump counts. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.
 
 **Question request**:
 A harness asking the person for one or more choices or pieces of text. The person answers or declines it. An asynchronous question can stay open between turns on its owning harness connection.
