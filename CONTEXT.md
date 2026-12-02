@@ -22,6 +22,22 @@ _Avoid_: OAuth, account, credentials
 Finding the harnesses already installed on the machine and checking that each is signed in, without asking the person for anything.
 _Avoid_: setup, detection, onboarding
 
+**Model**:
+The language model a harness runs a thread on, named by the id the harness takes back. avcode knows only the models a harness reported.
+_Avoid_: LLM, engine
+
+**Reasoning level**:
+How long a harness lets its model think, as one of the steps the harness offers, such as Low, Medium, High or Max. Shown with a Pip Meter.
+_Avoid_: effort (except when quoting a harness's own field), thinking budget, thought level
+
+**Harness catalogue**:
+The models and reasoning levels one harness offers, its defaults and which levels each model takes, exactly as the harness reported them through its protocol. It is empty until the harness reports, and dropped when discovery finds a different release. avcode ships no list of a provider's models.
+_Avoid_: model list, model registry
+
+**Model choice**:
+The person's choice of model and reasoning level for a thread. Either can be left to the harness default. A change takes effect with the next turn, and what the harness then reports in use is shown as the truth.
+_Avoid_: override, model selection (a delegation's harness and model)
+
 ### The parts of avcode
 
 **Engine**:
@@ -82,6 +98,18 @@ _Avoid_: session (unqualified), thread
 One opening message from the person or engine and everything the harness does until it stops and waits again.
 _Avoid_: run, request, step
 
+**Stalled turn**:
+An open turn that has received no owned harness progress for 90 seconds and is not waiting for the person. Owned progress clears the indication. Stop remains available.
+
+**Turn context**:
+The working folder and last verified model saved with a turn’s opening.
+
+**Answer item**:
+The addressed text of one harness reply item. An answer correction replaces its text. A retraction withdraws it before a retry.
+
+**Usage limit**:
+An account usage window or a reported stop for reaching a limit. A usage window may include a reset time and the percentage used. Token counts and context occupancy are usage figures.
+
 **Thread event**:
 One thing that happened in a thread, in avcode's own harness-independent form: a text chunk, a change to a tool call, a permission request, the end of a turn.
 _Avoid_: message, update, notification
@@ -100,6 +128,9 @@ The one-line tool title shown while the tool is running in a child thread. A ter
 One action a harness performs during a turn, such as reading a file, editing one or running a command. It has a status and a result.
 _Avoid_: tool use, action, function call
 
+**Tool payload**:
+The structured content and raw input and output of a tool call or update. A large payload has an inline preview in the thread log and an original saved at the same sequence for review.
+
 **Chart**:
 A native GPUI visual (bar, line, area, pie, donut or stat row) drawn from a small JSON description inside a fenced `chart` block in a harness's reply.
 _Avoid_: widget, embed, card
@@ -112,6 +143,12 @@ _Avoid_: approval, confirmation, prompt
 
 **Permission target**:
 A command line, path, diff reference or network host reported for a permission request.
+
+**Withheld input**:
+The part of a waiting permission request's tool payload that its log entry left out for size. The app reads it back from the saved original before the request can be allowed; until then, and when it cannot be read back, the request can only be refused.
+
+**Allow rule**:
+The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.
 
 **Question request**:
 A harness asking the person for one or more choices or pieces of text. The person answers or declines it.
@@ -131,7 +168,7 @@ The permission mode in force after accounting for what the harness can run and t
 _Avoid_: selected mode (for a choice waiting to take effect)
 
 **Thread grant**:
-A person's "allow always" answer for an exact command, a fetch host or a full MCP tool name. It allows matching requests one at a time within the thread's permission mode.
+A person's Allow in thread answer for an exact command, a fetch host or a full MCP tool name. It covers matching requests already waiting and later matching requests within the thread's permission mode.
 _Avoid_: permanent approval, harness rule
 
 ### Subagents
@@ -174,5 +211,70 @@ A person's command to record and interrupt work in a thread and its descendants 
 **Stop origin**:
 The first stop that reached a child turn. It can come from a subtree stop, a cancelled delegation or the person stopping the turn in the child.
 
+**Turn ending**:
+How a thread's last turn ended: its stop reason and, when a stop reached it, its stop origin. The thread summary keeps it, so the sidebar, the Agents shelf and the Recessed Well say the same of a delegated thread (Done, Cancelled, Failed, Limit reached, Declined, Interrupted) without opening its parent. An upgrade fills it from the thread log; a summary whose log cannot tell reads as Ended.
+_Avoid_: outcome (the parent's record of a delegation), result
+
 **Working folder**:
 The directory a thread gives its harness. Rebinding it keeps the thread and log and clears the saved harness session.
+
+### The interface
+
+**Recessed Latch**:
+The selected row's look in the sidebar and the Settings window: a sunken well with an inner shadow, no coloured bar.
+
+**Recessed Well**:
+The machined inset in a parent thread that shows one cohort of delegated threads: a header with the meter and the count, and a row per delegated thread that opens it.
+_Avoid_: cohort card, subagent list
+
+**Harness mark**:
+The small glyph of a harness in its brand colour, always beside its name or in a row that names it.
+_Avoid_: logo, harness icon
+
+**Press**:
+How a button or row answers the pointer and the keyboard: its face fades between rest and hover, and sinks under a press (a button to 96 %, a row to 99 %) with the pressed inset shadow, as the approved prototype's do. The click acts at once; the press only shows it.
+_Avoid_: active state, click animation
+
+**Meta line**:
+The quiet line above the first reply of a turn: who answered (the model, or the harness while no model is known) and the working folder; hovered, how long the turn took.
+
+**Message part**:
+One bounded piece of a long message (at most 24 KiB or 160 lines), shown in place with the way to the message's other parts. A part that starts inside a code fence carries the fence's opening line.
+_Avoid_: page (for history pages), chunk (for streamed text)
+
+**Tool strip**:
+A closed group of tool calls in the conversation: one rounded line with the terminal mark and the group's summary, which opens in place to the calls it holds.
+
+**Dock**:
+The floating composer at the bottom of a thread, with the Decision Deck above it and its quiet lines under it. The thread scrolls at full height behind it.
+_Avoid_: input area, footer
+
+**Decision Deck**:
+The stack of cards over the composer: every waiting permission request and question request of the thread, and at most one open shelf in front of them. Only the front card takes an answer.
+_Avoid_: takeover, queue, modal
+
+**Peek strip**:
+The one line a card behind the front one shows above it: what it is and who asks. Choosing it only brings the card to the front.
+_Avoid_: tab, banner
+
+**Tucked bar**:
+The Decision Deck folded into one bar over the composer, saying how many decisions wait. It never answers; it opens the deck again.
+_Avoid_: folded strip, mini card
+
+**Constructor Dock**:
+The dock's shelves, one open at a time as the Decision Deck's front card: harness and model, permission mode, agents, and the working folder on the New Thread screen.
+_Avoid_: drawer, popover, menu
+
+**Shelf**:
+One module of the Constructor Dock, opened by its trigger in the composer's bar.
+
+**Agents shelf**:
+The shelf that lists a thread and its delegated threads (a delegated thread lists its parent's), each opening its thread.
+_Avoid_: agent picker, subchat list
+
+**Pinned model**:
+A model the person starred on the harness shelf, kept with their preferences. The shelf's Pinned tab lists the pinned models of every harness that still reports them.
+_Avoid_: favourite, bookmark
+
+**Pip Meter**:
+A row of small pips showing a level out of a few, such as reasoning effort, always beside the word for the level.

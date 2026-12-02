@@ -53,3 +53,13 @@ Source: [Codex app-server](https://developers.openai.com/codex/app-server). The 
 - Antigravity receives one stdio server declaration in ACP session setup and reopening. Recheck the ACP session setup contract, Antigravity ACP documentation, FAQ and terms before release. [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup), [Antigravity ACP](https://antigravity.google/docs/cli/acp/), [FAQ](https://antigravity.google/docs/faq), [Terms](https://antigravity.google/terms)
 
 avcode leaves the person's configuration and servers alone, identifies itself as avcode and leaves provider credentials and login with the official CLI. The bridge gets a path to a private file containing a one-use capability. The engine also checks that the bridge belongs to that driver session's harness process tree. [ADR 0010](adr/0010-local-delegation-tool-server.md)
+
+## Model and reasoning level (2026-11-30)
+
+avcode passes a chosen model and reasoning level per process or per session, through each harness's own protocol, and never edits the person's configuration files. The launch command line is unchanged.
+
+- Claude Code: the `set_model` and `apply_flag_settings` control requests on the running stream-json process, as the Agent SDK's `setModel` and flag settings use them. The models come from the `initialize` reply. Recheck the Agent SDK documentation and the CLI reference before release. [Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview), [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
+- Codex: `model` and `effort` on `turn/start`; the models come from `model/list`. [Codex app-server](https://developers.openai.com/codex/app-server)
+- Antigravity: `session/set_config_option` for the session's `model` and `thought_level` options. [ACP session config options](https://agentclientprotocol.com/protocol/v1/session-config-options), [Antigravity ACP](https://antigravity.google/docs/cli/acp/)
+
+A harness that refuses a value keeps running on what it chose; avcode records the refusal. Which models an account may use stays with the harness and the provider.

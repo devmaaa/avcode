@@ -15,6 +15,8 @@ avcode is not a harness. It has no agent loop, no models and no accounts of its 
 5. **Native and fast.** Rust and GPUI, no bundled browser engine.
 6. **No telemetry.** avcode sends nothing about the person or their usage to anyone. Code and prompts go straight from the machine to the provider.
 7. **Open.** MIT licence, decisions written down in the open.
+8. **Costs the person as few tokens as possible.** This comes first when two goals pull apart. What avcode adds to a harness's context (tool definitions, tool results, wake messages) is small, bounded, kept stable so the provider's prompt cache survives, and held to a budget that a test enforces. Where avcode asks a model for something on the person's behalf (a thread title, a commit message, a pull request text, continuing an interrupted turn), the person can see it and switch it off, it runs on the cheapest model that does it well with a capped input, and it is never repeated. No retry repeats work that already ran.
+9. **Light on the machine.** Memory, processor time and wake-ups are budgets checked like tests: bounded per thread and in total, nothing that grows with the length of a session, no work while idle.
 
 ## Phases
 
@@ -32,6 +34,7 @@ The workspace from `architecture.md`, with a command travelling from the app to 
 - Three harnesses: Claude Code, Codex, Antigravity.
 - Discovery and a signed-in check for each.
 - One thread at a time on screen: streamed markdown, tool call cards, permission requests, permission modes.
+- Choosing the model and the reasoning level of a thread, from what each harness reports about itself (approved by the owner with the design of the harness and model shelf on 2026-11-30).
 - Threads are saved and resumed.
 
 It is built in this order, and no step needs a subscription until the last:
@@ -60,6 +63,7 @@ Not yet judged by a person on a real display: how the motion looks, and the syst
 ### Later, in this order
 
 - Rich output follow-ons: telling real harnesses about the `chart` fence (waits for step 3 and `docs/provider-policies.md` since it touches how a harness is launched), an engine MCP tool publishing the same chart description, additional chart kinds, offline Mermaid diagrams, raster image attachments, PNG export, and a sandboxed web view only if real demand for custom HTML pages appears.
+- Text a model writes for the person: thread titles (the harness's own title where it reports one, a model call only where it does not), commit messages and pull request texts on request, and continuing interrupted turns after a restart. Each waits for step 3, a decision record on how the harness is run for it (`provider-policies.md`), and a measured token cost (principle 8).
 - Browser panel for the person, then browser tools for harnesses.
 - Windows and Linux.
 - More harnesses through the generic ACP driver.

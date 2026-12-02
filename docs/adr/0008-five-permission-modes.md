@@ -12,7 +12,7 @@ Rules that go with the modes:
 - **The harness cannot widen its own mode.** The engine holds a running harness to the thread's effective mode and stops a process whose mode it cannot hold.
 - **A wider choice waits for the next turn.** The thread log preserves the waiting choice across restarts. A later effective mode entry replaces it.
 - **The engine answers for the mode only where it supplies the policy.** In Read only it refuses requests other than reads and searches. In Accept edits it can allow an edit, move, or delete once when the driver delegates the decision and every affected path is strictly below the working folder. A file with multiple hard links counts as outside. Other requests reach the person unless a thread grant covers them.
-- **"Allow always" means the rest of this thread.** It covers the exact command within the size limit, a fetch host, or a full MCP tool name. Codex command grants also cover the working folder. The engine uses the person's grant in Ask, Accept edits, Auto review, and Full access. It sends the harness one allow-once answer per request.
+- **Allow in thread creates a standing thread grant.** Its control names the exact match: a command within the size limit, a fetch host, or a full MCP tool name. Codex command grants also cover the working folder. In Ask, Accept edits, Auto review, and Full access, the engine answers later matching requests without showing them and immediately answers matching requests already waiting that offer Allow once. The control shows how many other waiting requests it will answer. The harness receives one allow-once answer per matching request.
 - **Automatic answers and the events that cause them share one save.** The engine publishes those entries together before answering the harness.
 - **Planning is not a permission mode.** It is a separate choice of how the harness works.
 
@@ -21,6 +21,8 @@ Rules that go with the modes:
 - **Passing through each harness's own modes** (Zed). Exact for one harness, but a thread list would mix three vocabularies and "never wider than the parent" would have no meaning across harnesses.
 - **Four modes without Read only** (T3 Code). Read only is the mode a person wants for a first look at a strange repository, and Codex enforces it through the operating system.
 - **Full access as the default** (T3 Code, pandacode). Faster to a first result, but a person who has not chosen it should not find their files changed. Anthropic and Google both reserve their widest mode for isolated environments.
+
+- **Re-ask for every matching request already waiting.** This would apply two different rules to the same standing grant based on when a request arrived and require another answer for each request the person has already chosen to cover.
 
 ## Consequences
 
