@@ -2,8 +2,8 @@
 
 use avcode_events::{
     PendingPermissionSummary, PendingQuestionSummary, PermissionId, PermissionOutcome,
-    PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason, ThreadEvent, ThreadLogEntry,
-    ToolCallId, ToolCallUpdate, ToolStatus,
+    PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason, ThreadEvent, ThreadId,
+    ThreadLogEntry, ToolCallId, ToolCallUpdate, ToolStatus,
 };
 
 use crate::tool_settlement::OpenTools;
@@ -48,7 +48,11 @@ pub(crate) fn interrupted_entries(
     permissions: Vec<PendingPermissionSummary>,
     questions: Vec<PendingQuestionSummary>,
     open: &[ThreadLogEntry],
-    (background, checkpoints): (Vec<ToolCallId>, Vec<avcode_storage::TerminalCheckpoint>),
+    (thread, background, checkpoints): (
+        &ThreadId,
+        Vec<ToolCallId>,
+        Vec<avcode_storage::TerminalCheckpoint>,
+    ),
     last: Option<Seq>,
     time_ms: u64,
 ) -> Vec<ThreadLogEntry> {
@@ -73,7 +77,7 @@ pub(crate) fn interrupted_entries(
         tools.observe(&entry.event);
     }
     for checkpoint in checkpoints {
-        tools.recover(checkpoint);
+        tools.recover(thread, checkpoint);
     }
     pending
         .into_iter()

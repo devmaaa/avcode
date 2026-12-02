@@ -98,3 +98,26 @@ pub fn process_footprint() -> io::Result<u64> {
 pub fn process_footprint() -> io::Result<u64> {
     Err(io::Error::other("real session measurements require macOS"))
 }
+
+/// Bytes the allocator has handed out and not had back, over every malloc
+/// zone. Unlike the footprint it holds no freed memory the allocator kept,
+/// so a leak shows from its first byte.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn heap_in_use() -> io::Result<u64> {
+    use std::mem::MaybeUninit;
+
+    let mut stats = MaybeUninit::<libc::malloc_statistics_t>::zeroed();
+    // SAFETY: A null zone asks for the sum over every zone; the call fills
+    // the whole structure, which was zeroed before.
+    let stats = unsafe {
+        libc::malloc_zone_statistics(std::ptr::null_mut(), stats.as_mut_ptr());
+        stats.assume_init()
+    };
+    Ok(stats.size_in_use as u64)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn heap_in_use() -> io::Result<u64> {
+    Err(io::Error::other("real session measurements require macOS"))
+}

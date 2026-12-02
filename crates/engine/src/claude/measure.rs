@@ -5,5 +5,6 @@ mod storage;
 
 pub use records::{Compaction, Records};
 pub use storage::{
-    Data, Import, Page, Session, convert, process_footprint, process_memory, replay_turns,
+    Data, Import, Page, Session, convert, heap_in_use, process_footprint, process_memory,
+    replay_turns,
 };

@@ -45,6 +45,7 @@ pub(crate) struct SavedThreads {
     pub(crate) ids: Vec<ThreadId>,
     pub(crate) archived: HashSet<ThreadId>,
     pub(crate) process_journal: Option<crate::harness_process::ProcessJournal>,
+    pub(crate) kept_upgrade_copy: Option<PathBuf>,
 }
 
 enum Work {

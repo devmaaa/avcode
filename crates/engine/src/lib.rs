@@ -50,7 +50,9 @@ mod tool_settlement;
 mod turn_stop;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub use avcode_storage::previous_store_copy;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -299,6 +301,7 @@ pub fn start_with_upgrade_notice(
         _ => (None, None),
     };
     let groups = config.drivers.groups.clone();
+    let kept_upgrade_copy = threads.kept_upgrade_copy.take();
     if let Some(journal) = threads.process_journal.take() {
         groups.set_journal(journal);
     }
@@ -321,6 +324,7 @@ pub fn start_with_upgrade_notice(
             storage_thread,
             socket_path,
             events: event_tx,
+            kept_upgrade_copy,
         },
         events,
     ))
@@ -336,9 +340,15 @@ pub struct Engine {
     storage_thread: Option<StorageThread>,
     socket_path: Option<tool_server::SocketPath>,
     events: event_delivery::EventSender,
+    kept_upgrade_copy: Option<PathBuf>,
 }
 
 impl Engine {
+    /// The older copy that was kept because startup could not verify its descent.
+    pub fn kept_upgrade_copy(&self) -> Option<&Path> {
+        self.kept_upgrade_copy.as_deref()
+    }
+
     /// Sends a command. Never blocks; the answer arrives as engine events.
     pub fn send(&self, command: Command) -> Result<(), EngineSendError> {
         self.send_with_start_id(command, None)

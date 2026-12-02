@@ -129,7 +129,7 @@ fn unavailable_databases_have_typed_failures_and_keep_their_bytes() {
         opening_kind(config(&path)),
         DatabaseOpenFailure::NewerSchema {
             found: 100,
-            supported: 16
+            supported: 17
         },
     );
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -191,4 +191,100 @@ fn a_read_only_database_keeps_its_bytes() {
         );
     }
     assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn a_failed_restart_repair_keeps_the_upgrade_copy() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite");
+    let copy = folder.path().join("threads.sqlite.before-upgrade");
+    let legacy = Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(include_str!(
+            "../../../../storage/src/schema/001_threads_and_logs.sql"
+        ))
+        .unwrap();
+    legacy
+        .execute_batch(
+            r#"PRAGMA application_id = 0x41564344;
+           PRAGMA user_version = 1;
+           INSERT INTO threads (id, driver_json, title, created_at_ms, updated_at_ms)
+           VALUES ('interrupted', '{"driver":"scripted","script":"tour"}', 'Interrupted', 1, 1);
+           INSERT INTO thread_log VALUES
+           ('interrupted', 1, 1, '{"type":"user_message","text":"Run this"}');"#,
+        )
+        .unwrap();
+    // The upgraded store and the copy both describe the same unfinished turn.
+    legacy
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    drop(legacy);
+    let store = Store::open(&path).unwrap();
+    assert!(store.list_threads().unwrap()[0].projection.has_live_turn());
+    drop(store);
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER refuse_restart_repair BEFORE INSERT ON thread_log
+         BEGIN SELECT RAISE(ABORT, 'refused restart repair'); END;",
+    )
+    .unwrap();
+    drop(raw);
+
+    repair_on_later_start(&path, false);
+    assert!(
+        copy.exists(),
+        "a successful open followed by a failed load removed the copy"
+    );
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_restart_repair;")
+        .unwrap();
+    repair_on_later_start(&path, true);
+    let repaired = Store::open(&path)
+        .unwrap()
+        .read_after(&ThreadId::new("interrupted"), None)
+        .unwrap();
+    assert!(matches!(
+        repaired.last().unwrap().event,
+        ThreadEvent::TurnEnd {
+            reason: StopReason::Interrupted,
+            ..
+        }
+    ));
+    assert!(!copy.exists());
+}
+
+#[test]
+fn restart_repair_child() {
+    if let Some(path) = std::env::var_os("AVCODE_TEST_RESTART_REPAIR_PATH") {
+        let path = Path::new(&path);
+        drop(Store::open(path).expect("the store opens before restart repair"));
+        let start = start(config(path));
+        if std::env::var("AVCODE_TEST_RESTART_REPAIR_SUCCEEDS").as_deref() == Ok("yes") {
+            drop(start.unwrap());
+        } else {
+            let error = start.unwrap_err();
+            assert!(
+                error.to_string().contains("refused restart repair"),
+                "{error}"
+            );
+        }
+    }
+}
+
+fn repair_on_later_start(path: &Path, succeeds: bool) {
+    let result = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", "persistence::opening::restart_repair_child"])
+        .env("AVCODE_TEST_RESTART_REPAIR_PATH", path)
+        .env(
+            "AVCODE_TEST_RESTART_REPAIR_SUCCEEDS",
+            if succeeds { "yes" } else { "no" },
+        )
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
 }

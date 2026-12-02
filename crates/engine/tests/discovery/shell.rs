@@ -71,8 +71,8 @@ async fn login_shell_failure_uses_the_inherited_path() {
     let executable = fixture.install_claude();
     fixture.mark("signed-in");
     for (script, deadline) in [
-        ("exit 12", PATIENCE),
-        ("exit 0", PATIENCE),
+        ("exit 12", Duration::from_millis(100)),
+        ("exit 0", Duration::from_millis(100)),
         ("exec /bin/sleep 30", Duration::ZERO),
     ] {
         let shell = fixture.executable("test-shell", script);
@@ -83,6 +83,35 @@ async fn login_shell_failure_uses_the_inherited_path() {
         assert_eq!(preferred.executable, executable);
         assert!(matches!(preferred.login, LoginState::SignedIn { .. }));
     }
+}
+
+#[tokio::test]
+async fn discovery_names_ignored_profile_locations_without_their_values() {
+    let fixture = Fixture::new();
+    fixture.install_claude();
+    fixture.mark("signed-in");
+    let shell = fixture.executable(
+        "test-shell",
+        r#"
+export CODEX_HOME='~/codex-work'
+exec /bin/sh -c "$4"
+"#,
+    );
+    let inputs = DiscoveryEnvironment::new(fixture.probes()).with_login_shell(shell, PATIENCE);
+    let (_engine, mut events) = start(EngineConfig::default().discovery(inputs)).unwrap();
+
+    let EngineEvent::DiscoveryFinished {
+        result: DiscoveryResult::Completed { warning, .. },
+    } = next(&mut events).await
+    else {
+        panic!("expected discovery to complete");
+    };
+    assert_eq!(
+        warning.as_deref(),
+        Some(
+            "Discovery ignored CODEX_HOME from the login shell because profile locations must use absolute paths."
+        )
+    );
 }
 
 #[tokio::test]

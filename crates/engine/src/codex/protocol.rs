@@ -195,9 +195,11 @@ mod tests {
     fn version_floor_is_checked_at_the_handshake() {
         for (version, accepted) in crate::harness_version::CODEX_VERSIONS {
             let result = json!({"userAgent": format!("codex_cli_rs/{version} (stand-in)")});
+            // Trailing whitespace delimits the launcher's version in the user agent.
+            let accepted = accepted == Some(true) || matches!(version, "0.171.0 " | "0.171.0\n");
             assert_eq!(
                 require_turn_identity(&result).is_ok(),
-                accepted == Some(true),
+                accepted,
                 "{version}"
             );
         }

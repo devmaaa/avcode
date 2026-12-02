@@ -271,8 +271,11 @@ impl Signal {
             Phase::Pending | Phase::Running => {
                 state.phase = Phase::Stopping;
                 state.origin = Some(origin);
-                self.requested.send_replace(Some(Instant::now()));
+                let requested = Instant::now();
+                // The recorder can settle pending decisions as soon as it sees
+                // the request. Its cancellation check must already see it.
                 self.cancelled.send_replace(true);
+                self.requested.send_replace(Some(requested));
             }
             Phase::Stopping => {}
             Phase::Finishing => return StopAnswer::Finishing,

@@ -67,14 +67,23 @@ impl OpenTools {
         }
     }
 
-    pub(crate) fn recover(&mut self, checkpoint: TerminalCheckpoint) {
-        self.mark(
-            checkpoint.native.as_deref(),
-            &checkpoint.tool.0,
-            Some(ToolStatus::InProgress),
-        );
-        if let Some(tool) = self.0.get_mut(&(checkpoint.native, checkpoint.tool.0)) {
+    pub(crate) fn mark_projected_root(&mut self, id: &avcode_events::ToolCallId) {
+        self.mark(None, &id.0, Some(ToolStatus::InProgress));
+    }
+
+    pub(crate) fn recover(
+        &mut self,
+        thread: &avcode_events::ThreadId,
+        checkpoint: TerminalCheckpoint,
+    ) {
+        let key = (checkpoint.native, checkpoint.tool.0);
+        if let Some(tool) = self.0.get_mut(&key) {
             tool.terminal = Some(checkpoint.content);
+        } else {
+            let (scope, tool) = &key;
+            log::warn!(
+                "thread {thread}: skipped terminal checkpoint for tool {tool} in scope {scope:?} because it is not open"
+            );
         }
     }
 

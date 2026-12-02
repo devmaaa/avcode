@@ -98,9 +98,12 @@ impl DiscoveryEnvironment {
             .clone()
             .or_else(|| self.probes.is_none().then(process_shell).flatten());
         let failure = if let Some((shell, timeout)) = shell {
-            merge_login_shell(probes.to_mut(), &shell, timeout, Uuid::new_v4().as_u128())
+            match merge_login_shell(probes.to_mut(), &shell, timeout, Uuid::new_v4().as_u128())
                 .await
-                .err()?
+            {
+                Ok(()) => return skipped_profiles(probes),
+                Err(failure) => failure,
+            }
         } else if self.probes.is_none() || self.launchctl.is_some() {
             ShellEnvironmentUnavailable::Unavailable
         } else {
@@ -117,7 +120,12 @@ impl DiscoveryEnvironment {
             }
             None => "Discovery used inherited PATH and known install folders.",
         };
-        Some(format!("{failure} {fallback}"))
+        let mut warning = format!("{failure} {fallback}");
+        if let Some(profiles) = skipped_profiles(probes) {
+            warning.push('\n');
+            warning.push_str(&profiles);
+        }
+        Some(warning)
     }
 
     pub(crate) fn probe_inputs(
@@ -138,6 +146,16 @@ impl DiscoveryEnvironment {
         }
         Ok((probes, directory))
     }
+}
+
+fn skipped_profiles(probes: &Environment) -> Option<String> {
+    let names = probes.skipped_shell_profiles();
+    (!names.is_empty()).then(|| {
+        format!(
+            "Discovery ignored {} from the login shell because profile locations must use absolute paths.",
+            names.join(", ")
+        )
+    })
 }
 
 fn process_shell() -> Option<(PathBuf, Duration)> {

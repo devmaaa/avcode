@@ -54,13 +54,44 @@ fn release_parts(version: &str) -> Option<[u64; 3]> {
 }
 
 #[cfg(test)]
-pub(crate) const CODEX_VERSIONS: [(&str, Option<bool>); 6] = [
+pub(crate) const CODEX_VERSIONS: [(&str, Option<bool>); 31] = [
     ("0.171.0-alpha.13.2", Some(false)),
     ("0.171.0", Some(true)),
     ("0.172.0-alpha.1", Some(true)),
     ("0.172.0-alpha.1+build.2", Some(true)),
     ("0.170.9", Some(false)),
     ("0.172.0+", None),
+    ("v0.171.0", Some(true)),
+    ("0.171.0-", None),
+    ("0.171.0-.", None),
+    ("0.171.0+", None),
+    ("0.171.0+build-1", Some(true)),
+    ("0.171.0-ALPHA", Some(false)),
+    ("0.171", None),
+    ("0.171.0.0", None),
+    ("00.171.0", Some(true)),
+    ("0.0171.0", Some(true)),
+    ("0.171.00", Some(true)),
+    ("18446744073709551615.0.0", Some(true)),
+    ("18446744073709551616.0.0", None),
+    ("0.172.0-rc.1", Some(true)),
+    ("1.0.0-0", Some(true)),
+    ("0.171.0 ", None),
+    (" 0.171.0", None),
+    ("0.171.0\n", None),
+    ("\u{661}.0.0", None),
+    ("0.171.0-alpha_1", None),
+    ("0.171.0-a..b", None),
+    ("0.171.0+a+b", None),
+    ("0.171.0--x", Some(false)),
+    ("0.170.99999999999999999999", None),
+    (
+        concat!(
+            "0.171.0+",
+            "123456789012345678901234567890123456789012345678901234567",
+        ),
+        None,
+    ),
 ];
 
 #[cfg(test)]
@@ -71,9 +102,25 @@ mod tests {
     fn codex_version_floor_accepts_later_builds_and_rejects_the_floor_prerelease() {
         for (version, expected) in CODEX_VERSIONS {
             assert_eq!(supported_codex(version), expected, "{version}");
+            let discovery =
+                avcode_discovery::valid_version(version.strip_prefix('v').unwrap_or(version))
+                    .then(|| supported_codex(version))
+                    .flatten();
+            assert_eq!(discovery, expected, "{version:?}");
+        }
+        for version in [
+            "0.171.0-alpha.13.2",
+            "0.171.0-ALPHA",
+            "0.171.0--x",
+            "0.172.0-alpha.1",
+            "0.171.0",
+        ] {
             assert_eq!(
                 codex_floor_prerelease(version),
-                version == "0.171.0-alpha.13.2"
+                matches!(
+                    version,
+                    "0.171.0-alpha.13.2" | "0.171.0-ALPHA" | "0.171.0--x"
+                )
             );
         }
     }

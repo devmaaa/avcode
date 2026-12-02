@@ -1,6 +1,6 @@
 use avcode_events::{
     DriverSpec, EngineEvent, PermissionMode, PermissionModeCause, Seq, ThreadEvent, ThreadId,
-    ThreadInfo, ThreadLogEntry,
+    ThreadInfo, ThreadLogEntry, ToolCallId,
 };
 use avcode_storage::ThreadRecord;
 use tokio::sync::oneshot;
