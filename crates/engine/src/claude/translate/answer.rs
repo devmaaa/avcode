@@ -42,6 +42,13 @@ impl Answer {
         self.fragments.retain(|item| !ids.contains(&item.id));
     }
 
+    pub(super) fn text(&self) -> String {
+        self.fragments
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect()
+    }
+
     pub(super) fn suffix<'a>(&self, result: &'a str) -> Option<&'a str> {
         let rest = self
             .fragments

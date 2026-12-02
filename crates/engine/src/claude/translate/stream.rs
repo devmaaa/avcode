@@ -7,8 +7,9 @@ use avcode_events::{ThreadEvent, ToolCallId};
 use serde_json::Value;
 
 use super::result::UsageState;
+use super::schema::MESSAGE_FIELDS;
 use super::tools::ToolCalls;
-use super::{MESSAGE_FIELDS, Notice, Translation, inspect_fields, string};
+use super::{Notice, Translation, inspect_fields, string};
 
 #[derive(Debug, Default)]
 pub(super) struct Stream {
@@ -147,7 +148,7 @@ impl Stream {
         let (kind, field) = match string(block, "type") {
             Some("text") => (TextKind::Answer, "text"),
             Some("thinking") => (TextKind::Thought, "thinking"),
-            Some("tool_use" | "server_tool_use" | "redacted_thinking") => return,
+            Some("tool_use" | "server_tool_use" | "mcp_tool_use" | "redacted_thinking") => return,
             _ => {
                 out.notices
                     .push(Notice::UnknownMessage("assistant content block"));
@@ -215,6 +216,9 @@ impl Message {
 
     fn start(&mut self, index: u64, block: &Value, tools: &mut ToolCalls, out: &mut Translation) {
         inspect_block(block, out);
+        if tools.hosted_result(block, out) {
+            return;
+        }
         match string(block, "type") {
             Some("text") => self.text_delta(
                 index,
@@ -228,7 +232,7 @@ impl Message {
                 string(block, "thinking").unwrap_or_default(),
                 out,
             ),
-            Some("tool_use" | "server_tool_use") => {
+            Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
                 if let Some(id) = tools.start(block, out) {
                     self.tools.insert(
                         index,
@@ -238,9 +242,6 @@ impl Message {
                         },
                     );
                 }
-            }
-            Some("web_search_tool_result") => {
-                tools.hosted_result(block, out);
             }
             Some("redacted_thinking") => {}
             _ => out

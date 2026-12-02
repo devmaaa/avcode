@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use avcode_events::{SubagentStatus, ThreadEvent, ToolCallId};
+use avcode_events::{NativeTimelineGapReason, SubagentStatus, ThreadEvent, ToolCallId};
 use serde_json::Value;
 
 use crate::claude::task_completion::{TaskCompletion, terminal_status};
@@ -15,6 +15,7 @@ use super::{Notice, Translation, string};
 pub(super) struct Subagents {
     agents: HashMap<String, Agent>,
     tasks: HashMap<String, String>,
+    task_order: VecDeque<String>,
     tool_aliases: HashMap<String, String>,
     background_tasks: HashSet<String>,
     pending_tasks: VecDeque<Value>,
@@ -33,10 +34,19 @@ impl Subagents {
     pub(super) fn retain_known(&mut self) {
         self.agents.retain(|_, agent| agent.announced);
         self.tasks.retain(|_, id| self.agents.contains_key(id));
+        self.task_order.retain(|task| self.tasks.contains_key(task));
+        self.agents.retain(|id, agent| {
+            !agent.work_finished() || self.tasks.values().any(|owner| owner == id)
+        });
         self.tool_aliases
             .retain(|_, id| self.agents.contains_key(id));
         self.background_tasks.clear();
         self.pending_tasks.clear();
+    }
+
+    pub(super) fn retain_saved_links(&mut self) {
+        self.agents
+            .retain(|id, _| self.tasks.values().any(|owner| owner == id));
     }
 
     pub(super) fn announced(&self, id: &str) -> bool {
@@ -155,9 +165,7 @@ impl Subagents {
             return;
         }
         if let Some(task) = string(metadata, "agentId").filter(|id| !id.is_empty()) {
-            self.tasks
-                .entry(task.to_owned())
-                .or_insert_with(|| owner.clone());
+            self.bind_task(task, &owner);
             if self.background_tasks.contains(task)
                 && let Some(agent) = self.agents.get_mut(&owner)
             {
@@ -182,13 +190,19 @@ impl Subagents {
         self.update(&owner, status, out);
     }
 
-    pub(super) fn task(&mut self, frame: &Value, out: &mut Translation) {
+    pub(super) fn task(
+        &mut self,
+        frame: &Value,
+        session: &str,
+        resuming: bool,
+        out: &mut Translation,
+    ) {
         if frame["task_type"] == "local_bash" {
             return;
         }
         if let Some(id) = self.task_id(frame) {
             if frame["subtype"] == "task_started" {
-                self.remember_task(frame, &id);
+                self.announce_task(frame, &id, session, resuming, out);
                 self.resolve_pending(out);
             }
             self.apply_task(frame, &id, out);
@@ -200,6 +214,80 @@ impl Subagents {
             }
             self.pending_tasks.push_back(frame.clone());
         }
+    }
+
+    fn announce_task(
+        &mut self,
+        frame: &Value,
+        id: &str,
+        session: &str,
+        resuming: bool,
+        out: &mut Translation,
+    ) {
+        let task = string(frame, "task_id").filter(|id| crate::thread_log::bounded_harness_id(id));
+        let known = self.announced(id);
+        if !known && resuming && frame["task_type"] == "local_agent" && !session.is_empty() {
+            self.announce(id, super::parent_tool(frame), &Value::Null, out);
+            out.events.push(ThreadEvent::NativeTimelineGap {
+                id: id.into(),
+                reason: NativeTimelineGapReason::MissingTaskHistory,
+            });
+        }
+        if let Some(task) = task
+            && let Some(tool) = string(frame, "tool_use_id")
+            && self.tasks.get(task).is_some_and(|owner| owner == id)
+            && self.resolve(tool) != id
+            && let Some(agent) = self.agents.get_mut(id)
+        {
+            agent.status = SubagentStatus::Started;
+        }
+        self.remember_task(frame, id);
+        if let Some(task) = task
+            && self.announced(id)
+            && !session.is_empty()
+            && frame["session_id"]
+                .as_str()
+                .is_none_or(|reported| reported == session)
+            && self.task_owner(task) == Some(id)
+        {
+            out.events.push(ThreadEvent::NativeSubagentLinked {
+                id: id.into(),
+                harness_session: session.into(),
+                task: task.into(),
+            });
+        }
+    }
+
+    pub(super) fn restore_agent(
+        &mut self,
+        id: &str,
+        status: SubagentStatus,
+        title: Option<String>,
+        parent: Option<String>,
+    ) {
+        self.agents.insert(
+            id.into(),
+            Agent {
+                status,
+                title,
+                parent,
+                announced: true,
+                background: false,
+            },
+        );
+    }
+
+    pub(super) fn bind_task(&mut self, task: &str, owner: &str) {
+        if !crate::thread_log::bounded_harness_id(task) || self.tasks.contains_key(task) {
+            return;
+        }
+        if self.task_order.len() == 128
+            && let Some(oldest) = self.task_order.pop_front()
+        {
+            self.tasks.remove(&oldest);
+        }
+        self.task_order.push_back(task.to_owned());
+        self.tasks.insert(task.to_owned(), owner.to_owned());
     }
 
     pub(super) fn background_tasks(&mut self, frame: &Value) {
@@ -295,12 +383,17 @@ impl Subagents {
 
     fn remember_task(&mut self, frame: &Value, id: &str) {
         if let Some(task) = string(frame, "task_id").filter(|id| !id.is_empty()) {
-            self.tasks.insert(task.to_owned(), id.to_owned());
+            self.bind_task(task, id);
         }
         if let Some(tool) =
             string(frame, "tool_use_id").filter(|tool| *tool != id && !tool.is_empty())
         {
-            self.tool_aliases.insert(tool.to_owned(), id.to_owned());
+            if self.tool_aliases.len() == 128 {
+                self.tool_aliases.retain(|_, owner| owner != id);
+            }
+            if self.tool_aliases.len() < 128 {
+                self.tool_aliases.insert(tool.to_owned(), id.to_owned());
+            }
         }
         if frame["is_backgrounded"] == true
             || string(frame, "task_id").is_some_and(|task| self.background_tasks.contains(task))

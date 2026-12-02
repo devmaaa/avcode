@@ -1,9 +1,12 @@
 //! One Claude Code stdout message in, zero or more thread events out.
 
 mod answer;
+mod background;
+mod conversation;
 mod late;
 mod permission;
 mod plan;
+mod restored;
 pub(super) mod result;
 mod retracted;
 mod schema;
@@ -15,15 +18,11 @@ mod tools;
 
 use std::collections::{BTreeMap, HashSet};
 
+use self::conversation::Conversation;
+use self::schema::{ENVELOPE_FIELDS, inspect_fields};
+use self::subagents::Subagents;
 use avcode_events::{NativeSubagentItem, StopReason, ThreadEvent, ToolCallId, ToolStatus};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
-
-use self::result::UsageState;
-use self::schema::{ENVELOPE_FIELDS, MESSAGE_FIELDS, inspect_fields};
-use self::stream::Stream;
-use self::subagents::Subagents;
-use self::tools::ToolCalls;
 
 #[derive(Debug, Default)]
 pub(super) struct Translator {
@@ -34,49 +33,22 @@ pub(super) struct Translator {
     permission_requests: HashSet<String>,
     subagents: Subagents,
     status: status::StatusCards,
-    retracted: retracted::Messages,
+    shells: background::ShellTasks,
+    harness_session: String,
+    last_clear: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct History {
     plan: plan::Plan,
+    shells: background::ShellTasks,
     subagents: Subagents,
     children: BTreeMap<String, Conversation>,
 }
 
 impl History {
-    pub(super) fn clear_background_tasks(&mut self) {
-        self.subagents = Subagents::default();
+    pub(super) fn reconnect(&mut self) {
         self.children.clear();
-    }
-}
-
-#[derive(Debug, Default)]
-struct Conversation {
-    stream: Stream,
-    tools: ToolCalls,
-    usage: UsageState,
-    assistant_frames: HashSet<AssistantFrame>,
-    assistant_error: Option<result::ApiFailure>,
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct AssistantFrame {
-    envelope_id: String,
-    blocks: [u8; 32],
-}
-
-impl AssistantFrame {
-    fn identity(frame: &Value, message: &Value) -> Option<Self> {
-        let id = string(frame, "uuid").or_else(|| string(message, "id"))?;
-        if !crate::thread_log::bounded_harness_id(id) {
-            return None;
-        }
-        let blocks = Sha256::digest(message.get("content")?.to_string()).into();
-        Some(Self {
-            envelope_id: id.to_owned(),
-            blocks,
-        })
     }
 }
 
@@ -151,16 +123,27 @@ impl Translator {
             ..Self::default()
         };
         translator.root.tools.plan = history.plan;
+        translator.shells = history.shells;
         translator.subagents = history.subagents;
         translator.children = history.children;
         translator
     }
 
+    pub(super) fn session_changed(&mut self, id: &str) {
+        if !self.harness_session.is_empty() && self.harness_session != id {
+            self.subagents = Subagents::default();
+            self.children.clear();
+        }
+        self.harness_session = id.to_owned();
+    }
+
     pub(super) fn into_history(mut self) -> History {
         self.subagents.retain_known();
         self.children.retain(|id, _| self.subagents.announced(id));
+        self.shells.retain_running();
         History {
             plan: self.root.tools.plan,
+            shells: self.shells,
             subagents: self.subagents,
             children: self.children,
         }
@@ -171,10 +154,16 @@ impl Translator {
         inspect_fields(message, "Claude message", ENVELOPE_FIELDS, &mut out);
         if !message["parent_tool_use_id"].is_null() && parent_tool(message).is_none() {
             out.notices.push(Notice::MissingData("parent tool call id"));
+            if message["type"] == "control_request" {
+                self.permission(message, &mut out);
+            }
             return out;
         }
         match string(message, "type") {
             Some("system") => self.system(message, &mut out),
+            Some("conversation_reset") if parent_tool(message).is_none() => {
+                self.reset_conversation(message, &mut out);
+            }
             Some("result") if parent_tool(message).is_none() => self.result(message, &mut out),
             Some("control_request") => self.permission(message, &mut out),
             Some("control_cancel_request") => {
@@ -196,6 +185,26 @@ impl Translator {
                 .push(Notice::UnknownMessage("Claude message type")),
         }
         out
+    }
+
+    fn reset_conversation(&mut self, frame: &Value, out: &mut Translation) {
+        let Some(id) = string(frame, "new_conversation_id")
+            .filter(|id| crate::thread_log::bounded_harness_id(id))
+        else {
+            out.notices.push(Notice::MissingData("new conversation id"));
+            return;
+        };
+        if self.last_clear.as_deref() == Some(id) {
+            return;
+        }
+        self.last_clear = Some(id.into());
+        self.root = Conversation::default();
+        out.events.extend(self.shells.disconnect());
+        self.children.clear();
+        self.subagents = Subagents::default();
+        self.answer = answer::Answer::default();
+        self.provider = result::ProviderStatus::default();
+        out.events.push(ThreadEvent::HarnessConversationCleared);
     }
 
     fn tool_progress(&self, frame: &Value, out: &mut Translation) {
@@ -221,11 +230,31 @@ impl Translator {
         {
             return;
         }
-        let Some(parent) = parent_tool(frame) else {
-            self.retracted.remember(frame);
-            self.root.translate(frame, None, &mut self.subagents, out);
+        let stable = string(frame, "agent_id").and_then(|id| self.subagents.task_owner(id));
+        let reported = parent_tool(frame);
+        if stable.is_none() && reported.is_none() && !frame["agent_id"].is_null() {
+            out.notices
+                .push(Notice::MissingData("native task ownership"));
+            return;
+        }
+        let parent = stable.or(reported).map(str::to_owned);
+        let Some(parent) = parent.as_deref() else {
+            if self.status.compaction_stream(frame, out) {
+                return;
+            }
+            self.root.translate(
+                frame,
+                None,
+                &mut self.subagents,
+                Some(&mut self.shells),
+                out,
+            );
             for event in &out.events {
-                self.answer.observe(event);
+                if let ThreadEvent::AnswerRetracted { id } = event {
+                    self.answer.retract(std::slice::from_ref(id));
+                } else {
+                    self.answer.observe(event);
+                }
             }
             return;
         };
@@ -244,7 +273,7 @@ impl Translator {
         self.subagents.progress(&id, out);
         let child = self.children.entry(id.clone()).or_default();
         let mut activity = Translation::default();
-        child.translate(frame, Some(&id), &mut self.subagents, &mut activity);
+        child.translate(frame, Some(&id), &mut self.subagents, None, &mut activity);
         out.events.extend(
             activity
                 .events
@@ -256,133 +285,9 @@ impl Translator {
         if frame["type"] == "user" {
             for block in blocks(&frame["message"]).filter(|block| block["type"] == "tool_result") {
                 if self.root.tools.is_permission_tool(block) {
-                    self.root
-                        .tool_result(block, &Value::Null, false, &mut self.subagents, out);
+                    self.root.tool_result(block, &mut self.subagents, out);
                 }
             }
-        }
-    }
-}
-
-impl Conversation {
-    fn translate(
-        &mut self,
-        frame: &Value,
-        parent: Option<&str>,
-        subagents: &mut Subagents,
-        out: &mut Translation,
-    ) {
-        let message = &frame["message"];
-        match string(frame, "type") {
-            Some("stream_event") => {
-                if frame["event"]["type"] == "message_start" {
-                    self.observe_model(&frame["event"]["message"], parent, out);
-                }
-                self.stream
-                    .translate(frame, &mut self.tools, &mut self.usage, out);
-                let event = &frame["event"];
-                let block = &event["content_block"];
-                if event["type"] == "content_block_start"
-                    && block["type"] == "tool_use"
-                    && string(block, "name").is_some_and(tools::is_subagent)
-                    && let Some(id) = string(block, "id").filter(|id| !id.is_empty())
-                {
-                    subagents.announce(id, parent, &block["input"], out);
-                }
-            }
-            Some("assistant") => self.assistant(frame, parent, subagents, out),
-            Some("user") => {
-                inspect_fields(message, "user message", &["role", "content", "id"], out);
-                let metadata = frame
-                    .get("toolUseResult")
-                    .unwrap_or(&frame["tool_use_result"]);
-                let metadata = if blocks(message)
-                    .filter(|block| block["type"] == "tool_result")
-                    .count()
-                    == 1
-                {
-                    metadata
-                } else {
-                    &Value::Null
-                };
-                for block in blocks(message) {
-                    if string(block, "type") == Some("tool_result") {
-                        self.tool_result(block, metadata, parent.is_some(), subagents, out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn assistant(
-        &mut self,
-        frame: &Value,
-        parent: Option<&str>,
-        subagents: &mut Subagents,
-        out: &mut Translation,
-    ) {
-        let message = &frame["message"];
-        if let Some(identity) = AssistantFrame::identity(frame, message)
-            && !self.assistant_frames.insert(identity)
-        {
-            return;
-        }
-        inspect_fields(message, "assistant message", MESSAGE_FIELDS, out);
-        if !frame["error"].is_null() || result::synthetic(message) {
-            if !frame["error"].is_null() {
-                self.assistant_error = Some(result::ApiFailure::from_assistant(frame));
-            }
-            out.notices
-                .push(Notice::UnknownMessage("provider error assistant"));
-            return;
-        }
-        self.observe_model(message, parent, out);
-        let content = message["content"].as_array().map_or(&[][..], Vec::as_slice);
-        let mut matched = HashSet::new();
-        let positioned = self.stream.positions_match(message, content);
-        for (position, block) in content.iter().enumerate() {
-            if self.tools.hosted_result(block, out) {
-                continue;
-            }
-            self.stream.complete_text(
-                message,
-                (block, position as u64, content.len() == 1, positioned),
-                &mut matched,
-                out,
-            );
-            if matches!(string(block, "type"), Some("tool_use" | "server_tool_use"))
-                && let Some((id, name)) = self.tools.complete(block, out)
-                && tools::is_subagent(&name)
-            {
-                subagents.announce(&id.0, parent, &block["input"], out);
-            }
-        }
-    }
-
-    fn observe_model(&mut self, message: &Value, parent: Option<&str>, out: &mut Translation) {
-        if let Some(model) = self.usage.observe(message)
-            && parent.is_none()
-        {
-            out.events.push(ThreadEvent::ThreadModelReported {
-                model: model.to_owned(),
-            });
-        }
-    }
-
-    fn tool_result(
-        &mut self,
-        block: &Value,
-        metadata: &Value,
-        partial: bool,
-        subagents: &mut Subagents,
-        out: &mut Translation,
-    ) {
-        if partial {
-            self.tools.ensure_result_call(block, out);
-        }
-        if let Some((id, failed)) = self.tools.finish(block, metadata, out) {
-            subagents.tool_result(&id.0, failed, block, metadata, out);
         }
     }
 }
@@ -391,20 +296,36 @@ impl Translator {
     fn system(&mut self, frame: &Value, out: &mut Translation) {
         let root = parent_tool(frame).is_none();
         match string(frame, "subtype") {
-            Some("status") if root && frame["status"] == "compacting" => {
-                self.status.compacting(out);
-            }
+            Some("status") if root => self.status.compact_status(frame, out),
+            Some("permission_denied") => self.harness_denial(frame, out),
             Some("compact_boundary") if root => self.status.compacted(frame, out),
             Some("model_refusal_fallback") if root => {
-                let retracted = self.retracted.apply(frame, &mut self.root.tools, out);
-                let retracted = self.root.stream.retract_answers(&retracted);
+                let retracted = self.root.withdraw(frame, out);
                 if !retracted.is_empty() {
                     self.answer.retract(&retracted);
-                    self.root.assistant_error = None;
                     out.events.push(ThreadEvent::ModelRefusalRetried {
                         retracted,
                         continued: false,
                     });
+                }
+            }
+            Some("model_refusal_fallback") => {
+                if let Some(id) = parent_tool(frame).map(|id| self.subagents.resolve(id))
+                    && let Some(child) = self.children.get_mut(id)
+                {
+                    let mut activity = Translation::default();
+                    let retracted = child.withdraw(frame, &mut activity);
+                    activity.events.extend(
+                        retracted
+                            .into_iter()
+                            .map(|id| ThreadEvent::AnswerRetracted { id }),
+                    );
+                    out.events.extend(
+                        activity
+                            .events
+                            .into_iter()
+                            .map(|event| child_entry(id, event)),
+                    );
                 }
             }
             Some("init" | "hook_started" | "hook_response" | "status") => {}
@@ -414,9 +335,22 @@ impl Translator {
                     out.notices.push(Notice::ApiRetry(retry));
                 }
             }
-            Some("background_tasks_changed") => self.subagents.background_tasks(frame),
+            Some("background_tasks_changed") => {
+                self.shells.roster(frame, out);
+                self.subagents.background_tasks(frame);
+            }
             Some("task_started" | "task_progress" | "task_notification" | "task_updated") => {
-                self.subagents.task(frame, out);
+                self.shells.report(frame, &self.root.tools, out);
+                if let Some(task) =
+                    crate::claude::task_completion::TaskCompletion::from_frame(frame)
+                    && let Some(event) = self.shells.finish(&task)
+                {
+                    out.events.push(event);
+                }
+                let resuming = string(frame, "tool_use_id")
+                    .is_some_and(|tool| self.root.tools.is_resuming_agent(tool));
+                self.subagents
+                    .task(frame, &self.harness_session, resuming, out);
             }
             _ => out.notices.push(Notice::UnknownMessage("system subtype")),
         }
@@ -460,6 +394,14 @@ impl Translator {
         self.subagents.unfinished_background()
     }
 
+    pub(super) fn unfinished_shells(&self) -> Vec<ToolCallId> {
+        self.shells.running()
+    }
+
+    pub(super) fn cancelling(&mut self) {
+        self.status.cancelling();
+    }
+
     pub(super) fn finish(&mut self, reason: StopReason) -> Vec<ThreadEvent> {
         let mut out = Translation::default();
         self.status.settle(reason, &mut out);
@@ -470,7 +412,14 @@ impl Translator {
         if let Some(usage) = self.root.usage.result(frame, out) {
             out.events.push(ThreadEvent::Usage(usage));
         }
-        let (reason, detail) = result::stop(frame, self.root.assistant_error, &self.provider, out);
+        let (mut reason, mut detail) =
+            result::stop(frame, self.root.assistant_error, &self.provider, out);
+        if reason == StopReason::Completed
+            && let Some(failure) = self.status.failed_command(frame)
+        {
+            reason = StopReason::Failed;
+            detail = Some(failure);
+        }
         self.status.settle(reason, out);
         if reason == StopReason::Completed
             && let Some(suffix) =

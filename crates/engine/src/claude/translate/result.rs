@@ -103,6 +103,8 @@ pub(super) fn synthetic(message: &Value) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ApiFailure {
     Authentication,
+    AccessDenied,
+    OrganizationDenied,
     Model,
     Limit,
     Temporary,
@@ -112,17 +114,25 @@ pub(super) enum ApiFailure {
 
 impl ApiFailure {
     pub(super) fn from_assistant(frame: &Value) -> Self {
+        if frame["api_error_status"] == 403 && frame["error"] == "oauth_org_not_allowed" {
+            return Self::OrganizationDenied;
+        }
+        if let Some(failure) = Self::from_status(frame) {
+            return failure;
+        }
         match string(frame, "error") {
             Some("authentication_failed") => Self::Authentication,
+            Some("oauth_org_not_allowed") => Self::OrganizationDenied,
             Some("model_not_found") => Self::Model,
             Some("rate_limit") => Self::Limit,
-            _ => Self::from_status(frame).unwrap_or(Self::Unspecified),
+            _ => Self::Unspecified,
         }
     }
 
     fn from_status(frame: &Value) -> Option<Self> {
         match frame["api_error_status"].as_u64()? {
             401 => Some(Self::Authentication),
+            403 => Some(Self::AccessDenied),
             404 => Some(Self::Model),
             429 => Some(Self::Limit),
             529 => Some(Self::Overloaded),
@@ -137,6 +147,10 @@ impl ApiFailure {
             Self::Authentication => {
                 "Claude Code is not signed in or could not authenticate. Open Claude Code, check your sign-in, then resend your message."
             }
+            Self::AccessDenied => "Claude Code reported that the provider refused access.",
+            Self::OrganizationDenied => {
+                "Claude Code reported that the signed-in organization is not allowed to use this service."
+            }
             Self::Model => {
                 "Claude Code could not use the requested model. Check the model selected in Claude Code, then resend your message."
             }
@@ -149,9 +163,7 @@ impl ApiFailure {
             Self::Overloaded => {
                 "Claude Code's model is temporarily overloaded. Try again in a moment."
             }
-            Self::Unspecified => {
-                "Claude Code reported a turn error. Check Claude Code and resend your message."
-            }
+            Self::Unspecified => "Claude Code ended the turn without a recognized failure reason.",
         }
     }
 }
@@ -194,25 +206,39 @@ impl ProviderStatus {
     }
 
     fn failure(&self, frame: &Value, assistant_error: Option<ApiFailure>) -> Option<ApiFailure> {
-        ApiFailure::from_status(frame)
-            .or(assistant_error)
-            .or_else(|| {
-                let failed = frame["terminal_reason"] == "api_error"
-                    || frame["is_error"] == true
-                    || frame["subtype"] == "error_during_execution";
-                failed.then(|| {
-                    if string(frame, "result").is_some_and(signed_out_diagnostic) {
-                        return ApiFailure::Authentication;
-                    }
-                    match self.retry_status {
-                        _ if self.limit_rejected => ApiFailure::Limit,
-                        Some(429) => ApiFailure::Limit,
-                        Some(529) => ApiFailure::Overloaded,
-                        Some(500..=599) => ApiFailure::Temporary,
-                        _ => ApiFailure::Unspecified,
-                    }
-                })
+        let status = ApiFailure::from_status(frame);
+        let result = string(frame, "result").unwrap_or_default().trim_start();
+        let failed = status.is_some()
+            || assistant_error.is_some()
+            || frame["is_error"] == true
+            || frame["terminal_reason"] == "api_error"
+            || frame["subtype"] == "error_during_execution";
+        if failed && signed_out_diagnostic(result) {
+            return Some(ApiFailure::Authentication);
+        }
+        if status == Some(ApiFailure::AccessDenied)
+            || (failed && result.starts_with("Failed to authenticate. API Error: 403 "))
+        {
+            return Some(if assistant_error == Some(ApiFailure::OrganizationDenied)
+                || result.starts_with("Failed to authenticate. API Error: 403 Your organization does not have access")
+            {
+                ApiFailure::OrganizationDenied
+            } else {
+                ApiFailure::AccessDenied
+            });
+        }
+        status.or(assistant_error).or_else(|| {
+            let failed = frame["terminal_reason"] == "api_error"
+                || frame["is_error"] == true
+                || frame["subtype"] == "error_during_execution";
+            failed.then_some(match self.retry_status {
+                _ if self.limit_rejected => ApiFailure::Limit,
+                Some(429) => ApiFailure::Limit,
+                Some(529) => ApiFailure::Overloaded,
+                Some(500..=599) => ApiFailure::Temporary,
+                _ => ApiFailure::Unspecified,
             })
+        })
     }
 
     fn limit_window(&self) -> Option<ThreadEvent> {
@@ -235,6 +261,7 @@ pub(super) fn stop(
     let subtype = string(frame, "subtype");
     let terminal = string(frame, "terminal_reason");
     let failure = provider.failure(frame, assistant_error);
+    let terminal_detail = terminal_failure(terminal);
     let reason = match (subtype, string(frame, "stop_reason"), terminal) {
         (
             _,
@@ -242,25 +269,25 @@ pub(super) fn stop(
             Some("interrupted" | "aborted" | "aborted_streaming" | "aborted_tools" | "cancelled"),
         )
         | (Some("error_interrupted"), _, _) => StopReason::Cancelled,
-        (Some("error_max_turns"), _, _) => StopReason::MaxTurnRequests,
-        (_, Some("model_context_window_exceeded"), _) => StopReason::ContextWindowExceeded,
+        (Some("error_max_turns"), _, _) | (_, _, Some("max_turns")) => StopReason::MaxTurnRequests,
+        (_, Some("model_context_window_exceeded"), _) | (_, _, Some("prompt_too_long")) => {
+            StopReason::ContextWindowExceeded
+        }
+        _ if failure == Some(ApiFailure::Limit)
+            || (terminal == Some("blocking_limit") && provider.limit_rejected) =>
+        {
+            StopReason::UsageLimit
+        }
+        _ if failure.is_some() || terminal_detail.is_some() => StopReason::Failed,
         (_, Some("max_tokens"), _) => StopReason::MaxTokens,
-        _ if failure == Some(ApiFailure::Limit) => StopReason::UsageLimit,
-        _ if failure.is_some() => StopReason::Failed,
         (_, Some("refusal"), _) => StopReason::Refusal,
         (Some("success"), _, _) => StopReason::Completed,
-        (
-            Some(
-                "error_during_execution"
-                | "error_max_budget_usd"
-                | "error_max_structured_output_retries",
-            ),
-            _,
-            _,
-        ) => StopReason::Failed,
         _ => {
             out.notices.push(Notice::UnknownMessage("result subtype"));
-            if frame["is_error"] == false && frame["stop_reason"] == "end_turn" {
+            if frame["is_error"] == false
+                && frame["stop_reason"] == "end_turn"
+                && subtype.is_none_or(|subtype| !subtype.starts_with("error"))
+            {
                 StopReason::Completed
             } else {
                 StopReason::Failed
@@ -275,9 +302,38 @@ pub(super) fn stop(
         let failure = failure.unwrap_or(ApiFailure::Unspecified);
         let kind =
             (failure == ApiFailure::Authentication).then_some(avcode_events::TurnFailure::SignIn);
-        crate::driver::DriverError::classified(failure.detail(), kind)
+        let detail = if failure == ApiFailure::Unspecified {
+            terminal_detail.unwrap_or(failure.detail())
+        } else {
+            failure.detail()
+        };
+        crate::driver::DriverError::classified(detail, kind)
     });
     (reason, detail)
+}
+
+fn terminal_failure(terminal: Option<&str>) -> Option<&'static str> {
+    Some(match terminal? {
+        "completed" | "tool_deferred" | "background_requested" => return None,
+        "blocking_limit" => "Claude Code stopped at a limit it did not identify.",
+        "rapid_refill_breaker" => {
+            "Claude Code stopped because its context refilled too quickly after compaction."
+        }
+        "malformed_tool_use_exhausted" => {
+            "Claude Code stopped after repeated malformed tool calls."
+        }
+        "budget_exhausted" => "Claude Code exhausted this turn's budget.",
+        "structured_output_retry_exhausted" => {
+            "Claude Code could not produce the requested structured output."
+        }
+        "tool_deferred_unavailable" => "Claude Code could not resume a deferred tool call.",
+        "turn_setup_failed" => "Claude Code could not start the turn.",
+        "image_error" => "Claude Code could not process an image in the conversation.",
+        "model_error" => "Claude Code stopped after a model error.",
+        "api_error" => "Claude Code stopped after an API error.",
+        "hook_stopped" | "stop_hook_prevented" => "A Claude Code hook stopped the turn.",
+        _ => return Some(ApiFailure::Unspecified.detail()),
+    })
 }
 
 pub(in crate::claude) fn signed_out_diagnostic(text: &str) -> bool {

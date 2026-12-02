@@ -13,8 +13,28 @@ use super::{
 };
 
 impl Translator {
+    pub(super) fn harness_denial(&mut self, frame: &Value, out: &mut Translation) {
+        let owner = parent_tool(frame)
+            .map(|id| self.subagents.resolve(id))
+            .or_else(|| self.subagents.task_owner(string(frame, "agent_id")?))
+            .map(str::to_owned);
+        if let Some(id) = owner {
+            if let Some(event) = self
+                .children
+                .get_mut(&id)
+                .and_then(|child| child.tools.harness_denial(frame))
+            {
+                out.events.push(child_entry(&id, event));
+            }
+        } else if frame["agent_id"].is_null() {
+            out.events.extend(self.root.tools.harness_denial(frame));
+        }
+    }
+
     pub(super) fn permission(&mut self, frame: &Value, out: &mut Translation) {
-        let Some(request_id) = string(frame, "request_id").filter(|id| !id.is_empty()) else {
+        let Some(request_id) =
+            string(frame, "request_id").filter(|id| crate::thread_log::bounded_harness_id(id))
+        else {
             out.notices.push(Notice::MissingData("control request id"));
             return;
         };
@@ -23,13 +43,9 @@ impl Translator {
             return;
         }
         let request = &frame["request"];
-        if [
-            string(frame, "parent_tool_use_id"),
-            string(request, "tool_use_id"),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|id| !id.is_empty() && !crate::thread_log::bounded_harness_id(id))
+        if (!frame["parent_tool_use_id"].is_null() && parent_tool(frame).is_none())
+            || string(request, "tool_use_id")
+                .is_some_and(|id| !id.is_empty() && !crate::thread_log::bounded_harness_id(id))
         {
             out.action = Some(Action::UnsupportedControl(request_id.to_owned()));
             return;

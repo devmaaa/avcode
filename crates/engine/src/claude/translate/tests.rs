@@ -178,10 +178,7 @@ fn result_errors_and_interruption_keep_their_stop_reason() {
         error.ended,
         Some((
             StopReason::Failed,
-            Some(
-                "Claude Code reported a turn error. Check Claude Code and resend your message."
-                    .into()
-            )
+            Some("Claude Code ended the turn without a recognized failure reason.".into())
         ))
     );
     assert!(

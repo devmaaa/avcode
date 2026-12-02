@@ -1,5 +1,10 @@
 //! Routes Claude stdout for as long as the process is live.
 
+use super::activity::{Activity, Attribution};
+use super::{LateOutput, reports};
+use std::mem;
+use std::sync::atomic::Ordering;
+
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
@@ -24,7 +29,10 @@ pub(super) struct Router {
     attached: bool,
     startup_modes: Vec<StartupMode>,
     startup_bytes: usize,
-    late: crate::late_frames::Sender<Value>,
+    startup_settings: Option<&'static str>,
+    registration: Option<String>,
+    late: crate::late_frames::Sender<LateOutput>,
+    activity: Activity,
     expected_mode: watch::Receiver<Mode>,
 }
 
@@ -40,7 +48,7 @@ impl Router {
         replies: watch::Sender<Option<ControlReply>>,
         session_id: String,
         expected_mode: watch::Receiver<Mode>,
-        late: crate::late_frames::Sender<Value>,
+        late: crate::late_frames::Sender<LateOutput>,
     ) -> Self {
         Self {
             input,
@@ -54,9 +62,17 @@ impl Router {
             attached: false,
             startup_modes: Vec::new(),
             startup_bytes: 0,
+            startup_settings: None,
+            registration: None,
             late,
+            activity: Activity::default(),
             expected_mode,
         }
+    }
+
+    pub(super) fn with_registration(mut self, registration: Option<String>) -> Self {
+        self.registration = registration;
+        self
     }
 
     pub(super) async fn attach(&mut self, route: Route) {
@@ -65,7 +81,10 @@ impl Router {
         if let Some(id) = self.pending_session_id.take() {
             self.forward(Frame::SessionChanged(id)).await;
         }
-        for mode in std::mem::take(&mut self.startup_modes) {
+        if let Some(scope) = self.startup_settings.take() {
+            self.forward(Frame::SettingsNotApplied(scope)).await;
+        }
+        for mode in mem::take(&mut self.startup_modes) {
             self.forward(Frame::InitialMode(mode)).await;
         }
     }
@@ -78,33 +97,153 @@ impl Router {
             }
         }
         let value = serde_json::from_slice::<Value>(line).ok();
+        if let Some(value) = &value
+            && self.route_activity(value, line).await?
+        {
+            return Ok(RouteStatus::Continue);
+        }
         let ownership = self.classify(value.as_ref(), line.len() + 1).await;
         if let Some(value) = &value
             && value["parent_tool_use_id"].is_null()
         {
+            if self.session_report(value).await {
+                return Ok(RouteStatus::Continue);
+            }
             if self.control_response(value).await {
                 return Ok(RouteStatus::Continue);
             }
             if let Some(status) = self.inspect_mode(value).await
-                && (matches!(status, RouteStatus::Stop) || value["status"] != "compacting")
+                && (matches!(status, RouteStatus::Stop)
+                    || (value["status"] != "compacting" && value["compact_result"].is_null()))
             {
                 return Ok(status);
             }
         }
+        self.route_output(ownership, line, value.as_ref()).await?;
+        Ok(RouteStatus::Continue)
+    }
+
+    async fn route_activity(&mut self, value: &Value, line: &[u8]) -> Result<bool, ProcessError> {
+        let explicitly_owned = self
+            .route
+            .as_ref()
+            .is_some_and(|route| route.correlation.explicitly_owns(value));
+        if value["type"] == "control_request" && self.activity.holds_output() && !explicitly_owned {
+            self.discard(Some(value)).await?;
+            return Ok(true);
+        }
+        let human_open = self
+            .route
+            .as_ref()
+            .is_some_and(|route| route.correlation.owns_untagged());
+        match self
+            .activity
+            .inspect(value, line, &self.session_id, human_open)
+        {
+            Attribution::Held => {
+                self.charge_held_output(line.len() + 1).await;
+                Ok(true)
+            }
+            Attribution::Confirmed(continuation) => {
+                self.clear_early();
+                self.late.offer(LateOutput::Continuation(continuation));
+                Ok(true)
+            }
+            Attribution::Gap { task, overflow } => {
+                self.clear_early();
+                self.late
+                    .offer(LateOutput::ContinuationGap { task, overflow });
+                Ok(value["origin"]["kind"] == "task-notification")
+            }
+            Attribution::Human(early) => {
+                let no_foreign_origin = value["origin"]["kind"]
+                    .as_str()
+                    .is_none_or(|kind| kind == "human");
+                if (explicitly_owned || human_open && no_foreign_origin)
+                    && let Some(route) = &mut self.route
+                {
+                    route.early = early;
+                }
+                Ok(false)
+            }
+            Attribution::Pass => Ok(false),
+        }
+    }
+
+    async fn charge_held_output(&mut self, bytes: usize) {
+        if let Some(route) = &mut self.route
+            && !route.correlation.ended()
+            && !route.charge(bytes)
+        {
+            self.forward(Frame::BudgetExceeded).await;
+            self.route = None;
+        }
+    }
+
+    async fn route_output(
+        &mut self,
+        ownership: Ownership,
+        line: &[u8],
+        value: Option<&Value>,
+    ) -> Result<(), ProcessError> {
         match ownership {
+            Ownership::Candidate => {
+                if let Some(route) = &mut self.route {
+                    route.early.push(line);
+                }
+            }
+            Ownership::Confirmed => {
+                self.forward_early().await;
+                self.forward(Frame::Output(line.into())).await;
+            }
             Ownership::Owned => self.forward(Frame::Output(line.into())).await,
             Ownership::DidNotStart => self.forward(Frame::DidNotStart).await,
-            Ownership::Started => self.forward(Frame::Started).await,
-            Ownership::Unowned => self.discard(value.as_ref()).await?,
-            Ownership::Marker => {}
+            Ownership::Acknowledged => {
+                self.clear_early();
+                self.forward(Frame::Acknowledged).await;
+            }
+            Ownership::Uncertain => self.forward(Frame::PromptUncertain).await,
+            Ownership::Started => {
+                self.clear_early();
+                self.forward(Frame::Started).await;
+            }
+            Ownership::Unowned | Ownership::Marker => {
+                if value.is_some_and(ends_candidate_prefix) {
+                    self.clear_early();
+                }
+                if ownership == Ownership::Unowned {
+                    self.discard(value).await?;
+                }
+            }
         }
-        Ok(RouteStatus::Continue)
+        Ok(())
+    }
+
+    async fn forward_early(&mut self) {
+        let Some(early) = self.route.as_mut().map(|route| mem::take(&mut route.early)) else {
+            return;
+        };
+        if early.lost {
+            self.forward(Frame::EarlyOutputLost).await;
+        }
+        for bytes in early.frames {
+            self.forward(Frame::Output(bytes)).await;
+        }
+    }
+
+    fn clear_early(&mut self) {
+        if let Some(route) = &mut self.route {
+            route.early = EarlyFrames::default();
+        }
     }
 
     async fn classify(&mut self, value: Option<&Value>, bytes: usize) -> Ownership {
         let Some(route) = &mut self.route else {
             return Ownership::Unowned;
         };
+        if !route.writing.load(Ordering::Acquire) {
+            return Ownership::Unowned;
+        }
         let was_active = !route.correlation.ended();
         let ownership = match value {
             Some(value) => route.correlation.frame(value),
@@ -162,6 +301,29 @@ impl Router {
         true
     }
 
+    async fn session_report(&mut self, value: &Value) -> bool {
+        if value["session_id"] != self.session_id {
+            return false;
+        }
+        if let Some(scope) = reports::settings_warning(value) {
+            if self.is_idle() {
+                self.startup_settings = Some(scope);
+            } else {
+                self.forward(Frame::SettingsNotApplied(scope)).await;
+            }
+            return true;
+        }
+        if let Some(notice) = reports::writes_lost(value, &self.session_id) {
+            if self.is_idle() {
+                self.late.offer(LateOutput::Notice(notice));
+            } else {
+                self.forward(Frame::SessionNotice(notice)).await;
+            }
+            return true;
+        }
+        false
+    }
+
     async fn inspect_mode(&mut self, value: &Value) -> Option<RouteStatus> {
         if string(value, "type") != Some("system") {
             return None;
@@ -169,22 +331,7 @@ impl Router {
         let reported = string(value, "permissionMode");
         let mode = reported.and_then(Mode::reported);
         match string(value, "subtype") {
-            Some("init") => {
-                self.inspect_session_id(value).await;
-                if std::mem::replace(&mut self.first_init, false) {
-                    let report = reported.map_or(StartupMode::Missing, StartupMode::reported);
-                    if !self.attached {
-                        self.startup_modes.push(report);
-                    } else if self.is_idle() {
-                        return Some(self.check_idle_mode(report));
-                    } else {
-                        self.forward(Frame::InitialMode(report)).await;
-                    }
-                } else if let Some(mode) = mode {
-                    return Some(self.route_mode(mode).await);
-                }
-                Some(RouteStatus::Continue)
-            }
+            Some("init") => Some(self.inspect_init(value, reported, mode).await),
             Some("status") if reported.is_some() => {
                 match mode {
                     Some(mode) => return Some(self.route_mode(mode).await),
@@ -202,6 +349,46 @@ impl Router {
         }
     }
 
+    async fn inspect_init(
+        &mut self,
+        value: &Value,
+        reported: Option<&str>,
+        mode: Option<Mode>,
+    ) -> RouteStatus {
+        self.inspect_session_id(value).await;
+        self.inspect_registration(value).await;
+        if !mem::replace(&mut self.first_init, false) {
+            return match mode {
+                Some(mode) => self.route_mode(mode).await,
+                None => RouteStatus::Continue,
+            };
+        }
+        let report = reported.map_or(StartupMode::Missing, StartupMode::reported);
+        if !self.attached {
+            self.startup_modes.push(report);
+        } else if self.is_idle() {
+            return self.check_idle_mode(report);
+        } else {
+            self.forward(Frame::InitialMode(report)).await;
+        }
+        RouteStatus::Continue
+    }
+
+    async fn inspect_registration(&mut self, value: &Value) {
+        if self
+            .registration
+            .as_deref()
+            .is_some_and(|name| reports::mcp_failed(value, name))
+        {
+            self.registration = None;
+            if self.is_idle() {
+                self.late.offer(LateOutput::McpUnavailable);
+            } else {
+                self.forward(Frame::McpUnavailable).await;
+            }
+        }
+    }
+
     async fn inspect_session_id(&mut self, value: &Value) {
         let Some(id) = string(value, "session_id")
             .filter(|id| !id.is_empty() && id.len() <= 256 && *id != self.session_id)
@@ -209,6 +396,7 @@ impl Router {
             return;
         };
         self.notice("init reported a different harness session id");
+        self.activity.reset();
         self.session_id = id.to_owned();
         if self.is_idle() {
             self.pending_session_id = Some(id.to_owned());
@@ -250,13 +438,19 @@ impl Router {
 
     async fn discard(&mut self, value: Option<&Value>) -> Result<(), ProcessError> {
         if let Some(message) = value {
-            if native_output(message) {
-                self.late.offer(message.clone());
+            if native_output(message)
+                && message["session_id"]
+                    .as_str()
+                    .is_none_or(|id| id == self.session_id)
+            {
+                self.late.offer(LateOutput::Wire(message.clone()));
                 return Ok(());
             }
             match string(message, "type") {
                 Some("control_request") => {
-                    if let Some(id) = string(message, "request_id").filter(|id| !id.is_empty()) {
+                    if let Some(id) = string(message, "request_id")
+                        .filter(|id| crate::thread_log::bounded_harness_id(id))
+                    {
                         let reply =
                             if string(&message["request"], "subtype") == Some("can_use_tool") {
                                 protocol::deny_permission(id)
@@ -283,7 +477,7 @@ impl Router {
                 && let Ok(message) = serde_json::from_slice(&line)
                 && native_output(&message)
             {
-                self.late.offer(message);
+                self.late.offer(LateOutput::Wire(message));
             }
         }
     }
@@ -296,13 +490,20 @@ impl Router {
     }
 }
 
+fn ends_candidate_prefix(value: &Value) -> bool {
+    matches!(string(value, "type"), Some("result" | "command_lifecycle"))
+        || !value["user_message_uuid"].is_null()
+        || !value["user_message_uuids"].is_null()
+}
+
 fn native_output(message: &Value) -> bool {
     TaskCompletion::from_frame(message).is_some()
         || (matches!(
             string(message, "type"),
             Some("assistant" | "stream_event" | "user" | "tool_progress")
-        ) && string(message, "parent_tool_use_id")
-            .is_some_and(|id| !id.is_empty() && id.len() <= 256))
+        ) && ["parent_tool_use_id", "agent_id"].into_iter().any(|field| {
+            string(message, field).is_some_and(|id| !id.is_empty() && id.len() <= 256)
+        }))
 }
 
 fn reported_mode(payload: &Value) -> Option<&Value> {
@@ -316,5 +517,27 @@ impl Route {
     fn charge(&mut self, bytes: usize) -> bool {
         self.bytes += bytes;
         self.bytes <= MAX_TURN_BYTES
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct EarlyFrames {
+    pub(super) frames: Vec<Box<[u8]>>,
+    bytes: usize,
+    pub(super) lost: bool,
+}
+
+impl EarlyFrames {
+    pub(super) fn push(&mut self, line: &[u8]) {
+        if self.lost {
+            return;
+        }
+        self.bytes += line.len() + 1;
+        if self.bytes > 512 * 1024 || self.frames.len() == 256 {
+            self.frames.clear();
+            self.lost = true;
+        } else {
+            self.frames.push(line.into());
+        }
     }
 }

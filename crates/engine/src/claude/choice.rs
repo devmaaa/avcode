@@ -35,11 +35,17 @@ impl Connection {
                 .choice_request(|id| protocol::set_model(id, model))
                 .await?;
             self.attempted.model.clone_from(&choice.model);
-            if let Answer::Refused(reason) = answer {
-                events.push(refused(model, None, reason));
+            match answer {
+                Answer::Accepted => {
+                    events.push(ThreadEvent::ReasoningLevelCleared);
+                }
+                Answer::Refused(reason) => events.push(refused(model, None, reason)),
             }
         }
-        if choice.reasoning_level != self.attempted.reasoning_level {
+        if choice.reasoning_level != self.attempted.reasoning_level
+            || (choice.reasoning_level.is_some()
+                && events.contains(&ThreadEvent::ReasoningLevelCleared))
+        {
             let level = choice.reasoning_level.as_deref();
             let answer = self
                 .choice_request(|id| protocol::set_effort(id, level))
@@ -53,7 +59,7 @@ impl Connection {
                         level: level.to_owned(),
                     });
                 }
-                (Answer::Accepted, None) => {}
+                (Answer::Accepted, None) => events.push(ThreadEvent::ReasoningLevelCleared),
                 (Answer::Refused(reason), _) => events.push(refused(None, level, reason)),
             }
         }

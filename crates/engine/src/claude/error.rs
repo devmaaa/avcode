@@ -12,11 +12,14 @@ pub(super) enum Error {
     InitializeTimeout,
     InitializeRejected,
     ModeMismatch,
+    SettingsNotApplied(&'static str),
     ModeNarrower(super::Mode),
     ModeRejected,
     ModeTimeout,
     MissingResume,
     PromptNotStarted,
+    PromptUncertain,
+    PromptUncertainSignIn,
     PromptNotSent(Box<Self>),
     TurnBudget,
     TurnFailed(DriverError),
@@ -32,6 +35,17 @@ impl Error {
                     crate::tool_server::reports_unsupported(line, "--mcp-config")
                         || crate::tool_server::reports_unsupported(line, "--allowedtools")
                 })))
+    }
+
+    pub(super) fn after_possible_delivery(self) -> Self {
+        match &self {
+            Self::Process(error)
+                if process_failure(error) == Some(avcode_events::TurnFailure::SignIn) =>
+            {
+                Self::PromptUncertainSignIn
+            }
+            _ => Self::PromptUncertain,
+        }
     }
 
     pub(super) fn classify_startup(self) -> Self {
@@ -66,6 +80,10 @@ impl Error {
     pub(super) fn into_driver_error(self) -> DriverError {
         let failure = match &self {
             Self::Process(error) => process_failure(error),
+            Self::SettingsNotApplied(_) => Some(avcode_events::TurnFailure::SettingsNotApplied),
+            Self::PromptUncertain | Self::PromptUncertainSignIn => {
+                Some(avcode_events::TurnFailure::PromptUncertain)
+            }
             _ => None,
         };
         let message = match self {
@@ -76,6 +94,7 @@ impl Error {
             Self::ModeMismatch | Self::ModeNarrower(_) => {
                 "Claude Code reported an unexpected permission mode".into()
             }
+            Self::SettingsNotApplied(scope) => format!("Claude Code reported that its {scope} did not apply."),
             Self::ModeRejected => "Claude Code rejected the permission mode".into(),
             Self::ModeTimeout => {
                 "Claude Code did not acknowledge its permission mode (timed out)".into()
@@ -85,6 +104,8 @@ impl Error {
             Self::PromptNotStarted => {
                 "Claude Code acknowledged the prompt without starting a turn".into()
             }
+            Self::PromptUncertain => "avcode could not confirm which prompt Claude Code took up. Check the harness session before deciding whether to send another message.".into(),
+            Self::PromptUncertainSignIn => "avcode could not confirm which prompt Claude Code took up. Claude Code asked you to sign in. Check the harness session before deciding whether to send another message.".into(),
             Self::TurnBudget => "Claude Code exceeded the stdout budget for one turn".into(),
             Self::TurnFailed(error) => return error,
             Self::Saving(error) => return error,

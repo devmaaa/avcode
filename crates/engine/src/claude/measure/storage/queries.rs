@@ -46,7 +46,15 @@ fn pages(store: &Store, connection: &Connection, id: &ThreadId, limit: u32) -> R
     let mut counts = Vec::new();
     let mut before = None;
     loop {
-        let page = store.read_page(id, None, ReplayPage { before, limit })?;
+        let page = store.read_page(
+            id,
+            None,
+            ReplayPage {
+                before,
+                limit,
+                forward: false,
+            },
+        )?;
         let last = page.entries.last().map(|entry| entry.seq);
         let json_bytes = page
             .entries
@@ -93,7 +101,15 @@ pub fn replay_turns(database: &Path, id: &ThreadId) -> Result<Vec<ThreadEvent>> 
     let mut before = None;
     let mut opened = 0;
     loop {
-        let page = store.read_page(id, None, ReplayPage { before, limit: 128 })?;
+        let page = store.read_page(
+            id,
+            None,
+            ReplayPage {
+                before,
+                limit: 128,
+                forward: false,
+            },
+        )?;
         for entry in page.entries.into_iter().rev() {
             opened += usize::from(entry.event.opens_turn());
             entries.push(entry.event);

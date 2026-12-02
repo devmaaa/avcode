@@ -16,6 +16,9 @@ pub(super) struct StatusCards {
     prompt_id: String,
     retry: Option<ApiRetry>,
     compaction: Option<ToolCallId>,
+    completed_compaction: Option<ToolCallId>,
+    compaction_failure: Option<String>,
+    cancelling: bool,
     compactions: usize,
     boundaries: HashSet<String>,
 }
@@ -59,6 +62,8 @@ impl StatusCards {
 
     pub(super) fn compacting(&mut self, out: &mut Translation) {
         if self.compaction.is_none() {
+            self.completed_compaction = None;
+            self.compaction_failure = None;
             let id = self.next_compaction();
             let mut call = ToolCall::new(id.clone(), "Compact context", ToolKind::Think);
             call.status = ToolStatus::InProgress;
@@ -67,35 +72,112 @@ impl StatusCards {
         }
     }
 
+    pub(super) fn cancelling(&mut self) {
+        self.cancelling = true;
+    }
+
+    pub(super) fn compact_status(&mut self, frame: &Value, out: &mut Translation) {
+        match string(frame, "compact_result") {
+            Some("success") if self.completed_compaction.is_none() => {
+                self.finish_compaction(ToolStatus::Completed, out);
+            }
+            Some("failed") if self.cancelling => {
+                self.finish_compaction(ToolStatus::Stopped, out);
+            }
+            Some("failed") => {
+                if self.compaction_failure.is_some() && self.compaction.is_none() {
+                    return;
+                }
+                let failure = crate::question_form::bounded_text(&frame["compact_error"], 2048)
+                    .unwrap_or_else(|| {
+                        "Claude Code reported that context compaction failed.".into()
+                    });
+                self.finish_compaction(ToolStatus::Failed, out);
+                self.compaction_failure = Some(failure.clone());
+                if let Some(ThreadEvent::ToolCallUpdate(update)) = out.events.last_mut() {
+                    update.content = Some(vec![ToolCallContent::Text { text: failure }]);
+                }
+            }
+            None if frame["status"] == "compacting" => self.compacting(out),
+            None if frame.get("status").is_some_and(Value::is_null)
+                && frame["permissionMode"].is_null()
+                && self.compaction.is_some() =>
+            {
+                self.finish_compaction(ToolStatus::Stopped, out);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn compaction_stream(&mut self, frame: &Value, out: &mut Translation) -> bool {
+        let event = &frame["event"];
+        let block = &event["content_block"];
+        let delta = &event["delta"];
+        let compacting = match string(event, "type") {
+            Some("content_block_start") => block["type"] == "compaction",
+            Some("content_block_delta") => delta["type"] == "compaction_delta",
+            _ => false,
+        };
+        if compacting {
+            self.compacting(out);
+        }
+        compacting
+    }
+
     pub(super) fn compacted(&mut self, frame: &Value, out: &mut Translation) {
         if let Some(id) = string(frame, "uuid")
             && !self.boundaries.insert(id.to_owned())
         {
             return;
         }
+        if self.completed_compaction.is_none() {
+            self.finish_compaction(ToolStatus::Completed, out);
+        }
         let metadata = &frame["compact_metadata"];
-        let content = match (
+        let (Some(before), Some(after)) = (
             metadata["pre_tokens"].as_u64(),
             metadata["post_tokens"].as_u64(),
-        ) {
-            (Some(before), Some(after)) => vec![ToolCallContent::Text {
-                text: format!("Context reduced from {before} to {after} tokens."),
-            }],
-            _ => Vec::new(),
+        ) else {
+            return;
         };
-        if let Some(id) = self.compaction.take() {
+        if let Some(id) = self.completed_compaction.take() {
+            let content = vec![ToolCallContent::Text {
+                text: format!("Context reduced from {before} to {after} tokens."),
+            }];
             out.events.push(ThreadEvent::ToolCallUpdate(
-                ToolCallUpdate::new(id)
-                    .status(ToolStatus::Completed)
-                    .content(content),
+                ToolCallUpdate::new(id).content(content),
             ));
-        } else {
-            let mut call =
-                ToolCall::new(self.next_compaction(), "Compact context", ToolKind::Think);
-            call.status = ToolStatus::Completed;
-            call.content = content;
-            out.events.push(ThreadEvent::ToolCall(call));
         }
+    }
+
+    fn finish_compaction(&mut self, status: ToolStatus, out: &mut Translation) {
+        self.compacting(out);
+        if let Some(id) = self.compaction.take() {
+            let (title, message) = match status {
+                ToolStatus::Completed => ("Context compacted", None),
+                ToolStatus::Stopped => ("Context compaction stopped", None),
+                _ => (
+                    "Context compaction failed",
+                    Some("Claude Code did not report that context compaction completed."),
+                ),
+            };
+            let mut update = ToolCallUpdate::new(id.clone()).status(status);
+            update.title = Some(title.into());
+            update.content = message.map(|text| vec![ToolCallContent::Text { text: text.into() }]);
+            out.events.push(ThreadEvent::ToolCallUpdate(update));
+            if status == ToolStatus::Completed {
+                self.completed_compaction = Some(id);
+            }
+        }
+    }
+
+    pub(super) fn failed_command(&self, frame: &Value) -> Option<crate::driver::DriverError> {
+        if frame["local_command"] != "compact" {
+            return None;
+        }
+        self.compaction_failure
+            .as_ref()
+            .map(crate::driver::DriverError::new)
     }
 
     fn next_compaction(&mut self) -> ToolCallId {
@@ -121,15 +203,13 @@ impl StatusCards {
             update.title = Some(title.into());
             out.events.push(ThreadEvent::ToolCallUpdate(update));
         }
-        if let Some(id) = self.compaction.take() {
-            out.events.push(ThreadEvent::ToolCallUpdate(
-                ToolCallUpdate::new(id)
-                    .status(ToolStatus::Failed)
-                    .content(vec![ToolCallContent::Text {
-                        text: "Claude Code did not report that context compaction completed."
-                            .into(),
-                    }]),
-            ));
+        if self.compaction.is_some() {
+            let status = if matches!(reason, StopReason::Cancelled | StopReason::Interrupted) {
+                ToolStatus::Stopped
+            } else {
+                ToolStatus::Failed
+            };
+            self.finish_compaction(status, out);
         }
     }
 }

@@ -9,6 +9,8 @@ use super::translate::string;
 pub(super) struct Correlation {
     pub id: String,
     state: State,
+    queued: bool,
+    competing: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +28,10 @@ pub(super) enum Ownership {
     Marker,
     Started,
     DidNotStart,
+    Acknowledged,
+    Candidate,
+    Confirmed,
+    Uncertain,
 }
 
 impl Correlation {
@@ -33,6 +39,8 @@ impl Correlation {
         Self {
             id,
             state: State::AwaitingStart,
+            queued: false,
+            competing: false,
         }
     }
 
@@ -63,27 +71,79 @@ impl Correlation {
                 }
                 return Ownership::Marker;
             }
+            Some("control_request" | "control_cancel_request") => {
+                return self.attributed(frame);
+            }
             Some("result") if root => {
                 let ownership = self.attributed(frame);
                 if ownership == Ownership::Owned {
+                    let result_only =
+                        matches!(self.state, State::AwaitingStart | State::Open) && !self.competing;
                     self.state = State::Ended;
+                    return if result_only {
+                        Ownership::Confirmed
+                    } else {
+                        Ownership::Owned
+                    };
                 }
-                return ownership;
+                if self.state == State::AwaitingStart
+                    && !self.queued
+                    && !self.competing
+                    && !tagged(frame)
+                {
+                    self.state = State::Ended;
+                    return Ownership::Uncertain;
+                }
+                self.competing = false;
+                return Ownership::Unowned;
             }
-            Some("assistant" | "stream_event" | "user" | "tool_progress" | "rate_limit_event") => {
-                return self.attributed(frame);
+            Some(
+                "assistant" | "stream_event" | "user" | "tool_progress" | "rate_limit_event"
+                | "conversation_reset",
+            ) => {
+                return self.content(frame);
             }
             Some("system")
                 if matches!(
                     string(frame, "subtype"),
-                    Some("api_retry" | "compact_boundary" | "model_refusal_fallback")
-                ) || frame["status"] == "compacting" =>
+                    Some(
+                        "api_retry"
+                            | "compact_boundary"
+                            | "model_refusal_fallback"
+                            | "permission_denied"
+                    )
+                ) || frame["status"] == "compacting"
+                    || !frame["compact_result"].is_null() =>
             {
-                return self.attributed(frame);
+                return self.content(frame);
             }
             _ => {}
         }
         self.untagged()
+    }
+
+    fn content(&mut self, frame: &Value) -> Ownership {
+        let ownership = self.attributed(frame);
+        if self.state != State::AwaitingStart {
+            return ownership;
+        }
+        if tagged(frame) {
+            if ownership == Ownership::Unowned {
+                self.competing = true;
+            } else if !self.competing
+                && frame["parent_tool_use_id"].is_null()
+                && frame["agent_id"].is_null()
+            {
+                self.state = State::Open;
+                return Ownership::Confirmed;
+            }
+            return ownership;
+        }
+        if self.competing || self.queued {
+            Ownership::Unowned
+        } else {
+            Ownership::Candidate
+        }
     }
 
     fn lifecycle(&mut self, frame: &Value) -> Ownership {
@@ -93,7 +153,12 @@ impl Correlation {
                 self.state = State::Open;
                 return Ownership::Started;
             }
+            Some("queued") if matches && self.state == State::AwaitingStart => {
+                self.queued = true;
+                return Ownership::Acknowledged;
+            }
             Some("started") if self.owns_untagged() => self.state = State::Suspended,
+            Some("started") if self.state == State::AwaitingStart => self.competing = true,
             Some("completed" | "cancelled" | "canceled" | "failed")
                 if matches && self.state == State::AwaitingStart =>
             {
@@ -103,6 +168,14 @@ impl Correlation {
             _ => {}
         }
         Ownership::Marker
+    }
+
+    pub(super) fn explicitly_owns(&self, frame: &Value) -> bool {
+        (frame["user_message_uuid"] == self.id
+            || frame["user_message_uuids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &self.id)))
+            && self.attributed(frame) == Ownership::Owned
     }
 
     fn attributed(&self, frame: &Value) -> Ownership {
@@ -119,12 +192,22 @@ impl Correlation {
             || self.owns_untagged(),
             |first| first == &self.id && ids.all(|id| id == &self.id),
         );
-        let foreign_origin = string(&frame["origin"], "kind").is_some_and(|kind| kind != "human");
+        let foreign_origin = foreign_origin(frame);
         if self.state == State::Ended || foreign_origin || !owns_prompt {
             return Ownership::Unowned;
         }
         Ownership::Owned
     }
+}
+
+fn tagged(frame: &Value) -> bool {
+    foreign_origin(frame)
+        || !frame["user_message_uuid"].is_null()
+        || !frame["user_message_uuids"].is_null()
+}
+
+fn foreign_origin(frame: &Value) -> bool {
+    !frame["origin"].is_null() && frame["origin"]["kind"] != "human"
 }
 
 #[cfg(test)]
@@ -158,7 +241,7 @@ mod tests {
             prompt.frame(&json!({
                 "type": "result", "user_message_uuids": ["mine"],
             })),
-            Ownership::Owned
+            Ownership::Confirmed
         );
         assert_eq!(
             prompt.frame(&json!({
@@ -175,7 +258,7 @@ mod tests {
             prompt.frame(&json!({
                 "type": "command_lifecycle", "command_uuid": "mine", "state": "queued",
             })),
-            Ownership::Marker
+            Ownership::Acknowledged
         );
         assert_eq!(
             prompt.frame(&json!({ "type": "assistant" })),
@@ -189,7 +272,7 @@ mod tests {
             prompt.frame(&json!({
                 "type": "result", "user_message_uuid": "mine",
             })),
-            Ownership::Owned
+            Ownership::Confirmed
         );
     }
 }

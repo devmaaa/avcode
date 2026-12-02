@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::Mode;
-use super::connection::{Connection, Frame};
+use super::connection::{Connection, Frame, RoutedPrompt};
 use super::error::Error;
 use super::mode::StartupMode;
 use super::protocol;
@@ -24,6 +24,7 @@ use crate::driver::{
 use crate::question_replies::QuestionReplies;
 
 mod questions;
+mod startup;
 
 const MAX_PERMISSIONS: usize = 32;
 const MAX_NOTICES: usize = 10;
@@ -32,7 +33,7 @@ pub(super) struct Exchange<'a> {
     tool_server: Option<&'a str>,
     turn: &'a Turn,
     session_id: &'a mut String,
-    frames: mpsc::Receiver<Frame>,
+    route: RoutedPrompt,
     queued: VecDeque<Frame>,
     updates: watch::Receiver<PermissionMode>,
     mode: Mode,
@@ -42,6 +43,7 @@ pub(super) struct Exchange<'a> {
     questions: QuestionReplies<String, question::Reply>,
     notices: usize,
     started: bool,
+    acknowledged: bool,
     mode_change_pending: bool,
     progress: Progress,
 }
@@ -50,26 +52,29 @@ impl<'a> Exchange<'a> {
     pub(super) fn new(
         connection: &'a Connection,
         turn: &'a Turn,
-        frames: mpsc::Receiver<Frame>,
+        route: RoutedPrompt,
         history: History,
         prompt_id: &str,
         session_id: &'a mut String,
     ) -> Self {
+        let mut translator = Translator::with_history(history, prompt_id);
+        translator.session_changed(session_id);
         Self {
             connection,
             tool_server: None,
             turn,
             session_id,
-            frames,
+            route,
             queued: VecDeque::new(),
             updates: turn.permission_mode_updates(),
             mode: connection.mode(),
-            translator: Translator::with_history(history, prompt_id),
+            translator,
             replies: JoinSet::new(),
             permissions: HashMap::new(),
             questions: QuestionReplies::default(),
             notices: 0,
             started: false,
+            acknowledged: false,
             mode_change_pending: false,
             progress: Progress::new(),
         }
@@ -82,8 +87,11 @@ impl<'a> Exchange<'a> {
 
     pub(super) async fn run(&mut self, prompt: Value, startup: bool) -> Result<StopReason, Error> {
         self.before_prompt(startup).await?;
-        self.connection.send_prompt(prompt).await?;
+        if !self.write_prompt(prompt).await? {
+            return Ok(StopReason::Cancelled);
+        }
         self.progress.received(self.turn);
+        let ownership_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             let quiet_at = self.progress.deadline(
                 self.turn,
@@ -92,10 +100,13 @@ impl<'a> Exchange<'a> {
             tokio::select! {
                 biased;
                 Ok(()) = self.updates.changed() => self.sync_mode(false).await?,
-                frame = next_frame(&mut self.queued, &mut self.frames) => {
+                frame = next_frame(&mut self.queued, &mut self.route.frames) => {
                     if let Some(reason) = self.read_frame(frame).await? {
                         return Ok(reason);
                     }
+                }
+                () = tokio::time::sleep_until(ownership_deadline), if !self.started => {
+                    return Err(Error::PromptUncertain);
                 }
                 () = progress::until(quiet_at) => self.progress.stalled(self.turn),
                 Some(Ok((request, outcome))) = self.replies.join_next() => {
@@ -107,6 +118,28 @@ impl<'a> Exchange<'a> {
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    async fn write_prompt(&self, prompt: Value) -> Result<bool, Error> {
+        self.turn.may_write_prompt().await.map_err(Error::Saving)?;
+        if self.turn.is_cancelled() {
+            self.turn.prompt_not_written();
+            return Ok(false);
+        }
+        self.route.may_write();
+        self.connection
+            .send_prompt(prompt)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, Error::PromptNotSent(_)) {
+                    self.turn.prompt_not_written();
+                }
+            })
+            .map_err(|error| match error {
+                Error::PromptNotSent(_) => error,
+                _ => error.after_possible_delivery(),
+            })?;
+        Ok(true)
     }
 
     async fn read_frame(&mut self, frame: Option<Frame>) -> Result<Option<StopReason>, Error> {
@@ -122,12 +155,24 @@ impl<'a> Exchange<'a> {
                 }
             }
             Some(Frame::BudgetExceeded) => return Err(Error::TurnBudget),
-            Some(Frame::DidNotStart) => return Err(Error::PromptNotStarted),
+            Some(Frame::DidNotStart) => {
+                self.acknowledge_prompt();
+                return Err(Error::PromptNotStarted);
+            }
+            Some(Frame::Acknowledged) => self.acknowledge_prompt(),
+            Some(Frame::PromptUncertain) => return Err(Error::PromptUncertain),
+            Some(Frame::EarlyOutputLost) => self.turn.emit(ThreadEvent::EngineNotice {
+                text: "Earlier Claude Code output exceeded the amount avcode could hold while confirming the prompt.".into(),
+            }),
+            Some(Frame::SettingsNotApplied(scope)) => return Err(Error::SettingsNotApplied(scope)),
+            Some(Frame::SessionNotice(text)) => self.turn.emit(ThreadEvent::EngineNotice { text: text.into() }),
+            Some(Frame::McpUnavailable) => self.turn.emit(ThreadEvent::ToolServerUnavailable),
             Some(Frame::Started) => self.mark_started(),
             Some(Frame::SessionChanged(id)) => self.save_session(id).await?,
             Some(Frame::InterruptAck(_)) => {}
             Some(Frame::InitialMode(reported)) => self.initial_mode(reported).await?,
             Some(Frame::ReportedMode(reported)) => self.reported_mode(reported).await?,
+            None if !self.started => return Err(self.connection.reader_error().after_possible_delivery()),
             None => return Err(self.connection.reader_error()),
         }
         Ok(None)
@@ -153,50 +198,12 @@ impl<'a> Exchange<'a> {
         Ok(())
     }
 
-    async fn before_prompt(&mut self, startup: bool) -> Result<(), Error> {
-        let confirmed = self.check_queued_modes().await?;
-        match self.sync_mode(startup && !confirmed).await {
-            Err(Error::ModeRejected)
-                if !startup && self.turn.permission_mode() == PermissionMode::FullAccess =>
-            {
-                // Claude may require bypass to be enabled at launch. No prompt
-                // was sent, so a new process can resume with the explicit flag.
-                return Err(Error::PromptNotSent(Box::new(Error::ModeRejected)));
-            }
-            result => result?,
-        }
-        self.check_queued_modes().await?;
-        Ok(())
-    }
-
-    async fn check_queued_modes(&mut self) -> Result<bool, Error> {
-        let mut confirmed = false;
-        while let Some(frame) = self
-            .queued
-            .pop_front()
-            .or_else(|| self.frames.try_recv().ok())
-        {
-            match frame {
-                Frame::InitialMode(reported) => {
-                    self.initial_mode(reported).await?;
-                    confirmed = true;
-                }
-                Frame::ReportedMode(reported) => self.reported_mode(reported).await?,
-                Frame::SessionChanged(id) => self.save_session(id).await?,
-                other => {
-                    self.queued.push_front(other);
-                    break;
-                }
-            }
-        }
-        Ok(confirmed)
-    }
-
     async fn save_session(&mut self, id: String) -> Result<(), Error> {
         self.turn
             .replace_harness_session(id.clone())
             .await
             .map_err(Error::Saving)?;
+        self.translator.session_changed(&id);
         *self.session_id = id;
         Ok(())
     }
@@ -291,7 +298,7 @@ impl<'a> Exchange<'a> {
             tokio::select! {
                 biased;
                 result = &mut reply => return result,
-                frame = self.frames.recv() => {
+                frame = self.route.frames.recv() => {
                     let frame = frame.ok_or_else(|| self.connection.reader_error())?;
                     if matches!(frame, Frame::BudgetExceeded) {
                         return Err(Error::TurnBudget);
@@ -307,6 +314,7 @@ impl<'a> Exchange<'a> {
 
     pub(super) async fn interrupt(&mut self, id: &str, grace: Duration) -> bool {
         self.replies.abort_all();
+        self.translator.cancelling();
         tokio::time::timeout(grace, self.confirm_interrupt(id))
             .await
             .is_ok_and(|confirmed| confirmed)
@@ -328,23 +336,31 @@ impl<'a> Exchange<'a> {
             let frame = tokio::select! {
                 biased;
                 _ = self.updates.changed() => return false,
-                frame = next_frame(&mut self.queued, &mut self.frames) => match frame {
+                frame = next_frame(&mut self.queued, &mut self.route.frames) => match frame {
                     Some(frame) => frame,
                     None => return false,
                 },
             };
             match frame {
                 Frame::InterruptAck(true) => acknowledged = true,
+                Frame::Acknowledged => self.acknowledge_prompt(),
                 Frame::Started => self.mark_started(),
                 Frame::SessionChanged(id) => {
                     if self.save_session(id).await.is_err() {
                         return false;
                     }
                 }
+                Frame::SessionNotice(text) => self
+                    .turn
+                    .emit(ThreadEvent::EngineNotice { text: text.into() }),
+                Frame::McpUnavailable => self.turn.emit(ThreadEvent::ToolServerUnavailable),
                 Frame::InitialMode(_)
+                | Frame::SettingsNotApplied(_)
                 | Frame::ReportedMode(_)
                 | Frame::InterruptAck(false)
                 | Frame::DidNotStart
+                | Frame::PromptUncertain
+                | Frame::EarlyOutputLost
                 | Frame::BudgetExceeded => {
                     return false;
                 }
@@ -367,7 +383,12 @@ impl<'a> Exchange<'a> {
     }
 
     fn mark_started(&mut self) {
-        if !std::mem::replace(&mut self.started, true) {
+        self.started = true;
+        self.acknowledge_prompt();
+    }
+
+    fn acknowledge_prompt(&mut self) {
+        if !std::mem::replace(&mut self.acknowledged, true) {
             self.turn.acknowledge_prompt();
         }
     }
@@ -379,6 +400,8 @@ impl<'a> Exchange<'a> {
         if reason == StopReason::Completed {
             self.turn
                 .keep_native_tools_open(self.translator.unfinished_background());
+            self.turn
+                .keep_root_tools_open(self.translator.unfinished_shells());
         }
         self.translator.into_history()
     }
@@ -389,10 +412,20 @@ impl<'a> Exchange<'a> {
         cancelling: bool,
     ) -> Result<Option<(StopReason, Option<crate::driver::DriverError>)>, Error> {
         self.mark_started();
-        let Ok(value) = serde_json::from_slice(line) else {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
             self.notice(format_args!("invalid JSON"));
             return Ok(None);
         };
+        if value["session_id"]
+            .as_str()
+            .is_some_and(|id| id != self.session_id)
+            && (value["type"] == "conversation_reset"
+                || !value["task_id"].is_null()
+                || !value["parent_tool_use_id"].is_null()
+                || !value["agent_id"].is_null())
+        {
+            return Ok(None);
+        }
         let Translation {
             events,
             notices,

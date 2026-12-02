@@ -1,9 +1,14 @@
 //! Runs Claude's stdout router for the lifetime of the process, even when the
 //! thread task is not running a turn.
 
+mod activity;
+pub(super) mod reports;
 mod routing;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -33,7 +38,7 @@ pub(super) struct Connection {
     replies: watch::Receiver<Option<ControlReply>>,
     /// The model choice last sent to this process, accepted or not.
     pub(super) attempted: avcode_events::ModelChoice,
-    pub(super) late: crate::late_frames::Receiver<Value>,
+    pub(super) late: crate::late_frames::Receiver<LateOutput>,
 }
 
 /// The answer to a control request avcode sent: a mode or a model choice.
@@ -48,9 +53,22 @@ pub(super) struct ControlReply {
 #[derive(Debug)]
 struct Route {
     correlation: Correlation,
+    writing: Arc<AtomicBool>,
     interrupt_id: String,
     bytes: usize,
+    early: routing::EarlyFrames,
     frames: mpsc::Sender<Frame>,
+}
+
+pub(super) struct RoutedPrompt {
+    pub frames: mpsc::Receiver<Frame>,
+    writing: Arc<AtomicBool>,
+}
+
+impl RoutedPrompt {
+    pub(super) fn may_write(&self) {
+        self.writing.store(true, Ordering::Release);
+    }
 }
 
 pub(super) enum Frame {
@@ -58,10 +76,28 @@ pub(super) enum Frame {
     BudgetExceeded,
     InterruptAck(bool),
     DidNotStart,
+    Acknowledged,
+    PromptUncertain,
+    EarlyOutputLost,
+    SettingsNotApplied(&'static str),
+    SessionNotice(&'static str),
+    McpUnavailable,
     Started,
     SessionChanged(String),
     InitialMode(StartupMode),
     ReportedMode(Mode),
+}
+
+#[derive(Debug)]
+pub(super) enum LateOutput {
+    Wire(Value),
+    Notice(&'static str),
+    McpUnavailable,
+    Continuation(activity::Continuation),
+    ContinuationGap {
+        task: Option<String>,
+        overflow: bool,
+    },
 }
 
 impl Connection {
@@ -70,6 +106,7 @@ impl Connection {
         mut reader: Reader,
         mode: Mode,
         session_id: String,
+        registration: Option<String>,
     ) -> Self {
         let (attach, mut attachments) = mpsc::channel::<(Route, oneshot::Sender<()>)>(1);
         let (failed, terminal) = watch::channel(None);
@@ -84,7 +121,8 @@ impl Connection {
             session_id,
             expected_mode,
             late_sender,
-        );
+        )
+        .with_registration(registration);
         let task = tokio::spawn(async move {
             loop {
                 let result = tokio::select! {
@@ -204,12 +242,15 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) async fn route(&self, id: String) -> Result<mpsc::Receiver<Frame>, Error> {
-        let (send, receive) = mpsc::channel(QUEUE);
+    pub(super) async fn route(&self, id: String) -> Result<RoutedPrompt, Error> {
+        let (send, frames) = mpsc::channel(QUEUE);
+        let writing = Arc::new(AtomicBool::new(false));
         let route = Route {
+            writing: writing.clone(),
             interrupt_id: protocol::interrupt_id(&id),
             correlation: Correlation::new(id),
             bytes: 0,
+            early: routing::EarlyFrames::default(),
             frames: send,
         };
         let (ready, attached) = oneshot::channel();
@@ -218,7 +259,7 @@ impl Connection {
             .await
             .map_err(|_| self.reader_error())?;
         attached.await.map_err(|_| self.reader_error())?;
-        Ok(receive)
+        Ok(RoutedPrompt { frames, writing })
     }
 
     pub(super) fn reader_error(&self) -> Error {
@@ -312,7 +353,8 @@ mod tests {
         let (process, reader) = Process::spawn(&ProcessGroups::default(), &mut command).unwrap();
         let release = process.input.clone();
         let mode = avcode_events::PermissionMode::Ask;
-        let mut connection = Connection::new(process, reader, Mode(mode), "session-id".into());
+        let mut connection =
+            Connection::new(process, reader, Mode(mode), "session-id".into(), None);
         connection.initialize().await.unwrap();
         let frames = connection.route("prompt-id".into()).await.unwrap();
         let (output, mut events) = mpsc::unbounded_channel();
@@ -331,6 +373,14 @@ mod tests {
             .run(protocol::prompt("Start", "prompt-id"), true)
             .await
         });
+        let Some(TurnOutput::PromptDispatched(saved)) =
+            tokio::time::timeout(TEST_TIMEOUT, events.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected the durable wake dispatch");
+        };
+        saved.send(true).unwrap();
         assert!(matches!(
             tokio::time::timeout(TEST_TIMEOUT, events.recv())
                 .await
