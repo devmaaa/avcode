@@ -25,8 +25,16 @@ retry. Send in an existing thread and navigation start a save attempt and
 continue without waiting for it; no save runs on the window's thread
 except at platform shutdown. A first message requires its start record on
 disk; if that save fails or has not answered within 350 ms, the message
-stays ready to send. Normal quit saves pending edits. Quitting without
-saving requires an explicit choice.
+stays ready to send. Normal quit saves pending edits and waits for that
+save at most 350 ms: past it, or on a failed save, the person chooses to
+keep avcode open, retry, or quit without saving, and the text stays in
+memory meanwhile; a second quit request while one waits brings the same
+choice. Quitting without saving requires an explicit choice and never
+waits on the writer. Deleting a thread saves the drafts first within the
+same bound; from confirmation until the engine answers, the composers of
+the thread and its children are closed, so no text typed meanwhile can be
+erased. A draft that changed in that interval (restored from disk) is
+kept in the recovery slot instead of being deleted with the thread.
 
 The first database version imports the old flat file once and keeps the
 file intact. Its first message has no known folder or parent and can be

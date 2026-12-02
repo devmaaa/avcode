@@ -35,10 +35,20 @@ sync its directory. The upgrade notice and log give its path.
 If an interruption leaves a finished copy while the store is still old,
 reuse it only if it still matches the old store. A conflict leaves both
 files intact and asks the person to keep the existing copy in another
-folder before retrying. The existing copy stays for the rest of the
-upgrade start and is removed at a later successful open of the compact
-store. A rebuild that runs out of space rolls back, and avcode truncates
-its WAL. The retry message gives the additional space to free.
+folder before retrying. The copy stays for the rest of the upgrade process,
+including retries in that process. At a later start, avcode checks that the
+current store knows every copied thread ID and has reached every copied
+log's last sequence before writing any restart repairs. For threads still
+present it checks the copied entries and originals against the current log.
+Oversized bodies that exceed the comparison budget keep the copy. Migration 017 lets
+the used thread ID record keep the last sequence at deletion. Older
+deletions with an unknown sequence cannot account for a copied log with
+entries. avcode removes a verified copy only after loading the threads and
+committing restart repair. If it cannot verify the copy, the startup notice
+and log give the kept copy's path. The damaged, unavailable and disk-full
+startup messages name any copy still present. A rebuild that runs out of
+space rolls back, and avcode truncates its WAL. The retry message gives the
+additional space to free.
 
 Rebuild the log and originals in one SQLite transaction. Read byte lengths
 before running JSON classification or transferring bodies. Above the
