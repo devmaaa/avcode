@@ -309,3 +309,95 @@ async fn assert_model_reset(reported: &str, restores: bool) {
     };
     assert_eq!(events.contains(&refusal), !restores);
 }
+
+#[tokio::test]
+async fn gap_explicit_reasoning_is_reapplied_after_switching_models() {
+    let configuration = |model: &str, reasoning: &str| {
+        let mut values = options(model);
+        values[1]["currentValue"] = json!(reasoning);
+        json!({"configOptions": values})
+    };
+    let mut replay = Replay::start(|dir| {
+        let mut initial = configuration("fast", "medium");
+        initial["sessionId"] = json!(SESSION);
+        initial["modes"] = json!({"currentModeId":"default","availableModes":[{"id":"default"}]});
+        [
+            initialize(),
+            recording("initialize"),
+            create(dir),
+            response(2, &initial),
+        ]
+        .into_iter()
+        .chain(legacy_mode(3, "default"))
+        .chain([
+            set(4, "effort", "low"),
+            response(4, &configuration("fast", "low")),
+            prompt(5, PROMPT),
+            completed(5),
+        ])
+        .chain(legacy_mode(6, "default"))
+        .chain([
+            set(7, "model", "deep"),
+            response(7, &configuration("deep", "medium")),
+            set(8, "effort", "low"),
+            response(8, &configuration("deep", "low")),
+            prompt(9, "More."),
+            completed(9),
+        ])
+        .collect()
+    })
+    .await;
+    for (model, text) in [("fast", PROMPT), ("deep", "More.")] {
+        replay
+            .engine
+            .send(Command::SetModelChoice {
+                thread: replay.thread.clone(),
+                choice: ModelChoice {
+                    model: Some(model.into()),
+                    reasoning_level: Some("low".into()),
+                },
+                request: None,
+            })
+            .unwrap();
+        replay.prompt(text);
+        assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_model_offer_is_selectable_through_its_own_setter() {
+    let mut replay = Replay::start(|dir| {
+        [
+        initialize(), recording("initialize"), create(dir),
+        response(2, &json!({"sessionId":SESSION,
+            "modes":{"currentModeId":"default","availableModes":[{"id":"default"}]},
+            "models":{"currentModelId":"fast","availableModels":[
+                {"modelId":"fast","name":"Fast"},{"modelId":"deep-high","name":"Deep High"}]}
+        })),
+    ].into_iter().chain(legacy_mode(3, "default"))
+        .chain([
+            expect(4, "session/set_model", &json!({"sessionId":SESSION,"modelId":"deep-high"})),
+            response(4, &json!({})),
+            prompt(5, PROMPT),
+            completed(5),
+        ]).collect()
+    })
+    .await;
+    replay
+        .engine
+        .send(Command::SetModelChoice {
+            thread: replay.thread.clone(),
+            choice: ModelChoice {
+                model: Some("deep-high".into()),
+                reasoning_level: None,
+            },
+            request: None,
+        })
+        .unwrap();
+    replay.prompt(PROMPT);
+    let events = replay.until_end().await;
+    assert_eq!(end(&events, StopReason::Completed), None);
+    assert!(events.contains(&ThreadEvent::ThreadModelReported {
+        model: "deep-high".into()
+    }));
+}

@@ -134,3 +134,52 @@ async fn native_activity_links_distinct_start_and_completion_items() {
         if id == "reader" && title == "reader")));
     assert_eq!(end(&events, StopReason::Completed), None);
 }
+
+#[tokio::test]
+async fn an_anchored_interruption_stops_the_child_tool_and_refuses_its_pending_permission() {
+    let activity = |kind| {
+        frame(&json!({"method":"item/completed","params":{
+            "threadId":SESSION,"turnId":"turn-1","item":{"id":kind,"type":"subAgentActivity",
+                "agentThreadId":"native","kind":kind}
+        }}))
+    };
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        activity("started"),
+        frame(&json!({"method":"item/started","params":{"threadId":"native","turnId":"child-turn",
+            "item":{"id":"cmd","type":"commandExecution","command":"prepare","status":"inProgress"}
+        }})),
+        frame(&json!({"id":"child-permission","method":"item/commandExecution/requestApproval","params":{
+            "threadId":"native","turnId":"child-turn","itemId":"cmd","command":"prepare",
+            "cwd":"{{cwd}}","availableDecisions":["accept","cancel"]
+        }})),
+        activity("interrupted"),
+        json!({"expect":{"id":"child-permission","result":{"decision":"cancel"}}}),
+        turn_end("turn-1", "completed"),
+    ]).await;
+    replay.prompt(PROMPT);
+    let events = replay.until_end().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::Subagent {
+        id, status: SubagentStatus::Cancelled, ..
+    } if id == "native"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::NativeSubagentEntry {
+        id, item: NativeSubagentItem::ToolCallUpdate(update), ..
+    } if id == "native" && update.status == Some(ToolStatus::Stopped)))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ThreadEvent::PermissionResolved {
+            outcome: PermissionOutcome::Cancelled,
+            ..
+        }
+    )));
+    assert_eq!(end(&events, StopReason::Completed), None);
+}

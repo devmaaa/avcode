@@ -411,6 +411,7 @@ async fn final_assistant_replaces_answer_and_reasoning_across_a_tool_row() {
             page: Some(avcode_events::ReplayPage {
                 before: None,
                 limit: 20,
+                forward: false,
             }),
         })
         .unwrap();

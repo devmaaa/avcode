@@ -76,7 +76,7 @@ impl Replay {
         let directory = scratch();
         let path = directory.path().canonicalize().unwrap();
         let executable = prepare_home(&path);
-        let mut plan = plans::plan(&path, &driver, body, wake);
+        let mut plan = plans::plan_with_mode(&path, &driver, mode, body, wake);
         if defer_bridge {
             let first = plan["steps"]
                 .as_array_mut()

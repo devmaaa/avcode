@@ -176,6 +176,7 @@ fn seed_settled_root(path: &Path, reported: bool) -> ThreadId {
                 overview: avcode_events::DelegationOverview {
                     unfinished: 0,
                     results_waiting: usize::from(!reported),
+                    resend_may_repeat: false,
                 },
                 child: None,
             },

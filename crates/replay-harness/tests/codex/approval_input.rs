@@ -131,6 +131,7 @@ async fn a_long_command_approval_keeps_its_review_after_paging() {
             page: Some(ReplayPage {
                 before: Some(seq.next()),
                 limit: 1,
+                forward: false,
             }),
         })
         .unwrap();

@@ -154,7 +154,7 @@ async fn identical_permissions_keep_boundary_request_ids_and_opaque_option_ids()
             steps.push(completed(4));
             turn(dir, &steps)
         },
-        PermissionMode::ReadOnly,
+        PermissionMode::Ask,
     )
     .await;
     replay.prompt(PROMPT);
@@ -316,22 +316,27 @@ async fn a_request_with_only_persistent_options_is_recorded_and_refused() {
 }
 
 #[tokio::test]
-async fn a_read_only_thread_refuses_an_edit_through_the_once_option() {
-    let mut replay = Replay::start_in(|dir| turn(dir, &[
-        recording("permission-allow"),
-        json!({"expect":{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
-        completed(4),
-    ]), PermissionMode::ReadOnly).await;
-    replay.prompt(PROMPT);
-    let events = replay.until_end().await;
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, ThreadEvent::PermissionResolved {
-        by: PermissionResolver::Mode, outcome: PermissionOutcome::Selected { option }, ..
-    } if option.0 == "no"))
-    );
-    assert_eq!(end(&events, StopReason::Completed), None);
+async fn antigravity_read_only_is_rejected_before_starting_a_process() {
+    let directory = tempfile::tempdir().unwrap();
+    let (engine, mut events) = start(config(directory.path())).unwrap();
+    engine
+        .send(Command::StartThread {
+            choice: Default::default(),
+            initial_prompt: Some(PROMPT.into()),
+            request: RequestId(1),
+            driver: DriverSpec::Antigravity,
+            parent: None,
+            working_directory: Some(directory.path().to_str().unwrap().into()),
+            permission_mode: PermissionMode::ReadOnly,
+        })
+        .unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        EngineEvent::CommandRejected {
+            kind: avcode_events::RejectionKind::PermissionModeUnsupported,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

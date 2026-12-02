@@ -379,3 +379,139 @@ async fn assert_warm_default(reported: &str, restores: bool) {
     };
     assert_eq!(events.contains(&refusal), !restores);
 }
+
+#[tokio::test]
+async fn clearing_reasoning_on_the_selected_nondefault_model_uses_its_catalogue_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let chosen = chosen("mini", "high");
+    let cleared = ModelChoice {
+        model: chosen.model.clone(),
+        reasoning_level: None,
+    };
+    let mut steps = handshake();
+    steps.extend(model_list(2));
+    let [open, reply] = open_at(3, "workspace-write", "untrusted", "user", None)
+        .try_into()
+        .unwrap();
+    let mut reply: Value = serde_json::from_str(reply["stdout"].as_str().unwrap()).unwrap();
+    reply["result"]["model"] = json!("large");
+    reply["result"]["reasoningEffort"] = json!("medium");
+    steps.extend([
+        open,
+        frame(&reply),
+        chosen_turn(4, &chosen),
+        turn_reply(4, "turn-1"),
+        turn_end("turn-1", "completed"),
+        chosen_turn(
+            5,
+            &ModelChoice {
+                model: cleared.model.clone(),
+                reasoning_level: Some("low".into()),
+            },
+        ),
+        turn_reply(5, "turn-2"),
+        turn_end("turn-2", "completed"),
+    ]);
+    write_plan(directory.path(), &steps);
+    let (engine, mut events) = launch(directory.path(), Some("0.171.0"));
+    let thread = start_with(&engine, &mut events, directory.path(), chosen).await;
+    let mut replay = Replay {
+        engine,
+        events,
+        thread,
+        seq: Seq::FIRST,
+        directory,
+        catalogues: Vec::new(),
+    };
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    replay
+        .engine
+        .send(Command::SetModelChoice {
+            thread: replay.thread.clone(),
+            choice: cleared,
+            request: None,
+        })
+        .unwrap();
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn an_incomplete_catalogue_is_visible_but_a_later_connection_refreshes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let [request, first_page] = model_list(2).try_into().unwrap();
+    let mut first: Value = serde_json::from_str(first_page["stdout"].as_str().unwrap()).unwrap();
+    first["result"]["nextCursor"] = json!("next");
+    first["result"]["data"].as_array_mut().unwrap().truncate(1);
+    let mut partial = handshake();
+    partial.extend([
+        request,
+        frame(&first),
+        expect(
+            "model/list",
+            3,
+            json!({"includeHidden":false,"cursor":"next"}),
+        ),
+        frame(&json!({"id":3,"error":{"code":-32603,"message":"page unavailable"}})),
+    ]);
+    partial.extend(open_at(4, "workspace-write", "untrusted", "user", None));
+    partial.extend([
+        turn(5, PROMPT),
+        turn_reply(5, "turn-1"),
+        turn_end("turn-1", "completed"),
+    ]);
+    write_plan(directory.path(), &partial);
+    let (engine, mut events) = launch(directory.path(), Some("0.171.0"));
+    let thread = start_with(
+        &engine,
+        &mut events,
+        directory.path(),
+        ModelChoice::default(),
+    )
+    .await;
+    let mut replay = Replay {
+        engine,
+        events,
+        thread,
+        seq: Seq::FIRST,
+        directory,
+        catalogues: Vec::new(),
+    };
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    assert_eq!(
+        codex_catalogue(&listed(&replay.engine, &mut replay.events).await)
+            .unwrap()
+            .models
+            .len(),
+        1
+    );
+
+    let mut complete = handshake();
+    complete.extend(model_list(2));
+    complete.extend(open_at(3, "workspace-write", "untrusted", "user", None));
+    complete.extend([
+        turn(4, PROMPT),
+        turn_reply(4, "turn-new"),
+        turn_end("turn-new", "completed"),
+    ]);
+    write_plan(replay.directory.path(), &complete);
+    replay.thread = start_with(
+        &replay.engine,
+        &mut replay.events,
+        replay.directory.path(),
+        ModelChoice::default(),
+    )
+    .await;
+    replay.seq = Seq::FIRST;
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    assert_eq!(
+        codex_catalogue(&listed(&replay.engine, &mut replay.events).await)
+            .unwrap()
+            .models
+            .len(),
+        2
+    );
+}

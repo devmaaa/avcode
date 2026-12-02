@@ -166,3 +166,61 @@ async fn a_refused_model_and_level_leave_the_turn_running() {
     };
     assert_eq!(*reason, StopReason::Completed);
 }
+
+#[tokio::test]
+async fn clearing_the_level_records_that_the_previous_level_is_unknown() {
+    let [pin, pinned] = set_effort("max", json!({"subtype":"success","response":{}}));
+    let mut replay = Replay::start(&[
+        pin,
+        pinned,
+        message(PROMPT),
+        started("prompt"),
+        modes::success(),
+        json!({"expect":{"type":"control_request","request_id":"avcode-set-choice-{{clearEffort}}",
+            "request":{"subtype":"apply_flag_settings","settings":{"effortLevel":null}}
+        }}),
+        reply(
+            "{{clearEffort}}",
+            json!({"subtype":"success","response":{}}),
+        ),
+        offer("Use the default.", "second"),
+        started("second"),
+        modes::success(),
+    ])
+    .await;
+    replay
+        .engine
+        .send(Command::SetModelChoice {
+            thread: replay.thread.clone(),
+            choice: ModelChoice {
+                model: None,
+                reasoning_level: Some("max".into()),
+            },
+            request: None,
+        })
+        .unwrap();
+    replay.prompt(PROMPT);
+    assert!(
+        replay
+            .until_end()
+            .await
+            .contains(&ThreadEvent::ReasoningLevelReported {
+                level: "max".into(),
+            })
+    );
+    replay
+        .engine
+        .send(Command::SetModelChoice {
+            thread: replay.thread.clone(),
+            choice: ModelChoice::default(),
+            request: None,
+        })
+        .unwrap();
+    replay.prompt("Use the default.");
+    assert!(
+        replay
+            .until_end()
+            .await
+            .contains(&ThreadEvent::ReasoningLevelCleared)
+    );
+}

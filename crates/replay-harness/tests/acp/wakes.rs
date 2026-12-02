@@ -21,7 +21,7 @@ async fn an_acp_wake_is_delivered_after_the_prompt_reply() {
 }
 
 #[tokio::test]
-async fn an_acp_wake_is_delivered_on_its_first_update_before_the_reply() {
+async fn an_unattributed_update_cannot_acknowledge_an_acp_wake() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let mut steps = wake_plan(path);
@@ -35,14 +35,18 @@ async fn an_acp_wake_is_delivered_on_its_first_update_before_the_reply() {
     let root = seed_completed_cohort(path);
     let (engine, mut events) = start(config(path)).unwrap();
     deliver(&engine, &root);
+    let mut delivered = false;
     loop {
         if let EngineEvent::Thread { thread, entry } = next(&mut events).await
             && thread == root
-            && matches!(entry.event, ThreadEvent::DelegationWakeChanged(wake) if wake.state == WakeState::Delivered)
         {
-            break;
+            delivered |= matches!(&entry.event, ThreadEvent::DelegationWakeChanged(wake) if wake.state == WakeState::Delivered);
+            if matches!(entry.event, ThreadEvent::MessageChunk { .. }) {
+                break;
+            }
         }
     }
+    assert!(!delivered);
     engine
         .send(Command::CancelTurn {
             thread: root.clone(),
@@ -113,6 +117,7 @@ async fn a_restart_recovers_a_running_child_while_discovery_remains_blocked() {
             DelegationOverview {
                 unfinished: 1,
                 results_waiting: 0,
+                resend_may_repeat: false,
             },
             Vec::new(),
         )
@@ -343,6 +348,7 @@ fn save_unacknowledged_claim(path: &Path, root: &ThreadId) -> WakeId {
             DelegationOverview {
                 unfinished: 0,
                 results_waiting: 1,
+                resend_may_repeat: false,
             },
             vec![
                 entry(
@@ -559,8 +565,8 @@ fn seed_completed_cohort(directory: &Path) -> ThreadId {
                     ..DelegationLedger::default()
                 },
                 overview: DelegationOverview {
-                    unfinished: 0,
                     results_waiting: 1,
+                    ..DelegationOverview::default()
                 },
                 child: Some((record(child, Some(root.clone()), directory), Vec::new())),
             },

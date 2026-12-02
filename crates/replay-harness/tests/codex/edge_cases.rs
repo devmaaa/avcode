@@ -431,7 +431,13 @@ async fn a_model_reroute_is_visible_only_on_the_turn_that_reported_it() {
         })
     };
     replay.prompt(PROMPT);
-    assert!(saw_reroute(&replay.until_end().await));
+    let first = replay.until_end().await;
+    assert!(saw_reroute(&first));
+    assert!(first.iter().any(|event| {
+        serde_json::to_string(event)
+            .unwrap()
+            .contains("turn_model_rerouted")
+    }));
     replay.prompt("Continue.");
     let next = replay.until_end().await;
     assert!(!saw_reroute(&next));
@@ -493,4 +499,128 @@ async fn a_grant_waits_for_the_person_if_codex_only_offers_refusals() {
     }
     assert_ne!(ids[0], ids[1]);
     assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_managed_network_request_can_omit_the_command_and_folder() {
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        frame(&json!({"id":"network","method":"item/commandExecution/requestApproval","params":{
+            "threadId":SESSION,"turnId":"turn-1","itemId":"exec","command":null,"cwd":null,
+            "commandActions":null,"networkApprovalContext":{"host":"example.test","protocol":"https"},
+            "availableDecisions":["accept","cancel"]
+        }})),
+        json!({"expect":{"id":"network","result":{"decision":"cancel"}}}),
+        turn_end("turn-1", "completed"),
+    ]).await;
+    replay.prompt(PROMPT);
+    loop {
+        match replay.event().await {
+            ThreadEvent::PermissionRequest {
+                id,
+                target,
+                grant,
+                options,
+                ..
+            } => {
+                assert!(target.is_some());
+                assert!(grant.is_none());
+                assert!(
+                    options
+                        .iter()
+                        .any(|option| option.kind == PermissionOptionKind::AllowOnce)
+                );
+                let _ = replay.engine.send(Command::AnswerPermission {
+                    reviewed_through: None,
+                    request: None,
+                    thread: replay.thread.clone(),
+                    id,
+                    outcome: PermissionOutcome::Selected {
+                        option: options
+                            .into_iter()
+                            .find(|option| option.id.0 == "cancel")
+                            .unwrap()
+                            .id,
+                    },
+                });
+                break;
+            }
+            ThreadEvent::TurnEnd { .. } => {
+                panic!("managed network permission was declined before review")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn an_owned_background_command_keeps_its_output_and_exit_after_turn_end() {
+    let command = |method: &str, params: Value| frame(&json!({"method":method,"params":params}));
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        command("item/started", json!({"threadId":SESSION,"turnId":"turn-1","item":{"id":"background","type":"commandExecution","processId":"p1","status":"inProgress","source":"unifiedExecStartup","command":"task"}})),
+        turn_end("turn-1", "completed"),
+        json!({"wait_file":"exit-command"}),
+        command("item/commandExecution/outputDelta", json!({"threadId":SESSION,"turnId":"turn-1","itemId":"background","delta":"after turn"})),
+        command("item/completed", json!({"threadId":SESSION,"turnId":"turn-1","item":{"id":"background","type":"commandExecution","processId":"different","status":"completed","exitCode":123}})),
+        command("item/completed", json!({"threadId":SESSION,"turnId":"turn-1","item":{"id":"background","type":"commandExecution","processId":"p1","status":"completed","exitCode":0}})),
+        json!("hang"),
+    ]).await;
+    replay.prompt(PROMPT);
+    let first = replay.until_end().await;
+    assert!(
+        !first
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::ToolCallUpdate(update)
+        if update.id.0.ends_with("background") && update.status == Some(ToolStatus::Unresolved)))
+    );
+    std::fs::write(replay.directory.path().join("exit-command"), []).unwrap();
+    let mut logged = false;
+    loop {
+        if let ThreadEvent::ToolCallUpdate(update) = replay.event().await {
+            assert!(update.id.0.ends_with("background"));
+            let content = serde_json::to_string(&update.content).unwrap();
+            logged |= content.contains("after turn");
+            if update.status == Some(ToolStatus::Completed) {
+                assert!(logged);
+                assert!(content.contains("Exit status 0"));
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_settles_a_background_command_without_inventing_its_exit() {
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        frame(&json!({"method":"item/started","params":{"threadId":SESSION,"turnId":"turn-1",
+            "item":{"id":"background","type":"commandExecution","command":"task","processId":"p",
+                "status":"inProgress"}
+        }})),
+        turn_end("turn-1", "completed"),
+        json!("hang"),
+    ]).await;
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    replay.engine.shutdown();
+
+    let (mut engine, _) = open_engine(replay.directory.path());
+    engine.shutdown();
+    let store =
+        avcode_storage::Store::open(replay.directory.path().join("threads.sqlite")).unwrap();
+    let last = store
+        .read_after(&replay.thread, None)
+        .unwrap()
+        .into_iter()
+        .last()
+        .unwrap()
+        .event;
+    assert!(matches!(last, ThreadEvent::ToolCallUpdate(update)
+        if update.id.0.ends_with("background") && update.status == Some(ToolStatus::Unresolved)
+        && update.raw_output.is_none()));
 }

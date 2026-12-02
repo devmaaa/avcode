@@ -193,7 +193,7 @@ fn initialize() -> Value {
         &json!({
             "protocolVersion":1,
             "clientInfo":{"name":"avcode","version":env!("CARGO_PKG_VERSION")},
-            "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"subagents":{},"elicitation":{"form":{}}},
+            "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"subagents":{},"session":{"compaction":{}},"elicitation":{"form":{}}},
         }),
     )
 }

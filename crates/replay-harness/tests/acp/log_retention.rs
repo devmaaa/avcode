@@ -27,7 +27,11 @@ async fn an_accepted_large_acp_reply_is_complete_after_a_paged_reopen() {
                 thread: thread.clone(),
                 after: None,
                 request: Some(RequestId(91)),
-                page: Some(ReplayPage { before, limit: 2 }),
+                page: Some(ReplayPage {
+                    before,
+                    limit: 2,
+                    forward: false,
+                }),
             })
             .unwrap();
         let EngineEvent::ThreadReplayPage {
@@ -55,4 +59,47 @@ async fn an_accepted_large_acp_reply_is_complete_after_a_paged_reopen() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn replay_keeps_the_compaction_row_and_its_retained_summary() {
+    let mut replay = Replay::start(|dir| turn(dir, &[
+        message("Before compaction."),
+        update(&json!({"sessionUpdate":"compaction_update","compactionId":"save","status":"in_progress"})),
+        update(&json!({"sessionUpdate":"compaction_summary_chunk","compactionId":"save",
+            "content":{"type":"text","text":"Retained instructions."}})),
+        update(&json!({"sessionUpdate":"compaction_update","compactionId":"save","status":"completed"})),
+        message("After compaction."),
+        completed(4),
+    ])).await;
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    replay
+        .engine
+        .send(Command::ReplayThread {
+            thread: replay.thread.clone(),
+            after: None,
+            page: None,
+            request: None,
+        })
+        .unwrap();
+    let entries = loop {
+        if let EngineEvent::ThreadReplay { entries, .. } = next(&mut replay.events).await {
+            break entries;
+        }
+    };
+    let row = entries
+        .iter()
+        .find_map(|entry| match &entry.event {
+            ThreadEvent::ToolCall(call) if call.title == "Context compaction" => {
+                Some((entry.seq, &call.id))
+            }
+            _ => None,
+        })
+        .expect("saved compaction row");
+    assert!(entries.iter().any(|entry| entry.seq > row.0 && matches!(
+        &entry.event, ThreadEvent::ToolCallUpdate(update)
+        if &update.id == row.1 && update.content.as_ref().is_some_and(|content|
+            content.contains(&avcode_events::ToolCallContent::Text { text: "Retained instructions.".into() }))
+    )));
 }

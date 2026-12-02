@@ -16,6 +16,8 @@ use tempfile::TempDir;
 
 #[path = "claude/choice.rs"]
 mod choice;
+#[path = "claude/gaps.rs"]
+mod gaps;
 #[path = "claude/native.rs"]
 mod native;
 

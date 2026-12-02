@@ -189,3 +189,87 @@ fn recording_through_permission() -> (Value, Value) {
         json!({"stdout":format!("{}\n", lines[split..].join("\n"))}),
     )
 }
+
+#[tokio::test]
+async fn gap_late_root_activity_and_permission_are_saved_without_opening_a_turn() {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[
+                completed(4),
+                json!({"wait_file":"release-late"}),
+                message("A child reported back."),
+                recording("permission-allow"),
+                json!({"expect":{"jsonrpc":"2.0","id":"permission-1",
+            "result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
+                message("The detached tool was refused."),
+            ],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    std::fs::write(replay.directory.path().join("release-late"), "").unwrap();
+    assert_eq!(
+        replay.event().await,
+        ThreadEvent::MessageChunk {
+            text: "A child reported back.".into()
+        }
+    );
+    let id = loop {
+        if let ThreadEvent::PermissionRequest { id, .. } = replay.event().await {
+            break id;
+        }
+    };
+    replay
+        .engine
+        .send(Command::AnswerPermission {
+            thread: replay.thread.clone(),
+            request: None,
+            id,
+            reviewed_through: None,
+            outcome: PermissionOutcome::Selected {
+                option: avcode_events::PermissionOptionId::new("no"),
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        replay.event().await,
+        ThreadEvent::PermissionResolved { .. }
+    ));
+    assert_eq!(
+        replay.event().await,
+        ThreadEvent::MessageChunk {
+            text: "The detached tool was refused.".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn stop_while_idle_cancels_the_root_session_without_opening_a_turn() {
+    let mut replay = Replay::start(|dir| turn(dir, &[
+        completed(4),
+        json!({"wait_file":"release-background-command"}),
+        update(&json!({"sessionUpdate":"tool_call","toolCallId":"background","kind":"execute",
+            "title":"Command","status":"in_progress"})),
+        json!({"expect":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":SESSION}}}),
+    ])).await;
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    std::fs::write(
+        replay.directory.path().join("release-background-command"),
+        "",
+    )
+    .unwrap();
+    assert!(matches!(replay.event().await, ThreadEvent::ToolCall(call)
+        if call.status == avcode_events::ToolStatus::Background));
+    replay.cancel();
+    assert!(
+        matches!(replay.event().await, ThreadEvent::ToolCallUpdate(update)
+        if update.status == Some(avcode_events::ToolStatus::Unresolved))
+    );
+    assert!(matches!(
+        replay.event().await,
+        ThreadEvent::EngineNotice { .. }
+    ));
+}

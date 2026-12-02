@@ -148,19 +148,38 @@ async fn denied_permission_and_read_only_return_typed_refusals() {
         1
     );
 
-    let mut read = Running::start(PermissionMode::ReadOnly, completed_child()).await;
-    read.bridge.send(client::launch(2, "Read only", true)).await;
+    let directory = scratch();
+    let path = directory.path().join("finish-read-only-turn");
+    let gate = File::create(&path).unwrap();
+    gate.lock().unwrap();
+    // Codex can verify a Read only sandbox. Antigravity rejects that mode.
+    let mut read = Replay::with_targets(
+        DriverSpec::Codex,
+        PermissionMode::ReadOnly,
+        vec![
+            json!({"mcp_proxy":"ctl"}),
+            plans::stdout(&json!({"method":"item/agentMessage/delta","params":{
+                "threadId":"codex-thread","turnId":"turn-1","itemId":"ready","delta":"Bridge ready."
+            }})),
+            json!({"lock":path}),
+        ],
+        false,
+        [(Harness::Codex, completed_child())],
+    )
+    .await;
+    wait_ready(&mut read).await;
+    let mut bridge = client::Direct::connect(&read.directory.path().join("ctl")).await;
+    bridge.send(client::launch(2, "Read only", true)).await;
     assert_refusal(
-        &read.bridge.result(2).await,
+        &bridge.result(2).await,
         "permission_ceiling",
         Some("read_only"),
     );
-    read.bridge.close().await;
-    drop(read.gate);
-    read.replay.finished_root().await;
+    bridge.close().await;
+    drop(gate);
+    read.finished_root().await;
     assert!(
         !read
-            .replay
             .observed
             .iter()
             .any(|event| matches!(event, EngineEvent::Thread { entry, .. }

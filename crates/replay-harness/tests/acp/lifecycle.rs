@@ -100,6 +100,7 @@ async fn restarts_after_a_turn_crash_and_resets_a_missing_session_once() {
         retry.as_slice(),
         [
             ThreadEvent::UserMessage { .. },
+            ThreadEvent::EngineNotice { .. },
             ThreadEvent::HarnessSessionReset,
             ThreadEvent::TurnEnd { .. }
         ]
@@ -224,7 +225,7 @@ async fn cancellation_during_mode_setup_keeps_a_process_that_replies_promptly() 
 }
 
 #[tokio::test]
-async fn idle_permission_requests_are_cancelled_and_an_idle_exit_reopens_the_saved_session() {
+async fn refusing_an_idle_permission_then_exiting_keeps_the_saved_session() {
     let mut replay = Replay::start(|dir| turn(dir, &[
         json!({"lock":"idle.lock"}),
         completed(4),
@@ -255,7 +256,26 @@ async fn idle_permission_requests_are_cancelled_and_an_idle_exit_reopens_the_sav
         ],
     );
     std::fs::write(dir.join("idle"), []).unwrap();
-    wait_for_file(&dir.join("permission-replied")).await;
+    let id = loop {
+        if let ThreadEvent::PermissionRequest { id, .. } = replay.event().await {
+            break id;
+        }
+    };
+    replay
+        .engine
+        .send(Command::AnswerPermission {
+            thread: replay.thread.clone(),
+            request: None,
+            id,
+            reviewed_through: None,
+            outcome: avcode_events::PermissionOutcome::Cancelled,
+        })
+        .unwrap();
+    assert!(matches!(
+        replay.event().await,
+        ThreadEvent::PermissionResolved { .. }
+    ));
+    wait_for_file(&replay.directory.path().join("permission-replied")).await;
     tokio::time::timeout(PATIENCE, async {
         while lock.try_lock().is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -312,23 +332,24 @@ async fn a_reply_after_the_harness_receives_cancel_keeps_the_process() {
 
 #[tokio::test]
 async fn a_harness_exit_reports_login_or_usage_limit_without_stderr() {
-    for (stderr, expected) in [
+    for (stderr, reason, expected) in [
         (
             "Please sign in to read PRIVATE FILE",
-            "Antigravity requires authentication. Sign in using the Antigravity CLI, then retry.",
+            StopReason::Failed,
+            Some(
+                "Antigravity requires authentication. Sign in using the Antigravity CLI, then retry.",
+            ),
         ),
         (
             "Usage limit reached for PRIVATE ACCOUNT",
-            "Antigravity reached a usage or rate limit. Try again when the limit resets.",
+            StopReason::UsageLimit,
+            None,
         ),
     ] {
         let mut replay =
             Replay::start(|dir| turn(dir, &[json!({"stderr": stderr}), json!({"exit":23})])).await;
         replay.prompt(PROMPT);
-        assert_eq!(
-            end(&replay.until_end().await, StopReason::Failed),
-            Some(expected)
-        );
+        assert_eq!(end(&replay.until_end().await, reason), expected);
     }
 }
 

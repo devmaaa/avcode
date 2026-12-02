@@ -22,6 +22,8 @@ struct Plan {
     args: Vec<String>,
     #[serde(default)]
     env: Vec<(String, String)>,
+    #[serde(default)]
+    env_absent: Vec<String>,
     steps: Vec<Step>,
 }
 
@@ -166,6 +168,13 @@ fn verify_launch(plan: &Plan, args: &[String], captures: &mut Captures) -> io::R
     for (name, value) in &plan.env {
         if env::var(name).ok().as_deref() != Some(value) {
             return Err(io::Error::other(format!("unexpected value for {name}")));
+        }
+    }
+    for name in &plan.env_absent {
+        if env::var_os(name).is_some() {
+            return Err(io::Error::other(format!(
+                "unexpected inherited variable {name}"
+            )));
         }
     }
     Ok(())

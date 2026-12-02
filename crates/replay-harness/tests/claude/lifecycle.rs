@@ -400,7 +400,7 @@ async fn initialize_rejection_ends_the_turn_before_sending_a_prompt() {
 }
 
 #[tokio::test]
-async fn a_missing_resume_can_be_reported_after_initialize() {
+async fn a_missing_resume_after_possible_delivery_does_not_resend() {
     let (mut replay, old_id) = start_then_exit().await;
     let fresh = plan_with_handshake(
         &[message("Start fresh."), started("prompt"), success()],
@@ -423,11 +423,14 @@ async fn a_missing_resume_can_be_reported_after_initialize() {
     replay.prompt("Start fresh.");
     let events = replay.until_end().await;
     assert!(matches!(
-        events.get(1),
-        Some(ThreadEvent::HarnessSessionReset)
+        events.last(),
+        Some(ThreadEvent::TurnEnd {
+            failure: Some(avcode_events::TurnFailure::PromptUncertain),
+            ..
+        })
     ));
-    assert_eq!(end(&events, StopReason::Completed), None);
-    assert_ne!(saved_id(replay.directory.path()), old_id);
+    assert!(!events.contains(&ThreadEvent::HarnessSessionReset));
+    assert_eq!(saved_id(replay.directory.path()), old_id);
 }
 
 #[tokio::test]
@@ -605,4 +608,90 @@ async fn startup_noise_is_bounded_across_many_complete_frames() {
         end(&replay.until_end().await, StopReason::Failed),
         Some("Claude Code exceeded the 32 MiB stdout budget during setup")
     );
+}
+
+#[tokio::test]
+async fn a_resumed_native_task_uses_its_original_timeline_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("threads.sqlite");
+    write_plan(
+        dir.path(),
+        &[
+            message(PROMPT),
+            started("prompt"),
+            frame(
+                &json!({"type":"assistant","message":{"id":"agent-launch","content":[
+                    {"type":"tool_use","id":"original-agent-tool","name":"Agent","input":{"description":"Review"}}
+                ]}}),
+            ),
+            frame(
+                &json!({"type":"system","subtype":"task_started","session_id":"{{session}}",
+                    "task_id":"stable-agent-task","tool_use_id":"original-agent-tool","task_type":"local_agent"
+                }),
+            ),
+            success(),
+        ],
+        None,
+    );
+    let (engine, mut events) = open_saved_claude(&database);
+    engine
+        .send(Command::StartThread {
+            choice: Default::default(),
+            request: RequestId(1),
+            driver: DriverSpec::Claude,
+            working_directory: dir.path().to_str().map(str::to_owned),
+            parent: None,
+            permission_mode: PermissionMode::Ask,
+            initial_prompt: None,
+        })
+        .unwrap();
+    let EngineEvent::ThreadStarted { thread, .. } = next(&mut events).await else {
+        panic!("expected the thread to start");
+    };
+    engine
+        .send(Command::SendPrompt {
+            thread: thread.id.clone(),
+            text: PROMPT.into(),
+            request: None,
+        })
+        .unwrap();
+    assert_eq!(finish_saved(&mut events).await, 0);
+    let id = saved_id(dir.path());
+    drop(engine);
+
+    write_plan(
+        dir.path(),
+        &[
+            message("Resume the subagent."),
+            started("prompt"),
+            frame(
+                &json!({"type":"system","subtype":"task_started","session_id":id,
+                    "task_id":"stable-agent-task","tool_use_id":"new-agent-tool","task_type":"local_agent"
+                }),
+            ),
+            frame(
+                &json!({"type":"assistant","parent_tool_use_id":"new-agent-tool","agent_id":"stable-agent-task",
+                    "message":{"id":"agent-answer","content":[{"type":"text","text":"Resumed activity."}]}
+                }),
+            ),
+            success(),
+        ],
+        Some(&id),
+    );
+    let (engine, mut events) = open_saved_claude(&database);
+    engine
+        .send(Command::SendPrompt {
+            thread: thread.id,
+            text: "Resume the subagent.".into(),
+            request: None,
+        })
+        .unwrap();
+    let log = claude_entries_through(&mut events, |event| {
+        matches!(event, ThreadEvent::TurnEnd { .. })
+    })
+    .await;
+    assert!(log.iter().any(|entry| matches!(&entry.event,
+        ThreadEvent::NativeSubagentEntry { id, item: avcode_events::NativeSubagentItem::MessageChunk { text }, .. }
+        if id == "original-agent-tool" && text == "Resumed activity."
+    )));
 }

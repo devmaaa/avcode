@@ -374,3 +374,29 @@ async fn a_quiet_prompt_can_be_stopped_after_owned_text() {
     replay.cancel();
     assert_eq!(end(&replay.until_end().await, StopReason::Cancelled), None);
 }
+
+#[tokio::test]
+async fn typed_quota_evidence_overrides_a_refusal_and_preserves_the_reset() {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[response(
+                4,
+                &json!({
+                    "stopReason":"refusal",
+                    "error":{"status":"RESOURCE_EXHAUSTED","resetAtMs":1800000000000_u64},
+                }),
+            )],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    let events = replay.until_end().await;
+    assert_eq!(end(&events, StopReason::UsageLimit), None);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::UsageLimits(limits)
+        if limits.primary.as_ref().and_then(|window| window.reset_at_ms) == Some(1800000000000)))
+    );
+}

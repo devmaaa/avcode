@@ -357,3 +357,78 @@ async fn an_unclassified_acp_error_with_the_auth_code_uses_a_generic_diagnostic(
         Some("Antigravity rejected ACP session/prompt (error -32000)")
     );
 }
+
+#[tokio::test]
+async fn gap_sparse_load_reply_allows_ordered_mode_confirmation() {
+    let mut replay = stopped().await;
+    restart(&mut replay, |dir| {
+        load(dir)
+            .into_iter()
+            .chain([
+                response(2, &json!({})),
+                update(&json!({"sessionUpdate":"current_mode_update","currentModeId":"default"})),
+            ])
+            .chain(continued(3))
+            .collect()
+    });
+    assert_continued(&mut replay).await;
+}
+
+#[tokio::test]
+async fn gap_resume_services_an_announced_child_before_its_reply() {
+    let mut replay = stopped().await;
+    restart(&mut replay, |dir| {
+        [
+            initialize(), recording("resume-offered"),
+            reopen(2, "session/resume", dir),
+            update(&json!({"sessionUpdate":"subagent_update","sessionId":"child",
+                "state":{"state":"requires_action"}})),
+            stdout(&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Live child reply."}}}})),
+            stdout(&json!({"jsonrpc":"2.0","id":"resume-permission","method":"session/request_permission",
+                "params":{"sessionId":"child","toolCall":{"toolCallId":"child-tool","kind":"edit",
+                    "title":"Edit child note","rawInput":{"content":"live"}},
+                    "options":[{"optionId":"no","name":"Refuse","kind":"reject_once"}]}})),
+            json!({"expect":{"jsonrpc":"2.0","id":"resume-permission",
+                "result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
+            recording("resume"),
+        ].into_iter().chain(continued(3)).collect()
+    });
+    replay.prompt("Continue.");
+    let mut seen_child_reply = false;
+    loop {
+        match replay.event().await {
+            ThreadEvent::NativeSubagentEntry {
+                id,
+                item: avcode_events::NativeSubagentItem::MessageChunk { text },
+                ..
+            } if id == "child" && text == "Live child reply." => seen_child_reply = true,
+            ThreadEvent::PermissionRequest {
+                id,
+                subagent: Some(child),
+                ..
+            } => {
+                assert_eq!(child, "child");
+                replay
+                    .engine
+                    .send(Command::AnswerPermission {
+                        thread: replay.thread.clone(),
+                        request: None,
+                        id,
+                        reviewed_through: None,
+                        outcome: avcode_events::PermissionOutcome::Selected {
+                            option: avcode_events::PermissionOptionId::new("no"),
+                        },
+                    })
+                    .unwrap();
+                break;
+            }
+            ThreadEvent::TurnEnd { detail, .. } => {
+                panic!("resume ended before its callback: {detail:?}")
+            }
+            _ => {}
+        }
+    }
+    assert!(seen_child_reply);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}

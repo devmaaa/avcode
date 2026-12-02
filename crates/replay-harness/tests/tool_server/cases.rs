@@ -198,3 +198,30 @@ fn assert_capability_absent(replay: &Replay, secret: &[u8]) {
         }
     }
 }
+
+#[tokio::test]
+async fn claude_reports_only_the_failed_registration_it_was_given() {
+    let init = |name: &str| {
+        plans::stdout(&json!({
+            "type":"system","subtype":"init","session_id":"{{session}}",
+            "permissionMode":"default","mcp_servers":[{"name":name,"status":"failed"}]
+        }))
+    };
+    let mut replay = Replay::with_targets(
+        DriverSpec::Claude,
+        PermissionMode::Ask,
+        vec![
+            init("other-registration"),
+            init("{{mcp_server}}"),
+            init("{{mcp_server}}"),
+        ],
+        false,
+        [(Harness::Codex, completed_child())],
+    )
+    .await;
+    replay.finished_root().await;
+    assert_eq!(replay.observed.iter().filter(|event| matches!(
+        event,
+        EngineEvent::Thread { entry, .. } if entry.event == ThreadEvent::ToolServerUnavailable
+    )).count(), 1);
+}
