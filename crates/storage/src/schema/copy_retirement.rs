@@ -8,12 +8,15 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use rusqlite::{Connection, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 
+mod kept_verdict;
 use super::upgrade_copy::{open_snapshot, saved_path, sidecar, sync_parent};
 use super::{COMPACT_VERSION, check_integrity, version};
 use crate::StorageError;
+use kept_verdict::Stamp;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 struct FileIdentity {
     #[cfg(unix)]
     device: u64,
@@ -60,6 +63,7 @@ pub struct UpgradeCopyRetirement {
     source: PathBuf,
     saved: PathBuf,
     verified: Option<Verified>,
+    stamp_to_save: Option<Stamp>,
 }
 
 #[derive(Debug)]
@@ -115,14 +119,26 @@ pub(crate) fn prepare(source: &Path, connection: &Connection) -> Option<UpgradeC
     }) {
         return None;
     }
-    let verified = verify(source, &saved, &metadata, connection).ok().flatten();
+    let stamp = Stamp::read(source, &saved, connection);
+    let cached = stamp.as_ref().is_some_and(|stamp| stamp.kept(&saved));
+    let verified = if cached {
+        None
+    } else {
+        verify(source, &saved, &metadata, connection).ok().flatten()
+    };
     if upgraded_here.is_some() && verified.is_some() {
         return None;
     }
+    let stamp_to_save = if !cached && verified.is_none() {
+        stamp
+    } else {
+        None
+    };
     Some(UpgradeCopyRetirement {
         source: source.to_owned(),
         saved,
         verified,
+        stamp_to_save,
     })
 }
 
@@ -132,23 +148,35 @@ impl UpgradeCopyRetirement {
             source,
             saved,
             verified,
+            stamp_to_save,
         } = self;
         if let Some(verified) = verified
             && matches!(retire(&source, &saved, &verified, connection), Ok(true))
         {
+            kept_verdict::clear(&saved);
             return None;
         }
         if saved.symlink_metadata().is_err() {
             return None;
         }
+        if let Some(stamp) = stamp_to_save
+            && Stamp::read(&source, &saved, connection).as_ref() == Some(&stamp)
+            && let Err(error) = stamp.save_kept(&saved)
+        {
+            log::debug!("could not remember the retained thread store copy: {error}");
+        }
         if lock(&REPORTED).insert(saved.clone()) {
-            log::warn!(
-                "An older copy of your threads is kept at {}. avcode did not remove it.",
-                saved.display()
-            );
+            log::warn!("{}", notice(&saved));
         }
         Some(saved)
     }
+}
+
+pub(crate) fn notice(path: &Path) -> String {
+    format!(
+        "avcode kept the older copy at {} because it could not verify that your current threads include everything in it. You can delete the copy when you no longer need it.",
+        path.display()
+    )
 }
 
 fn retire(
@@ -246,9 +274,23 @@ fn covers_copy(current: &Connection, copy: &Connection, old: i32) -> rusqlite::R
             }
         }
     }
-    Ok(matched)
+    if !matched {
+        // An empty install has nothing to recover. A file with orphaned rows
+        // still has saved data even if there is no thread record for it.
+        return Ok(!copy
+            .prepare("SELECT 1 FROM thread_log LIMIT 1")?
+            .exists([])?
+            && (old < 11
+                || !copy
+                    .prepare("SELECT 1 FROM tool_payloads LIMIT 1")?
+                    .exists([])?));
+    }
+    Ok(true)
 }
 
 fn data_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.pragma_query_value(None, "data_version", |row| row.get(0))
 }
+
+#[cfg(test)]
+mod tests;

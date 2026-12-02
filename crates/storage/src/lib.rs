@@ -10,6 +10,7 @@ mod error;
 mod frame;
 mod log_facts;
 mod management;
+mod native_restart;
 mod projection;
 mod replay;
 mod schema;
@@ -32,6 +33,7 @@ pub use delegation::{
     SavedDelegationLedger,
 };
 pub use error::StorageError;
+pub use native_restart::NativeRestartWork;
 pub use projection::{
     ThreadChange, ThreadProjection, affects_summary, immediately_resolved, project, title_of_tool,
 };
@@ -61,6 +63,11 @@ pub fn previous_store_copy(database: &Path) -> Option<PathBuf> {
     let database = resolved.as_deref().unwrap_or(database);
     schema::upgrade_copy::copy_is_present(database)
         .then(|| schema::upgrade_copy::saved_path(database))
+}
+
+/// Explains why startup kept the older copy and when to delete it.
+pub fn kept_upgrade_copy_notice(copy: &Path) -> String {
+    schema::copy_retirement::notice(copy)
 }
 
 impl Store {

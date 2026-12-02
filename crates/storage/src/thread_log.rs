@@ -192,6 +192,7 @@ fn write_entries(
         let inline = preview.as_ref().unwrap_or(entry);
         EncodedEntry::new(thread, inline)?.insert(transaction, &mut encoder, &inline.event)?;
         crate::terminal_checkpoints::remove_superseded(transaction, thread, entry)?;
+        crate::native_restart::observe(transaction, thread.as_str(), entry)?;
         if let Some(original) = original {
             crate::tool_payload::retain_original(
                 transaction,

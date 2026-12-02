@@ -396,7 +396,7 @@ fn migrates_version_one_with_existing_thread_data() {
     let version: i32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     assert_eq!(
         Store::open(&path).unwrap().last_seq(&id).unwrap(),
         Some(Seq(2))
@@ -420,7 +420,7 @@ fn rejects_newer_schema_and_an_unrelated_database_without_modifying_them() {
         Store::open(&path),
         Err(StorageError::NewerSchema {
             found: 99,
-            supported: 17
+            supported: 18
         })
     ));
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -586,7 +586,8 @@ fn migration_sixteen_keeps_earlier_tool_events_unchanged() {
     drop(store);
     let old = Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP TABLE terminal_checkpoints;
+        "DROP TABLE native_restart_work;
+         DROP TABLE terminal_checkpoints;
          ALTER TABLE used_thread_ids DROP COLUMN deleted_through_seq;
          PRAGMA user_version = 15;",
     )
@@ -627,7 +628,8 @@ fn migration_seventeen_keeps_used_ids_and_records_the_log_position_of_new_deleti
     drop(store);
     let old = Connection::open(&path).unwrap();
     old.execute_batch(
-        "ALTER TABLE used_thread_ids DROP COLUMN deleted_through_seq;
+        "DROP TABLE native_restart_work;
+         ALTER TABLE used_thread_ids DROP COLUMN deleted_through_seq;
          INSERT INTO used_thread_ids VALUES ('deleted-in-v16');
          PRAGMA user_version = 16;",
     )

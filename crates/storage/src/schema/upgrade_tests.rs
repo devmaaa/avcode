@@ -452,7 +452,7 @@ fn finish_load(path: &Path) {
     }
 }
 
-fn open_on_later_start(path: &Path) {
+pub(super) fn open_on_later_start(path: &Path) {
     let result = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "schema::upgrade_tests::later_start_child"])
         .env(LATER_OPEN, path)

@@ -40,7 +40,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
 ];
 const COMPACT_VERSION: i32 = 15;
 const CHECKPOINT_VERSION: i32 = 16;
-const CURRENT_VERSION: i32 = 17;
+const DELETION_VERSION: i32 = 17;
+const CURRENT_VERSION: i32 = 18;
 
 #[cfg(test)]
 mod compact_tests;
@@ -185,8 +186,13 @@ fn migrate_transaction(
         transaction.execute_batch(include_str!("schema/016_terminal_checkpoints.sql"))?;
         transaction.pragma_update(None, "user_version", CHECKPOINT_VERSION)?;
     }
-    if version < CURRENT_VERSION {
+    if version < DELETION_VERSION {
         transaction.execute_batch(include_str!("schema/017_deleted_thread_sequences.sql"))?;
+        transaction.pragma_update(None, "user_version", DELETION_VERSION)?;
+    }
+    if version < CURRENT_VERSION {
+        transaction.execute_batch(include_str!("schema/018_native_restart_work.sql"))?;
+        crate::native_restart::backfill(transaction)?;
         transaction.pragma_update(None, "user_version", CURRENT_VERSION)?;
     }
     if version < 4 {
@@ -225,6 +231,10 @@ fn migrate_transaction(
         .map_err(schema_error)?;
     transaction
         .prepare("SELECT id, deleted_through_seq FROM used_thread_ids LIMIT 0")
+        .map_err(StorageError::from)
+        .map_err(schema_error)?;
+    transaction
+        .prepare("SELECT scope, kind, tool_id, first_seq FROM native_restart_work LIMIT 0")
         .map_err(StorageError::from)
         .map_err(schema_error)?;
     Ok(())
