@@ -157,7 +157,7 @@ async fn an_anchored_interruption_stops_the_child_tool_and_refuses_its_pending_p
             "cwd":"{{cwd}}","availableDecisions":["accept","cancel"]
         }})),
         activity("interrupted"),
-        json!({"expect":{"id":"child-permission","result":{"decision":"cancel"}}}),
+        json!({"expect":{"id":"child-permission","result":{"decision":"decline"}}}),
         turn_end("turn-1", "completed"),
     ]).await;
     replay.prompt(PROMPT);

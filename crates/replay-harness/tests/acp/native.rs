@@ -42,7 +42,7 @@ async fn child_permission_is_answered_in_the_owning_thread() {
             &[
                 before,
                 json!({"expect":{"jsonrpc":"2.0","id":"child-permission",
-            "result":{"outcome":{"outcome":"selected","optionId":"yes"}}}}),
+            "result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
                 after,
             ],
         )
@@ -63,7 +63,7 @@ async fn child_permission_is_answered_in_the_owning_thread() {
                 assert_eq!(tool_call.0, "read");
                 let option = options
                     .into_iter()
-                    .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                    .find(|option| option.kind == PermissionOptionKind::RejectOnce)
                     .unwrap()
                     .id;
                 let _ = replay

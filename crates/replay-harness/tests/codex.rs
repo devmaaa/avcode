@@ -459,12 +459,7 @@ async fn permission(
         } = replay.event().await
         {
             if file == "permission-allow.ndjson" {
-                assert_eq!(
-                    target,
-                    Some(avcode_events::PermissionTarget::CommandLine {
-                        command: "printf hello".into()
-                    })
-                );
+                assert_command_target(target);
             }
             let choice = options
                 .into_iter()
@@ -504,6 +499,15 @@ async fn permission(
         StopReason::Completed
     };
     assert_eq!(end(&remaining, reason), None);
+}
+
+fn assert_command_target(target: Option<avcode_events::PermissionTarget>) {
+    use avcode_events::{PermissionDescription, PermissionTarget};
+    assert!(matches!(target, Some(PermissionTarget::Review {
+        description: PermissionDescription::Described { tool },
+        target: Some(target), ..
+    }) if tool == "commandExecution" &&
+        matches!(target.as_ref(), PermissionTarget::CommandLine { command } if command == "printf hello")));
 }
 
 #[tokio::test]

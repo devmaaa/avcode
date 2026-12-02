@@ -435,3 +435,40 @@ async fn a_dismissal_steers_its_running_codex_turn_with_the_addressed_question()
     );
     assert_eq!(end(&events, StopReason::Completed), None);
 }
+
+#[tokio::test]
+async fn a_repeated_async_completion_with_new_choices_withdraws_the_old_offer() {
+    let completed = |option: &str| {
+        frame(&json!({
+            "method":"item/completed", "params":{"threadId":SESSION,"turnId":"turn-1",
+                "item":{"id":"same-item","type":"agentMessage","delivery":"async",
+                    "questions":[{"title":"Which branch?","options":[option]}]}}
+        }))
+    };
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        completed("old"),
+        completed("old"),
+        completed("new"),
+        turn_end("turn-1", "completed"),
+    ])
+    .await;
+    replay.prompt(PROMPT);
+    let (first, question) = next_question(&mut replay).await;
+    assert_eq!(question.questions[0].options[0].label, "old");
+    let entries = replay.until_end().await;
+    let changes: Vec<_> = entries
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ThreadEvent::QuestionRequested { .. } | ThreadEvent::QuestionResolved { .. }
+            )
+        })
+        .collect();
+    assert!(matches!(changes.as_slice(), [
+        ThreadEvent::QuestionResolved { id, outcome: QuestionOutcome::Withdrawn },
+        ThreadEvent::QuestionRequested { id: replacement, question },
+    ] if id == &first && replacement != &first && question.questions[0].options[0].label == "new"));
+}

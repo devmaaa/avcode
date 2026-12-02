@@ -84,19 +84,7 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
         completed_child(),
     )
     .await;
-    let earlier_permissions = match driver {
-        DriverSpec::Antigravity => 2,
-        DriverSpec::Codex => 1,
-        _ => 0,
-    };
-    for _ in 0..earlier_permissions {
-        replay
-            .permission(PermissionOptionKind::AllowOnce, None)
-            .await;
-    }
-    let (id, options) = replay.wait_permission(foreign_grant).await;
-    let secret = fs::read(replay.registration()).unwrap();
-    replay.answer_permission(id, options, PermissionOptionKind::AllowOnce);
+    let secret = answer_harness_permissions(&mut replay, &driver, foreign_grant).await;
     let (id, options) = replay.wait_permission(Some("avcode:delegate")).await;
     assert!(matches!(
         fs::metadata(replay.registration()),
@@ -113,6 +101,33 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
     replay.check_home();
     replay.engine.shutdown();
     assert_capability_absent(&replay, &secret);
+}
+
+async fn answer_harness_permissions(
+    replay: &mut Replay,
+    driver: &DriverSpec,
+    foreign_grant: Option<&str>,
+) -> Vec<u8> {
+    let earlier_permissions: &[PermissionOptionKind] = match driver {
+        DriverSpec::Antigravity => &[
+            PermissionOptionKind::RejectOnce,
+            PermissionOptionKind::AllowOnce,
+        ],
+        DriverSpec::Codex => &[PermissionOptionKind::RejectOnce],
+        _ => &[],
+    };
+    for choice in earlier_permissions {
+        replay.permission(*choice, None).await;
+    }
+    let (id, options) = replay.wait_permission(foreign_grant).await;
+    let secret = fs::read(replay.registration()).unwrap();
+    let foreign_choice = if *driver == DriverSpec::Claude {
+        PermissionOptionKind::AllowOnce
+    } else {
+        PermissionOptionKind::RejectOnce
+    };
+    replay.answer_permission(id, options, foreign_choice);
+    secret
 }
 
 fn verify_driver_allows(replay: &Replay, driver: &DriverSpec) {

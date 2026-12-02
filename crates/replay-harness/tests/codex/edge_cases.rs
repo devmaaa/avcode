@@ -145,7 +145,7 @@ async fn only_an_attached_root_can_ask_for_standalone_mcp_permission() {
         request("root", SESSION),
         turn_reply(3, "turn-1"),
         json!({"expect":{"id":"foreign","result":{"action":"decline","content":null}}}),
-        json!({"expect":{"id":"root","result":{"action":"accept","content":{}}}}),
+        json!({"expect":{"id":"root","result":{"action":"decline","content":null}}}),
         turn_end("turn-1", "completed"),
     ])
     .await;
@@ -167,7 +167,7 @@ async fn only_an_attached_root_can_ask_for_standalone_mcp_permission() {
                         thread: replay.thread.clone(),
                         id,
                         outcome: PermissionOutcome::Selected {
-                            option: options[0].id.clone(),
+                            option: options[1].id.clone(),
                         },
                     });
                 break;
@@ -322,12 +322,12 @@ async fn refuses_an_older_app_server_before_sending_a_prompt() {
 }
 
 #[tokio::test]
-async fn rejecting_a_command_selects_cancel_when_decline_was_not_offered() {
+async fn rejecting_a_command_declines_without_stopping_when_decline_was_not_offered() {
     permission(
         "reject-advertised-command.ndjson",
         json!("exec-review"),
         PermissionOptionKind::RejectOnce,
-        "cancel",
+        "decline",
         ToolStatus::Declined,
     )
     .await;
@@ -340,7 +340,7 @@ async fn a_network_only_permission_shows_its_scope_without_offering_an_unlisted_
         turn_reply(3, "turn-1"),
         frame(&json!({"method":"item/started","params":{"threadId":SESSION,"turnId":"turn-1","item":{"id":"exec","type":"commandExecution","command":"curl https://example.test"}}})),
         frame(&json!({"id":"retry","method":"item/commandExecution/requestApproval","params":{"threadId":SESSION,"turnId":"turn-1","itemId":"exec","command":"curl https://example.test","cwd":"{{cwd}}","networkApprovalContext":{"host":"example.test","protocol":"https"},"additionalPermissions":{"fileSystem":{"write":["/cache"],"entries":[{"access":"read","path":{"type":"glob_pattern","pattern":"/docs/**/*.md"}}]}},"reason":"Fetch the test data.","availableDecisions":[{"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.test","action":"allow"}}},"cancel"]}})),
-        json!({"expect":{"id":"retry","result":{"decision":"cancel"}}}),
+        json!({"expect":{"id":"retry","result":{"decision":"decline"}}}),
         turn_end("turn-1", "interrupted"),
     ]).await;
     replay.prompt(PROMPT);
@@ -355,7 +355,7 @@ async fn a_network_only_permission_shows_its_scope_without_offering_an_unlisted_
                 let [option] = options.as_slice() else {
                     panic!("expected only the offered safe negative decision");
                 };
-                assert_eq!(option.id.0, "cancel");
+                assert_eq!(option.id.0, "decline");
                 break (id, option.id.clone());
             }
             ThreadEvent::TurnEnd { reason, .. } => panic!("permission was absent: {reason:?}"),
@@ -515,7 +515,7 @@ async fn a_managed_network_request_can_omit_the_command_and_folder() {
             "commandActions":null,"networkApprovalContext":{"host":"example.test","protocol":"https"},
             "availableDecisions":["accept","cancel"]
         }})),
-        json!({"expect":{"id":"network","result":{"decision":"cancel"}}}),
+        json!({"expect":{"id":"network","result":{"decision":"decline"}}}),
         turn_end("turn-1", "completed"),
     ]).await;
     replay.prompt(PROMPT);
@@ -545,7 +545,7 @@ async fn a_managed_network_request_can_omit_the_command_and_folder() {
                         outcome: PermissionOutcome::Selected {
                             option: options
                                 .into_iter()
-                                .find(|option| option.id.0 == "cancel")
+                                .find(|option| option.id.0 == "decline")
                                 .unwrap()
                                 .id,
                         },

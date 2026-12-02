@@ -476,12 +476,12 @@ async fn expect_permission(
     };
     assert_eq!(call.id, tool_call);
     if call.id.0 == "tool-print" {
-        assert_eq!(
-            target,
-            Some(avcode_events::PermissionTarget::CommandLine {
-                command: "printf done".into()
-            })
-        );
+        use avcode_events::{PermissionDescription, PermissionTarget};
+        assert!(matches!(target, Some(PermissionTarget::Review {
+            description: PermissionDescription::Described { tool },
+            target: Some(target), ..
+        }) if tool == "Bash" &&
+            matches!(target.as_ref(), PermissionTarget::CommandLine { command } if command == "printf done")));
     }
     (call, id, options)
 }

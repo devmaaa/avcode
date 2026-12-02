@@ -45,10 +45,14 @@ async fn a_file_scope_approval_names_the_tool_carrying_its_patch() {
                     "the scope approval keeps the actual edit on its named tool");
                 let raw: Value = serde_json::from_str(tool.raw_input.as_deref().unwrap()).unwrap();
                 assert_eq!(raw, changes);
-                assert_eq!(
-                    target,
-                    Some(avcode_events::PermissionTarget::Path { path: scope })
-                );
+                use avcode_events::{PermissionDescription, PermissionTarget};
+                assert!(matches!(target,
+                    Some(PermissionTarget::Review {
+                        description: PermissionDescription::Described { .. },
+                        scope: Some(scope_label), target: Some(target)
+                    }) if scope_label.contains("rest of this session")
+                        && *target == PermissionTarget::Path { path: scope }
+                ));
                 let option = options
                     .iter()
                     .find(|option| option.kind == PermissionOptionKind::RejectOnce)
@@ -102,12 +106,10 @@ async fn a_long_command_approval_keeps_its_review_after_paging() {
                 ..
             } => {
                 assert_eq!(tool.as_ref().unwrap().id, tool_call);
-                assert_eq!(
-                    target,
-                    Some(PermissionTarget::NetworkHost {
-                        host: "example.test".into()
-                    })
-                );
+                assert!(matches!(target,
+                    Some(PermissionTarget::Review { target: Some(target), .. })
+                        if matches!(target.as_ref(), PermissionTarget::NetworkHost { host } if host == "example.test")
+                ));
                 let option = options
                     .into_iter()
                     .find(|option| option.kind == PermissionOptionKind::RejectOnce)

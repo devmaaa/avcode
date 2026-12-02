@@ -264,7 +264,7 @@ async fn a_pending_callback_id_cannot_open_a_second_card_but_can_be_reused() {
                 message("Two callbacks delivered."),
                 exact(
                     json!("permission-1"),
-                    json!({"outcome":{"outcome":"selected","optionId":"yes"}}),
+                    json!({"outcome":{"outcome":"selected","optionId":"no"}}),
                 ),
                 form,
                 exact(json!("permission-1"), json!({"action":"decline"})),
@@ -278,7 +278,7 @@ async fn a_pending_callback_id_cannot_open_a_second_card_but_can_be_reused() {
     loop {
         match replay.event().await {
             ThreadEvent::PermissionRequest { id, options, .. } => {
-                permission = Some((id, options[0].id.clone()));
+                permission = Some((id, options[1].id.clone()));
             }
             ThreadEvent::MessageChunk { .. } => break,
             ThreadEvent::QuestionRequested { .. } => {

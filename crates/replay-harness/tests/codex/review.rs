@@ -28,7 +28,7 @@ async fn child_approvals_go_to_the_person_and_child_withdrawals_match() {
         second,
         json!({"wait_file":"withdraw-child"}),
         withdraw,
-        reply(json!(18), json!({"decision":"cancel"})),
+        reply(json!(18), json!({"decision":"decline"})),
         tail,
     ])
     .await;
@@ -61,7 +61,7 @@ async fn a_child_request_buffered_after_parent_completion_gets_a_refusal() {
     let mut replay = Replay::start(&[
         turn(3, PROMPT),
         emit("child-after-parent.ndjson"),
-        reply(json!(17), json!({"decision":"cancel"})),
+        reply(json!(17), json!({"decision":"decline"})),
         turn(4, "Continue."),
         emit("follow-up.ndjson"),
     ])
@@ -85,12 +85,15 @@ async fn mcp_approvals_use_permissions_and_ordinary_questions_use_person_input()
     let mut steps = vec![turn(3, PROMPT), turn_reply(3, "turn-1")];
     let mut frames = recorded_frames("mcp-approval.ndjson").into_iter();
     for response in [
-        reply(json!("mcp"), json!({"action":"accept","content":{}})),
+        reply(json!("mcp"), json!({"action":"decline","content":null})),
         reply(
             json!(11),
             json!({"answers":{"mcp_tool_call_approval_example":{"answers":["Cancel"]}}}),
         ),
-        reply(json!(12), json!({"permissions":{},"scope":"turn"})),
+        reply(
+            json!(12),
+            json!({"permissions":{"network":{"enabled":true},"fileSystem":{"write":["/outside"]}},"scope":"turn"}),
+        ),
         json!({"expect_line": format!("{}\n", reply(json!(13), json!({
             "answers":{"other_question":{"answers":["Markdown"]}}
         }))["expect"])}),
@@ -104,7 +107,7 @@ async fn mcp_approvals_use_permissions_and_ordinary_questions_use_person_input()
     let mut replay = Replay::start(&steps).await;
     replay.prompt(PROMPT);
     for choice in [
-        PermissionOptionKind::AllowOnce,
+        PermissionOptionKind::RejectOnce,
         PermissionOptionKind::RejectOnce,
         PermissionOptionKind::AllowOnce,
     ] {
@@ -244,14 +247,14 @@ async fn mcp_permission_before_item_start_updates_the_same_placeholder() {
             "questions":[{"id":"mcp_tool_call_approval_mcp-call","isOther":false,"isSecret":false,
                 "options":[{"label":"Allow"},{"label":"Cancel"}]}]
         }})),
-        reply(json!(77),json!({"answers":{"mcp_tool_call_approval_mcp-call":{"answers":["Allow"]}}})),
+        reply(json!(77),json!({"answers":{"mcp_tool_call_approval_mcp-call":{"answers":["Cancel"]}}})),
         frame(&json!({"method":"item/started","params":{"threadId":SESSION,"turnId":"turn-1",
             "item":{"id":"mcp-call","type":"mcpToolCall","server":"catalog","tool":"lookup"}}})),
         turn_end("turn-1","completed"),
     ]).await;
     replay.prompt(PROMPT);
     let (id, tool, options) = next_permission(&mut replay).await;
-    answer(&replay, id, &options, PermissionOptionKind::AllowOnce);
+    answer(&replay, id, &options, PermissionOptionKind::RejectOnce);
     let events = replay.until_end().await;
     assert!(
         events
@@ -387,7 +390,7 @@ async fn managed_full_access_refusal_reopens_in_auto_review() {
 async fn a_command_grant_stays_in_avcode_and_matches_the_exact_folder() {
     let mut steps = vec![turn(3, PROMPT), turn_reply(3, "turn-1")];
     let mut frames = recorded_frames("command-grant.ndjson").into_iter();
-    for (id, decision) in [(20, "accept"), (21, "accept"), (22, "cancel")] {
+    for (id, decision) in [(20, "accept"), (21, "accept"), (22, "decline")] {
         steps.push(frames.next().unwrap());
         steps.push(reply(json!(id), json!({"decision":decision})));
     }
