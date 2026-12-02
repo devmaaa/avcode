@@ -12,6 +12,11 @@ pub enum StorageError {
     Corrupt(rusqlite::Error),
     IntegrityCheck,
     Full(rusqlite::Error),
+    InsufficientSpace {
+        additional_bytes: u64,
+    },
+    UpgradeCopyConflict(std::path::PathBuf),
+    Io(std::io::Error),
     ReadOnly,
     NewerSchema {
         found: i32,
@@ -45,6 +50,20 @@ impl fmt::Display for StorageError {
                 f.write_str("the thread database is corrupt or unreadable as SQLite")
             }
             Self::Full(_) => f.write_str("the thread database or its disk is full"),
+            Self::InsufficientSpace { additional_bytes } => {
+                write!(
+                    f,
+                    "free {additional_bytes} more bytes for the thread store upgrade"
+                )
+            }
+            Self::UpgradeCopyConflict(path) => {
+                write!(
+                    f,
+                    "the previous thread store copy at {} needs attention",
+                    path.display()
+                )
+            }
+            Self::Io(error) => write!(f, "thread database file operation failed: {error}"),
             Self::ReadOnly => f.write_str("the thread database is read-only"),
             Self::NewerSchema { found, supported } => {
                 write!(
@@ -92,8 +111,29 @@ impl Error for StorageError {
             | Self::Full(error)
             | Self::Sqlite(error) => Some(error),
             Self::InvalidJson(error) => Some(error),
+            Self::Io(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl StorageError {
+    /// Extra free space to request when the thread store could not open.
+    pub fn additional_space_to_open(&self) -> Option<u64> {
+        match self {
+            Self::InsufficientSpace { additional_bytes } => Some(*additional_bytes),
+            Self::Full(_) => Some(crate::schema::STARTUP_SPACE_MARGIN),
+            Self::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => {
+                Some(crate::schema::STARTUP_SPACE_MARGIN)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for StorageError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
     }
 }
 

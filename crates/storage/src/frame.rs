@@ -89,6 +89,14 @@ impl Decoder {
             {
                 Some(raw)
             }
+            // The upgrade streams oversized legacy text into a raw BLOB to
+            // avoid materializing it again while making the new SQLite row.
+            (ValueRef::Blob(raw), ValueRef::Integer(RAW), ValueRef::Null)
+                if raw.len() > crate::tool_payload::REVIEW_BYTES as usize
+                    && raw.len() <= raw_limit =>
+            {
+                Some(raw)
+            }
             (ValueRef::Blob(frame), ValueRef::Integer(ZSTANDARD), ValueRef::Integer(bytes)) => {
                 usize::try_from(bytes)
                     .ok()

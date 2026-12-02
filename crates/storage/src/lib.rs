@@ -13,6 +13,7 @@ mod management;
 mod projection;
 mod replay;
 mod schema;
+mod terminal_checkpoints;
 mod thread_log;
 mod thread_title;
 mod threads;
@@ -38,6 +39,7 @@ pub use replay::{
     MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRY_BYTES, MAX_REPLAY_PAGE_BYTES, page_from_entries,
     page_from_indexed_entries,
 };
+pub use terminal_checkpoints::TerminalCheckpoint;
 pub use thread_log::MAX_PERMISSION_REVIEW_BYTES;
 pub use thread_title::UNTITLED;
 pub use threads::ThreadRecord;
@@ -63,19 +65,21 @@ impl Store {
 
     /// Opens or creates a store in an existing directory and upgrades its schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::open_with_upgrade_notice(path, || {})
+        Self::open_with_upgrade_notice(path, |_| {})
     }
 
-    /// Calls `upgrading` before rebuilding a saved store or reclaiming its pages.
+    /// Calls `upgrading` before saving a previous store or reclaiming pages.
+    /// The argument is the path reserved for the previous store when rebuilding.
+    /// The caller must hold the owner lock when opening a user database.
     pub fn open_with_upgrade_notice(
         path: impl AsRef<Path>,
-        upgrading: impl FnOnce(),
+        upgrading: impl FnOnce(Option<&Path>),
     ) -> Result<Self, StorageError> {
         let path = path.as_ref();
         let mut upgrading = Some(upgrading);
-        let mut notice = || {
+        let notice = |copy: Option<&Path>| {
             if let Some(upgrading) = upgrading.take() {
-                upgrading();
+                upgrading(copy);
             }
         };
         let mut connection = Connection::open(path)?;
@@ -93,13 +97,7 @@ impl Store {
         if connection.is_readonly(rusqlite::MAIN_DB)? {
             return Err(StorageError::ReadOnly);
         }
-        schema::migrate(&mut connection, &mut notice)?;
-        let mode: String =
-            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-        if mode != "wal" {
-            return Err(StorageError::JournalMode(mode));
-        }
-        schema::compact_if_pending(&connection, path, notice);
+        schema::open(&mut connection, path, notice)?;
         Ok(Self { connection })
     }
 }

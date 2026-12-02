@@ -16,7 +16,7 @@ pub(super) fn interrupt_compaction(step: &str) {
     }
 }
 
-fn previous_store(path: &Path) {
+pub(super) fn previous_store(path: &Path) {
     let connection = Connection::open(path).unwrap();
     connection
         .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
@@ -70,14 +70,14 @@ fn previous_store(path: &Path) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct SavedRow {
+pub(super) struct SavedRow {
     thread: String,
     seq: i64,
     clock: Option<i64>,
     body: Vec<u8>,
 }
 
-fn read_bodies(connection: &Connection, originals: bool) -> Vec<SavedRow> {
+pub(super) fn read_bodies(connection: &Connection, originals: bool) -> Vec<SavedRow> {
     let table = if originals {
         "tool_payloads"
     } else {
@@ -148,7 +148,7 @@ fn previous_store_preserves_bytes_and_addresses_with_or_without_compaction() {
 }
 
 fn check_reopened_store(path: &Path) {
-    let mut store = Store::open_with_upgrade_notice(path, || panic!("compacted again")).unwrap();
+    let mut store = Store::open_with_upgrade_notice(path, |_| panic!("compacted again")).unwrap();
     let root = ThreadId::new("root");
     let page = store
         .read_page(

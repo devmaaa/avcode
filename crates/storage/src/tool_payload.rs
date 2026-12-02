@@ -171,6 +171,7 @@ fn preview_update(update: &ToolCallUpdate, seq: Seq) -> Option<ToolCallUpdate> {
         progress: update.progress.clone(),
         locations: update.locations.clone(),
         terminal_patch: update.terminal_patch.clone(),
+        retention: None,
         raw_input: preview.raw_input,
         raw_output: preview.raw_output,
     })
@@ -218,6 +219,7 @@ fn preview_parts(
         }),
         raw_input_bytes: existing.raw_input_bytes.or(raw_input_bytes),
         raw_output_bytes: existing.raw_output_bytes.or(raw_output_bytes),
+        edit_versions_omitted: existing.edit_versions_omitted,
     };
     // Keep an omitted field absent, and preserve an explicit empty result.
     let content = content.map(|items| {
@@ -347,7 +349,7 @@ impl Store {
         let mut decoder = Decoder::default();
         let limit = REVIEW_BYTES as usize;
         let bytes = decoder.read(row, 0, limit, limit)?;
-        Ok(bytes.map(parse_event).transpose()?)
+        Ok(bytes.and_then(|bytes| parse_event(bytes).ok()))
     }
 }
 

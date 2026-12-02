@@ -10,12 +10,17 @@ use crate::frame::Encoder;
 use crate::replay::entry_body_limit;
 use crate::tool_payload::REVIEW_BYTES;
 
-pub(super) fn rebuild(transaction: &Transaction<'_>) -> Result<(), StorageError> {
+pub(super) fn rebuild(
+    transaction: &Transaction<'_>,
+    had_turn_indexes: bool,
+) -> Result<(), StorageError> {
     transaction.execute_batch(include_str!("015_compact_thread_store.sql"))?;
     let mut encoder = Encoder::default();
     copy_log(transaction, &mut encoder)?;
+    super::large_rows::copy_log(transaction, had_turn_indexes)?;
     #[cfg(test)]
     super::compact_tests::interrupt_compaction("log-copied");
+    super::large_rows::copy_originals(transaction)?;
     copy_originals(transaction, &mut encoder)?;
     #[cfg(test)]
     super::compact_tests::interrupt_compaction("originals-copied");
@@ -49,14 +54,14 @@ fn copy_log(transaction: &Transaction<'_>, encoder: &mut Encoder) -> rusqlite::R
                  AND json_type(event_json, '$.reason') = 'text' THEN 3
              ELSE 0
            END ELSE 0 END
-         FROM thread_log ORDER BY thread_id, seq",
+         FROM thread_log WHERE octet_length(event_json) <= ?1 ORDER BY thread_id, seq",
     )?;
     let mut insert = transaction.prepare(
         "INSERT INTO thread_log_new
              (thread_id, seq, time_ms, event_json, codec, decoded_bytes, read_class)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    let mut rows = read.query([])?;
+    let mut rows = read.query([REVIEW_BYTES])?;
     while let Some(row) = rows.next()? {
         let class = row.get(4)?;
         let json = text(row, 3)?;
@@ -75,13 +80,15 @@ fn copy_log(transaction: &Transaction<'_>, encoder: &mut Encoder) -> rusqlite::R
 }
 
 fn copy_originals(transaction: &Transaction<'_>, encoder: &mut Encoder) -> rusqlite::Result<()> {
-    let mut read = transaction
-        .prepare("SELECT thread_id, seq, event_json FROM tool_payloads ORDER BY thread_id, seq")?;
+    let mut read = transaction.prepare(
+        "SELECT thread_id, seq, event_json FROM tool_payloads
+                  WHERE octet_length(event_json) <= ?1 ORDER BY thread_id, seq",
+    )?;
     let mut insert = transaction.prepare(
         "INSERT INTO tool_payloads_new (thread_id, seq, event_json, codec, decoded_bytes)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    let mut rows = read.query([])?;
+    let mut rows = read.query([REVIEW_BYTES])?;
     while let Some(row) = rows.next()? {
         let frame = encoder.encode(text(row, 2)?, REVIEW_BYTES as usize);
         insert.execute(params![
@@ -96,7 +103,7 @@ fn copy_originals(transaction: &Transaction<'_>, encoder: &mut Encoder) -> rusql
 }
 
 fn copy_titles(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
-    transaction.execute_batch(
+    transaction.execute(
         "INSERT INTO thread_tool_titles (thread_id, seq, scope, tool_id, title, terminal)
          SELECT thread_id, seq,
            CASE WHEN json_extract(event_json, '$.type') = 'native_subagent_entry'
@@ -106,7 +113,9 @@ fn copy_titles(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
                 ELSE json_extract(event_json, '$.id') END,
            coalesce(json_extract(event_json, '$.item.title'), json_extract(event_json, '$.title')),
            json_extract(event_json, '$.kind') IS 'execute'
-         FROM thread_log WHERE CASE WHEN json_valid(event_json) THEN (
+         FROM thread_log WHERE CASE
+           WHEN octet_length(event_json) > ?1 THEN 0
+           WHEN json_valid(event_json) THEN (
              (json_extract(event_json, '$.type') IN ('tool_call', 'tool_call_update')
               AND json_type(event_json, '$.id') = 'text'
               AND json_type(event_json, '$.title') = 'text')
@@ -116,7 +125,9 @@ fn copy_titles(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
                  AND json_type(event_json, '$.item.id') = 'text'
                  AND json_type(event_json, '$.item.title') = 'text')
          ) ELSE 0 END;",
-    )
+        [REVIEW_BYTES],
+    )?;
+    Ok(())
 }
 
 fn text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<&'a [u8]> {

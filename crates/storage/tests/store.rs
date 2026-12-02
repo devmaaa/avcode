@@ -396,7 +396,7 @@ fn migrates_version_one_with_existing_thread_data() {
     let version: i32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
     assert_eq!(
         Store::open(&path).unwrap().last_seq(&id).unwrap(),
         Some(Seq(2))
@@ -420,7 +420,7 @@ fn rejects_newer_schema_and_an_unrelated_database_without_modifying_them() {
         Store::open(&path),
         Err(StorageError::NewerSchema {
             found: 99,
-            supported: 15
+            supported: 16
         })
     ));
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -539,3 +539,75 @@ fn measure_appends(
 
 #[path = "store/replay.rs"]
 mod replay;
+
+#[test]
+fn migration_sixteen_keeps_earlier_tool_events_unchanged() {
+    use avcode_events::{
+        TerminalPatch, ToolCall, ToolCallContent, ToolCallId, ToolCallUpdate, ToolKind,
+    };
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    let thread = ThreadId::new("saved-edit");
+    store.create_thread(&thread_record("saved-edit")).unwrap();
+    let mut edit = ToolCall::new(ToolCallId::new("edit"), "Edit files", ToolKind::Edit);
+    edit.content.push(ToolCallContent::Text {
+        text: "Earlier evidence".into(),
+    });
+    edit.raw_input = Some(r#"{"patch":"original unicode 🦀"}"#.into());
+    let command = ToolCallId::new("command");
+    let mut patch = ToolCallUpdate::new(command.clone());
+    patch.terminal_patch = Some(Box::new(TerminalPatch {
+        retain_bytes: 0,
+        text: "Legacy terminal progress".into(),
+    }));
+    let entries: Vec<_> = [
+        ThreadEvent::ToolCall(edit),
+        ThreadEvent::ToolCall(ToolCall::new(command, "Run command", ToolKind::Execute)),
+        ThreadEvent::ToolCallUpdate(patch),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, event)| ThreadLogEntry {
+        seq: Seq(index as u64 + 1),
+        time_ms: index as u64 + 8,
+        event,
+    })
+    .collect();
+    store
+        .append_batch(
+            &entries
+                .iter()
+                .map(|entry| (&thread, entry))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    drop(store);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch("DROP TABLE terminal_checkpoints; PRAGMA user_version = 15;")
+        .unwrap();
+    let saved_frames = |connection: &Connection| {
+        let mut query = connection.prepare(
+            "SELECT CAST(event_json AS BLOB), codec, decoded_bytes FROM thread_log ORDER BY seq",
+        ).unwrap();
+        query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let before = saved_frames(&old);
+    drop(old);
+    let upgraded = Store::open(&path).unwrap();
+    assert_eq!(upgraded.read_after(&thread, None).unwrap(), entries);
+    assert!(upgraded.terminal_checkpoints(&thread).unwrap().is_empty());
+    let raw = Connection::open(&path).unwrap();
+    assert_eq!(saved_frames(&raw), before);
+}

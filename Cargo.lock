@@ -653,11 +653,13 @@ name = "avcode-storage"
 version = "0.0.0"
 dependencies = [
  "avcode-events",
+ "libc",
  "log",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "unicode-segmentation",
  "zstd",

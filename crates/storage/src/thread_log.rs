@@ -74,9 +74,19 @@ impl Store {
         &mut self,
         entries: &[(&ThreadId, &ThreadLogEntry)],
     ) -> Result<Vec<Option<ThreadLogEntry>>, StorageError> {
+        self.append_with_checkpoints(entries, &[])
+    }
+
+    /// Commits the current terminal checkpoints and their related log entries together.
+    pub fn append_with_checkpoints(
+        &mut self,
+        entries: &[(&ThreadId, &ThreadLogEntry)],
+        checkpoints: &[(&ThreadId, &crate::TerminalCheckpoint)],
+    ) -> Result<Vec<Option<ThreadLogEntry>>, StorageError> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::terminal_checkpoints::write_latest(&transaction, checkpoints)?;
         let mut previews = Vec::with_capacity(entries.len());
         write_entries(&transaction, entries, |preview| previews.push(preview))?;
         transaction.commit()?;
@@ -181,6 +191,7 @@ fn write_entries(
         let (preview, original) = crate::tool_payload::prepare_tool_entry(entry);
         let inline = preview.as_ref().unwrap_or(entry);
         EncodedEntry::new(thread, inline)?.insert(transaction, &mut encoder, &inline.event)?;
+        crate::terminal_checkpoints::remove_superseded(transaction, thread, entry)?;
         if let Some(original) = original {
             crate::tool_payload::retain_original(
                 transaction,
@@ -290,7 +301,12 @@ fn tool_title(
 pub(crate) fn backfill_projections(transaction: &Transaction<'_>) -> Result<(), StorageError> {
     for mut record in list_records_before_activity(transaction)? {
         record.projection.read_through = last_seq(transaction, &record.info.id)?;
-        replay_projection(transaction, &mut record, None)?;
+        replay_projection(
+            transaction,
+            &mut record,
+            None,
+            Some(crate::tool_payload::REVIEW_BYTES),
+        )?;
         let updated_at = record.updated_at_ms;
         touch_summary(&mut record, updated_at);
         write_projection(transaction, &record)?;
@@ -315,7 +331,7 @@ pub(crate) fn rebuild_projection(
     state.active_tools.clear();
     let saved_folder = record.working_directory.clone();
     let saved_session = record.harness_session_id.clone();
-    let complete = replay_projection(connection, record, before)?;
+    let complete = replay_projection(connection, record, before, None)?;
     record.working_directory = saved_folder;
     record.harness_session_id = saved_session;
     let state = &mut record.projection;
@@ -339,11 +355,13 @@ fn replay_projection(
     connection: &Connection,
     record: &mut ThreadRecord,
     before: Option<Seq>,
+    legacy_limit: Option<i64>,
 ) -> Result<bool, StorageError> {
     let saved_mode = record.permission_mode;
     let mut statement = connection.prepare_cached(
         "SELECT seq, time_ms, CASE
-             WHEN codec = 0 OR (codec = 1 AND octet_length(event_json) <= ?3) THEN event_json
+             WHEN codec = 0 AND (?4 IS NULL OR octet_length(event_json) <= ?4) THEN event_json
+             WHEN codec = 1 AND octet_length(event_json) <= ?3 THEN event_json
          END, codec, decoded_bytes, read_class FROM thread_log
          WHERE thread_id = ?1 AND (?2 IS NULL OR seq < ?2) ORDER BY seq",
     )?;
@@ -351,7 +369,8 @@ fn replay_projection(
     let mut rows = statement.query(params![
         record.info.id.as_str(),
         before,
-        crate::tool_payload::REVIEW_BYTES
+        crate::tool_payload::REVIEW_BYTES,
+        legacy_limit
     ])?;
     let mut decoder = Decoder::default();
     let mut read = || {

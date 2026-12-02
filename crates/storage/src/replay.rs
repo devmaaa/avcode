@@ -42,7 +42,9 @@ const PAGE: &str = "SELECT seq, time_ms,
             THEN event_json
     END,
     codec, decoded_bytes, read_class,
-    CASE WHEN codec = 0 AND typeof(event_json) = 'text' THEN octet_length(event_json) END
+    CASE WHEN codec = 0 AND (typeof(event_json) = 'text'
+        OR (decoded_bytes IS NULL AND typeof(event_json) = 'blob' AND octet_length(event_json) > ?7))
+        THEN octet_length(event_json) END
     FROM thread_log WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3";
 
 pub(crate) fn entry_body_limit(class: i64) -> usize {

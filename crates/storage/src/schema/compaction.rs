@@ -4,13 +4,26 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-const MARGIN: u64 = 64 * 1024 * 1024;
+use super::STARTUP_SPACE_MARGIN;
 
-pub(super) fn run(connection: &Connection, path: &Path, notice: impl FnMut()) {
-    if let Err(error) = compact(connection, || available_bytes(path), notice) {
+pub(super) fn run(
+    connection: &Connection,
+    path: &Path,
+    notice: impl FnMut(),
+) -> Result<(), crate::StorageError> {
+    let result = compact(connection, || available_bytes(path).ok(), notice)
+        .map_err(crate::StorageError::from);
+    if let Err(error) = result {
+        if error.additional_space_to_open().is_some() {
+            if let Err(cleanup) = checkpoint(connection) {
+                log::warn!("could not truncate the WAL of the failed compaction: {cleanup}");
+            }
+            return Err(error);
+        }
         // The schema is already committed and SQLite can reuse its free pages.
         log::warn!("thread database compaction deferred: {error}");
     }
+    Ok(())
 }
 
 pub(super) fn compact(
@@ -27,9 +40,10 @@ pub(super) fn compact(
         return Ok(());
     }
     if pragma(connection, "freelist_count")? != 0 {
-        let bytes =
-            pragma(connection, "page_count")?.saturating_mul(pragma(connection, "page_size")?);
-        if available().is_none_or(|free| free < bytes.saturating_mul(2).saturating_add(MARGIN)) {
+        let bytes = database_bytes(connection)?;
+        if available()
+            .is_none_or(|free| free < bytes.saturating_mul(2).saturating_add(STARTUP_SPACE_MARGIN))
+        {
             return Ok(());
         }
         let busy: bool =
@@ -55,13 +69,30 @@ fn pragma(connection: &Connection, name: &str) -> rusqlite::Result<u64> {
     })
 }
 
+pub(super) fn database_bytes(connection: &Connection) -> rusqlite::Result<u64> {
+    Ok(pragma(connection, "page_count")?.saturating_mul(pragma(connection, "page_size")?))
+}
+
+/// Truncate only after SQLite reports that no writer or reader blocked it.
+pub(super) fn checkpoint(connection: &Connection) -> rusqlite::Result<()> {
+    let busy: bool =
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn available_bytes(path: &Path) -> Option<u64> {
-    let fs = rustix::fs::statvfs(path).ok()?;
-    Some(fs.f_bavail.saturating_mul(fs.f_frsize))
+pub(super) fn available_bytes(path: &Path) -> std::io::Result<u64> {
+    let fs = rustix::fs::statvfs(path)?;
+    Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
 }
 
 #[cfg(not(unix))]
-fn available_bytes(_path: &Path) -> Option<u64> {
-    None
+pub(super) fn available_bytes(_path: &Path) -> std::io::Result<u64> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
