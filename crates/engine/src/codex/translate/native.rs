@@ -2,9 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use avcode_events::{
-    NativeSubagentItem, NativeTimelineGapReason, SubagentStatus, ThreadEvent, ToolCallId,
-};
+use avcode_events::{NativeSubagentItem, SubagentStatus, ThreadEvent, ToolCallId};
 use serde_json::Value;
 
 use super::{Activity, Translation, Translator, activity_turn, identity, permissions, tool_id};
@@ -45,58 +43,9 @@ struct Metadata<'a> {
     title: Option<&'a str>,
 }
 
+mod late;
+
 impl Translator {
-    pub(in crate::codex) fn late_notification(
-        &mut self,
-        method: &str,
-        params: &Value,
-    ) -> Option<Vec<ThreadEvent>> {
-        if self.root.owns(params) {
-            let mut out = Translation::default();
-            self.collaboration(
-                &self.root.thread.clone(),
-                &self.root.turn.clone(),
-                method,
-                params,
-                &mut out,
-            );
-            return (!out.events.is_empty()).then_some(out.events);
-        }
-        let owns_child =
-            identity(params, "threadId").is_some_and(|id| self.native.children.contains_key(id));
-        let owns_spawn = method == "thread/started"
-            && thread_parent(&params["thread"])
-                .ok()
-                .flatten()
-                .is_some_and(|id| self.native.children.contains_key(id));
-        if (owns_child && child_method(method)) || owns_spawn {
-            return Some(self.route(method, params).events);
-        }
-        None
-    }
-
-    pub(in crate::codex) fn native_gaps(
-        &self,
-        reason: NativeTimelineGapReason,
-    ) -> Vec<ThreadEvent> {
-        self.native
-            .children
-            .iter()
-            .filter(|(_, child)| {
-                matches!(
-                    child.status,
-                    SubagentStatus::Started
-                        | SubagentStatus::Running
-                        | SubagentStatus::RequiresAction
-                )
-            })
-            .map(|(id, _)| ThreadEvent::NativeTimelineGap {
-                id: id.clone(),
-                reason,
-            })
-            .collect()
-    }
-
     pub(super) fn route(&mut self, method: &str, params: &Value) -> Translation {
         if method == "serverRequest/resolved" {
             return permissions::withdraw(params);
@@ -139,6 +88,12 @@ impl Translator {
             return Translation::notice("ignored a notification without routing ids");
         };
         if thread == self.root.thread {
+            if method == "hook/completed"
+                && params["turnId"].is_null()
+                && params["run"]["eventName"] == "sessionStart"
+            {
+                return self.root.notification(method, params);
+            }
             if !self.root.owns(params) {
                 return if activity_turn(params).is_none() && child_method(method) {
                     Translation::notice("ignored a notification without a turn id")
@@ -206,9 +161,17 @@ impl Translator {
         out: &mut Translation,
     ) {
         let item = &params["item"];
-        if !matches!(method, "item/started" | "item/completed")
-            || !self.native.anchored(&self.root.thread, sender)
-        {
+        if !self.native.anchored(&self.root.thread, sender) {
+            return;
+        }
+        if method == "turn/completed" {
+            for item in params["turn"]["items"].as_array().into_iter().flatten() {
+                if item["type"] == "subAgentActivity" {
+                    self.native_activity(sender, item, out);
+                }
+            }
+        }
+        if !matches!(method, "item/started" | "item/completed") {
             return;
         }
         if item["type"] == "subAgentActivity" {
@@ -263,6 +226,14 @@ impl Translator {
                     out,
                 );
             }
+            Some("interrupted") => {
+                if let Some(agent) = self.native.children.get_mut(child)
+                    && agent.parent.as_deref() == Some(sender)
+                {
+                    agent.interrupt(&self.root.thread, child, out);
+                }
+            }
+            Some("interacted") => {}
             Some("completed") => {
                 if let Some(agent) = self.native.children.get_mut(child)
                     && agent.parent.as_deref() == Some(sender)
@@ -328,6 +299,7 @@ impl Native {
     pub(super) fn owns_turn(&self, id: &str, turn: &str) -> bool {
         self.children.get(id).is_some_and(|child| {
             child.parent.is_some()
+                && child.status != SubagentStatus::Cancelled
                 && child
                     .current_turn
                     .as_deref()
@@ -400,13 +372,19 @@ impl Child {
         params: &Value,
     ) -> Translation {
         let new_turn = !self.turns.contains_key(turn);
+        let interrupted_turn = !new_turn
+            && self.current_turn.as_deref() == Some(turn)
+            && self.status == SubagentStatus::Cancelled;
+        if interrupted_turn && matches!(method, "turn/started" | "item/started") {
+            return Translation::default();
+        }
         let activity = self.activity(id, turn);
         let mut out = activity.notification(method, params);
         let mut result = Translation {
             notice: out.notice,
             ..Translation::default()
         };
-        if self.current_turn.as_deref() == Some(turn) {
+        if !interrupted_turn && self.current_turn.as_deref() == Some(turn) {
             let status = match method {
                 "turn/completed" => turn_status(&params["turn"]),
                 "turn/started" => Some(SubagentStatus::Running),
@@ -422,6 +400,12 @@ impl Child {
             }
         }
         out.tag(id);
+        for _ in out.async_questions.drain(..) {
+            out.events.push(
+                crate::question_notice::QuestionProblem::OutsideTurn
+                    .notice("Codex", Some(id.into())),
+            );
+        }
         result.append(out);
         result
     }
@@ -430,6 +414,25 @@ impl Child {
         if status != self.status {
             self.status = status;
             self.emit(root, id, out);
+        }
+    }
+
+    fn interrupt(&mut self, root: &str, id: &str, out: &mut Translation) {
+        self.observe_collaboration(root, id, SubagentStatus::Cancelled, out);
+        if self.status == SubagentStatus::Cancelled {
+            out.interrupted_children.push(id.to_owned());
+            if let Some(turn) = self
+                .current_turn
+                .as_ref()
+                .and_then(|turn| self.turns.get_mut(turn))
+            {
+                let mut stopped = turn
+                    .activity
+                    .tools
+                    .finish(avcode_events::ToolStatus::Stopped);
+                stopped.tag(id);
+                out.append(stopped);
+            }
         }
     }
 
@@ -532,7 +535,12 @@ pub(super) fn child_method(method: &str) -> bool {
     method.starts_with("item/")
         || matches!(
             method,
-            "turn/started" | "turn/completed" | "turn/plan/updated" | "error"
+            "turn/started"
+                | "turn/completed"
+                | "turn/plan/updated"
+                | "thread/compacted"
+                | "hook/completed"
+                | "error"
         )
 }
 

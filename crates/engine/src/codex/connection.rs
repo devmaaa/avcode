@@ -37,6 +37,7 @@ pub(super) struct Connection {
     pub(super) late: crate::late_frames::Receiver<Activity>,
     pub(super) retired: super::late::Retired,
     pub(super) reported: super::choice::Reported,
+    pub(super) async_questions: super::async_questions::Pending,
     pub(super) choices: super::choice::Applied,
 }
 
@@ -83,6 +84,7 @@ impl Connection {
             late,
             retired: super::late::Retired::default(),
             reported: super::choice::Reported::default(),
+            async_questions: super::async_questions::Pending::default(),
             choices: super::choice::Applied::default(),
         })
     }
@@ -240,12 +242,17 @@ impl Route {
             Message::Request { id, method, params } => {
                 notices.log("declined a server request between turns");
                 if let Some(event) = super::late::outside_notice(&method) {
-                    self.late.offer(Activity::Notice(event));
+                    self.late.offer(Activity::Notice(Box::new(event)));
                 }
                 write(input, super::approval::outside_reply(&id, &method, &params)).await?;
             }
             Message::Notification { method, params } if method == startup::METHOD => {
                 self.startup.push(&params);
+            }
+            Message::Notification { method, params }
+                if method == startup::HOOK_COMPLETED && params["turnId"].is_null() =>
+            {
+                self.startup.push_hook(&params);
             }
             message @ Message::Notification { .. } if super::late::candidate(&message) => {
                 self.late.offer(Activity::Protocol(message));

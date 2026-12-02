@@ -8,19 +8,24 @@ fn explains_an_async_question_once_without_treating_it_as_the_answer() {
     );
     assert_eq!(answer(&trace), "");
     assert_eq!(stop(&trace), (StopReason::Completed, Failure::Other));
-    let cards: Vec<_> = events(&trace)
-        .filter_map(|event| match event {
-            ThreadEvent::ToolCall(call) => Some(call),
-            _ => None,
-        })
+    let questions: Vec<_> = trace
+        .iter()
+        .flat_map(|update| &update.async_questions)
         .collect();
-    let [card] = cards.as_slice() else {
-        panic!("expected one card for the question");
+    let [offer] = questions.as_slice() else {
+        panic!("expected one question");
     };
-    let content = serde_json::to_string(&card.content).unwrap();
-    assert!(content.contains("Which branch should I use?"));
-    assert!(content.contains("Choices include main, dev."));
-    assert!(content.contains("avcode cannot answer this request yet."));
+    assert_eq!(offer.item, "branch-question");
+    assert_eq!(
+        offer.request.questions[0].text,
+        "Which branch should I use?"
+    );
+    assert!(
+        offer.request.questions[0]
+            .options
+            .iter()
+            .any(|option| option.label == "dev")
+    );
 }
 
 #[test]

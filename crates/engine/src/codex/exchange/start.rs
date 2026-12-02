@@ -60,6 +60,11 @@ async fn wait_response(
                         Message::Notification { method, params } if method == startup::METHOD => {
                             connection.startup.pending.push(&params);
                         }
+                        Message::Notification { method, params }
+                            if method == startup::HOOK_COMPLETED =>
+                        {
+                            connection.startup.pending.push_hook(&params);
+                        }
                         Message::Notification { .. } => {
                             notices.log("ignored a notification during setup");
                         }
@@ -85,7 +90,7 @@ pub(super) async fn start(
     mut params: Value,
     early: Early<'_>,
     limits: TurnLimits<'_>,
-) -> Result<(String, Option<Instant>), Error> {
+) -> Result<(String, Option<Instant>, bool), Error> {
     let Early { thread, messages } = early;
     let staged = messages.len();
     let first = start_once(
@@ -121,7 +126,13 @@ pub(super) async fn start(
     if result.is_ok() {
         connection.choices.accepted(&params, turn.model_choice());
     } else if let Some(root) = identity(&params, "rootTurnId") {
-        preserve_owned_notifications(turn, thread, root, messages);
+        preserve_owned_notifications(
+            turn,
+            thread,
+            root,
+            identity(&params, "clientUserMessageId"),
+            messages,
+        );
     }
     result
 }
@@ -130,6 +141,7 @@ fn preserve_owned_notifications(
     turn: &Turn,
     thread: &str,
     root: &str,
+    client: Option<&str>,
     messages: &mut Vec<Message>,
 ) {
     let id = messages.iter().find_map(|message| {
@@ -145,7 +157,13 @@ fn preserve_owned_notifications(
     });
     let Some(id) = id else { return };
     let mut translator = translate::Translator::new(thread.to_owned(), id.to_owned());
-    turn.acknowledge_prompt();
+    if client.is_some_and(|client| {
+        messages
+            .iter()
+            .any(|message| super::receipt::recorded(message, thread, id, client))
+    }) {
+        turn.acknowledge_prompt();
+    }
     for message in messages.drain(..) {
         if matches!(message, Message::Notification { .. }) {
             for event in translator.translate(message).events {
@@ -162,15 +180,25 @@ async fn start_once(
     params: Value,
     early: Early<'_>,
     limits: TurnLimits<'_>,
-) -> Result<(String, Option<Instant>), Error> {
+) -> Result<(String, Option<Instant>, bool), Error> {
     let mut cancel_deadline = None;
     let root = identity(&params, "rootTurnId")
         .ok_or(Error::Protocol("turn/start"))?
         .to_owned();
+    let client = identity(&params, "clientUserMessageId").map(str::to_owned);
     let (id, message) = connection.request("turn/start", params);
     let result = {
         let reply = async {
-            connection.send_turn(message).await?;
+            turn.may_write_prompt().await.map_err(Error::Saving)?;
+            if should_interrupt(turn, limits.mode) {
+                turn.prompt_not_written();
+                return Err(Error::Timeout("turn/start"));
+            }
+            connection.send_turn(message).await.inspect_err(|error| {
+                if matches!(error, Error::Unsent(_)) {
+                    turn.prompt_not_written();
+                }
+            })?;
             wait_response(connection, frames, id, "turn/start", Some(early), turn).await
         };
         let reply = tokio::time::timeout(RPC_WAIT, reply);
@@ -200,6 +228,11 @@ async fn start_once(
     {
         turn.emit(event);
     }
-    turn.acknowledge_prompt();
-    Ok((id.to_owned(), cancel_deadline))
+    let acknowledged = client
+        .as_deref()
+        .is_some_and(|client| super::receipt::snapshot(&result["turn"], id, client));
+    if acknowledged {
+        turn.acknowledge_prompt();
+    }
+    Ok((id.to_owned(), cancel_deadline, acknowledged))
 }

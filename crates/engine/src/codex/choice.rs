@@ -2,7 +2,7 @@
 //! model and an effort "for this turn and subsequent turns", and turns the
 //! model and effort Codex reports into thread events.
 
-use avcode_events::{ModelChoice, ModelChoiceRefusal, ThreadEvent};
+use avcode_events::{HarnessCatalogue, ModelChoice, ModelChoiceRefusal, ThreadEvent};
 use serde_json::Value;
 
 /// What Codex last reported for the thread on this connection.
@@ -41,16 +41,24 @@ impl Reported {
 pub(super) struct Applied {
     defaults: ModelChoice,
     sent: ModelChoice,
+    catalogue: Option<HarnessCatalogue>,
 }
 
 impl Applied {
+    pub(super) fn catalogue(&mut self, catalogue: Option<HarnessCatalogue>) {
+        if catalogue.is_some() {
+            self.catalogue = catalogue;
+        }
+    }
+
     pub(super) fn fresh(&mut self, result: &Value) {
         self.defaults = ModelChoice {
             model: result["model"]
                 .as_str()
                 .filter(|model| crate::catalogue::valid_id(model))
                 .map(str::to_owned),
-            reasoning_level: reported_string(&result["reasoningEffort"]),
+            reasoning_level: reported_string(&result["reasoningEffort"])
+                .filter(|level| crate::catalogue::valid_id(level)),
         };
     }
 
@@ -67,23 +75,30 @@ impl Applied {
             .as_str()
             .or(self.sent.model.as_deref())
             .or(self.defaults.model.as_deref());
-        let level_default = if target_model == self.defaults.model.as_deref() {
-            &self.defaults.reasoning_level
-        } else {
-            &None
-        };
+        let level_default = self.default_level(target_model);
         let level = restore(
             params,
             "effort",
             &choice.reasoning_level,
             &self.sent.reasoning_level,
-            level_default,
+            &level_default,
         );
         (model || level).then_some(ThreadEvent::ModelChoiceRefused {
             model: None,
             reasoning_level: None,
             reason: ModelChoiceRefusal::Unsupported,
         })
+    }
+
+    fn default_level(&self, target: Option<&str>) -> Option<String> {
+        if target == self.defaults.model.as_deref() && self.defaults.reasoning_level.is_some() {
+            return self.defaults.reasoning_level.clone();
+        }
+        self.catalogue
+            .as_ref()?
+            .model(target?)?
+            .default_reasoning_level
+            .clone()
     }
 
     pub(super) fn accepted(&mut self, params: &Value, choice: &ModelChoice) {

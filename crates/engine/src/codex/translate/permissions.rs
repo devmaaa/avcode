@@ -10,18 +10,22 @@ use super::{Action, Activity, Translation, Translator, identity, presentation, t
 
 impl Activity {
     pub(super) fn completed_message(&mut self, id: &str, item: &Value) -> Translation {
-        if let Some(content) = presentation::async_question(item) {
+        if item["delivery"] == "async"
+            && item["questions"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        {
             if !self.text.finish_answer(id) {
                 return Translation::default();
             }
-            let mut call = ToolCall::new(
-                tool_id(&self.thread, &self.turn, id),
-                "Codex asked a question",
-                ToolKind::Other,
-            );
-            call.status = ToolStatus::Completed;
-            call.content = content;
-            return Translation::with(ThreadEvent::ToolCall(call));
+            let tool = tool_id(&self.thread, &self.turn, id);
+            return match super::super::async_questions::Offer::from_item(item, id, tool) {
+                Ok(offer) => Translation {
+                    async_questions: vec![offer],
+                    ..Translation::default()
+                },
+                Err(problem) => Translation::with(problem.notice("Codex", None)),
+            };
         }
         item["text"].as_str().map_or_else(
             || Translation::notice("ignored a completed message without text"),
@@ -46,6 +50,7 @@ impl Translator {
         if let Some((thread, turn)) = self.permission_turn(method, params)
             && let Some(kind) = kind
             && (!matches!(kind, Kind::Command(_))
+                || presentation::managed_network_host(params).is_some()
                 || params["command"]
                     .as_str()
                     .is_some_and(|command| !command.trim().is_empty()))

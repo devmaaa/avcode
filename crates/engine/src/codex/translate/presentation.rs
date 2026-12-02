@@ -6,7 +6,6 @@ use serde_json::Value;
 use super::{field, identity};
 
 const DISPLAY_CHARS: usize = 512;
-const UNSUPPORTED_INPUT: &str = "avcode cannot answer this request yet.";
 
 pub(super) fn bounded(text: &str) -> String {
     let mut chars = text
@@ -17,6 +16,21 @@ pub(super) fn bounded(text: &str) -> String {
         text.push('…');
     }
     text
+}
+
+pub(super) fn managed_network_host(params: &Value) -> Option<&str> {
+    let scope = &params["networkApprovalContext"];
+    let host = identity(scope, "host")?;
+    if !params["command"].is_null()
+        || !matches!(
+            field(scope, "protocol"),
+            "http" | "https" | "socks5Tcp" | "socks5Udp"
+        )
+        || !scope.as_object().is_some_and(|fields| fields.len() == 2)
+    {
+        return None;
+    }
+    crate::permission_target::host(host).map(|_| host)
 }
 
 pub(super) fn command_has_scope(params: &Value) -> bool {
@@ -145,43 +159,6 @@ fn scope_path(path: &Value) -> String {
         || bounded(base),
         |subpath| format!("{} under {}", bounded(subpath), bounded(base)),
     )
-}
-
-pub(super) fn async_question(item: &Value) -> Option<Vec<ToolCallContent>> {
-    let questions = item["questions"].as_array()?;
-    if item["delivery"] != "async" || questions.is_empty() {
-        return None;
-    }
-    let mut content = Vec::new();
-    if let Some(prompt) = identity(item, "text") {
-        content.push(text(bounded(prompt)));
-    }
-    for question in questions.iter().take(8) {
-        let title = identity(question, "title")
-            .filter(|title| Some(*title) != identity(item, "text"))
-            .map_or_else(String::new, bounded);
-        let choices = question["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(8)
-            .filter_map(Value::as_str)
-            .map(bounded)
-            .collect::<Vec<_>>();
-        if !title.is_empty() || !choices.is_empty() {
-            content.push(text(describe_choices(&title, &choices)));
-        }
-    }
-    content.push(text(UNSUPPORTED_INPUT.into()));
-    Some(content)
-}
-
-fn describe_choices(prompt: &str, choices: &[String]) -> String {
-    match (prompt.is_empty(), choices.is_empty()) {
-        (_, true) => prompt.into(),
-        (true, false) => format!("Choices include {}.", choices.join(", ")),
-        (false, false) => format!("{prompt}\n\nChoices include {}.", choices.join(", ")),
-    }
 }
 
 fn text(text: String) -> ToolCallContent {

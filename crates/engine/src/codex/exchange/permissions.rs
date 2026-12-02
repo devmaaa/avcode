@@ -102,6 +102,20 @@ impl Permissions {
         }
     }
 
+    pub(super) fn close_child(&mut self, turn: &Turn, child: &str) -> Vec<Value> {
+        let mut declined = Vec::new();
+        self.pending.retain(|id, pending| {
+            if pending.thread != child {
+                return true;
+            }
+            pending.task.abort();
+            turn.withdraw_permission(id.key());
+            declined.push(pending.kind.decline(id));
+            false
+        });
+        declined
+    }
+
     pub(super) fn clear(&mut self, turn: &Turn, thread: &str, interrupting: bool) -> Vec<Value> {
         let mut declined = Vec::new();
         for (id, pending) in self.pending.drain() {

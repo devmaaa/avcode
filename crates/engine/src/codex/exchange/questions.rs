@@ -27,6 +27,18 @@ impl Exchange<'_> {
         Ok(())
     }
 
+    pub(super) async fn close_child_requests(&mut self, child: &str) -> Result<(), Error> {
+        let declined = self.permissions.close_child(self.turn, child);
+        for (id, reply) in self
+            .questions
+            .remove_matching(self.turn, |reply| reply.thread == child)
+        {
+            self.send_question(&id, reply, QuestionOutcome::TurnEnded)
+                .await?;
+        }
+        self.send_declines(declined).await
+    }
+
     pub(super) async fn close_questions(&mut self) -> Result<(), Error> {
         for (id, reply, outcome) in self.questions.end(self.turn).await {
             self.send_question(&id, reply, outcome).await?;

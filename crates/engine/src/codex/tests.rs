@@ -86,3 +86,49 @@ read -r finish
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
     Ok(path)
 }
+
+#[tokio::test]
+async fn gap_stopping_after_start_reply_does_not_acknowledge_unrecorded_input() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().canonicalize().unwrap();
+    let mut session = CodexSession::new(
+        CodexConfig::new(quiet_harness(&cwd).unwrap()),
+        cwd.to_str().unwrap(),
+        ProcessGroups::default(),
+        Duration::from_secs(2),
+        None,
+    )
+    .unwrap();
+    let (output, mut events) = mpsc::unbounded_channel();
+    let (cancel, cancelled) = watch::channel(false);
+    let (_mode, modes) = watch::channel(PermissionMode::Ask);
+    let running = tokio::spawn(async move {
+        session
+            .run_turn(
+                Prompt {
+                    text: "Delegation results".into(),
+                    origin: Some(avcode_events::EngineMessageSource::DelegationResults {
+                        wake: avcode_events::WakeId("wake-id".into()),
+                        delegations: vec![],
+                    }),
+                },
+                Turn::new(output, cancelled, modes).with_wake_receipt(true),
+            )
+            .await
+    });
+    let mut received = false;
+    while let Some(output) = events.recv().await {
+        match output {
+            TurnOutput::HarnessSessionId { saved, .. } => saved.send(()).unwrap(),
+            TurnOutput::PromptDispatched(saved) => saved.send(true).unwrap(),
+            TurnOutput::PromptAccepted => received = true,
+            TurnOutput::Event(ThreadEvent::MessageChunk { .. }) => cancel.send(true).unwrap(),
+            TurnOutput::QuestionsEnded(done) => {
+                let _ = done.send(());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(running.await.unwrap().unwrap(), StopReason::Cancelled);
+    assert!(!received);
+}

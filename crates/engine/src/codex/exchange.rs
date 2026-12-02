@@ -19,8 +19,11 @@ use super::settings::Settings;
 use super::startup;
 use super::translate::{self, Action, Translation, Translator};
 
+mod answers;
+mod async_answers;
 mod permissions;
 mod questions;
+mod receipt;
 mod start;
 use self::permissions::Permissions;
 use self::start::{Early, start};
@@ -56,6 +59,7 @@ pub(super) async fn run(
             keep_connection: false,
         };
     }
+    let client_input = identity(&params, "clientUserMessageId").map(str::to_owned);
     let mut early: Vec<_> = connection.startup.pending.drain().collect();
     let result = start(
         connection,
@@ -69,7 +73,7 @@ pub(super) async fn run(
         limits,
     )
     .await;
-    let (turn_id, cancel_deadline) = match result {
+    let (turn_id, cancel_deadline, acknowledged) = match result {
         Ok(started) => started,
         Err(error) => {
             return Outcome {
@@ -82,11 +86,13 @@ pub(super) async fn run(
             };
         }
     };
+    let async_questions = std::mem::take(&mut connection.async_questions);
     let exchange = Exchange {
         connection,
         turn,
         frames,
         thread,
+        client_input: client_input.filter(|_| !acknowledged),
         translator: Translator::new(thread.to_owned(), turn_id),
         permissions: Permissions::default(),
         questions: QuestionReplies::default(),
@@ -97,6 +103,8 @@ pub(super) async fn run(
         limits,
         cancel_deadline,
         progress: Progress::new(),
+        steering: None,
+        async_questions,
     };
     exchange.run(early).await
 }
@@ -106,6 +114,7 @@ struct Exchange<'a> {
     turn: &'a Turn,
     frames: Frames,
     thread: &'a str,
+    client_input: Option<String>,
     translator: Translator,
     permissions: Permissions,
     questions: QuestionReplies<RequestId, question::Reply>,
@@ -116,6 +125,8 @@ struct Exchange<'a> {
     cancel_deadline: Option<Instant>,
     limits: TurnLimits<'a>,
     progress: Progress,
+    steering: Option<async_answers::Steering>,
+    async_questions: super::async_questions::Pending,
 }
 
 impl Exchange<'_> {
@@ -135,6 +146,8 @@ impl Exchange<'_> {
         let keep_connection = keep_connection
             && tokio::time::timeout(RPC_WAIT, async {
                 for message in early.chain(detach(&mut self.frames).await) {
+                    self.observe_input(&message);
+                    self.observe_steering(&message);
                     match message {
                         Message::Notification { method, params } if method == startup::METHOD => {
                             self.connection.startup.pending.push(&params);
@@ -159,11 +172,23 @@ impl Exchange<'_> {
             })
             .await
             .is_ok_and(|result| result.is_ok());
+        self.end_steering();
         if keep_connection {
+            let background = self.translator.background_commands();
+            for id in &background {
+                self.turn.emit(avcode_events::ThreadEvent::ToolCallUpdate(
+                    avcode_events::ToolCallUpdate::new(id.clone())
+                        .status(avcode_events::ToolStatus::Background),
+                ));
+            }
+            self.turn.keep_root_tools_open(background);
             self.connection.retired.remember(self.translator, self.turn);
         } else {
             use avcode_events::NativeTimelineGapReason::DriverDisconnected;
             self.connection.drain_late(self.turn);
+            for event in self.connection.retired.settle_background() {
+                self.turn.emit(event);
+            }
             for event in self
                 .translator
                 .native_gaps(DriverDisconnected)
@@ -173,6 +198,7 @@ impl Exchange<'_> {
                 self.turn.emit(event);
             }
         }
+        self.connection.async_questions = self.async_questions;
         Outcome {
             result: if !confirmed && should_interrupt(self.turn, self.limits.mode) {
                 Ok(StopReason::Cancelled)
@@ -200,31 +226,41 @@ impl Exchange<'_> {
     }
 
     async fn read_live(&mut self) -> Result<StopReason, Error> {
-        let limits = self.limits;
         let mut modes = self.turn.permission_mode_updates();
         loop {
-            let quiet_at = self.progress.deadline(
-                self.turn,
-                !self.permissions.is_empty() || !self.questions.is_empty(),
-            );
-            tokio::select! {
-                biased;
-                () = stop_requested(self.turn, &mut modes, limits.mode), if self.interrupt.is_none() => {
-                    self.interrupt(limits.interrupt_grace).await?;
-                }
-                () = until(self.cancel_deadline), if self.cancel_deadline.is_some() => return Err(Error::Timeout("turn/interrupt")),
-                () = until(self.retry_interrupt), if self.retry_interrupt.is_some() => {
-                    self.retry_interrupt = None;
-                    self.send_interrupt().await?;
-                }
-                message = self.connection.next(&mut self.frames) => {
-                    if let Some(reason) = self.message(message?).await? {
-                        return Ok(reason);
-                    }
-                }
-                () = until(quiet_at), if self.cancel_deadline.is_none() => self.progress.stalled(self.turn),
-                Some((id, answer)) = self.permissions.next_answer() => self.answer(&id, &answer).await?,
-                (id, reply, outcome) = self.questions.next() => self.send_question(&id, reply, outcome).await?,
+            if let Some(reason) = self.read_live_frame(&mut modes).await? {
+                return Ok(reason);
+            }
+        }
+    }
+
+    async fn read_live_frame(
+        &mut self,
+        modes: &mut watch::Receiver<PermissionMode>,
+    ) -> Result<Option<StopReason>, Error> {
+        let limits = self.limits;
+        let quiet_at = self.progress.deadline(
+            self.turn,
+            !self.permissions.is_empty() || !self.questions.is_empty(),
+        );
+        let can_steer = self.can_steer();
+        tokio::select! {
+            biased;
+            () = stop_requested(self.turn, modes, limits.mode), if self.interrupt.is_none() => {
+                self.interrupt(limits.interrupt_grace).await.map(|()| None)
+            }
+            () = until(self.cancel_deadline), if self.cancel_deadline.is_some() => Err(Error::Timeout("turn/interrupt")),
+            () = until(self.retry_interrupt), if self.retry_interrupt.is_some() => {
+                self.retry_interrupt = None;
+                self.send_interrupt().await.map(|()| None)
+            }
+            message = self.connection.next(&mut self.frames) => self.message(message?).await,
+            () = until(quiet_at), if self.cancel_deadline.is_none() => {
+                self.progress.stalled(self.turn);
+                Ok(None)
+            }
+            answer = answers::next(&mut self.permissions, &mut self.questions, &mut self.async_questions, can_steer) => {
+                self.send_answer(answer).await.map(|()| None)
             }
         }
     }
@@ -259,7 +295,18 @@ impl Exchange<'_> {
         Ok(())
     }
 
+    fn observe_input(&mut self, message: &Message) {
+        if self.client_input.as_deref().is_some_and(|client| {
+            receipt::recorded(message, self.thread, self.translator.turn_id(), client)
+        }) {
+            self.client_input = None;
+            self.turn.acknowledge_prompt();
+        }
+    }
+
     async fn message(&mut self, message: Message) -> Result<Option<StopReason>, Error> {
+        self.observe_input(&message);
+        self.observe_steering(&message);
         if let Message::Response { id, result } = message {
             if self.interrupt == Some(id)
                 && let Err(error) = result
@@ -294,6 +341,11 @@ impl Exchange<'_> {
         {
             return Ok(None);
         }
+        if matches!(&message, Message::Notification { method, params }
+            if method == "thread/closed" && identity(params, "threadId") == Some(self.thread))
+        {
+            return Err(Error::ReaderStopped);
+        }
         if let Some(events) = self.connection.retired.route(&message) {
             for event in events {
                 self.turn.emit(event);
@@ -322,8 +374,13 @@ impl Exchange<'_> {
                 });
             return Ok(None);
         }
-        let update = self.translator.translate(message);
-        match self.publish(update) {
+        let mut update = self.translator.translate(message);
+        let interrupted = std::mem::take(&mut update.interrupted_children);
+        let action = self.publish(update);
+        for child in interrupted {
+            self.close_child_requests(&child).await?;
+        }
+        match action {
             Some(Action::Approve(approval)) => self.approve(approval).await?,
             Some(Action::Question(ask)) => self.ask_question(ask).await?,
             Some(Action::Withdraw { id, thread }) => {
@@ -348,10 +405,11 @@ impl Exchange<'_> {
     }
 
     fn publish(&mut self, update: Translation) -> Option<Action> {
-        if update
-            .events
-            .iter()
-            .any(|event| !matches!(event, avcode_events::ThreadEvent::UsageLimits(_)))
+        if !update.async_questions.is_empty()
+            || update
+                .events
+                .iter()
+                .any(|event| !matches!(event, avcode_events::ThreadEvent::UsageLimits(_)))
             || matches!(
                 update.action,
                 Some(Action::Approve(_) | Action::Question(_))
@@ -364,6 +422,11 @@ impl Exchange<'_> {
         }
         for event in update.events {
             self.turn.emit(event);
+        }
+        if self.cancel_deadline.is_none() {
+            for offer in update.async_questions {
+                self.async_questions.open(self.turn, offer);
+            }
         }
         update.action
     }

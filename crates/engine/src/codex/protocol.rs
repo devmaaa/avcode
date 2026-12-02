@@ -157,6 +157,10 @@ pub(super) fn start_turn(
     })
 }
 
+pub(super) fn set_client_input(params: &mut Value, id: &str) {
+    params["clientUserMessageId"] = json!(id);
+}
+
 pub(super) fn interrupt(thread: &str, turn: &str) -> Value {
     json!({ "threadId": thread, "turnId": turn })
 }

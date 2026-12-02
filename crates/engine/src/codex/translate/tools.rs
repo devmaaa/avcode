@@ -31,6 +31,7 @@ pub(super) struct Tools {
     pending_edits: HashMap<ToolCallId, Vec<String>>,
     plans: HashSet<ToolCallId>,
     denied: HashMap<ToolCallId, String>,
+    mcp: HashSet<ToolCallId>,
 }
 
 #[derive(Default)]
@@ -52,7 +53,7 @@ impl Tools {
             self.track_edits(&id, &item["changes"], finished);
         }
         call.content = match field(item, "type") {
-            "commandExecution" => self.command(&id, item, finished),
+            "commandExecution" => self.command(&id, item, call.status.is_finished()),
             "fileChange" => diffs::changes(&item["changes"]).0,
             "webSearch" => presentation::search_results(&item["results"]),
             "imageGeneration" => presentation::image_result(item),
@@ -68,6 +69,13 @@ impl Tools {
         if let Some(exit_code) = item["exitCode"].as_i64() {
             call.raw_output = Some(json!({ "exitCode": exit_code }).to_string());
         }
+        if field(item, "type") == "mcpToolCall" {
+            if call.status.is_finished() {
+                self.mcp.remove(&id);
+            } else {
+                self.mcp.insert(id.clone());
+            }
+        }
         if call.status.is_finished() {
             self.active.remove(&id);
             self.settled.insert(id.clone());
@@ -82,6 +90,24 @@ impl Tools {
         Translation::with(event)
     }
 
+    pub(super) fn keep_commands(mut self, ids: &[ToolCallId]) -> Self {
+        self.commands.retain(|id, _| ids.contains(id));
+        self.announced.retain(|id| ids.contains(id));
+        Self {
+            commands: self.commands,
+            announced: self.announced,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn command_snapshot(&mut self, id: ToolCallId, item: &Value) -> Translation {
+        if self.announced.contains(&id) {
+            Translation::default()
+        } else {
+            self.item(id, item, false)
+        }
+    }
+
     fn restart(&mut self, id: &ToolCallId) {
         self.announced.remove(id);
         self.settled.remove(id);
@@ -90,6 +116,16 @@ impl Tools {
         self.pending_edits.remove(id);
         self.plans.remove(id);
         self.denied.remove(id);
+        self.mcp.remove(id);
+    }
+
+    pub(super) fn mcp_progress(&self, id: ToolCallId, message: &str) -> Translation {
+        if !self.mcp.contains(&id) || message.is_empty() {
+            return Translation::default();
+        }
+        let mut update = ToolCallUpdate::new(id);
+        update.progress = Some(presentation::bounded(message));
+        Translation::with(ThreadEvent::ToolCallUpdate(update))
     }
 
     pub(super) fn output(&mut self, id: ToolCallId, delta: &str) -> Translation {
@@ -262,12 +298,21 @@ impl Tools {
         }
         let command = params["command"].as_str();
         let host = params["networkApprovalContext"]["host"].as_str();
-        let title = command.map_or_else(|| "Run command".into(), presentation::bounded);
+        let network_only = presentation::managed_network_host(params);
+        let title = command.map_or_else(
+            || {
+                network_only.map_or_else(
+                    || "Run command".into(),
+                    |host| format!("Network access to {host}"),
+                )
+            },
+            presentation::bounded,
+        );
         let mut call = ToolCall::new(id.clone(), title, ToolKind::Execute);
         call.raw_input = presentation::approval_input(params);
         let scoped = presentation::command_has_scope(params);
         if scoped {
-            if let Some(host) = host {
+            if let Some(host) = host.filter(|_| network_only.is_none()) {
                 call.title = format!(
                     "{} · network access to {}",
                     call.title,
@@ -354,7 +399,6 @@ fn describe(id: ToolCallId, item: &Value) -> Option<ToolCall> {
         "fileChange" => ("Edit files", ToolKind::Edit),
         "webSearch" => web_action(item),
         "imageView" => ("View image", ToolKind::Read),
-        "contextCompaction" => ("Compact context", ToolKind::Think),
         "imageGeneration" => ("Generate image", ToolKind::Other),
         "enteredReviewMode" | "exitedReviewMode" => ("Review changes", ToolKind::Think),
         "mcpToolCall" => (
