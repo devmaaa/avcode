@@ -446,6 +446,7 @@ fn answer(
         .id
         .clone();
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id,

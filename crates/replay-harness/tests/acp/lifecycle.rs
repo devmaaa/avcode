@@ -194,7 +194,17 @@ async fn cancellation_during_mode_setup_keeps_a_process_that_replies_promptly() 
     replay.cancel();
     // This command reaches the thread task after the cancellation.
     replay.prompt("Is the turn still waiting for the mode reply?");
-    let event = next(&mut replay.events).await;
+    let event = loop {
+        let event = next(&mut replay.events).await;
+        if let EngineEvent::Thread { entry, .. } = &event
+            && matches!(entry.event, ThreadEvent::TurnContext { .. })
+        {
+            assert_eq!(entry.seq, replay.next_seq);
+            replay.next_seq = replay.next_seq.next();
+            continue;
+        }
+        break event;
+    };
     assert!(
         matches!(
             event,

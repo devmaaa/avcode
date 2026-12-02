@@ -160,6 +160,7 @@ async fn only_an_attached_root_can_ask_for_standalone_mcp_permission() {
             } => {
                 assert!(subagent.is_none());
                 let _ = replay.engine.send(Command::AnswerPermission {
+                    reviewed_through: None,
                     request: None,
                     thread: replay.thread.clone(),
                     id,
@@ -325,7 +326,7 @@ async fn rejecting_a_command_selects_cancel_when_decline_was_not_offered() {
         json!("exec-review"),
         PermissionOptionKind::RejectOnce,
         "cancel",
-        ToolStatus::Failed,
+        ToolStatus::Declined,
     )
     .await;
 }
@@ -360,13 +361,15 @@ async fn a_network_only_permission_shows_its_scope_without_offering_an_unlisted_
         }
     };
     // The typed target is only the host, so the command travels as raw input.
-    assert!(scope.contains(r#""raw_input":"{\"command\":\"curl https://example.test\"}""#));
+    assert!(scope.contains(r#"\"command\":\"curl https://example.test\""#));
+    assert!(scope.contains(r#"\"networkApprovalContext\""#));
     assert!(scope.contains("https access to example.test"));
     assert!(scope.contains("Write access to /cache"));
     assert!(scope.contains("Read access to /docs/**/*.md"));
     assert!(scope.contains("Working folder"));
     assert!(scope.contains("Fetch the test data."));
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id,
@@ -472,6 +475,7 @@ async fn a_grant_waits_for_the_person_if_codex_only_offers_refusals() {
         replay
             .engine
             .send(Command::AnswerPermission {
+                reviewed_through: None,
                 thread: replay.thread.clone(),
                 request: None,
                 id: id.clone(),

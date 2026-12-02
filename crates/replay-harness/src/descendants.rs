@@ -1,4 +1,4 @@
-//! Same-group descendants used to observe process termination.
+//! Controlled descendants used to observe process termination.
 
 use std::env;
 use std::fs::File;
@@ -13,7 +13,8 @@ pub(crate) fn lock_file(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn hold_lock(path: &Path) -> io::Result<u8> {
-    let _lock = lock_file(path)?;
+    let mut lock = lock_file(path)?;
+    writeln!(lock, "{}", std::process::id())?;
     writeln!(io::stdout(), "ready")?;
     io::stdout().flush()?;
     loop {
@@ -21,7 +22,7 @@ pub(crate) fn hold_lock(path: &Path) -> io::Result<u8> {
     }
 }
 
-pub(crate) fn spawn(path: &Path, ignore_term: bool) -> io::Result<()> {
+pub(crate) fn spawn(path: &Path, ignore_term: bool, detached: bool) -> io::Result<()> {
     let executable = env::current_exe()?;
     let mut command = if ignore_term {
         let mut command = Command::new("/bin/sh");
@@ -32,6 +33,11 @@ pub(crate) fn spawn(path: &Path, ignore_term: bool) -> io::Result<()> {
     } else {
         Command::new(executable)
     };
+    #[cfg(unix)]
+    if detached {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command.arg("--replay-descendant").arg(path);
     wait_until_ready(&mut command)
 }

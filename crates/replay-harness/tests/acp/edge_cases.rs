@@ -86,37 +86,6 @@ async fn a_configuration_reply_reporting_a_narrower_mode_records_the_effective_m
 }
 
 #[tokio::test]
-async fn a_native_question_is_reported_without_selecting_a_choice_in_either_mode() {
-    for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
-        let mut replay = Replay::start_in(|dir| {
-            let mut steps = turn(dir, &[
-                recording("native-question"),
-                json!({"expect":{"jsonrpc":"2.0","id":"native-question","result":{"outcome":{"outcome":"cancelled"}}}}),
-                json!({"expect":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":SESSION}}}),
-                completed(4),
-            ]);
-            steps.extend(legacy_mode(5, "default"));
-            steps.extend([prompt(6, "More."), recording("follow-up")]);
-            steps
-        }, mode).await;
-        replay.prompt(PROMPT);
-        loop {
-            let event = replay.event().await;
-            assert!(!matches!(event, ThreadEvent::PermissionRequest { .. }));
-            if let ThreadEvent::TurnEnd { reason, detail, .. } = event {
-                assert_eq!(reason, StopReason::Failed);
-                let detail = detail.unwrap();
-                assert!(detail.contains("Which label should be used?"));
-                assert!(detail.contains("cannot answer"));
-                break;
-            }
-        }
-        replay.prompt("More.");
-        assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
-    }
-}
-
-#[tokio::test]
 async fn ambiguous_legacy_modes_fall_back_without_sending_a_legacy_alias() {
     let mut replay = Replay::start_in(|dir| {
         [
@@ -353,4 +322,55 @@ async fn a_configuration_update_missing_the_mode_fails_closed() {
         end(&replay.until_end().await, StopReason::Failed),
         Some("Antigravity did not offer the requested permission mode or a narrower one"),
     );
+}
+
+#[tokio::test]
+async fn a_malformed_owned_prompt_response_fails_without_waiting_for_exit() {
+    // Malformed variants of the ACP v1 JSON-RPC response envelope.
+    for payload in [
+        json!({"jsonrpc":"2.0","id":4,"error":"broken"}),
+        json!({"jsonrpc":"2.0","id":4}),
+        json!({"id":4,"result":{}}),
+        json!({"jsonrpc":"1.0","id":4,"result":{}}),
+        json!({"jsonrpc":"2.0","id":4,"result":{},"error":{"code":-32603,"message":"broken"}}),
+    ] {
+        let mut replay = Replay::start(|dir| {
+            turn(dir, &[
+                message("Keep this."),
+                stdout(&json!({"jsonrpc":"2.0","id":7,"error":"unrelated"})),
+                stdout(&json!({"jsonrpc":"2.0","id":"4","error":"unrelated"})),
+                stdout(&json!({"jsonrpc":"2.0","id":4,"method":"example/callback"})),
+                json!({"expect":{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}}),
+                stdout(&payload),
+                json!("hang"),
+            ])
+        }).await;
+        replay.prompt(PROMPT);
+        let events = tokio::time::timeout(Duration::from_secs(2), replay.until_end())
+            .await
+            .expect("the addressed reply ends the prompt without Stop");
+        assert_eq!(text(&events), "Keep this.");
+        assert_eq!(
+            end(&events, StopReason::Failed),
+            Some("Antigravity sent an invalid ACP session/prompt response")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_quiet_prompt_can_be_stopped_after_owned_text() {
+    // Schema-built ACP replay with a quiet interval after owned text. The
+    // virtual-clock watchdog test covers the deadline and resumption policy.
+    let mut replay = Replay::start(|dir| turn(dir, &[message("Still here."), json!("hang")])).await;
+    replay.prompt(PROMPT);
+    assert!(matches!(
+        replay.event().await,
+        ThreadEvent::UserMessage { .. }
+    ));
+    assert!(matches!(
+        replay.event().await,
+        ThreadEvent::MessageChunk { .. }
+    ));
+    replay.cancel();
+    assert_eq!(end(&replay.until_end().await, StopReason::Cancelled), None);
 }

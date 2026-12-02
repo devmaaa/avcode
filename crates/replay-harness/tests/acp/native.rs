@@ -67,6 +67,7 @@ async fn child_permission_is_answered_in_the_owning_thread() {
                     .unwrap()
                     .id;
                 let _ = replay.engine.send(Command::AnswerPermission {
+                    reviewed_through: None,
                     request: None,
                     thread: replay.thread.clone(),
                     id,

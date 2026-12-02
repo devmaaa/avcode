@@ -90,13 +90,22 @@ async fn selected(record: &str, rpc_id: Value, option: &str, index: usize) {
         option: options[index].id.clone(),
     };
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id: id.clone(),
         outcome: outcome.clone(),
     });
     assert_eq!(replay.event().await, resolved(id, outcome));
-    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    let rest = replay.until_end().await;
+    assert_eq!(end(&rest, StopReason::Completed), None);
+    if index == 1 {
+        assert!(
+            rest.iter()
+                .any(|event| matches!(event, ThreadEvent::ToolCallUpdate(update)
+            if update.id.0 == "write-1" && update.status == Some(ToolStatus::Declined)))
+        );
+    }
 }
 
 #[tokio::test]
@@ -157,17 +166,24 @@ async fn identical_permissions_keep_boundary_request_ids_and_opaque_option_ids()
         assert_eq!(options[0].label, options[1].label);
         requests.push(id);
     }
-    for id in requests {
+    for (index, id) in requests.into_iter().enumerate() {
         let outcome = PermissionOutcome::Selected {
             option: avcode_events::PermissionOptionId::new(choice),
         };
         let _ = replay.engine.send(Command::AnswerPermission {
+            reviewed_through: None,
             request: None,
             thread: replay.thread.clone(),
             id: id.clone(),
             outcome: outcome.clone(),
         });
         assert_eq!(replay.event().await, resolved(id, outcome));
+        if index == 0 {
+            assert!(
+                matches!(replay.event().await, ThreadEvent::ToolCallUpdate(update)
+                if update.id.0 == "write-1" && update.status == Some(ToolStatus::Declined))
+            );
+        }
         assert_eq!(
             replay.event().await,
             ThreadEvent::MessageChunk {
@@ -255,6 +271,7 @@ async fn permission_reaches_the_person_before_a_mode_change_is_acknowledged() {
     modes::narrow(&replay);
     let (id, options) = permission(&mut replay).await;
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id,
@@ -338,6 +355,7 @@ async fn an_edit_in_accept_edits_is_left_for_the_person_when_the_harness_asks() 
         option: options[0].id.clone(),
     };
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id: id.clone(),
@@ -380,6 +398,7 @@ async fn a_reject_only_menu_waits_for_the_person_and_echoes_its_opaque_id() {
     replay
         .engine
         .send(Command::AnswerPermission {
+            reviewed_through: None,
             thread: replay.thread.clone(),
             request: None,
             id: id.clone(),

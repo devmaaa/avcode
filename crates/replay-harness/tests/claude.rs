@@ -14,6 +14,8 @@ use avcode_events::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "claude/choice.rs"]
+mod choice;
 #[path = "claude/native.rs"]
 mod native;
 
@@ -46,6 +48,7 @@ impl Replay {
         )
         .unwrap();
         let _ = engine.send(Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(1),
             driver: DriverSpec::Claude,
@@ -94,14 +97,21 @@ impl Replay {
     }
 
     async fn event(&mut self) -> ThreadEvent {
-        let event = next(&mut self.events).await;
-        let EngineEvent::Thread { thread, entry } = event else {
-            panic!("expected a thread event, got {event:?}");
-        };
-        assert_eq!(thread, self.thread);
-        assert_eq!(entry.seq, self.seq);
-        self.seq = self.seq.next();
-        entry.event
+        loop {
+            let event = next(&mut self.events).await;
+            let EngineEvent::Thread { thread, entry } = event else {
+                panic!("expected a thread event, got {event:?}");
+            };
+            assert_eq!(thread, self.thread);
+            assert_eq!(entry.seq, self.seq);
+            self.seq = self.seq.next();
+            if !matches!(
+                entry.event,
+                ThreadEvent::TurnContext { .. } | ThreadEvent::MessageItem { .. }
+            ) {
+                return entry.event;
+            }
+        }
     }
 
     async fn until_end(&mut self) -> Vec<ThreadEvent> {
@@ -363,7 +373,7 @@ async fn permission(allow: bool) {
             json!({
                 "behavior": "deny", "message": "Permission was rejected in avcode.",
             }),
-            ToolStatus::Failed,
+            ToolStatus::Declined,
             "The command was rejected.",
         )
     };
@@ -402,6 +412,7 @@ async fn permission(allow: bool) {
         .id;
     let outcome = PermissionOutcome::Selected { option };
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id: id.clone(),
@@ -557,7 +568,7 @@ async fn crashed_harness_reports_one_safe_line_and_thread_stays_alive() {
         after: None,
     });
     assert!(
-        matches!(next(&mut replay.events).await, EngineEvent::ThreadReplay { entries, .. } if entries.len() == events.len() + 1)
+        matches!(next(&mut replay.events).await, EngineEvent::ThreadReplay { entries, .. } if entries.len() as u64 == replay.seq.0 - Seq::FIRST.0)
     );
     write_plan(
         replay.directory.path(),
@@ -628,6 +639,7 @@ async fn restart_resumes_the_saved_claude_harness_session() {
     );
     let (engine, mut events) = open_saved_claude(&database);
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(1),
         driver: DriverSpec::Claude,

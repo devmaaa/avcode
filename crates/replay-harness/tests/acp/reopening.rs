@@ -194,7 +194,9 @@ async fn prompt_errors_after_successful_reopen_keep_the_saved_session() {
             .collect::<Vec<_>>()
     };
     let broken = steps(recording("unreadable-prompt-history"));
-    let signed_out = steps(rpc_error(4, -32000));
+    let signed_out = steps(stdout(&json!({"jsonrpc":"2.0","id":4,"error":{
+        "code":-32000,"message":"Authentication required"
+    }})));
     let damaged =
         "Antigravity could not read the saved harness session. Start a new thread to continue.";
     restart(&mut replay, |_| broken.clone());
@@ -298,4 +300,60 @@ async fn a_resumed_session_materializes_an_update_without_waiting_for_a_tool_sta
     assert_eq!(command.status, avcode_events::ToolStatus::Completed);
     assert_eq!(commands.next(), None);
     assert_eq!(end(&events, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_missing_resume_uses_nested_load_and_root_configuration() {
+    // ACP v1 configuration with Antigravity compatibility evidence for the
+    // nested capability and the reused implementation-defined error code.
+    let mut replay = stopped().await;
+    restart(&mut replay, |dir| {
+        let mode = json!([{"id":"mode","type":"select","category":"mode","currentValue":"default",
+            "options":[{"value":"default"},{"value":"auto"}]}]);
+        vec![
+            initialize(),
+            response(
+                1,
+                &json!({"protocolVersion":1,"agentCapabilities":{
+                    "sessionCapabilities":{"resume":{},"load":{}}
+                }}),
+            ),
+            reopen(2, "session/resume", dir),
+            stdout(&json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,
+                "message":"Failed to read session saved-sess; retry, or load it with session/load"}})),
+            reopen(3, "session/load", dir),
+            update(&json!({"sessionUpdate":"config_option_update","configOptions":mode})),
+            response(3, &json!({})),
+            expect(
+                4,
+                "session/set_config_option",
+                &json!({
+                    "sessionId":SESSION,"configId":"mode","value":"default"
+                }),
+            ),
+            response(4, &json!({"configOptions":mode})),
+            prompt(5, "Continue."),
+            message("New answer."),
+            completed(5),
+        ]
+    });
+    assert_continued(&mut replay).await;
+}
+
+#[tokio::test]
+async fn an_unclassified_acp_error_with_the_auth_code_uses_a_generic_diagnostic() {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[stdout(&json!({"jsonrpc":"2.0","id":4,"error":{
+                "code":-32000,"message":"private implementation detail"
+            }}))],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    assert_eq!(
+        end(&replay.until_end().await, StopReason::Failed),
+        Some("Antigravity rejected ACP session/prompt (error -32000)")
+    );
 }

@@ -2,12 +2,16 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "acp/choice.rs"]
+mod choice;
 #[path = "acp/discovery.rs"]
 mod discovery;
 #[path = "acp/edge_cases.rs"]
 mod edge_cases;
 #[path = "acp/lifecycle.rs"]
 mod lifecycle;
+#[path = "acp/log_retention.rs"]
+mod log_retention;
 #[path = "acp/modes.rs"]
 mod modes;
 #[path = "acp/native.rs"]
@@ -56,6 +60,7 @@ impl Replay {
         write_plan(directory.path(), &plan(directory.path()));
         let (engine, mut events) = start(config(directory.path())).unwrap();
         let _ = engine.send(Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(1),
             driver: DriverSpec::Antigravity,
@@ -99,14 +104,24 @@ impl Replay {
     }
 
     async fn event(&mut self) -> ThreadEvent {
-        let event = next(&mut self.events).await;
-        let EngineEvent::Thread { thread, entry } = event else {
-            panic!("expected thread entry, got {event:?}")
-        };
-        assert_eq!(thread, self.thread);
-        assert_eq!(entry.seq, self.next_seq);
-        self.next_seq = self.next_seq.next();
-        entry.event
+        loop {
+            let (thread, entry) = loop {
+                match next(&mut self.events).await {
+                    EngineEvent::Thread { thread, entry } => break (thread, entry),
+                    EngineEvent::HarnessCatalogueChanged { .. } => {}
+                    event => panic!("expected thread entry, got {event:?}"),
+                }
+            };
+            assert_eq!(thread, self.thread);
+            assert_eq!(entry.seq, self.next_seq);
+            self.next_seq = self.next_seq.next();
+            if !matches!(
+                entry.event,
+                ThreadEvent::TurnContext { .. } | ThreadEvent::MessageItem { .. }
+            ) {
+                return entry.event;
+            }
+        }
     }
 
     async fn until_end(&mut self) -> Vec<ThreadEvent> {
@@ -386,6 +401,13 @@ async fn authentication_required_points_to_the_harness_cli() {
     .await;
     replay.prompt(PROMPT);
     let events = replay.until_end().await;
+    assert!(matches!(
+        events.last(),
+        Some(ThreadEvent::TurnEnd {
+            failure: Some(avcode_events::TurnFailure::SignIn),
+            ..
+        })
+    ));
     assert_eq!(
         end(&events, StopReason::Failed),
         Some("Antigravity requires authentication. Sign in using the Antigravity CLI, then retry.")

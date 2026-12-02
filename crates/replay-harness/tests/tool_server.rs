@@ -92,6 +92,7 @@ impl Replay {
         let (engine, mut events) = start(config).unwrap();
         engine
             .send(Command::StartThread {
+                choice: Default::default(),
                 request: RequestId(1),
                 driver,
                 parent: None,
@@ -151,6 +152,7 @@ impl Replay {
             .unwrap();
         self.engine
             .send(Command::AnswerPermission {
+                reviewed_through: None,
                 thread: self.root.clone(),
                 id,
                 outcome: PermissionOutcome::Selected { option: option.id },

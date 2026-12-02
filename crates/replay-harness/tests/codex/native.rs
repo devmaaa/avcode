@@ -10,6 +10,13 @@ async fn late_child_output_remains_in_its_owning_turn_after_parent_completion() 
         json!({"emit":session_path("native-late-start.ndjson")}),
         json!({"wait_file":"release-native"}),
         json!({"emit":session_path("native-late-output.ndjson")}),
+        // Schema-built completed item for the child whose delta was recorded.
+        json!({"stdout": format!("{}\n", json!({
+            "method":"item/completed","params":{
+                "threadId":"late-child","turnId":"child-turn",
+                "item":{"type":"agentMessage","id":"answer","text":"Corrected late answer."}
+            }
+        }))}),
     ])
     .await;
     replay.prompt(PROMPT);
@@ -27,9 +34,25 @@ async fn late_child_output_remains_in_its_owning_turn_after_parent_completion() 
                 assert_eq!(text, "Late Codex answer.");
                 break;
             }
+            ThreadEvent::NativeSubagentEntry {
+                id,
+                owning_turn_start,
+                item: NativeSubagentItem::MessageItem { id: item },
+            } => {
+                assert_eq!(id, "late-child");
+                assert_eq!(owning_turn_start, Some(Seq(2)));
+                assert_eq!(item, "answer");
+            }
             event => assert!(matches!(event, ThreadEvent::Subagent { .. }), "{event:?}"),
         }
     }
+    assert!(
+        matches!(replay.event().await, ThreadEvent::NativeSubagentEntry {
+        id,
+        owning_turn_start: Some(Seq(2)),
+        item: NativeSubagentItem::MessageCorrected { id: item, text, continued: false },
+    } if id == "late-child" && item == "answer" && text == "Corrected late answer.")
+    );
 }
 
 #[tokio::test]
@@ -63,6 +86,7 @@ async fn turn_start_retains_early_child_frames_and_parent_answers_child_approval
                     .unwrap()
                     .id;
                 let _ = replay.engine.send(Command::AnswerPermission {
+                    reviewed_through: None,
                     request: None,
                     thread: replay.thread.clone(),
                     id,

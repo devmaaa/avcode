@@ -515,6 +515,7 @@ fn seed_completed_cohort(directory: &Path) -> ThreadId {
                 entry(
                     2,
                     ThreadEvent::TurnEnd {
+                        failure: None,
                         stop_origin: None,
                         reason: StopReason::Completed,
                         detail: None,

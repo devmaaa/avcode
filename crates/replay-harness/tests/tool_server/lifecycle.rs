@@ -50,6 +50,7 @@ impl Running {
         self.replay
             .engine
             .send(Command::StartThread {
+                choice: Default::default(),
                 request: RequestId(2),
                 driver: DriverSpec::Antigravity,
                 parent: None,
@@ -378,6 +379,7 @@ async fn a_child_harness_has_no_registration_and_cannot_present_its_parents_capa
     parent
         .engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(2),
             driver: DriverSpec::Antigravity,
             parent: Some(parent.root.clone()),

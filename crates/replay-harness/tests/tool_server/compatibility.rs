@@ -76,6 +76,7 @@ async fn setup(driver: DriverSpec, plan: impl FnOnce(&Path) -> Value) {
     let (engine, mut events) = start(config(&path, &executable)).unwrap();
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(1),
             driver,
             parent: None,
@@ -95,6 +96,9 @@ async fn setup(driver: DriverSpec, plan: impl FnOnce(&Path) -> Value) {
         observed: Vec::new(),
     };
     replay.finished_root().await;
+    assert_eq!(replay.observed.iter().filter(|event| matches!(event,
+        EngineEvent::Thread { entry, .. } if entry.event == ThreadEvent::ToolServerUnavailable
+    )).count(), 1);
     assert!(!replay.registration().exists());
     replay.check_home();
 }

@@ -54,6 +54,8 @@ enum Step {
     SpawnDescendant {
         path: PathBuf,
         ignore_term: bool,
+        #[serde(default)]
+        detached: bool,
     },
     Write {
         path: PathBuf,
@@ -121,7 +123,13 @@ fn replay(args: &[String]) -> io::Result<u8> {
             #[cfg(unix)]
             Step::CloseInput => rustix::stdio::dup2_stdin(File::open("/dev/null")?)?,
             Step::Lock(path) => locks.push(descendants::lock_file(&path)?),
-            Step::SpawnDescendant { path, ignore_term } => descendants::spawn(&path, ignore_term)?,
+            Step::SpawnDescendant {
+                path,
+                ignore_term,
+                detached,
+            } => {
+                descendants::spawn(&path, ignore_term, detached)?;
+            }
             Step::Write { path, text } => fs::write(path, captures.expand(&text)?)?,
             Step::WaitFile(path) => {
                 while !path.try_exists()? {

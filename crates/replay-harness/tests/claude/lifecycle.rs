@@ -95,7 +95,7 @@ async fn withdraw_closes_the_permission_before_the_turn_ends() {
     assert!(
         rest.iter()
             .any(|event| matches!(event, ThreadEvent::ToolCallUpdate(update)
-        if update.id.0 == "tool" && update.status == Some(ToolStatus::Failed)))
+        if update.id.0 == "tool" && update.status == Some(ToolStatus::Stopped)))
     );
 }
 
@@ -125,6 +125,7 @@ async fn cancelling_a_pending_permission_preserves_the_process_after_ack_and_res
     let (_, id, options) = expect_permission(&mut replay).await;
     replay.cancel();
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: Some(RequestId(2)),
         thread: replay.thread.clone(),
         id: id.clone(),
@@ -172,6 +173,7 @@ async fn subagent_permission_updates_the_tool_from_its_tagged_result() {
     let (tool, id, options) = expect_permission(&mut replay).await;
     assert_eq!(tool.id.0, "child-tool");
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id,
@@ -189,7 +191,7 @@ async fn subagent_permission_updates_the_tool_from_its_tagged_result() {
         events
             .iter()
             .any(|event| matches!(event, ThreadEvent::ToolCallUpdate(update)
-        if update.id == tool.id && update.status == Some(ToolStatus::Failed)
+        if update.id == tool.id && update.status == Some(ToolStatus::Declined)
         && update.raw_output.as_deref() == Some("\"child tool denied\"")))
     );
     assert_eq!(end(&events, StopReason::Completed), None);
@@ -349,6 +351,7 @@ async fn claude_requires_a_working_folder_when_starting_a_thread() {
             avcode_events::RejectionKind::WorkingFolderUnusable
         };
         let _ = engine.send(Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(1),
             driver: DriverSpec::Claude,
@@ -522,6 +525,7 @@ async fn a_resume_replacement_is_recorded_and_used_at_the_next_process_launch() 
     let (engine, mut events) = open_saved_claude(&database);
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(1),
             driver: DriverSpec::Claude,
             working_directory: dir.path().to_str().map(str::to_owned),
@@ -584,4 +588,20 @@ async fn finish_saved(events: &mut EngineEvents) -> usize {
         .iter()
         .filter(|event| **event == ThreadEvent::HarnessSessionReset)
         .count()
+}
+
+#[tokio::test]
+async fn startup_noise_is_bounded_across_many_complete_frames() {
+    let noise = format!("{}\n", "x".repeat(512 * 1024));
+    let mut replay = Replay::start(&[]).await;
+    let raw = plan(
+        &args(None),
+        &[json!({"repeat":{"text":noise,"count":65}}), json!("hang")],
+    );
+    std::fs::write(replay.directory.path().join("replay.json"), raw.to_string()).unwrap();
+    replay.prompt(PROMPT);
+    assert_eq!(
+        end(&replay.until_end().await, StopReason::Failed),
+        Some("Claude Code exceeded the 32 MiB stdout budget during setup")
+    );
 }

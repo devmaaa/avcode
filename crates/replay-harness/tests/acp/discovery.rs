@@ -107,6 +107,7 @@ async fn refresh_picks_up_antigravity_sign_in_and_retains_the_validated_version(
 
 fn request_thread(engine: &Engine, project: &Path) {
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(1),
         driver: DriverSpec::Antigravity,

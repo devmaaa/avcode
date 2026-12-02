@@ -295,6 +295,7 @@ async fn claude_command_grants_answer_later_requests_with_once_only_options() {
         .id
         .clone();
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id,
@@ -345,6 +346,7 @@ async fn native_accept_edits_asks_the_person_and_offers_no_file_grant() {
         ],
     );
     let _ = replay.engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: replay.thread.clone(),
         id: id.clone(),
