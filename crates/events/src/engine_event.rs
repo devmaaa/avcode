@@ -25,8 +25,9 @@ pub enum EngineEvent {
         thread: ThreadId,
         entry: ThreadLogEntry,
     },
-    /// The app fell behind. Replay open thread logs from their last applied
-    /// sequence. Durable entries may overlap live events after this notice.
+    /// The app fell behind. List threads and harness catalogues again and
+    /// replay open logs from their last applied sequence. Durable entries
+    /// may overlap live events after this notice.
     ThreadStreamLagged,
     /// Part of a thread log, sent in answer to [`crate::Command::ReplayThread`].
     ThreadReplay {
@@ -39,6 +40,16 @@ pub enum EngineEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
         page: ThreadLogPage,
+    },
+    /// The saved entries behind a waiting permission and the version they establish.
+    PermissionReview {
+        thread: ThreadId,
+        id: crate::PermissionId,
+        seq: Seq,
+        request: RequestId,
+        version: Option<Seq>,
+        other_waiting: usize,
+        entries: Vec<ThreadLogEntry>,
     },
     /// A requested tool entry's content, when it was retained and is readable.
     ToolContent {

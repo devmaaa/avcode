@@ -83,7 +83,7 @@ pub enum Command {
         thread: ThreadId,
         id: PermissionId,
         outcome: PermissionOutcome,
-        /// Latest sequence of the thread log applied before allowing.
+        /// Version of the permission evidence shown before allowing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviewed_through: Option<Seq>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +100,13 @@ pub enum Command {
         page: Option<ReplayPage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
+    },
+    /// Reads the evidence for an exact waiting permission request.
+    ReadPermissionReview {
+        thread: ThreadId,
+        id: PermissionId,
+        seq: Seq,
+        request: RequestId,
     },
     /// Reads the full structured content saved for one tool log entry.
     ReadToolContent {
