@@ -27,14 +27,14 @@ impl Thread<'_> {
             || report["modelProvider"] != "openai"
             || !report["serviceTier"].is_null()
         {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Codex reported a different model, provider or service tier.",
             ));
         }
         self.settings
             .validate_report(report, "sandboxPolicy", "thread/settings/updated", self.cwd)
             .map_err(|_| {
-                DiagnosticError(
+                DiagnosticError::new(
                     "Codex reported different effective permissions during the diagnostic.",
                 )
             })
@@ -78,7 +78,7 @@ impl Client<'_> {
                 } => {
                     let result = result.map_err(|error| rpc_error(&error))?;
                     if result["turn"]["id"] != seen.root || seen.accepted {
-                        return Err(DiagnosticError(
+                        return Err(DiagnosticError::new(
                             "Codex returned a different or duplicate root turn ID.",
                         ));
                     }
@@ -102,7 +102,7 @@ impl Client<'_> {
         if seen.terminal == Some(true) && answer > 0 {
             Ok(answer)
         } else {
-            Err(DiagnosticError(
+            Err(DiagnosticError::new(
                 "The admitted Codex turn failed or returned no answer.",
             ))
         }
@@ -116,7 +116,7 @@ impl Observation<'_> {
             "thread/settings/updated" => {
                 self.thread.settings_report(params)?;
                 if params["threadSettings"]["effort"] != self.effort {
-                    return Err(DiagnosticError(
+                    return Err(DiagnosticError::new(
                         "Codex reported a different reasoning level.",
                     ));
                 }
@@ -124,7 +124,7 @@ impl Observation<'_> {
             }
             "thread/tokenUsage/updated" | "account/rateLimits/updated" => Ok(()),
             "error" => Err(rpc_error(params)),
-            "model/rerouted" => Err(DiagnosticError(
+            "model/rerouted" => Err(DiagnosticError::new(
                 "Codex rerouted the diagnostic turn to a different model.",
             )),
             "item/agentMessage/delta" => {
@@ -138,7 +138,7 @@ impl Observation<'_> {
                     || method.starts_with("item/mcpToolCall/")
                     || method.starts_with("item/fileChange/") =>
             {
-                Err(DiagnosticError(
+                Err(DiagnosticError::new(
                     "Codex reported a tool. The diagnostic stopped.",
                 ))
             }
@@ -168,7 +168,7 @@ impl Observation<'_> {
             }
             Some("agentMessage" | "userMessage" | "reasoning") => {}
             _ => {
-                return Err(DiagnosticError(
+                return Err(DiagnosticError::new(
                     "Codex reported a tool or unexpected item. The diagnostic stopped.",
                 ));
             }

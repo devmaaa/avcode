@@ -7,8 +7,11 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use avcode_engine::codex_diagnostic::{self, Diagnostic, OneTurn, Stage};
+use avcode_engine::codex_diagnostic::{Diagnostic, OneTurn, Stage};
 use serde_json::{Value, json};
+
+#[path = "codex_diagnostic/releases.rs"]
+mod releases;
 
 const PROMPT: &str = "synthetic prompt example: reply only OK";
 const PRIVATE: &str = "do-not-record-secret-sample";
@@ -54,6 +57,7 @@ impl Replay {
             executable,
             data_dir: root.path().join("diagnostic"),
             codex_home: root.path().join("profile"),
+            required_version: None,
         };
         DirBuilder::new()
             .mode(0o700)
@@ -124,13 +128,14 @@ impl Replay {
     }
 
     fn prepare_handshake(&self, version: &str, login: &str, code: u8, steps: &[Value]) {
-        self.write_plan(&self.plan(
-            &["--version"],
-            &[
-                json!({"stdout":format!("{version}\n")}),
-                json!({"replace_plan":self.login_plan(login, code, steps)}),
-            ],
-        ));
+        self.prepare_version(
+            json!({"stdout":format!("{version}\n")}),
+            &self.login_plan(login, code, steps),
+        );
+    }
+
+    fn prepare_version(&self, output: Value, next: &Value) {
+        self.write_plan(&self.plan(&["--version"], &[output, json!({"replace_plan":next})]));
     }
 
     fn login_plan(&self, login: &str, code: u8, steps: &[Value]) -> Value {
@@ -145,11 +150,12 @@ impl Replay {
     }
 
     fn prepare_turn(&self, steps: &[Value]) {
-        self.write_plan(&self.login_plan(
+        self.prepare_handshake(
+            "codex-cli 0.171.0",
             "Logged in using an API key - secret08***r3d4c",
             0,
             steps,
-        ));
+        );
     }
 
     fn open(&self, permission: &Value) -> Vec<Value> {
@@ -207,11 +213,13 @@ impl Replay {
         (text, lines)
     }
 
+    fn record(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.request.data_dir.join("stages.json")).unwrap())
+            .unwrap()
+    }
+
     fn receipts(&self) -> Value {
-        let record: Value =
-            serde_json::from_slice(&fs::read(self.request.data_dir.join("stages.json")).unwrap())
-                .unwrap();
-        record["turns"].clone()
+        self.record()["turns"].clone()
     }
 }
 
@@ -273,6 +281,7 @@ fn a_later_stage_requires_the_saved_pass() {
     assert!(!replay.request.data_dir.exists());
     let describe = replay.request.run(Stage::Describe).unwrap();
     assert!(describe.contains("explicit absolute path") && describe.contains("names withheld"));
+    assert!(describe.contains("any Codex release supported by avcode"));
     assert!(!replay.work().join("replay.json").exists());
     assert_eq!(
         replay
@@ -289,7 +298,7 @@ fn a_later_stage_requires_the_saved_pass() {
     );
     assert!(!replay.request.data_dir.join("handshake.ndjson").exists());
     assert!(!replay.request.data_dir.join("turn-1.ndjson").exists());
-    assert_eq!(codex_diagnostic::VERSION, "0.171.0");
+    assert_eq!(replay.record()["version"], Value::Null);
 }
 
 #[test]

@@ -13,7 +13,7 @@ use crate::harness_process::Lines;
 
 use super::super::files::Files;
 use super::super::wire::Wire;
-use super::super::{DiagnosticError, Result, VERSION};
+use super::super::{DiagnosticError, Result};
 use super::turn::Thread;
 
 pub(super) enum Budget {
@@ -30,7 +30,7 @@ impl Budget {
                 *sent += 1;
                 Ok(true)
             }
-            _ => Err(DiagnosticError(
+            _ => Err(DiagnosticError::new(
                 "The diagnostic wire budget refused this request.",
             )),
         }
@@ -68,11 +68,11 @@ impl<'a> Client<'a> {
     }
 
     pub(super) async fn send(&mut self, value: Value) -> Result<()> {
-        let method = value["method"].as_str().ok_or(DiagnosticError(
+        let method = value["method"].as_str().ok_or(DiagnosticError::new(
             "Diagnostic writes need a permitted method.",
         ))?;
         let mut bytes = serde_json::to_vec(&value)
-            .map_err(|_| DiagnosticError("Could not encode the diagnostic request."))?;
+            .map_err(|_| DiagnosticError::new("Could not encode the diagnostic request."))?;
         bytes.push(b'\n');
         let start = self.budget.reserve(method)?;
         self.wire.frame("out_attempt", bytes.len(), Some(&value))?;
@@ -81,13 +81,13 @@ impl<'a> Client<'a> {
             self.files.mark_uncertain()?;
         }
         if Instant::now() >= self.deadline {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "The deadline elapsed before writing the request.",
             ));
         }
         self.input
             .as_mut()
-            .ok_or(DiagnosticError("Diagnostic stdin is closed."))?
+            .ok_or(DiagnosticError::new("Diagnostic stdin is closed."))?
             .write_all(&bytes)
             .await?;
         self.wire
@@ -97,7 +97,7 @@ impl<'a> Client<'a> {
     pub(super) async fn receive(&mut self) -> Result<Option<Message>> {
         loop {
             let Some(line) = self.output.next().await.map_err(|_| {
-                DiagnosticError("Codex app-server output failed or exceeded the frame limit.")
+                DiagnosticError::new("Codex app-server output failed or exceeded the frame limit.")
             })?
             else {
                 return Ok(None);
@@ -112,25 +112,25 @@ impl<'a> Client<'a> {
         }
     }
 
-    pub(super) async fn initialize(&mut self, profile: &Path) -> Result<()> {
+    pub(super) async fn initialize(&mut self, profile: &Path, version: &str) -> Result<()> {
         let result = self.rpc(1, "initialize", protocol::initialize()).await?;
-        let expected = format!("avcode/{VERSION}");
+        let expected = format!("avcode/{version}");
         if result["userAgent"]
             .as_str()
             .and_then(|agent| agent.split_ascii_whitespace().next())
             != Some(expected.as_str())
         {
-            return Err(DiagnosticError(
-                "Codex initialize did not echo the avcode identity and pinned release.",
-            ));
+            return Err(DiagnosticError::new(format!(
+                "Codex initialize did not echo {expected}, the identity for the verified release."
+            )));
         }
         if result["codexHome"].as_str().map(Path::new) != Some(profile) {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Codex reported a different home from the prepared profile.",
             ));
         }
         self.wire
-            .entry(json!({"event":"identity_verified", "client":"avcode", "version":VERSION}))?;
+            .entry(json!({"event":"identity_verified", "client":"avcode", "version":version}))?;
         self.send(protocol::initialized()).await
     }
 
@@ -209,15 +209,15 @@ fn inspect_idle(message: Message, thread: Option<&Thread<'_>>, opening: bool) ->
 }
 
 pub(super) fn early_eof() -> DiagnosticError {
-    DiagnosticError("Codex closed stdout before the diagnostic exchange finished.")
+    DiagnosticError::new("Codex closed stdout before the diagnostic exchange finished.")
 }
 
 pub(super) fn unexpected_work() -> DiagnosticError {
-    DiagnosticError("Codex reported unexpected work or a different thread or turn.")
+    DiagnosticError::new("Codex reported unexpected work or a different thread or turn.")
 }
 
 pub(super) fn callback() -> DiagnosticError {
-    DiagnosticError(
+    DiagnosticError::new(
         "Codex requested a server decision. The diagnostic stopped without authorizing it.",
     )
 }
@@ -225,8 +225,8 @@ pub(super) fn callback() -> DiagnosticError {
 pub(super) fn rpc_error(error: &Value) -> DiagnosticError {
     match Failure::protocol(error) {
         Failure::SignedOut => super::signed_out(),
-        Failure::Limit => DiagnosticError("Codex reported a usage limit."),
-        _ => DiagnosticError("Codex rejected or failed a diagnostic request."),
+        Failure::Limit => DiagnosticError::new("Codex reported a usage limit."),
+        _ => DiagnosticError::new("Codex rejected or failed a diagnostic request."),
     }
 }
 

@@ -9,22 +9,29 @@ use avcode_events::PermissionMode;
 use serde_json::json;
 
 use crate::codex::{catalogue, protocol, settings::Settings};
+use crate::harness_version::{MIN_CODEX_VERSION, supported_codex};
 
 use super::files::Files;
 use super::launch::{LOGIN_ARGS, Launch, SERVER_ARGS, VERSION_ARGS};
 use super::process::{self, End, Pipes};
 use super::wire::Wire;
-use super::{DiagnosticError, OneTurn, Result, VERSION};
+use super::{DiagnosticError, OneTurn, Result};
 
 use self::client::{Budget, Client};
 
 const HANDSHAKE_TIME: Duration = Duration::from_secs(8);
 const QUIET: Duration = Duration::from_millis(150);
 
-pub(super) async fn handshake(launch: &Launch, files: &mut Files) -> Result<()> {
+pub(super) async fn handshake(launch: &Launch, files: &mut Files) -> Result<String> {
     let mut wire = Wire::new(files.trace("handshake.ndjson")?)?;
     let result = async {
-        verify_version(launch, &mut wire).await?;
+        let version = verify_version(
+            launch,
+            &mut wire,
+            VersionCheck::Handshake(launch.required_version.as_deref()),
+            Instant::now() + process::PROBE_TIME,
+        )
+        .await?;
         verify_login(launch, &mut wire, Instant::now() + process::PROBE_TIME).await?;
         let command = launch.command(SERVER_ARGS)?;
         let deadline = Instant::now() + HANDSHAKE_TIME;
@@ -37,7 +44,7 @@ pub(super) async fn handshake(launch: &Launch, files: &mut Files) -> Result<()> 
             let mut client =
                 Client::new(input, output, &mut wire, files, Budget::Handshake, deadline);
             let conversation = async {
-                client.initialize(&launch.profile).await?;
+                client.initialize(&launch.profile, &version).await?;
                 client.quiet(None).await?;
                 client.close(None).await
             };
@@ -46,7 +53,7 @@ pub(super) async fn handshake(launch: &Launch, files: &mut Files) -> Result<()> 
         })
         .await?;
         server_exit(&mut wire, end)?;
-        Ok(())
+        Ok(version)
     }
     .await;
     finish(&mut wire, &result)?;
@@ -58,6 +65,7 @@ pub(super) async fn one_turn(
     files: &mut Files,
     turn: &OneTurn,
     attempt: usize,
+    version: &str,
 ) -> Result<usize> {
     let filename = if attempt == 1 {
         "turn-1.ndjson"
@@ -68,15 +76,16 @@ pub(super) async fn one_turn(
     let deadline = Instant::now() + turn.deadline;
     let result = async {
         wire.entry(json!({"event":"turn_attempt", "attempt":attempt, "owner_acknowledged_uncertain":attempt == 2}))?;
+        verify_version(launch, &mut wire, VersionCheck::OneTurn(version), deadline.min(Instant::now() + process::PROBE_TIME)).await?;
         verify_login(launch, &mut wire, deadline.min(Instant::now() + process::PROBE_TIME)).await?;
         let command = launch.command(SERVER_ARGS)?;
         let folder = launch.working_folder();
-        let cwd = folder.to_str().ok_or(DiagnosticError("The working folder needs a UTF-8 path."))?;
+        let cwd = folder.to_str().ok_or(DiagnosticError::new("The working folder needs a UTF-8 path."))?;
         let end = process::run(command, deadline, |pipes| async {
             let Pipes { input, output, stderr } = pipes;
             let mut client = Client::new(input, output, &mut wire, files, Budget::OneTurn { sent: 0 }, deadline);
             let conversation = async {
-                client.initialize(&launch.profile).await?;
+                client.initialize(&launch.profile, version).await?;
                 let thread = open_thread(&mut client, turn, cwd).await?;
                 client.turn(&thread, turn).await
             };
@@ -108,7 +117,7 @@ async fn open_thread<'a>(
         })
         .is_some_and(|levels| levels.contains(&turn.reasoning_level));
     if !offered {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "The first Codex catalogue page did not offer the chosen model and reasoning level.",
         ));
     }
@@ -119,7 +128,7 @@ async fn open_thread<'a>(
     params["modelProvider"] = json!("openai");
     let report = client.rpc(3, "thread/start", params).await?;
     let id = settings.thread_id(&report, "thread/start", cwd)
-        .map_err(|_| DiagnosticError("Codex did not report the exact Read only working folder, sandbox, policy and reviewer."))?;
+        .map_err(|_| DiagnosticError::new("Codex did not report the exact Read only working folder, sandbox, policy and reviewer."))?;
     if report["model"] != turn.model
         || report["modelProvider"] != "openai"
         || !report["serviceTier"].is_null()
@@ -130,7 +139,7 @@ async fn open_thread<'a>(
             .as_array()
             .is_none_or(|turns| !turns.is_empty())
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Codex did not open a fresh thread on the chosen model.",
         ));
     }
@@ -150,25 +159,76 @@ async fn open_thread<'a>(
     Ok(thread)
 }
 
-async fn verify_version(launch: &Launch, wire: &mut Wire) -> Result<()> {
-    let (stdout, stderr, status) = probe(
-        launch,
-        wire,
-        VERSION_ARGS,
-        "version",
-        Instant::now() + process::PROBE_TIME,
-    )
-    .await?;
-    let expected = format!("codex-cli {VERSION}");
-    if status == Some(0)
-        && (text(&stdout) == Some(&expected)
-            || (text(&stdout) == Some("") && text(&stderr) == Some(&expected)))
-    {
-        wire.entry(json!({"event":"version_verified", "version":VERSION}))
-    } else {
-        Err(DiagnosticError(
-            "The checked executable did not report the pinned Codex release.",
-        ))
+enum VersionCheck<'a> {
+    Handshake(Option<&'a str>),
+    OneTurn(&'a str),
+}
+
+impl VersionCheck<'_> {
+    fn verify(self, version: &str, supported: bool) -> Result<()> {
+        const RESTART: &str = "Start with Describe in a new diagnostic directory.";
+        if !supported {
+            let floor = format!("The oldest supported Codex release is {MIN_CODEX_VERSION}.");
+            let message = match self {
+                Self::OneTurn(saved) => format!(
+                    "Codex now reports {version}. Handshake verified {saved}. {floor} {RESTART}"
+                ),
+                Self::Handshake(_) => format!("Codex reported {version}. {floor}"),
+            };
+            return Err(DiagnosticError::new(message));
+        }
+        match self {
+            Self::OneTurn(saved) if version != saved => Err(DiagnosticError::new(format!(
+                "Codex now reports {version}. Handshake verified {saved}. {RESTART}"
+            ))),
+            Self::Handshake(Some(pin)) if version != pin => Err(DiagnosticError::new(format!(
+                "Codex reported {version}. This diagnostic requires exactly {pin}."
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+async fn verify_version(
+    launch: &Launch,
+    wire: &mut Wire,
+    check: VersionCheck<'_>,
+    deadline: Instant,
+) -> Result<String> {
+    let (stdout, stderr, status) = probe(launch, wire, VERSION_ARGS, "version", deadline).await?;
+    let output = if stdout.is_empty() { &stderr } else { &stdout };
+    let (version, supported) = (status == Some(0))
+        .then(|| std::str::from_utf8(output).ok())
+        .flatten()
+        .and_then(|line| {
+            codex_release(
+                line.strip_suffix("\r\n")
+                    .or_else(|| line.strip_suffix('\n'))
+                    .unwrap_or(line),
+            )
+        })
+        .ok_or(DiagnosticError::new(
+            "The checked executable did not report a Codex release as codex-cli <version>.",
+        ))?;
+    check.verify(version, supported)?;
+    wire.entry(json!({"event":"version_verified", "version":version}))?;
+    Ok(version.to_owned())
+}
+
+fn codex_release(line: &str) -> Option<(&str, bool)> {
+    let version = line.strip_prefix("codex-cli ")?;
+    supported_codex(version).map(|supported| (version, supported))
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_release_verdict_matches_the_app() {
+    use crate::harness_version::{CODEX_VERSIONS, supported_codex};
+
+    for (version, expected) in CODEX_VERSIONS {
+        let verdict = codex_release(&format!("codex-cli {version}")).map(|(_, accepted)| accepted);
+        assert_eq!(verdict, expected, "{version:?}");
+        assert_eq!(verdict, supported_codex(version), "{version:?}");
     }
 }
 
@@ -255,13 +315,15 @@ fn text(bytes: &[u8]) -> Option<&str> {
 }
 
 fn signed_out() -> DiagnosticError {
-    DiagnosticError(
+    DiagnosticError::new(
         "Codex is signed out. Sign in through the official CLI in the prepared profile and start a fresh diagnostic.",
     )
 }
 
 fn unknown_login() -> DiagnosticError {
-    DiagnosticError("Codex did not report an unambiguous OpenAI login in the prepared profile.")
+    DiagnosticError::new(
+        "Codex did not report an unambiguous OpenAI login in the prepared profile.",
+    )
 }
 
 async fn probe(
@@ -302,13 +364,13 @@ fn server_exit<T>(wire: &mut Wire, end: End<(T, usize)>) -> Result<T> {
     if code == Some(0) {
         Ok(value)
     } else {
-        Err(DiagnosticError(
+        Err(DiagnosticError::new(
             "Codex app-server did not exit successfully.",
         ))
     }
 }
 
 fn finish<T>(wire: &mut Wire, result: &Result<T>) -> Result<()> {
-    let failure = result.as_ref().err().map(|error| error.0);
+    let failure = result.as_ref().err().map(|error| error.0.as_ref());
     wire.tail(json!({"event":"stage_end", "failure":failure}))
 }

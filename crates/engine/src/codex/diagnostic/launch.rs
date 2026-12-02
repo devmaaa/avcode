@@ -9,8 +9,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::harness_version::supported_codex;
+
 use super::binary::{self, Binary};
-use super::{Diagnostic, DiagnosticError, Result, VERSION};
+use super::{Diagnostic, DiagnosticError, Result};
 
 pub(super) const VERSION_ARGS: &[&str] = &["--version"];
 pub(super) const LOGIN_ARGS: &[&str] = &["login", "status"];
@@ -46,11 +48,21 @@ pub(super) struct Launch {
     selected: PathBuf,
     pub(super) data: PathBuf,
     pub(super) profile: PathBuf,
+    pub(super) required_version: Option<String>,
     profile_identity: (u64, u64),
 }
 
 impl Launch {
     pub(super) fn resolve(request: &Diagnostic) -> Result<Self> {
+        if request
+            .required_version
+            .as_deref()
+            .is_some_and(|version| supported_codex(version).is_none())
+        {
+            return Err(DiagnosticError::new(
+                "Supply a valid Codex release with --require-version.",
+            ));
+        }
         for path in [&request.executable, &request.data_dir, &request.codex_home] {
             check_path(path)?;
         }
@@ -61,7 +73,7 @@ impl Launch {
             check_path(path)?;
         }
         if data.starts_with(&profile) || profile.starts_with(&data) {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Use separate directories for the Codex profile and the diagnostic data.",
             ));
         }
@@ -70,7 +82,7 @@ impl Launch {
             || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.mode() & 0o077 != 0
         {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Use a private, owner-only Codex profile directory.",
             ));
         }
@@ -79,6 +91,7 @@ impl Launch {
             selected: request.executable.clone(),
             data,
             profile,
+            required_version: request.required_version.clone(),
             profile_identity: (metadata.dev(), metadata.ino()),
         })
     }
@@ -126,8 +139,12 @@ impl Launch {
             .filter(|name| !passed.iter().any(|passed| name == OsStr::new(passed)))
             .collect();
         withheld.sort();
+        let release = match &self.required_version {
+            Some(version) => format!("exactly {version}, if supported by avcode"),
+            None => "any Codex release supported by avcode".into(),
+        };
         let mut description = format!(
-            "Executable: {:?}\nSelection: explicit absolute path {:?}, resolved without PATH search\nExpected release: {VERSION}\nWorking folder: {:?}\nClient name: avcode\nEnvironment names passed: {passed:?}\nEnvironment names withheld: {withheld:?}\nAll ambient values are discarded; passed names are set explicitly.\n",
+            "Executable: {:?}\nSelection: explicit absolute path {:?}, resolved without PATH search\nRelease requirement: {release}. Handshake checks the release.\nWorking folder: {:?}\nClient name: avcode\nEnvironment names passed: {passed:?}\nEnvironment names withheld: {withheld:?}\nAll ambient values are discarded; passed names are set explicitly.\n",
             self.binary.path,
             self.selected,
             self.working_folder()
@@ -138,7 +155,7 @@ impl Launch {
         );
         let _ = writeln!(
             description,
-            "One-turn argv (one start): {LOGIN_ARGS:?}, {SERVER_ARGS:?}"
+            "One-turn argv (one start): {VERSION_ARGS:?}, {LOGIN_ARGS:?}, {SERVER_ARGS:?}"
         );
         description
     }
@@ -149,7 +166,7 @@ fn check_working_folder(folder: &Path) -> Result<()> {
         for name in [".git", ".env", "AGENTS.md", "AGENTS.override.md"] {
             match fs::symlink_metadata(ancestor.join(name)) {
                 Ok(_) => {
-                    return Err(DiagnosticError(
+                    return Err(DiagnosticError::new(
                         "The diagnostic working folder must be outside projects, instruction files and dotenv files.",
                     ));
                 }
@@ -162,15 +179,15 @@ fn check_working_folder(folder: &Path) -> Result<()> {
 }
 
 fn future_directory(path: &Path) -> Result<PathBuf> {
-    let parent = path.parent().ok_or(DiagnosticError(
+    let parent = path.parent().ok_or(DiagnosticError::new(
         "Choose a new diagnostic directory below an existing parent.",
     ))?;
     let name = path
         .file_name()
-        .ok_or(DiagnosticError("Choose a new diagnostic directory."))?;
+        .ok_or(DiagnosticError::new("Choose a new diagnostic directory."))?;
     let resolved = parent.canonicalize()?.join(name);
     if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "The diagnostic directory must not be a symlink.",
         ));
     }
@@ -184,7 +201,7 @@ fn check_path(path: &Path) -> Result<()> {
             .components()
             .any(|part| matches!(part, Component::ParentDir))
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Use absolute UTF-8 paths without parent traversal.",
         ));
     }
@@ -195,7 +212,7 @@ fn check_path(path: &Path) -> Result<()> {
             || (matches!(previous.as_deref(), Some(name) if name == "application support")
                 && (name == "avcode" || name == "avcode-dev"))
         {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Choose paths outside personal Codex and avcode data.",
             ));
         }

@@ -7,25 +7,44 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness_version::supported_codex;
+
 use super::launch::Launch;
-use super::{DiagnosticError, Result, VERSION};
+use super::{DiagnosticError, Result};
 
 const RECORD: &str = "stages.json";
 const MAX_RECORD: u64 = 32 * 1024;
+const FORMAT: u32 = 2;
 
 pub(super) struct Files {
     root: PathBuf,
-    _lock: File,
+    _lock: OwnerLock,
     record: Record,
+}
+
+struct OwnerLock(File);
+
+impl OwnerLock {
+    fn acquire(file: File) -> Result<Self> {
+        file.try_lock()
+            .map_err(|_| DiagnosticError::new("This diagnostic directory is already in use."))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // Another process may have inherited the descriptor while it prepares to exec.
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct Record {
     format: u32,
-    version: String,
+    version: Option<String>,
     launch: serde_json::Value,
     checked: bool,
-    handshake: bool,
     turns: Vec<Receipt>,
 }
 
@@ -58,27 +77,36 @@ impl Files {
             .custom_flags(no_follow())
             .open(root.join("owner.lock"))?;
         check_file(&lock)?;
-        lock.try_lock()
-            .map_err(|_| DiagnosticError("This diagnostic directory is already in use."))?;
+        let lock = OwnerLock::acquire(lock)?;
         let binding = serde_json::to_value(launch).map_err(|_| invalid_record())?;
         let record = if create {
             for name in ["work", "home", "tmp"] {
                 private_builder().create(root.join(name))?;
             }
             Record {
-                format: 1,
-                version: VERSION.into(),
+                format: FORMAT,
+                version: None,
                 launch: binding,
                 checked: false,
-                handshake: false,
                 turns: Vec::new(),
             }
         } else {
             let record = read_record(root)?;
-            if record.format != 1 || record.version != VERSION || record.launch != binding {
-                return Err(DiagnosticError(
-                    "This diagnostic was described for a different binary, release, or directory.",
+            if record.format == 1 {
+                return Err(DiagnosticError::new(
+                    "This diagnostic directory uses an earlier stage record format. Start with Describe in a new diagnostic directory.",
                 ));
+            }
+            if record.format != FORMAT {
+                return Err(invalid_record());
+            }
+            if record.launch != binding {
+                return Err(DiagnosticError::new(
+                    "This diagnostic was described for a different binary, release pin, or directory. Start with Describe in a new diagnostic directory.",
+                ));
+            }
+            if !record.release_matches(launch) {
+                return Err(invalid_record());
             }
             record
         };
@@ -100,16 +128,16 @@ impl Files {
         if self.record.checked {
             Ok(())
         } else {
-            Err(DiagnosticError("Run the check stage before handshake."))
+            Err(DiagnosticError::new(
+                "Run the check stage before handshake.",
+            ))
         }
     }
 
-    pub(super) fn require_handshake(&self) -> Result<()> {
-        if self.record.handshake {
-            Ok(())
-        } else {
-            Err(DiagnosticError("Run a passing handshake before one-turn."))
-        }
+    pub(super) fn require_handshake(&self) -> Result<&str> {
+        self.record.version.as_deref().ok_or(DiagnosticError::new(
+            "Run a passing handshake before one-turn.",
+        ))
     }
 
     pub(super) fn pass_check(&mut self) -> Result<()> {
@@ -117,8 +145,8 @@ impl Files {
         self.save()
     }
 
-    pub(super) fn pass_handshake(&mut self) -> Result<()> {
-        self.record.handshake = true;
+    pub(super) fn pass_handshake(&mut self, version: String) -> Result<()> {
+        self.record.version = Some(version);
         self.save()
     }
 
@@ -126,20 +154,20 @@ impl Files {
         match (self.record.turns.as_slice(), acknowledge) {
             ([], false) => Ok(1),
             ([Receipt::Uncertain], true) => Ok(2),
-            ([Receipt::Uncertain], false) => Err(DiagnosticError(
+            ([Receipt::Uncertain], false) => Err(DiagnosticError::new(
                 "Turn admission is uncertain. Reconcile possible work before using --acknowledge-uncertain.",
             )),
-            ([], true) => Err(DiagnosticError(
+            ([], true) => Err(DiagnosticError::new(
                 "There is no uncertain admission to acknowledge.",
             )),
-            _ => Err(DiagnosticError(
+            _ => Err(DiagnosticError::new(
                 "This diagnostic has used its permitted turn attempts. Review its saved receipts.",
             )),
         }
     }
 
-    pub(super) fn last_receipt(&self) -> Option<Receipt> {
-        self.record.turns.last().copied()
+    pub(super) fn receipt(&self, attempt: usize) -> Option<Receipt> {
+        self.record.turns.get(attempt.checked_sub(1)?).copied()
     }
 
     pub(super) fn mark_uncertain(&mut self) -> Result<()> {
@@ -169,7 +197,7 @@ impl Files {
             .turns
             .last_mut()
             .filter(|receipt| **receipt == expected)
-            .ok_or(DiagnosticError(
+            .ok_or(DiagnosticError::new(
                 "The diagnostic receipt changed unexpectedly.",
             ))?;
         *receipt = next;
@@ -197,6 +225,19 @@ impl Files {
     }
 }
 
+impl Record {
+    fn release_matches(&self, launch: &Launch) -> bool {
+        self.version.as_deref().is_none_or(|version| {
+            self.checked
+                && supported_codex(version) == Some(true)
+                && launch
+                    .required_version
+                    .as_deref()
+                    .is_none_or(|pin| pin == version)
+        })
+    }
+}
+
 fn read_record(root: &Path) -> Result<Record> {
     let file = OpenOptions::new()
         .read(true)
@@ -212,7 +253,7 @@ fn read_record(root: &Path) -> Result<Record> {
 }
 
 fn invalid_record() -> DiagnosticError {
-    DiagnosticError("The diagnostic stage record is invalid.")
+    DiagnosticError::new("The diagnostic stage record is invalid.")
 }
 
 fn no_follow() -> i32 {
@@ -231,7 +272,7 @@ fn check_private(path: &Path) -> Result<()> {
         || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.mode() & 0o077 != 0
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Diagnostic directories must be private, owner-only directories.",
         ));
     }
@@ -245,9 +286,25 @@ fn check_file(file: &File) -> Result<()> {
         || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.mode() & 0o077 != 0
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Diagnostic records must be private, owner-only regular files.",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_the_directory_owner_releases_the_lock_with_a_duplicate_open() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let owner = OwnerLock::acquire(file.reopen().unwrap()).unwrap();
+    let duplicate = owner.0.try_clone().unwrap();
+    let contender = file.reopen().unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(owner);
+    assert!(contender.try_lock().is_ok());
+    drop(duplicate);
 }

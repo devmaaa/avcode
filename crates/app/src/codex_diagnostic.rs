@@ -8,7 +8,7 @@ use std::time::Duration;
 use avcode_engine::codex_diagnostic::{Diagnostic, OneTurn, Stage};
 
 pub(crate) const COMMAND: &str = "codex-diagnostic";
-const USAGE: &str = "Usage: avcode codex-diagnostic [describe|check|handshake|one-turn] --binary PATH --data-dir PATH --codex-home PATH\nOne-turn requires --prompt TEXT --model ID --reasoning LEVEL. Optional: --deadline-seconds N (default 30), --acknowledge-uncertain.";
+const USAGE: &str = "Usage: avcode codex-diagnostic [describe|check|handshake|one-turn] --binary PATH --data-dir PATH --codex-home PATH [--require-version VERSION]\nOne-turn requires --prompt TEXT --model ID --reasoning LEVEL. Optional: --deadline-seconds N (default 30), --acknowledge-uncertain.";
 
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) {
     if let Err(error) = report(args) {
@@ -45,6 +45,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Diagnostic, Stage)
             Some("--binary") => &mut options.binary,
             Some("--data-dir") => &mut options.data,
             Some("--codex-home") => &mut options.profile,
+            Some("--require-version") => &mut options.version,
             Some("--prompt") if one_turn => &mut options.prompt,
             Some("--model") if one_turn => &mut options.model,
             Some("--reasoning") if one_turn => &mut options.reasoning,
@@ -64,6 +65,7 @@ struct Options {
     binary: Option<OsString>,
     data: Option<OsString>,
     profile: Option<OsString>,
+    version: Option<OsString>,
     prompt: Option<OsString>,
     model: Option<OsString>,
     reasoning: Option<OsString>,
@@ -77,6 +79,14 @@ impl Options {
             executable: PathBuf::from(self.binary.ok_or("Supply --binary.")?),
             data_dir: PathBuf::from(self.data.ok_or("Supply --data-dir.")?),
             codex_home: PathBuf::from(self.profile.ok_or("Supply --codex-home.")?),
+            required_version: self
+                .version
+                .map(|version| {
+                    version
+                        .into_string()
+                        .map_err(|_| "--require-version needs a UTF-8 version.")
+                })
+                .transpose()?,
         };
         let stage = match stage {
             "check" => Stage::Check,
@@ -163,5 +173,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_one_optional_exact_version_pin() {
+        let (request, _) = read(&[], &[]).unwrap();
+        assert_eq!(request.required_version, None);
+        let options = ["--require-version", "0.173.0-alpha.4.1"];
+        for stage in [&[][..], &["describe"], &["check"], &["handshake"]] {
+            let (request, _) = read(stage, &options).unwrap();
+            assert_eq!(request.required_version.as_deref(), Some(options[1]));
+        }
+        let (request, stage) = read(
+            &["one-turn"],
+            &[
+                "--prompt",
+                "example",
+                "--model",
+                "synthetic",
+                "--reasoning",
+                "low",
+                options[0],
+                options[1],
+            ],
+        )
+        .unwrap();
+        assert!(matches!(stage, Stage::OneTurn(_)));
+        assert_eq!(request.required_version.as_deref(), Some(options[1]));
+        assert!(read(&["handshake"], &["--require-version"]).is_err());
+        assert!(read(&["handshake"], &[options, options].concat()).is_err());
     }
 }

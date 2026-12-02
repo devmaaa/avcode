@@ -51,7 +51,7 @@ impl Wire {
         self.raw_bytes += len;
         if self.raw_bytes > MAX_WIRE_BYTES {
             self.entry(json!({"event":"wire_limit","direction":direction,"bytes":len}))?;
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Codex exceeded the diagnostic wire byte limit.",
             ));
         }
@@ -177,7 +177,7 @@ impl Wire {
 }
 
 fn encode(entry: &Value) -> Result<Vec<u8>> {
-    serde_json::to_vec(entry).map_err(|_| DiagnosticError("Diagnostic trace encoding failed."))
+    serde_json::to_vec(entry).map_err(|_| DiagnosticError::new("Diagnostic trace encoding failed."))
 }
 
 fn known_field(key: &str) -> bool {
@@ -318,5 +318,5 @@ fn length(value: &Value) -> Value {
 }
 
 fn limit() -> DiagnosticError {
-    DiagnosticError("The local diagnostic trace reached its size limit.")
+    DiagnosticError::new("The local diagnostic trace reached its size limit.")
 }

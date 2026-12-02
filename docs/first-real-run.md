@@ -6,7 +6,7 @@ The [write gate unit test](../crates/engine/src/codex/diagnostic/session/client.
 
 ## Prepare a disposable location
 
-1. Use the official native Codex **0.171.0** binary for this machine. Verify its release asset or package provenance. Choose the absolute path to the native executable. A symlink to that executable is fine. For a package-manager launcher script, locate the native executable it would select and verify that target with the install source. Keep the binary in place through all stages. [Codex 0.171.0 release](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
+1. Use any official native Codex release avcode accepts, including a supported build bundled with a provider’s desktop app. Give the diagnostic the absolute path to the native executable that the launcher on `PATH` resolves to or selects. A symlink to the native executable is fine. Verify the target against its install source. A bundled executable can change when the desktop app updates. If the diagnostic reports a changed release or executable, verify the new target and start with Describe in a new diagnostic directory. If avcode refuses the release, use the separate-folder install below. [Which Codex is used](#which-codex-is-used)
 2. Make a private scratch location outside your projects and their instruction files. Prepare a separate Codex profile there, with the stock OpenAI provider and the login you intend to use. Use the official CLI yourself to establish that login with `CODEX_HOME` pointing at the scratch profile. Keep MCP servers, plugins, hooks, custom endpoints, external-token or gateway sign-in, managed overrides, review models and custom service tiers out of the profile. avcode passes the folder path to Codex. Codex owns sign-in and its profile files. Stop if you cannot verify the profile or the applicable provider scope. [Codex CLI authentication](https://learn.chatgpt.com/docs/auth?surface=cli) and [configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
 3. Choose a new diagnostic data directory beside that profile. Its parent must already exist. The describe stage creates the diagnostic directory and its empty `work`, `home` and `tmp` subdirectories. Keep `work` empty for the first turn. Use the same paths throughout.
 
@@ -29,7 +29,7 @@ mkdir -m 700 "$CODEX_PROFILE"
 "$AVCODE" codex-diagnostic --binary "$CODEX_BINARY" --data-dir "$DIAGNOSTIC" --codex-home "$CODEX_PROFILE"
 ```
 
-This is the default when you omit the stage name. It starts no process and costs zero inference. Read the selected and canonical executable paths, the exact argv for the later launches, the working folder and the environment variable names. The child receives fixed values for `PATH` and `LANG`, the prepared `CODEX_HOME` path and scratch directories for `HOME` and `TMPDIR`. Stop if the plan selects a different install or location than you intended.
+This is the default when you omit the stage name. It starts no process and costs zero inference. Read the selected and canonical executable paths, the release requirement, the exact argv for the later launches, the working folder and the environment variable names. To require a specific supported release, add `--require-version VERSION` to every stage. The child receives fixed values for `PATH` and `LANG`, the prepared `CODEX_HOME` path and scratch directories for `HOME` and `TMPDIR`. Stop if the plan selects a different install or location than you intended.
 
 ### 2. Check
 
@@ -45,7 +45,7 @@ This also starts no process and costs zero inference. Confirm the canonical nati
 "$AVCODE" codex-diagnostic handshake --binary "$CODEX_BINARY" --data-dir "$DIAGNOSTIC" --codex-home "$CODEX_PROFILE"
 ```
 
-This is the first stage that executes the selected binary. It runs bounded `--version` and `login status` probes, then starts `app-server` over stdio. Look for the pinned release, the intended login class, the `avcode/0.171.0` identity and a clean exit after `initialized` and a brief idle interval. The process has a hard zero-turn budget and an eight-second app-server deadline. Each probe has a five-second deadline. Expected inference is zero. Codex may contact the provider for metadata.
+This is the first stage that executes the selected binary. It runs bounded `--version` and `login status` probes, then starts `app-server` over stdio. Look for the observed release, the intended login class, the `avcode/<observed release>` identity and a clean exit after `initialized` and a brief idle interval. A passing handshake saves the observed release in `stages.json`. The process has a hard zero-turn budget and an eight-second app-server deadline. Each probe has a five-second deadline. Expected inference is zero. Codex may contact the provider for metadata.
 
 Inspect `handshake.ndjson` in the diagnostic directory. A passing trace has only `initialize` and `initialized` as outbound RPCs and ends with exit code zero. Stop on a different Codex home, login, release, client name, unexpected model work, unexpected child process, deadline, or setup failure. If signed out, sign in with the official CLI in the scratch profile and start the stages in a fresh diagnostic directory.
 
@@ -59,7 +59,7 @@ Choose a low-cost model and its lowest suitable reasoning level from what Codex 
   --prompt 'Reply only: OK. Do not use tools.'
 ```
 
-The command checks login again, repeats initialize on the same release, checks the first catalogue page for the chosen pair and opens a fresh thread in Read only. Only after the working folder, sandbox, policy, reviewer and OpenAI model route agree does it send one `turn/start`. The diagnostic uses a separate engine path with no tool server, recovery or wakes. The deadline covers both executable invocations in this stage. At the deadline, the watchdog sends TERM to the process group and escalates to KILL after a short grace period.
+The command checks that `--version` still reports the release saved by Handshake, checks login again and repeats initialize on the same release. It checks the first catalogue page for the chosen pair and opens a fresh thread in Read only. Only after the working folder, sandbox, policy, reviewer and OpenAI model route agree does it send one `turn/start`. The diagnostic uses a separate engine path with no tool server, recovery or wakes. The deadline covers the version probe, login probe and app-server exchange. At the deadline, the watchdog sends TERM to the process group and escalates to KILL after a short grace period.
 
 Inspect `turn-1.ndjson` and `stages.json`. Look for one completed write of `turn/start`, the same root alias in the request, response and terminal report, a nonempty answer and a clean exit. A single app-server turn can use multiple provider requests and more tokens than the visible prompt and answer. There is no provider-token or dollar cap. Use the numeric counters when Codex reports them and treat missing counts as unknown. A local process kill cannot undo work already admitted by the provider.
 
@@ -93,7 +93,9 @@ Steps 1 to 3 repeat at Refresh, after a pin change, and after a turn fails for s
 
 ### Which Codex is used
 
-avcode needs Codex 0.171.0 or later. A pre-release of a later release is accepted. A pre-release of 0.171.0 itself is refused, and Settings says so. The Codex bundled inside a vendor's desktop app can be such a build. In that case install the official CLI beside it. To leave the terminal's own `codex` as it is, install into a folder of its own and put that folder on `PATH` for this one launch:
+The normal app and the diagnostic accept the same Codex releases. The oldest is 0.171.0. Pre-releases of later versions are accepted, including supported builds bundled with a provider’s desktop app. For the diagnostic, give the absolute path to the native executable that the launcher on `PATH` resolves to or selects. A desktop app update can change that executable and its release. If the diagnostic reports either change, verify the new target and start with Describe in a new diagnostic directory.
+
+Settings explains when a release is refused, including a pre-release of 0.171.0 itself. For a refused release, install the official CLI beside it in a separate folder. Put that folder on `PATH` for this one launch. To use that installation in the diagnostic, give it the absolute path to the native executable from the separate folder.
 
 ```sh
 npm install --prefix "$SCRATCH/codex-cli" @openai/codex@0.171.0

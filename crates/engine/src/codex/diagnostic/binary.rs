@@ -34,10 +34,12 @@ impl Binary {
         let mut file = open(&path)?;
         let before = Fingerprint::read(&file.metadata()?);
         if before.mode & 0o111 == 0 {
-            return Err(DiagnosticError("Select a file marked executable."));
+            return Err(DiagnosticError::new("Select a file marked executable."));
         }
         if before.length > MAX_BINARY {
-            return Err(DiagnosticError("The selected executable exceeds 512 MiB."));
+            return Err(DiagnosticError::new(
+                "The selected executable exceeds 512 MiB.",
+            ));
         }
         let mut hasher = Sha256::new();
         let copied = io::copy(&mut (&mut file).take(MAX_BINARY + 1), &mut hasher)?;
@@ -60,23 +62,23 @@ impl Binary {
         if !matches!(fingerprint.owner, 0)
             && fingerprint.owner != rustix::process::geteuid().as_raw()
         {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "The native executable must be owned by this user or root.",
             ));
         }
         if fingerprint.mode & 0o6022 != 0
             || rustix::fs::access(&self.path, rustix::fs::Access::EXEC_OK).is_err()
         {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "The executable must be executable, without set-id or group/other write permissions.",
             ));
         }
         let mut header = [0; 20];
         file.read_exact(&mut header).map_err(|_| {
-            DiagnosticError("The selected launcher is not a supported native executable.")
+            DiagnosticError::new("The selected launcher is not a supported native executable.")
         })?;
         if !native_header(&header) {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Select the native Codex binary for this machine. Script and package-manager shims are refused.",
             ));
         }
@@ -85,7 +87,7 @@ impl Binary {
 }
 
 pub(super) fn changed() -> DiagnosticError {
-    DiagnosticError(
+    DiagnosticError::new(
         "The selected Codex executable changed. Start a fresh diagnostic with the verified binary.",
     )
 }

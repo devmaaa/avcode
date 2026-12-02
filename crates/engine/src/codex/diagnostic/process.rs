@@ -39,7 +39,7 @@ where
     F: Future<Output = Result<T>>,
 {
     if Instant::now() >= deadline {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "The deadline elapsed before launching Codex.",
         ));
     }
@@ -53,7 +53,7 @@ where
                 .stderr(Stdio::piped()),
             None,
         )
-        .map_err(|_| DiagnosticError("Could not start the checked Codex executable."))?;
+        .map_err(|_| DiagnosticError::new("Could not start the checked Codex executable."))?;
     let result = tokio::time::timeout_at(deadline.into(), async {
         let pipes = Pipes {
             input: child.stdin.take().ok_or(missing_pipe())?,
@@ -73,11 +73,11 @@ where
         .and_then(std::result::Result::ok);
     Ok(End {
         result: if expired {
-            Err(DiagnosticError(
+            Err(DiagnosticError::new(
                 "Codex exceeded the diagnostic deadline. Its local process group was stopped.",
             ))
         } else {
-            result.unwrap_or(Err(DiagnosticError("The Codex diagnostic timed out.")))
+            result.unwrap_or(Err(DiagnosticError::new("The Codex diagnostic timed out.")))
         },
         exit,
         group: group.pid(),
@@ -86,7 +86,7 @@ where
 }
 
 fn missing_pipe() -> DiagnosticError {
-    DiagnosticError("A diagnostic process pipe is missing.")
+    DiagnosticError::new("A diagnostic process pipe is missing.")
 }
 
 struct Watchdog {
@@ -136,7 +136,7 @@ pub(super) async fn bounded(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     pipe.take(OUTPUT_LIMIT + 1).read_to_end(&mut output).await?;
     if output.len() as u64 > OUTPUT_LIMIT {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "A Codex diagnostic stream exceeded 32 KiB.",
         ));
     }
