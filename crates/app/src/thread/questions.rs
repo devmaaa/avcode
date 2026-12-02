@@ -21,8 +21,12 @@ pub(crate) fn outcome_label(outcome: &QuestionOutcome) -> &'static str {
     }
 }
 
-/// The answer given to question `key`, as its row states it.
-pub(crate) fn answer_text(outcome: &QuestionOutcome, key: Option<&str>) -> Option<String> {
+/// The values given to question `key`, exactly as answered: each selected
+/// label, then the typed text. The row draws each as its own exact value.
+pub(crate) fn answer_values<'a>(
+    outcome: &'a QuestionOutcome,
+    key: Option<&str>,
+) -> Option<Vec<&'a str>> {
     let QuestionOutcome::Answered { answers } = outcome else {
         return None;
     };
@@ -32,9 +36,8 @@ pub(crate) fn answer_text(outcome: &QuestionOutcome, key: Option<&str>) -> Optio
             .selected
             .iter()
             .chain(answer.text.iter())
-            .map(|text| visible_controls(text))
-            .collect::<Vec<_>>()
-            .join(" · "),
+            .map(String::as_str)
+            .collect(),
     )
 }
 
@@ -216,6 +219,26 @@ fn notice_text(reason: QuestionDeclineReason, harness: &str, host: Option<&str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_answer_value_stays_its_own_value() {
+        let outcome = QuestionOutcome::Answered {
+            answers: vec![avcode_events::QuestionResponse {
+                key: "target".into(),
+                selected: vec!["a · b".into(), "c".into()],
+                text: Some("d\u{200b}".into()),
+            }],
+        };
+        assert_eq!(
+            answer_values(&outcome, Some("target")),
+            Some(vec!["a · b", "c", "d\u{200b}"])
+        );
+        assert_eq!(answer_values(&outcome, Some("other")), None);
+        assert_eq!(
+            answer_values(&QuestionOutcome::Declined, Some("target")),
+            None
+        );
+    }
     use avcode_events::{
         Seq, ThreadId, ThreadLogEntry, ToolCall, ToolCallContent, ToolCallId, ToolKind, ToolStatus,
     };

@@ -87,17 +87,27 @@ impl WorkspaceView {
         self.shell.deletions.unconfirmed(thread)
     }
 
-    /// The Settings note said once, if any.
-    pub(crate) fn snapshot_settings_note(&self) -> Option<String> {
-        self.shell.settings_note.clone()
+    /// A setting change made as the person would, through its own path.
+    pub(crate) fn snapshot_change_setting(
+        &mut self,
+        change: crate::preferences::Change,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_setting(change, cx);
+    }
+
+    /// Where the newest change that decides what runs stands.
+    pub(crate) fn snapshot_critical_save(&self) -> Option<crate::view::CriticalState> {
+        self.shell.critical.as_ref().map(|save| save.state.clone())
+    }
+
+    /// The change that decides what runs not yet saved, named.
+    pub(crate) fn snapshot_unsaved_setting(&self) -> Option<&'static str> {
+        self.shell.preferences.unsaved_critical()
     }
 
     pub(crate) fn snapshot_open_settings(&mut self, cx: &mut Context<Self>) {
         self.open_settings_modal(cx);
-    }
-
-    pub(crate) fn snapshot_close_settings(&mut self, cx: &mut Context<Self>) {
-        self.close_settings_modal(cx);
     }
 
     /// The platform's own termination path, as at logout.

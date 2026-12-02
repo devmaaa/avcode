@@ -34,6 +34,8 @@ mod retry;
 mod shell;
 #[cfg(feature = "snapshots")]
 pub(crate) use shell::clock::Wakes;
+#[cfg(feature = "snapshots")]
+pub(crate) use shell::critical_save::State as CriticalState;
 #[path = "sidebar.rs"]
 mod sidebar;
 #[cfg(feature = "snapshots")]
@@ -218,6 +220,9 @@ impl WorkspaceView {
         if self.pending_list.is_none() {
             let request = self.request_id();
             self.pending_list = Some(request);
+            // Deletions waiting for a list take this one, which also
+            // replaces any list a lag notice superseded.
+            self.shell.deletions.list_asked(request);
             self.send_command(Command::ListThreads {
                 request,
                 include_archived: true,

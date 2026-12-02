@@ -101,6 +101,7 @@ impl Render for WorkspaceView {
                     }),
             )
             .children(self.shell_notice(window, cx))
+            .children(self.critical_save_line(false, cx))
             .children(self.switcher_overlay(window, cx))
             .children(self.dir_picker_overlay(window, cx))
             .children(self.settings_modal_overlay(window, cx))

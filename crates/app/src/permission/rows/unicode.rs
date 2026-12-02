@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use unicode_security::MixedScript as _;
+
 use icu_properties::{
     CodePointMapData, CodePointSetData, PropertyNamesLong,
     props::{BidiClass, ExtendedPictographic, GeneralCategory, Script, VariationSelector},
@@ -22,11 +24,16 @@ pub(super) fn mark(character: char) -> bool {
     )
 }
 
+/// The characters the markers are made of. In source text they are
+/// escaped too, so source can never spell a marker.
+const MARKER_CHARACTERS: [char; 3] = ['\u{27e8}', '\u{27e9}', '\u{25cc}'];
+
 pub(super) fn escaped(character: char) -> bool {
     if character.is_ascii() {
         return character.is_ascii_control() && character != '\n';
     }
-    super::super::review::hidden_control(character)
+    MARKER_CHARACTERS.contains(&character)
+        || super::super::review::hidden_control(character)
         || matches!(
             category(character),
             GeneralCategory::Unassigned | GeneralCategory::PrivateUse
@@ -96,7 +103,16 @@ impl Notes {
         for part in text.split_inclusive(token_boundary) {
             let token = part.trim_end_matches(token_boundary);
             if !token.is_ascii() {
+                // Letters of more than one script in one token (Common,
+                // Inherited and digits do not count) mark every letter that
+                // has an ASCII look-alike, as an ASCII letter beside them does.
                 let ascii_context = token.bytes().any(|byte| byte.is_ascii_alphanumeric())
+                    || !token
+                        .chars()
+                        .filter(|c| c.is_alphabetic())
+                        .collect::<String>()
+                        .as_str()
+                        .is_single_script()
                     || token
                         .split(word_boundary)
                         .any(|word| reads_as_ascii(word, &mut confusable));

@@ -18,6 +18,7 @@ use crate::{preferences, theme};
 mod lifecycle;
 mod loaded;
 pub(super) mod outcomes;
+pub(super) mod recovery_checks;
 mod regressions;
 mod scroll;
 mod sidebar_controls;

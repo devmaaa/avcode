@@ -22,6 +22,10 @@ pub(crate) enum Call {
     /// Not in what was read, or the log has a gap where part of it could be.
     #[default]
     Unknown,
+    /// Loaded, but what it carries does not say what will run: a command
+    /// approval with no command, or an action of a shape avcode cannot
+    /// describe (`subject::call_fact`).
+    Undescribed,
 }
 
 /// What the log entry kept of the call's input and proposed change.
@@ -66,6 +70,7 @@ pub(crate) struct Facts {
 pub(crate) enum Blocked {
     CallLoading,
     CallUnknown,
+    CallUndescribed,
     InputLoading,
     InputUnavailable,
     InputElsewhere,
@@ -83,6 +88,7 @@ pub(crate) fn may_allow(facts: Facts) -> Result<(), Blocked> {
         Call::Loaded => {}
         Call::Loading => return Err(Blocked::CallLoading),
         Call::Unknown => return Err(Blocked::CallUnknown),
+        Call::Undescribed => return Err(Blocked::CallUndescribed),
     }
     match facts.input {
         Input::Whole | Input::ReadBack => {}
@@ -115,6 +121,9 @@ impl Blocked {
             }
             Self::CallUnknown => {
                 "The whole tool call couldn’t be verified. You can deny this request."
+            }
+            Self::CallUndescribed => {
+                "The harness did not say exactly what will run. You can deny this request."
             }
             Self::InputLoading => super::review::WITHHELD_LOADING,
             Self::InputUnavailable => super::WITHHELD_UNAVAILABLE,

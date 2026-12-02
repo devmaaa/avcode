@@ -14,9 +14,9 @@ use avcode_events::{
     QuestionRequest,
 };
 
-use super::{Scope, fence, inline_code};
+use super::{Scope, exact, inline_code};
 use crate::permission::{self, visible_controls};
-use crate::thread::questions::{answer_text, outcome_label};
+use crate::thread::questions::outcome_label;
 
 /// What the person is told while a request waits.
 pub(crate) const PERMISSION_WAITING: &str = "Waiting for your decision";
@@ -49,11 +49,13 @@ pub(super) fn permission(markdown: &mut String, request: &Permission<'_>, scope:
     if let Some(target) = request.target {
         self::target(markdown, target);
     }
-    let choices: Vec<&str> = permission::offered_choices(request.options)
-        .map(|(_, label)| label)
-        .collect();
-    if !choices.is_empty() {
-        let _ = writeln!(markdown, "Choices offered: {}\n", choices.join(" · "));
+    let mut choices = permission::offered_choices(request.options).peekable();
+    if choices.peek().is_some() {
+        markdown.push_str("Choices offered:\n\n");
+        for (_, label) in choices {
+            exact::item(markdown, "", label, None);
+        }
+        markdown.push('\n');
     }
     // As the row says it: a native timeline's request waits until the
     // root settles it; a root one waits while its turn runs.
@@ -68,19 +70,12 @@ pub(super) fn permission(markdown: &mut String, request: &Permission<'_>, scope:
     let _ = writeln!(markdown, "{decision}\n");
 }
 
-/// The typed target as written by the harness, kept byte for byte.
+/// The typed target as the harness wrote it, one exact value.
 fn target(markdown: &mut String, target: &PermissionTarget) {
     match target {
-        PermissionTarget::CommandLine { command } => {
-            markdown.push_str("Command:\n\n");
-            fence(markdown, "text", command);
-        }
-        PermissionTarget::Path { path } => {
-            let _ = writeln!(markdown, "Path: {}\n", inline_code(path));
-        }
-        PermissionTarget::NetworkHost { host } => {
-            let _ = writeln!(markdown, "Host: {}\n", inline_code(host));
-        }
+        PermissionTarget::CommandLine { command } => exact::line(markdown, "Command: ", command),
+        PermissionTarget::Path { path } => exact::line(markdown, "Path: ", path),
+        PermissionTarget::NetworkHost { host } => exact::line(markdown, "Host: ", host),
         PermissionTarget::Diff { .. } => {
             markdown.push_str("Change: the edit copied with its tool call.\n\n");
         }
@@ -104,9 +99,17 @@ pub(super) fn question(
     }
     for question in &request.questions {
         asked(markdown, question);
-        if let Some(answer) = outcome.and_then(|outcome| answer_text(outcome, Some(&question.key)))
+        if let Some(QuestionOutcome::Answered { answers }) = outcome
+            && let Some(answer) = answers.iter().find(|answer| answer.key == question.key)
         {
-            let _ = writeln!(markdown, "> {answer}\n");
+            markdown.push_str("Answer:\n\n");
+            for selected in &answer.selected {
+                exact::item(markdown, "Chosen: ", selected, None);
+            }
+            if let Some(text) = &answer.text {
+                exact::item(markdown, "Typed: ", text, None);
+            }
+            markdown.push('\n');
         }
     }
 }
@@ -120,11 +123,7 @@ fn asked(markdown: &mut String, question: &Question) {
     }
     let _ = writeln!(markdown, "{}\n", visible_controls(&question.text));
     for option in &question.options {
-        let _ = write!(markdown, "- {}", visible_controls(&option.label));
-        if let Some(description) = &option.description {
-            let _ = write!(markdown, ": {}", visible_controls(description));
-        }
-        markdown.push('\n');
+        exact::item(markdown, "", &option.label, option.description.as_deref());
     }
     if !question.options.is_empty() {
         markdown.push('\n');

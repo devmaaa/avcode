@@ -26,14 +26,6 @@ const NAV_WIDTH: Pixels = px(176.);
 const HEAD_HEIGHT: Pixels = px(44.);
 const SHEET_RADIUS: Pixels = px(15.);
 
-/// Said once in Settings when the previous run ended while saving a
-/// change that decides what runs.
-fn earlier_unsaved(what: &str) -> String {
-    format!(
-        "Your last change to {what} wasn’t saved before avcode closed. The setting below is the one in use; choose it again if it isn’t what you want."
-    )
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     #[default]
@@ -66,7 +58,7 @@ impl WorkspaceView {
     /// Toggle the separate Settings & Harnesses modal (`⌘,`).
     pub(in crate::view) fn toggle_settings_modal(&mut self, cx: &mut Context<Self>) {
         if self.shell.settings_modal.is_some() {
-            self.shell.settings_modal = None;
+            self.close_settings_modal(cx);
         } else {
             self.open_settings_modal(cx);
         }
@@ -76,29 +68,27 @@ impl WorkspaceView {
     pub(in crate::view) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.shell.dir_picker = None;
         self.shell.settings_modal = Some(SettingsTab::Harnesses);
-        if let Some(what) = self.shell.preferences.take_earlier_unsaved() {
-            self.shell.settings_note = Some(earlier_unsaved(&what));
-        }
         cx.notify();
     }
 
     pub(in crate::view) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
-        self.shell.settings_note = None;
         if self.shell.settings_modal.take().is_some() {
             cx.notify();
         }
     }
 
-    /// The note said once: a change the previous run did not save.
+    /// Said plainly while preferences are not being saved at all.
     fn settings_note(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let note = self.shell.settings_note.clone()?;
+        let why = self.shell.preferences.not_saving()?;
         Some(
             div()
-                .id("settings-unsaved-note")
+                .id("preferences-not-saved")
                 .test_support()
                 .text_size(typography::SMALL.size)
-                .text_color(Palette::of(cx).state.tone(StateKind::Attention).foreground)
-                .child(note),
+                .text_color(Palette::of(cx).state.tone(StateKind::Failure).foreground)
+                .child(format!(
+                    "Settings aren’t being saved: {why}. Changes apply until avcode quits."
+                )),
         )
     }
 
@@ -159,6 +149,7 @@ impl WorkspaceView {
                         .px(space::LG)
                         .gap(overlay::BODY_GAP)
                         .children(self.settings_note(cx))
+                        .children(self.critical_save_line(true, cx))
                         .child(body),
                     &self.shell.settings_scroll,
                     cx,

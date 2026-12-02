@@ -89,7 +89,11 @@ fn probe_an_earlier_turns_early_input_is_never_shown_as_this_calls_input() {
         review.details.target,
         "The harness did not say exactly what will run."
     );
-    assert_eq!(review.blocked_as(Shown::Whole), Some(Blocked::CallUnknown));
+    // A command call that names no command is refused as undescribed.
+    assert_eq!(
+        review.blocked_as(Shown::Whole),
+        Some(Blocked::CallUndescribed)
+    );
     assert_eq!(review.details.target, fresh.details.target);
     assert_eq!(
         review.blocked_as(Shown::Whole),

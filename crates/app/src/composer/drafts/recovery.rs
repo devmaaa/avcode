@@ -39,8 +39,9 @@ pub(super) fn protect_unseen(drafts: &Drafts, pending: &Changes) -> io::Result<C
     Ok(writes)
 }
 
-/// Rows of the unsaved-drafts file the store does not hold, as recovery
-/// rows naming their source. A recovery row the store lacks is kept as is.
+/// A recovery file's rows as new recovery rows naming their source. They
+/// are never compared with or written over a live draft: the file may come
+/// from another store, and its text is still the person's.
 pub(super) fn keep_unsaved(
     drafts: &Drafts,
     unsaved: &std::collections::BTreeMap<String, String>,
@@ -48,25 +49,32 @@ pub(super) fn keep_unsaved(
     let mut serial = last_serial(drafts);
     let mut writes = Changes::new();
     for (key, text) in unsaved {
-        let stored = drafts.get(key).map_or("", AsRef::as_ref);
-        if text.is_empty() || stored == text {
+        if text.is_empty() {
             continue;
         }
-        if key.starts_with(PREFIX) {
-            writes.insert(key.clone(), text.clone().into());
-            continue;
-        }
+        // A recovery row keeps its own source.
+        let source = recovery_source(key).unwrap_or(key);
         serial = serial
             .checked_add(1)
             .ok_or_else(|| io::Error::other("draft recovery IDs are exhausted"))?;
-        writes.insert(format!("{PREFIX}{serial:020}:{key}"), text.clone().into());
+        writes.insert(
+            format!("{PREFIX}{serial:020}:{source}"),
+            text.clone().into(),
+        );
     }
     Ok(writes)
 }
 
+fn recovery_source(key: &str) -> Option<&str> {
+    key.starts_with(PREFIX).then(|| source_key(key)).flatten()
+}
+
 /// A row that belongs to no thread that exists, or whose kind is unknown.
 fn orphan(key: &str, exists: &impl Fn(&avcode_events::ThreadId) -> bool) -> bool {
-    if key.starts_with(PREFIX) || key == legacy::FIRST_MESSAGE || first::Place::split(key).is_some()
+    if key.starts_with(PREFIX)
+        || key.starts_with(super::unsaved::IMPORTED)
+        || key == legacy::FIRST_MESSAGE
+        || first::Place::split(key).is_some()
     {
         return false;
     }

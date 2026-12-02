@@ -114,7 +114,7 @@ fn a_question_is_copied_waiting_and_then_with_its_answer() {
         },
     ]);
     assert!(answered.contains("Answered"), "{answered}");
-    assert!(answered.contains("> avcode"), "{answered}");
+    assert!(answered.contains("- Typed: `avcode`"), "{answered}");
     assert!(!answered.contains(QUESTION_WAITING), "{answered}");
 }
 
@@ -285,7 +285,7 @@ fn a_question_waiting_after_its_turn_ended_is_copied_as_waiting_with_its_choices
     });
     let answered = copied(events);
     assert!(answered.contains("Answered"), "{answered}");
-    assert!(answered.contains("> Local folder"), "{answered}");
+    assert!(answered.contains("- Chosen: `Local folder`"), "{answered}");
     assert!(!answered.contains(QUESTION_WAITING), "{answered}");
 }
 
@@ -334,4 +334,209 @@ fn tool_server_notices_are_copied_as_the_view_words_them() {
         text.contains(&tool_server_allowed("avcode_delegate")),
         "{text}"
     );
+}
+
+/// Values whose own characters could change how plain Markdown reads.
+const TRICKY: [&str; 6] = [
+    "a · b",
+    "`tick` and ``two``",
+    "line one\nline two",
+    "**bold** [link](https://example.test)",
+    "# heading",
+    "zero\u{200b}width",
+];
+
+/// The value as the review spells it: markers for invisible characters
+/// and line breaks, and the marker characters themselves escaped.
+fn as_shown(value: &str) -> String {
+    crate::permission::value::ValueLine::of(value).text
+}
+
+#[test]
+fn every_exact_value_reads_back_as_one_code_value() {
+    let options = TRICKY
+        .iter()
+        .map(|label| QuestionOption {
+            label: (*label).into(),
+            description: None,
+        })
+        .collect();
+    let events = vec![
+        prompt(),
+        ThreadEvent::QuestionRequested {
+            id: QuestionId("q".into()),
+            question: QuestionRequest {
+                questions: vec![Question {
+                    key: "pick".into(),
+                    text: "Which?".into(),
+                    options,
+                    multi_select: true,
+                    free_text: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        },
+        ThreadEvent::QuestionResolved {
+            id: QuestionId("q".into()),
+            outcome: QuestionOutcome::Answered {
+                answers: vec![QuestionResponse {
+                    key: "pick".into(),
+                    selected: vec!["a · b".into(), "# heading".into()],
+                    text: Some("typed `x` · y\nsecond line".into()),
+                }],
+            },
+        },
+    ];
+    let copied = copied(events);
+    let values = code_values(&copied);
+    for value in TRICKY.iter().chain(&["typed `x` · y\nsecond line"]) {
+        let shown = as_shown(value);
+        assert!(
+            values.contains(&shown),
+            "{shown:?} is not one code value in:\n{copied}\n{values:?}"
+        );
+    }
+    // Two selected answers are two values, never one joined line.
+    assert!(
+        !values.iter().any(|value| value == "a · b · # heading"),
+        "{copied}"
+    );
+    assert!(!copied.contains('\u{200b}'), "{copied}");
+}
+
+#[test]
+fn a_permissions_target_and_choices_read_back_as_code_values() {
+    for target in [
+        PermissionTarget::CommandLine {
+            command: "echo ```x``` · `y`\nnext\u{200b}".into(),
+        },
+        PermissionTarget::Path {
+            path: "# notes · `draft`.md".into(),
+        },
+        PermissionTarget::NetworkHost {
+            host: "**host**.example".into(),
+        },
+    ] {
+        let value = match &target {
+            PermissionTarget::CommandLine { command } => command.clone(),
+            PermissionTarget::Path { path } => path.clone(),
+            PermissionTarget::NetworkHost { host } => host.clone(),
+            _ => unreachable!(),
+        };
+        let mut request = permission();
+        if let ThreadEvent::PermissionRequest { target: typed, .. } = &mut request {
+            *typed = Some(target);
+        }
+        let copied = copied(vec![prompt(), tool(ToolStatus::Pending), request]);
+        let values = code_values(&copied);
+        assert!(values.contains(&as_shown(&value)), "{copied}\n{values:?}");
+        assert!(
+            values.contains(&"Deny once".to_owned()),
+            "{copied}\n{values:?}"
+        );
+    }
+}
+
+/// The copy of a question offering `value` and answered with it, typed too.
+fn copied_choice(value: &str) -> String {
+    copied(vec![
+        prompt(),
+        ThreadEvent::QuestionRequested {
+            id: QuestionId("q".into()),
+            question: QuestionRequest {
+                questions: vec![Question {
+                    key: "pick".into(),
+                    text: "Which?".into(),
+                    options: vec![QuestionOption {
+                        label: value.into(),
+                        description: None,
+                    }],
+                    free_text: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        },
+        ThreadEvent::QuestionResolved {
+            id: QuestionId("q".into()),
+            outcome: QuestionOutcome::Answered {
+                answers: vec![QuestionResponse {
+                    key: "pick".into(),
+                    selected: vec![value.into()],
+                    text: Some(value.into()),
+                }],
+            },
+        },
+    ])
+}
+
+/// The copy of a permission whose typed command is `value`.
+fn copied_target(value: &str) -> String {
+    let mut request = permission();
+    if let ThreadEvent::PermissionRequest { target, .. } = &mut request {
+        *target = Some(PermissionTarget::CommandLine {
+            command: value.into(),
+        });
+    }
+    copied(vec![prompt(), tool(ToolStatus::Pending), request])
+}
+
+#[test]
+fn a_real_invisible_character_and_its_typed_notation_copy_differently() {
+    let real = "local\u{200b}folder";
+    let typed = "local⟨U+200B⟩folder";
+    assert_ne!(copied_choice(real), copied_choice(typed));
+    assert_ne!(copied_target(real), copied_target(typed));
+}
+
+#[test]
+fn different_values_are_never_copied_as_the_same_text() {
+    // Real invisible characters beside their notations, whole and in parts.
+    const PIECES: [&str; 20] = [
+        "a",
+        "U+200B",
+        "⟨",
+        "⟩",
+        "◌",
+        "\u{200b}",
+        "⟨U+200B⟩",
+        "\u{202e}",
+        "⟨U+202E⟩",
+        "\t",
+        "⟨TAB⟩",
+        "\n",
+        "⟨LF⟩",
+        " ",
+        "`",
+        " · ",
+        "#",
+        "*",
+        "\u{301}",
+        "а",
+    ];
+    let mut seen = std::collections::HashMap::<(String, String), String>::new();
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    for _ in 0..3_000 {
+        let mut value = String::new();
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        for _ in 0..1 + (state >> 60) as usize {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            value.push_str(PIECES[(state >> 33) as usize % PIECES.len()]);
+        }
+        let copies = (copied_choice(&value), copied_target(&value));
+        if let Some(other) = seen.get(&copies)
+            && *other != value
+        {
+            panic!(
+                "{other:?} and {value:?} copy as the same text:\n{}",
+                copies.0
+            );
+        }
+        seen.insert(copies, value);
+    }
 }

@@ -32,9 +32,21 @@ impl WorkspaceView {
                 }));
             (
                 "draft-store-failure",
-                text,
+                SharedString::from(text),
                 StateKind::Failure,
                 texture_button::adopt("retry-drafts", retry, Tone::Raised, radius::SM, cx),
+            )
+        } else if let Some(kept) = drafts.damaged_recovery().into_iter().next() {
+            let shown = kept.clone();
+            let open = Button::new("show-damaged-recovery")
+                .small()
+                .label("Show file")
+                .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&shown)));
+            (
+                "damaged-recovery-notice",
+                damaged_words(&kept).into(),
+                StateKind::Attention,
+                texture_button::adopt("show-damaged-recovery", open, Tone::Raised, radius::SM, cx),
             )
         } else if self.new_thread.draft.is_none() && drafts.next_recovery(None).is_some() {
             let open = Button::new("review-earlier-drafts")
@@ -45,7 +57,7 @@ impl WorkspaceView {
                 }));
             (
                 "draft-recovery-notice",
-                "Earlier drafts are available in New Thread.",
+                SharedString::from("Earlier drafts are available in New Thread."),
                 StateKind::Attention,
                 texture_button::adopt("review-earlier-drafts", open, Tone::Raised, radius::SM, cx),
             )
@@ -55,7 +67,7 @@ impl WorkspaceView {
         let tone = Palette::of(cx).state.tone(state);
         Some(
             banner(
-                message(text.into(), tone.mark.into(), tone.foreground.into()),
+                message(text, tone.mark.into(), tone.foreground.into()),
                 [button.into_any_element()],
             )
             .id(notice_id)
@@ -178,4 +190,12 @@ fn message(text: SharedString, mark: Hsla, color: Hsla) -> Div {
                 .text_color(color)
                 .child(text),
         )
+}
+
+/// Where a recovery file that could not be read back is kept.
+fn damaged_words(kept: &std::path::Path) -> String {
+    format!(
+        "Some unsaved drafts couldn’t be read back. The file is kept untouched at {}.",
+        kept.display()
+    )
 }

@@ -25,10 +25,20 @@ pub(super) fn controls(
         return toggle;
     }
     let scroll = scroll.clone();
+    // Copy takes the reviewed text's original bytes. Values drawn on their
+    // own lines (a model, a folder, a grant) are not in it: say so.
+    let (label, spoken) = if details.value_lines().next().is_some() {
+        (
+            "Copy input",
+            "Copy the permission input; the model, folder and grant lines are not included",
+        )
+    } else {
+        ("Copy all", "Copy all permission input")
+    };
     let button = Button::new("permission-copy-all")
         .xsmall()
-        .label("Copy all")
-        .accessibility_label("Copy all permission input")
+        .label(label)
+        .accessibility_label(spoken)
         .on_click(move |_, window, cx| {
             scroll.copy(true, window, cx);
         });

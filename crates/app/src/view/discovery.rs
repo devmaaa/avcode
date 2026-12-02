@@ -23,8 +23,7 @@ impl WorkspaceView {
                     && found.cleared_pin.is_some()
                     && self.shell.preferences.value.harness_pins[index] == found.cleared_pin
                 {
-                    self.shell
-                        .preference(Change::HarnessPin(found.harness, None));
+                    self.change_setting(Change::HarnessPin(found.harness, None), cx);
                 }
             }
         }
@@ -56,8 +55,7 @@ impl WorkspaceView {
             harness,
             executable: executable.clone(),
         }) {
-            self.shell
-                .preference(Change::HarnessPin(harness, executable));
+            self.change_setting(Change::HarnessPin(harness, executable), cx);
             self.discovery.refresh();
             self.discovery_recheck.started(Instant::now());
             cx.notify();

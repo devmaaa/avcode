@@ -275,7 +275,7 @@ impl WorkspaceView {
         }
         let command = tab.prepare_seed();
         let index = self.insert_tab(tab);
-        self.remember_new_thread();
+        self.remember_new_thread(cx);
         if let Some(place) = place.filter(|_| self.tabs[index].opening) {
             self.conversation.drafts.finish_start(&place, &id);
             self.watch_draft_save(cx);

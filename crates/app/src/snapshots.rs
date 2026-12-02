@@ -50,8 +50,8 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
     if command == "measure" {
         return measure::run(args);
     }
-    if command == shell::outcomes::CRASH_CHILD {
-        return shell::outcomes::crash_child(args);
+    if command == shell::recovery_checks::CHILD {
+        return shell::recovery_checks::child(args);
     }
     if command == "check-persistence" {
         return storage::check_persistence(args);
@@ -71,6 +71,7 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
         startup::verify()?;
         shell::writer_waits::check()?;
         shell::outcomes::check()?;
+        shell::recovery_checks::check()?;
         shell::verify_edges()?;
         shell::sidebar_controls()?;
         return shell::keyboard();

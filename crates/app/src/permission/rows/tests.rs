@@ -358,3 +358,21 @@ fn the_window_is_clamped_to_the_rows() {
     assert_eq!(window(0, 5, 4, 3), 0..3);
     assert_eq!(window(98, 120, 4, 100), 94..100);
 }
+
+#[test]
+fn a_look_alike_in_a_token_of_several_scripts_is_marked() {
+    for (source, expected) in [
+        // The checker's path: a Han letter, then a Cyrillic а.
+        ("cat /tmp/\u{65b0}\u{430}", "\u{430}"),
+        ("cat /tmp/\u{65b0}\u{430}\u{436}", "\u{430}"),
+        ("\u{3b1}\u{436}", "\u{3b1}"),
+        // One script, or scripts that are written together: unmarked.
+        ("cat /tmp/\u{65b0}\u{436}", ""),
+        ("ls 議事録のコピー.txt", ""),
+        ("ls 한국어漢字", ""),
+        ("слово·слово", ""),
+        ("ls 新1", ""),
+    ] {
+        assert_eq!(marked(source).0, expected, "{source:?}");
+    }
+}

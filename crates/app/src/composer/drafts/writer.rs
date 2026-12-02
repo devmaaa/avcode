@@ -47,6 +47,10 @@ struct Shared {
     queued: Mutex<Edits>,
     saved: AtomicU64,
     failed: AtomicBool,
+    /// The person chose to quit without saving: nothing more is written.
+    cancelled: AtomicBool,
+    /// Recovery files kept because they could not be read back.
+    damaged: Mutex<Vec<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -66,9 +70,10 @@ impl Writer {
         path: PathBuf,
         lease: Option<DataFolderLease>,
     ) -> io::Result<(Self, Option<Drafts>)> {
+        let shared = Arc::new(Shared::default());
         let (connection, drafts) = match database::open(&path) {
             Ok((mut connection, mut drafts)) => {
-                super::unsaved::import(&path, &mut connection, &mut drafts);
+                shared.imported(super::unsaved::import(&path, &mut connection, &mut drafts));
                 (Some(connection), Some(drafts))
             }
             Err(error) => {
@@ -77,7 +82,6 @@ impl Writer {
             }
         };
         let (send, receive) = mpsc::channel();
-        let shared = Arc::new(Shared::default());
         shared.failed.store(connection.is_none(), Ordering::Release);
         let inbox = shared.clone();
         let thread = thread::Builder::new()
@@ -130,13 +134,41 @@ impl Writer {
             .unwrap_or_else(|| Err(unavailable()))
     }
 
-    /// Lets the writer go without waiting for it: a quit without saving
-    /// must not wait on a stuck disk. The thread is told to stop and is
-    /// left to end on its own.
-    pub(super) fn abandon(self) {
+    /// Quit without saving: queued edits are dropped, and the writer checks
+    /// again before any transaction, so nothing is written after the
+    /// choice (a save already committed stays). Never waits for the thread.
+    pub(super) fn cancel(self) {
+        self.0.shared.cancelled.store(true, Ordering::Release);
+        *self
+            .0
+            .shared
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Edits::default();
+        self.detach();
+    }
+
+    /// Lets the writer go without waiting for it; work it was given goes
+    /// on. The thread is told to stop and is left to end on its own.
+    pub(super) fn detach(self) {
         if let Ok(mut worker) = Arc::try_unwrap(self.0) {
             drop(worker.thread.take());
         }
+    }
+
+    /// The highest revision the store has committed.
+    pub(super) fn saved_revision(&self) -> u64 {
+        self.0.shared.saved.load(Ordering::Acquire)
+    }
+
+    /// Recovery files kept because they could not be read back.
+    pub(super) fn damaged(&self) -> Vec<PathBuf> {
+        self.0
+            .shared
+            .damaged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(super) fn saved(&self, revision: u64) -> bool {
@@ -166,6 +198,19 @@ pub(super) fn unavailable() -> io::Error {
     )
 }
 
+impl Shared {
+    fn imported(&self, imported: super::unsaved::Imported) {
+        *self
+            .damaged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = imported.damaged;
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 fn run(path: &Path, connection: Option<Connection>, messages: &Receiver<Message>, shared: &Shared) {
     let mut disk = Disk {
         needs_rows: connection.is_none(),
@@ -178,6 +223,9 @@ fn run(path: &Path, connection: Option<Connection>, messages: &Receiver<Message>
             Message::Flush(reply) => Some(reply),
             Message::Save(_) => None,
         };
+        if shared.cancelled() {
+            break;
+        }
         let queued = std::mem::take(
             &mut *shared
                 .queued
@@ -187,7 +235,7 @@ fn run(path: &Path, connection: Option<Connection>, messages: &Receiver<Message>
         pending.revision = pending.revision.max(queued.revision);
         pending.changes.extend(queued.changes);
         let reopen = flush.is_some() && shared.failed.load(Ordering::Acquire);
-        let result = disk.save(path, &pending.changes, reopen);
+        let result = disk.save(path, &pending.changes, reopen, shared);
         shared.failed.store(result.is_err(), Ordering::Release);
         match &result {
             Ok(_) => {
@@ -208,27 +256,49 @@ struct Disk {
 }
 
 impl Disk {
-    fn save(&mut self, path: &Path, pending: &Changes, reopen: bool) -> io::Result<Option<Drafts>> {
+    /// Saves `pending`; `reopen` opens a failed store again first and
+    /// imports its recovery files. Returns the rows when the window must
+    /// take them (unreadable before, or recovery rows added).
+    fn save(
+        &mut self,
+        path: &Path,
+        pending: &Changes,
+        reopen: bool,
+        shared: &Shared,
+    ) -> io::Result<Option<Drafts>> {
         #[cfg(feature = "snapshots")]
         drop(
             STALL
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        // Checked again after any wait, before a transaction starts.
+        if shared.cancelled() {
+            return Err(io::Error::other(
+                "drafts are not saved: quit without saving",
+            ));
+        }
         if self.needs_rows && !reopen {
             return Err(unavailable());
         }
         let mut rows = if reopen {
             self.connection = None;
-            let (connection, rows) = database::open(path)?;
+            let (mut connection, mut rows) = database::open(path)?;
+            let imported = super::unsaved::import(path, &mut connection, &mut rows);
+            let any = imported.any;
+            shared.imported(imported);
             self.connection = Some(connection);
-            self.needs_rows.then_some(rows)
+            (self.needs_rows || any).then_some(rows)
         } else {
             None
         };
         let connection = self.connection.as_mut().ok_or_else(unavailable)?;
         if let Some(rows) = &mut rows {
-            let writes = recovery::protect_unseen(rows, pending)?;
+            let writes = if self.needs_rows {
+                recovery::protect_unseen(rows, pending)?
+            } else {
+                pending.clone()
+            };
             save_rows(connection, &writes)?;
             super::apply_changes(rows, &writes);
             self.needs_rows = false;
@@ -333,7 +403,7 @@ mod tests {
             thread: Some(stuck),
         }));
         let started = Instant::now();
-        writer.abandon();
+        writer.detach();
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 

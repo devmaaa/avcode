@@ -12,6 +12,8 @@ use super::review::{ReviewDetails, delegation_details, review_details};
 use super::version::{SourceVersion, Version};
 
 #[cfg(test)]
+mod described_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) struct Review {
@@ -274,6 +276,8 @@ fn complete_assignment(request: &avcode_events::DelegationRequest) -> bool {
             != avcode_events::PermissionMode::Unknown
 }
 
+/// Whether the loaded call says what will run. Every harness and action
+/// kind's required fields are decided here; anything else is undescribed.
 fn call_fact(call: &ToolCall, target: Option<&PermissionTarget>, input: Input) -> Call {
     if !readable(call) {
         return Call::Unknown;
@@ -281,11 +285,30 @@ fn call_fact(call: &ToolCall, target: Option<&PermissionTarget>, input: Input) -
     if matches!(
         input,
         Input::Loading | Input::Unavailable | Input::Elsewhere
-    ) || call
+    ) {
+        return Call::Loaded;
+    }
+    let raw = call
         .raw_input
         .as_deref()
-        .is_some_and(|raw| has_text(raw) && !matches!(raw.trim(), "{}" | "[]"))
-    {
+        .filter(|raw| has_text(raw) && !matches!(raw.trim(), "{}" | "[]"));
+    // A command runs only what its command line says: a working folder,
+    // an environment or other scope alone never describes it.
+    if call.kind == ToolKind::Execute {
+        // A network approval grants its host; the raw input shows the
+        // rest of its scope.
+        let typed = match target {
+            Some(PermissionTarget::CommandLine { command }) => has_text(command),
+            Some(PermissionTarget::NetworkHost { host }) => has_text(host) && raw.is_some(),
+            _ => false,
+        };
+        return if typed || raw.is_some_and(raw_command) {
+            Call::Loaded
+        } else {
+            Call::Undescribed
+        };
+    }
+    if raw.is_some() {
         return Call::Loaded;
     }
     let paths = call
@@ -320,6 +343,47 @@ fn call_fact(call: &ToolCall, target: Option<&PermissionTarget>, input: Input) -
     if complete {
         Call::Loaded
     } else {
-        Call::Unknown
+        Call::Undescribed
+    }
+}
+
+/// Raw command input that names the command line: a JSON string, or an
+/// object with a non-empty command under one of the keys the drivers pass
+/// (Claude's `command`, ACP's `command`/`commandLine`/`command_line`/
+/// `CommandLine`, an argument list, Codex's `command`). Codex's `kind` must
+/// be absent or `command`: input written to a running terminal, or a kind
+/// avcode does not know, is not a described command.
+fn raw_command(raw: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let named = |value: &serde_json::Value| match value {
+        serde_json::Value::String(text) => has_text(text),
+        serde_json::Value::Array(parts) => {
+            !parts.is_empty()
+                && parts.iter().all(serde_json::Value::is_string)
+                && parts.iter().any(|part| part.as_str().is_some_and(has_text))
+        }
+        _ => false,
+    };
+    match &value {
+        serde_json::Value::String(_) => named(&value),
+        serde_json::Value::Object(fields) => {
+            let command_kind = match fields.get("kind") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(kind) => kind.as_str() == Some("command"),
+            };
+            command_kind
+                && [
+                    "command",
+                    "cmd",
+                    "commandLine",
+                    "command_line",
+                    "CommandLine",
+                ]
+                .iter()
+                .any(|key| fields.get(*key).is_some_and(named))
+        }
+        _ => false,
     }
 }

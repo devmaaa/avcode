@@ -195,7 +195,7 @@ impl WorkspaceView {
             .update(cx, |input, cx| input.focus(window, cx));
     }
 
-    pub(super) fn remember_new_thread(&mut self) {
+    pub(super) fn remember_new_thread(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self
             .new_thread
             .folder
@@ -210,10 +210,8 @@ impl WorkspaceView {
             .as_ref()
             .and_then(|draft| draft.driver.as_ref())
         {
-            self.shell.preference(crate::preferences::Change::Started(
-                folder.to_owned(),
-                driver.clone(),
-            ));
+            let change = crate::preferences::Change::Started(folder.to_owned(), driver.clone());
+            self.change_setting(change, cx);
         }
     }
 

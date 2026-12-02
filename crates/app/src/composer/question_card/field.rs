@@ -193,7 +193,7 @@ fn option_row(
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .text_color(palette.text.primary)
-                .child(crate::composer::reviewed_value::text(&label_line))
+                .child(crate::composer::reviewed_value::text(&label_line, cx))
                 .children(description.map(|detail| {
                     div()
                         .text_size(typography::SMALL.size)

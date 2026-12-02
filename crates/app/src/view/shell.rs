@@ -5,6 +5,7 @@ pub(in crate::view) use actions::UNCONFIRMED as UNCONFIRMED_DELETION;
 mod attention;
 mod attention_order;
 pub(super) mod clock;
+pub(super) mod critical_save;
 mod dir_browser;
 mod dir_picker;
 mod folders;
@@ -100,9 +101,8 @@ pub(super) struct Shell {
     settings_modal: Option<settings_modal::SettingsTab>,
     settings_scroll: ScrollHandle,
     actions: Option<ThreadActions>,
-    /// Said once in Settings: a critical change the previous run did not
-    /// finish saving.
-    pub(super) settings_note: Option<String>,
+    /// A change that decides what runs, shown while it is being saved.
+    pub(super) critical: Option<critical_save::CriticalSave>,
     /// Deletions confirmed and not yet answered.
     pub(super) deletions: actions::pending_delete::Deletions,
     /// Tells the person when a preferences save fails ([`presentation`]).
@@ -152,7 +152,7 @@ impl Shell {
             actions: None,
             preference_failures: None,
             deletions: Default::default(),
-            settings_note: None,
+            critical: None,
         }
     }
 

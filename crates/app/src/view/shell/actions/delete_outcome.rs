@@ -74,9 +74,6 @@ impl WorkspaceView {
             return;
         }
         self.refresh_threads();
-        if let Some(request) = self.pending_list {
-            self.shell.deletions.list_asked(request);
-        }
     }
 
     /// The list asked for as `request` arrived and the threads it no longer

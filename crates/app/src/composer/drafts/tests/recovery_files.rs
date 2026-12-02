@@ -1,0 +1,165 @@
+//! Recovery files: written at a shutdown avcode cannot refuse, never
+//! replaced, read exactly once, kept when damaged, never matched to a live
+//! thread; and a quit without saving that writes nothing.
+
+use std::path::Path;
+use std::{fs, io};
+
+use avcode_events::ThreadId;
+
+use super::super::{DraftFile, unsaved};
+use super::open;
+
+/// Writes recovery files for `rows` and waits for them.
+fn write_recovery(path: &Path, rows: &[(&str, &str)]) -> Vec<std::path::PathBuf> {
+    let rows = rows
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    unsaved::start_write(path, rows)
+        .unwrap()
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+}
+
+/// Every text the recovery slot offers, sorted.
+fn offered(drafts: &DraftFile) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut after = None;
+    while let Some(found) = drafts.next_recovery(after) {
+        texts.push(found.text.to_owned());
+        after = Some(found.key);
+    }
+    texts.sort();
+    texts
+}
+
+#[test]
+fn drafts_left_unsaved_at_shutdown_are_offered_at_the_next_start() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let thread = ThreadId::new("thread");
+    let mut drafts = open(&path)?;
+    drafts.set(&thread, "saved earlier");
+    drafts.flush()?;
+    drop(drafts);
+    write_recovery(
+        &path,
+        &[("thread", "typed before the system quit"), ("empty", "")],
+    );
+    let drafts = open(&path)?;
+    assert_eq!(
+        drafts.get(&thread),
+        "saved earlier",
+        "the live row is untouched"
+    );
+    assert_eq!(offered(&drafts), ["typed before the system quit"]);
+    assert!(unsaved::files(&path).is_empty(), "removed once imported");
+    Ok(())
+}
+
+#[test]
+fn recovery_files_are_never_replaced_and_are_read_once() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    drop(open(&path)?);
+    let first = write_recovery(&path, &[("a", "first shutdown")]);
+    let second = write_recovery(&path, &[("a", "second shutdown")]);
+    assert_eq!(
+        unsaved::files(&path).len(),
+        2,
+        "a later shutdown adds a file"
+    );
+    let kept = fs::read(&first[0])?;
+    let drafts = open(&path)?;
+    assert_eq!(offered(&drafts), ["first shutdown", "second shutdown"]);
+    drop(drafts);
+    // A file whose removal failed is not imported a second time.
+    fs::write(&first[0], kept)?;
+    let drafts = open(&path)?;
+    assert_eq!(offered(&drafts).len(), 2);
+    assert!(unsaved::files(&path).is_empty());
+    assert!(!second[0].exists());
+    Ok(())
+}
+
+#[test]
+fn a_damaged_or_oversized_recovery_file_is_kept_and_named() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    drop(open(&path)?);
+    let cut = directory.path().join("drafts.unsaved-cut");
+    let bytes = b"{\"thread\":\"cut off during transfer";
+    fs::write(&cut, bytes)?;
+    let large = directory.path().join("drafts.unsaved-large");
+    fs::write(&large, vec![b' '; unsaved::MAX_BYTES + 1])?;
+    let drafts = open(&path)?;
+    let damaged = drafts.damaged_recovery();
+    assert_eq!(damaged.len(), 2);
+    let cut_kept = directory.path().join("drafts.unsaved-cut.damaged");
+    assert_eq!(fs::read(&cut_kept)?, bytes, "its bytes are untouched");
+    assert!(damaged.contains(&cut_kept));
+    assert!(offered(&drafts).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_file_from_another_store_is_offered_never_matched_to_a_thread() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let thread = ThreadId::new("same-id");
+    let mut drafts = open(&path)?;
+    drafts.set(&thread, "this store's draft");
+    drafts.flush()?;
+    drop(drafts);
+    write_recovery(&path, &[("same-id", "this store's draft")]);
+    let drafts = open(&path)?;
+    assert_eq!(drafts.get(&thread), "this store's draft");
+    assert_eq!(
+        offered(&drafts),
+        ["this store's draft"],
+        "offered, not merged"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_store_reopened_after_a_lock_imports_its_recovery_files() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    drop(open(&path)?);
+    write_recovery(&path, &[("earlier", "draft from an earlier shutdown")]);
+    let lock =
+        rusqlite::Connection::open(path.with_extension("sqlite3")).map_err(io::Error::other)?;
+    lock.execute_batch("BEGIN EXCLUSIVE")
+        .map_err(io::Error::other)?;
+    let mut drafts = open(&path)?;
+    assert!(drafts.unreadable());
+    lock.execute_batch("ROLLBACK").map_err(io::Error::other)?;
+    drafts.set(&ThreadId::new("latest"), "a new draft");
+    assert!(drafts.flush()?);
+    assert_eq!(offered(&drafts), ["draft from an earlier shutdown"]);
+    assert!(unsaved::files(&path).is_empty());
+    Ok(())
+}
+
+#[test]
+fn quitting_without_saving_writes_nothing_queued() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let mut drafts = open(&path)?;
+    let blocker =
+        rusqlite::Connection::open(path.with_extension("sqlite3")).map_err(io::Error::other)?;
+    blocker
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(io::Error::other)?;
+    drafts.set(&ThreadId::new("thread"), "never to be written");
+    drafts.quit_without_saving();
+    drop(blocker);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let saved: i64 = rusqlite::Connection::open(path.with_extension("sqlite3"))
+        .and_then(|sqlite| sqlite.query_row("SELECT count(*) FROM drafts", [], |row| row.get(0)))
+        .map_err(io::Error::other)?;
+    assert_eq!(saved, 0);
+    Ok(())
+}

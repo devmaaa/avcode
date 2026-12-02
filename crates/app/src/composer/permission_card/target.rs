@@ -498,7 +498,7 @@ fn value_line(line: &ValueLine, size: crate::theme::scale::TextStyle, cx: &App) 
         .text_size(size.size)
         .line_height(size.line_height)
         .text_color(Palette::of(cx).text.muted)
-        .child(crate::composer::reviewed_value::text(line))
+        .child(crate::composer::reviewed_value::text(line, cx))
 }
 
 pub(super) fn grant_scope(scope: &ValueLine, cx: &App) -> impl IntoElement {

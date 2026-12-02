@@ -172,7 +172,11 @@ impl WorkspaceView {
                 view.update(cx, |view, cx| {
                     view.quit_prompt = None;
                     match answer.ok().map(quit_draft_choice) {
-                        Some(QuitDraftChoice::Retry) => view.save_then_quit(true, window, cx),
+                        Some(QuitDraftChoice::Retry) => {
+                            // Retry writes an unsaved setting again too.
+                            view.retry_critical_save(cx);
+                            view.save_then_quit(true, window, cx);
+                        }
                         Some(QuitDraftChoice::ShowFolder) => {
                             if let Ok(path) = crate::data::application_directory() {
                                 cx.reveal_path(&path);
@@ -180,7 +184,7 @@ impl WorkspaceView {
                         }
                         Some(QuitDraftChoice::Discard) => {
                             // Never waits on a writer stuck on the disk.
-                            view.conversation.drafts.abandon();
+                            view.conversation.drafts.quit_without_saving();
                             cx.quit();
                         }
                         _ => {}

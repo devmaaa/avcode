@@ -140,7 +140,7 @@ fn a_busy_database_reports_failure_before_the_next_save_interval() -> io::Result
     Ok(())
 }
 
-fn open(path: &Path) -> io::Result<DraftFile> {
+pub(super) fn open(path: &Path) -> io::Result<DraftFile> {
     let db = path.with_file_name("threads.sqlite3");
     let (mut engine, _) = avcode_engine::start(EngineConfig::default().database_path(db))?;
     DraftFile::open(path, engine.take_data_folder_lease().unwrap())
@@ -210,6 +210,7 @@ fn settings() -> Settings {
 }
 
 mod crash;
+mod recovery_files;
 
 #[test]
 fn retry_keeps_an_unseen_draft_beside_the_new_edit() -> io::Result<()> {
@@ -442,36 +443,6 @@ fn a_draft_kept_for_recovery_leaves_its_thread_and_names_it() -> io::Result<()> 
     let kept = drafts.next_recovery(None).unwrap();
     assert_eq!(kept.text, "restored while deleting");
     assert!(matches!(kept.source, recovery::Source::Thread("deleted")));
-    Ok(())
-}
-
-#[test]
-fn drafts_left_unsaved_at_shutdown_are_offered_at_the_next_start() -> io::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("drafts");
-    let thread = ThreadId::new("thread");
-    let mut drafts = open(&path)?;
-    drafts.set(&thread, "saved earlier");
-    drafts.flush()?;
-    drop(drafts);
-    // The store never saw the newer text: shutdown wrote it beside it.
-    let unsaved = Drafts::from([
-        (thread.0.clone(), "typed before the system quit".into()),
-        ("unchanged".into(), "".into()),
-    ]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    unsaved::write(&path, &unsaved, deadline);
-    assert!(unsaved::path(&path).exists());
-    let drafts = open(&path)?;
-    assert_eq!(
-        drafts.get(&thread),
-        "saved earlier",
-        "the store's row is kept"
-    );
-    let offered = drafts.next_recovery(None).unwrap();
-    assert_eq!(offered.text, "typed before the system quit");
-    assert!(matches!(offered.source, recovery::Source::Thread("thread")));
-    assert!(!unsaved::path(&path).exists(), "removed once offered");
     Ok(())
 }
 

@@ -81,24 +81,17 @@ fn folder(development: bool) -> &'static str {
 pub(crate) struct PreferenceFile {
     pub(crate) value: Preferences,
     /// Writes the file off the window's thread; none when the file must
-    /// be kept as found (unreadable, or from a newer version).
+    /// be kept as found (unreadable, or from a newer version) or no
+    /// writer could start.
     writer: Option<PreferenceWriter>,
-    /// A critical change the previous run was saving when it ended, named.
-    earlier_unsaved: Option<String>,
+    /// Why no writer exists: preferences are then not being saved.
+    not_saving: Option<String>,
+    /// A critical change made while nothing is saved, named.
+    unsaved_without_writer: Option<&'static str>,
 }
 
 impl PreferenceFile {
     pub(crate) fn open(path: PathBuf) -> Self {
-        let earlier_unsaved = fs::read_to_string(preference_writer::marker_path(&path))
-            .ok()
-            .filter(|what| !what.is_empty() && what.len() < 256);
-        Self {
-            earlier_unsaved,
-            ..Self::read(path)
-        }
-    }
-
-    fn read(path: PathBuf) -> Self {
         let text = (|| {
             let mut text = String::new();
             fs::File::open(&path)?
@@ -116,24 +109,42 @@ impl PreferenceFile {
             Ok(text) => match Preferences::decode(&text) {
                 Some(value) => Self {
                     value,
-                    writer: writer(path),
-                    earlier_unsaved: None,
+                    ..Self::writing(path)
                 },
                 None => {
                     log::warn!(
                         "application preferences are incomplete or use an unsupported version"
                     );
-                    Self::default()
+                    Self::kept(
+                        "the preferences file is damaged or from a newer avcode, and is kept as it is",
+                    )
                 }
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
-                writer: writer(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::writing(path),
+            Err(error) => {
+                log::warn!("could not read application preferences: {error}");
+                Self::kept(&format!("the preferences file can't be read ({error})"))
+            }
+        }
+    }
+
+    fn writing(path: PathBuf) -> Self {
+        match PreferenceWriter::start(path) {
+            Ok(writer) => Self {
+                writer: Some(writer),
                 ..Self::default()
             },
             Err(error) => {
-                log::warn!("could not read application preferences: {error}");
-                Self::default()
+                log::warn!("could not start the preferences writer: {error}");
+                Self::kept(&format!("the preferences writer could not start ({error})"))
             }
+        }
+    }
+
+    fn kept(why: &str) -> Self {
+        Self {
+            not_saving: Some(why.to_owned()),
+            ..Self::default()
         }
     }
 
@@ -145,28 +156,42 @@ impl PreferenceFile {
     }
 
     /// Hands over a change that decides what runs: it is pending until
-    /// written, and a quit waits for it.
-    pub(crate) fn save_critical(&self, what: &'static str) {
-        if let Some(writer) = &self.writer {
-            writer.save_critical(self.value.encode(), what);
+    /// written, and a quit waits for it. With nothing being saved it stays
+    /// unsaved.
+    pub(crate) fn save_critical(&mut self, what: &'static str) {
+        match &self.writer {
+            Some(writer) => writer.save_critical(self.value.encode(), what),
+            None => self.unsaved_without_writer = Some(what),
+        }
+    }
+
+    /// Writes the newest critical change again: Retry.
+    pub(crate) fn retry_critical(&mut self) {
+        if let Some(what) = self.unsaved_critical() {
+            self.save_critical(what);
         }
     }
 
     /// The critical change not yet written, named for the person.
     pub(crate) fn unsaved_critical(&self) -> Option<&'static str> {
-        self.writer
-            .as_ref()
-            .and_then(PreferenceWriter::unsaved_critical)
+        match &self.writer {
+            Some(writer) => writer.unsaved_critical(),
+            None => self.unsaved_without_writer,
+        }
     }
 
-    /// The critical change the previous run did not finish saving, once:
-    /// its marker is then removed.
-    pub(crate) fn take_earlier_unsaved(&mut self) -> Option<String> {
-        let what = self.earlier_unsaved.take()?;
-        if let Some(writer) = &self.writer {
-            writer.forget_marker();
-        }
-        Some(what)
+    /// Why a critical change is not saved: the last write's error, or why
+    /// nothing is being saved.
+    pub(crate) fn unsaved_reason(&self) -> String {
+        self.not_saving
+            .clone()
+            .or_else(|| self.writer.as_ref().and_then(PreferenceWriter::error))
+            .unwrap_or_else(|| "the preferences file could not be written".into())
+    }
+
+    /// Why preferences are not being saved at all, if they are not.
+    pub(crate) fn not_saving(&self) -> Option<&str> {
+        self.not_saving.as_deref()
     }
 
     /// Answered once every change so far is written or failed; `None`
@@ -186,12 +211,6 @@ impl PreferenceFile {
         self.save();
         self.ask_flush().and_then(Answer::wait).unwrap_or(Ok(()))
     }
-}
-
-fn writer(path: PathBuf) -> Option<PreferenceWriter> {
-    PreferenceWriter::start(path)
-        .inspect_err(|error| log::warn!("could not start the preferences writer: {error}"))
-        .ok()
 }
 
 pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {

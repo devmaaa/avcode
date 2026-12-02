@@ -14,6 +14,8 @@ pub(crate) struct ValueLine {
     pub(crate) text: String,
     /// Byte ranges of `text` to underline.
     pub(crate) marks: Vec<Range<usize>>,
+    /// Byte ranges of `text` that are markers, drawn in their own style.
+    pub(crate) markers: Vec<Range<usize>>,
     /// Marked source characters, as the review's note counts them.
     pub(crate) marked_count: usize,
     /// What the note names for the marks: scripts and resemblances.
@@ -34,14 +36,12 @@ impl ValueLine {
     /// An exact value, marked and escaped.
     pub(crate) fn value(mut self, value: &str) -> Self {
         let notes = rows::Notes::new(value);
-        let (spelling, marks) = rows::spelled(value, &notes);
+        let spelled = rows::spelled(value, &notes);
         let base = self.text.len();
-        self.text.push_str(&spelling);
-        self.marks.extend(
-            marks
-                .into_iter()
-                .map(|range| range.start + base..range.end + base),
-        );
+        self.text.push_str(&spelled.text);
+        let shift = |range: Range<usize>| range.start + base..range.end + base;
+        self.marks.extend(spelled.marks.into_iter().map(shift));
+        self.markers.extend(spelled.markers.into_iter().map(shift));
         self.marked_count += notes.marked_count;
         for kind in notes.kinds() {
             if !self.kinds.contains(&kind) {

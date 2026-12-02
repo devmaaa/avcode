@@ -20,7 +20,7 @@ fn apply(thread: &mut Thread, event: ThreadEvent) {
     });
 }
 
-fn waiting(
+pub(super) fn waiting(
     call: ToolCall,
     extra: Vec<ThreadEvent>,
     target: Option<PermissionTarget>,
@@ -71,7 +71,7 @@ fn waiting_with_grant(
     thread
 }
 
-fn facts(thread: &Thread, loaded: Option<&FullInput>) -> Review {
+pub(super) fn facts(thread: &Thread, loaded: Option<&FullInput>) -> Review {
     review(thread, &PermissionId::new(ID), History::Current, loaded).unwrap()
 }
 
@@ -115,7 +115,7 @@ fn required_input_is_checked_against_what_the_review_can_show() {
                 review.present(None, Presentation::new(true, true), now),
                 now + SETTLING_TIME
             ),
-            blocked.then_some(Blocked::CallUnknown),
+            blocked.then_some(Blocked::CallUndescribed),
             "{kind:?} {target:?} {raw:?}"
         );
     }

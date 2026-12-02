@@ -2,10 +2,11 @@ use avcode_events::{QuestionOutcome, QuestionRequest};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
+use crate::composer::reviewed_value;
 use crate::conversation::{disclosure, note};
-use crate::permission::visible_controls;
+use crate::permission::{value::ValueLine, visible_controls};
 use crate::theme::{scale::column, tokens::StateKind};
-use crate::thread::questions::{answer_text, outcome_label};
+use crate::thread::questions::{answer_values, outcome_label};
 
 use super::Row;
 
@@ -26,14 +27,15 @@ impl Row<'_> {
             .map_or("Question", |first| &first.text);
         let word = outcome_label(outcome);
         if request.questions.len() == 1 {
-            let detail = answer_text(
+            let detail = answers(
                 outcome,
                 request.questions.first().map(|first| first.key.as_str()),
+                cx,
             );
-            return note::titled(
+            return note::titled_with(
                 note::Kind::new("icons/circle-check.svg", StateKind::Neutral),
                 format!("{word} · {}", visible_controls(question)),
-                detail.map(SharedString::from),
+                detail,
                 cx,
             )
             .into_any_element();
@@ -55,14 +57,28 @@ impl Row<'_> {
                 v_flex()
                     .pl(column::NOTE_INDENT)
                     .children(request.questions.iter().map(|question| {
-                        note::titled(
+                        note::titled_with(
                             note::Kind::new("icons/circle-check.svg", StateKind::Neutral),
                             visible_controls(&question.text).into_owned(),
-                            answer_text(outcome, Some(&question.key)).map(SharedString::from),
+                            answers(outcome, Some(&question.key), cx),
                             cx,
                         )
                     }))
             }))
             .into_any_element()
     }
+}
+
+/// The answer's values, each its own exact value: a selected label is the
+/// answer verbatim, so it is drawn as the option was.
+fn answers(outcome: &QuestionOutcome, key: Option<&str>, cx: &App) -> Option<AnyElement> {
+    let values: Vec<_> = answer_values(outcome, key)?
+        .into_iter()
+        .map(ValueLine::of)
+        .collect();
+    Some(
+        note::detail(cx)
+            .child(reviewed_value::list(&values, cx))
+            .into_any_element(),
+    )
 }

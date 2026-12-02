@@ -155,14 +155,16 @@ impl Deletions {
         self.wants_list
     }
 
-    /// A list was asked for as `request`: it decides each deletion that
-    /// wanted one.
+    /// A list was asked for as `request`, for whatever reason (a deletion,
+    /// a lag notice, Check again). It decides each deletion that wanted
+    /// one, and takes over from a list it superseded: a list still awaited
+    /// when a new one is asked for will not be answered.
     pub(in crate::view) fn list_asked(&mut self, request: RequestId) {
-        if !std::mem::take(&mut self.wants_list) {
-            return;
-        }
+        let wanted = std::mem::take(&mut self.wants_list);
         for pending in &mut self.pending {
-            if pending.request.is_some() && pending.list.is_none() {
+            let superseded = pending.list.is_some();
+            let waiting = wanted && pending.request.is_some() && pending.list.is_none();
+            if superseded || waiting {
                 pending.list = Some(request);
             }
         }
@@ -247,6 +249,20 @@ mod tests {
         );
         assert!(deletions.includes(&ThreadId::new("one")));
         deletions.list_asked(RequestId(4));
+        assert_eq!(deletions.listed(RequestId(4)), vec![Outcome::Stays]);
+        assert!(!deletions.includes(&ThreadId::new("one")));
+    }
+
+    #[test]
+    fn a_list_superseded_by_a_lag_notice_passes_its_decision_on() {
+        let mut deletions = Deletions::default();
+        deletions.begin(RequestId(1), ids(&["one"]));
+        deletions.sent(RequestId(1), RequestId(2));
+        assert!(deletions.receipt(RequestId(2), true));
+        deletions.list_asked(RequestId(3));
+        // The lag notice drops list 3 unanswered and asks for list 4.
+        deletions.list_asked(RequestId(4));
+        assert!(deletions.listed(RequestId(3)).is_empty());
         assert_eq!(deletions.listed(RequestId(4)), vec![Outcome::Stays]);
         assert!(!deletions.includes(&ThreadId::new("one")));
     }

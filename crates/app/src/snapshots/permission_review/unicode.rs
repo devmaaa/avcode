@@ -29,6 +29,14 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
         1,
         false,
     ),
+    // A Cyrillic а beside a Han letter, with no ASCII letter in the token.
+    (
+        "mixed-script-token",
+        "cat /tmp/\u{65b0}\u{430}",
+        "cat /tmp/\u{65b0}\u{430}",
+        1,
+        false,
+    ),
     // The checker's case: a Cyrillic а as the last file name.
     (
         "one-letter-argument",

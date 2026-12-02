@@ -168,10 +168,7 @@ pub(super) fn delegation_details(
         _ => None,
     };
     let launch = LaunchContext {
-        summary: ValueLine::default()
-            .words(&format!("{harness} · "))
-            .value(&request.selection.model)
-            .words(&format!(" · {mode_label}")),
+        summary: launch_summary(harness, &request.selection.model, mode_label),
         narrowing,
         folder: request
             .working_directory
@@ -192,6 +189,14 @@ pub(super) fn delegation_details(
         scope: grant.map(|key| super::grant::scope(key).words(0)),
         withheld: None,
     })
+}
+
+/// Harness, model (an exact value) and permission mode, on one line.
+pub(super) fn launch_summary(harness: &str, model: &str, mode: &str) -> ValueLine {
+    ValueLine::default()
+        .words(&format!("{harness} · "))
+        .value(model)
+        .words(&format!(" · {mode}"))
 }
 
 fn typed_target(

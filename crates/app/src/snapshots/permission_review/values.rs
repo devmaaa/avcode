@@ -24,12 +24,16 @@ const FOLDER: &str = "/tmp/reviewed/\u{430}";
 pub(super) fn check() -> Result<()> {
     launch()?;
     question_option()?;
-    log::info!("Reviewed values passed: a launch's model and folder, and a question option.");
+    log::info!(
+        "Reviewed values passed: a launch's model and folder, Copy's scope, question options \
+         with a real and a spelled-out invisible, and the answered row."
+    );
     Ok(())
 }
 
-/// Every drawn value line, with how many spans it underlines.
-fn drawn(fixture: &mut Fixture) -> Result<Vec<(String, usize)>> {
+/// Every drawn value line, with how many spans it underlines and how many
+/// markers it has.
+fn drawn(fixture: &mut Fixture) -> Result<Vec<(String, usize, usize)>> {
     reviewed_value::record();
     fixture.window(|window, _| window.refresh())?;
     fixture.frame()?;
@@ -90,11 +94,19 @@ fn launch() -> Result<()> {
     })?;
     fixture.permission_ready()?;
     let lines = drawn(&mut fixture)?;
-    let model = lines.iter().find(|(text, _)| text.contains(MODEL));
-    let folder = lines.iter().find(|(text, _)| text.contains(FOLDER));
+    let model = lines.iter().find(|(text, ..)| text.contains(MODEL));
+    let folder = lines.iter().find(|(text, ..)| text.contains(FOLDER));
     let warning = note(&mut fixture, "permission-review-confusables")?;
-    if model.is_none_or(|(_, marks)| *marks != 1)
-        || folder.is_none_or(|(_, marks)| *marks != 1)
+    // Copy takes the reviewed input; its label says the values are not in it.
+    let copy = note(&mut fixture, "permission-copy-all")?;
+    if copy
+        .as_deref()
+        .is_none_or(|copy| !copy.contains("not included"))
+    {
+        return Err(format!("Copy all did not name its scope: {copy:?}").into());
+    }
+    if model.is_none_or(|(_, marks, _)| *marks != 1)
+        || folder.is_none_or(|(_, marks, _)| *marks != 1)
         || !warning.as_deref().is_some_and(|warning| {
             warning.starts_with(
                 "2 marked characters (“\u{2212}” (U+2212) looks like “-” and Cyrillic)",
@@ -125,6 +137,15 @@ fn question_option() -> Result<()> {
                     label: "Keep it local".into(),
                     description: None,
                 },
+                // The checker's pair: a real invisible and its spelling.
+                QuestionOption {
+                    label: REAL.into(),
+                    description: None,
+                },
+                QuestionOption {
+                    label: SPELLED.into(),
+                    description: None,
+                },
             ],
             required: true,
             ..Default::default()
@@ -144,12 +165,21 @@ fn question_option() -> Result<()> {
             })
         })
     })?;
+    fixture.permission_ready()?;
     let lines = drawn(&mut fixture)?;
-    let option = lines.iter().find(|(text, _)| text == label);
-    let plain = lines.iter().find(|(text, _)| text == "Keep it local");
+    let option = lines.iter().find(|(text, ..)| text == label);
+    let plain = lines.iter().find(|(text, ..)| text == "Keep it local");
+    let real = lines
+        .iter()
+        .find(|(text, ..)| text == "local⟨U+200B⟩folder");
+    let spelled = lines
+        .iter()
+        .find(|(text, ..)| text == "local⟨U+27E8⟩U+200B⟨U+27E9⟩folder");
     let warning = note(&mut fixture, "question-option-confusables")?;
-    if option.is_none_or(|(_, marks)| *marks != 1)
-        || plain.is_none_or(|(_, marks)| *marks != 0)
+    if option.is_none_or(|(_, marks, _)| *marks != 1)
+        || plain.is_none_or(|(_, marks, _)| *marks != 0)
+        || real.is_none_or(|(_, _, markers)| *markers != 1)
+        || spelled.is_none_or(|(_, _, markers)| *markers != 2)
         || !warning
             .as_deref()
             .is_some_and(|warning| warning.starts_with("1 marked character (Cyrillic)"))
@@ -159,5 +189,34 @@ fn question_option() -> Result<()> {
         )
         .into());
     }
+    // The resolved row draws the answer as the option was drawn, as its
+    // own value.
+    fixture.click("question-option-0-0")?;
+    fixture.frame()?;
+    fixture.click("question-send")?;
+    fixture.wait("the answered question", |view| {
+        view.active_tab().is_some_and(|tab| {
+            tab.copy.borrow().items().iter().any(|item| {
+                matches!(
+                    item,
+                    crate::thread::Item::Question {
+                        outcome: Some(avcode_events::QuestionOutcome::Answered { .. }),
+                        ..
+                    }
+                )
+            })
+        })
+    })?;
+    fixture.frame()?;
+    let lines = drawn(&mut fixture)?;
+    if !lines
+        .iter()
+        .any(|(text, marks, _)| text == label && *marks == 1)
+    {
+        return Err(format!("the answered row drew {lines:?}").into());
+    }
     Ok(())
 }
+
+const REAL: &str = "local\u{200b}folder";
+const SPELLED: &str = "local⟨U+200B⟩folder";

@@ -12,10 +12,13 @@ use crate::thread::{Item, Thread};
 use crate::thread_status;
 
 mod decisions;
+mod exact;
 mod native;
 mod tool;
 
 pub(crate) use decisions::PERMISSION_WAITING;
+#[cfg(any(test, feature = "snapshots"))]
+pub(crate) use exact::code_values;
 pub(crate) use tool::{raw_fields, raw_omission, shortened, terminal_omission};
 #[cfg(any(test, feature = "snapshots"))]
 pub(crate) use {

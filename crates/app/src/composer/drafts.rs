@@ -35,8 +35,11 @@ pub(crate) struct DraftFile {
     revision: u64,
     in_flight: Option<ThreadId>,
     unreadable: bool,
-    /// The store's path, for the unsaved-drafts file at shutdown.
+    /// The store's path, for the recovery files at shutdown.
     path: Option<std::path::PathBuf>,
+    /// Each changed row's newest value and revision, until the store has
+    /// committed that revision: what a shutdown must keep.
+    unsaved: BTreeMap<String, (SharedString, u64)>,
     /// While a background flush is out: every edit made since it left,
     /// laid again over the rows a reopen returns.
     flushing: Option<Changes>,
@@ -87,6 +90,12 @@ impl DraftFile {
         }
         self.revision += 1;
         if let Some(writer) = &self.writer {
+            let saved = writer.saved_revision();
+            self.unsaved.retain(|_, (_, revision)| *revision > saved);
+            for (key, value) in &changes {
+                self.unsaved
+                    .insert(key.clone(), (value.clone(), self.revision));
+            }
             writer.save(changes, self.revision);
         }
     }
@@ -127,38 +136,68 @@ impl DraftFile {
         }
     }
 
-    /// Platform termination, which avcode cannot refuse: waits for the store
-    /// at most `bound`; what is still unsaved is written once to the
-    /// unsaved-drafts file beside the store ([`unsaved`]). Never joins the
-    /// writer.
+    /// Platform termination, which avcode cannot refuse. The unsaved edits
+    /// are written at once to new recovery files beside the store, while
+    /// the store saves them too; both get at most `bound`. If the store
+    /// saved them in time, the files are removed. Never joins the writer.
     pub(crate) fn save_at_shutdown(&mut self, bound: std::time::Duration) {
         let deadline = std::time::Instant::now() + bound;
         let file = std::mem::take(self);
         let Some(writer) = file.writer else {
             return;
         };
-        if !writer.saved(file.revision) {
-            let saved = writer
-                .ask_flush()
-                .ok()
-                .and_then(|answer| answer.wait_until(deadline))
-                .is_some_and(|result| result.is_ok());
-            if !saved {
-                log::warn!("Could not save drafts during platform shutdown");
-                if let Some(store) = &file.path {
-                    unsaved::write(store, &file.drafts, deadline);
-                }
-            }
+        let saved_revision = writer.saved_revision();
+        let rows = unsaved::rows(
+            &file
+                .unsaved
+                .into_iter()
+                .filter(|(_, (_, revision))| *revision > saved_revision)
+                .map(|(key, (value, _))| (key, value))
+                .collect(),
+        );
+        if file.revision <= saved_revision && rows.is_empty() {
+            writer.detach();
+            return;
         }
-        writer.abandon();
+        // The files first, so a stalled store cannot use up their time.
+        let written = file
+            .path
+            .as_ref()
+            .filter(|_| !rows.is_empty())
+            .and_then(|store| unsaved::start_write(store, rows));
+        let flushed = writer.ask_flush().ok();
+        let files = written.and_then(|written| {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            written.recv_timeout(left).ok()
+        });
+        let saved = flushed
+            .and_then(|answer| answer.wait_until(deadline))
+            .is_some_and(|result| result.is_ok());
+        match (saved, files) {
+            (true, Some(files)) => unsaved::remove(&files),
+            (true, None) => {}
+            (false, Some(files)) if !files.is_empty() => {
+                log::warn!("Drafts not saved at shutdown were kept in recovery files");
+            }
+            (false, _) => log::error!("Drafts not saved at shutdown could not be kept"),
+        }
+        writer.detach();
     }
 
-    /// Drops the store without waiting for its writer, which may be stuck
-    /// on the disk: for a quit the person chose without saving.
-    pub(crate) fn abandon(&mut self) {
+    /// Quit without saving: drops the store without waiting for its
+    /// writer, and cancels every edit it was still to write.
+    pub(crate) fn quit_without_saving(&mut self) {
         if let Some(writer) = std::mem::take(self).writer {
-            writer.abandon();
+            writer.cancel();
         }
+    }
+
+    /// Recovery files kept because they could not be read back.
+    pub(crate) fn damaged_recovery(&self) -> Vec<std::path::PathBuf> {
+        self.writer
+            .as_ref()
+            .map(Writer::damaged)
+            .unwrap_or_default()
     }
 
     /// Takes a background flush's result. Returns whether reopening made

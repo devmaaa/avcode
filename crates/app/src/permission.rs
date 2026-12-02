@@ -176,6 +176,8 @@ pub(crate) fn tool_title(items: &[crate::thread::Item], index: Option<usize>) ->
 }
 
 pub(crate) mod allow_rule;
+#[cfg(test)]
+mod distinct_tests;
 pub(crate) mod full_input;
 mod grant;
 mod review;

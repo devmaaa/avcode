@@ -18,7 +18,27 @@ use gpui_kit::{px, size};
 
 use super::copy_states::{copy_text, expect};
 use crate::snapshots::{Fixture, Result};
-use crate::thread_markdown::{PERMISSION_WAITING, QUESTION_WAITING};
+use crate::thread_markdown::{PERMISSION_WAITING, QUESTION_WAITING, code_values};
+
+/// A label, an answer and a command whose own characters (the separator,
+/// backticks, a heading mark, emphasis, a line break, an invisible
+/// character) would change how plain Markdown reads them.
+const TRICKY_LABEL: &str = "# a · `b`\nc\u{200b}";
+const TRICKY_TYPED: &str = "**typed** · ``t``";
+const TRICKY_COMMAND: &str = "rm -rf `prepared` · # build\u{200b}";
+
+/// Each value must come back from a Markdown parse of the copy as exactly
+/// one code value, spelled as the review spells it.
+fn whole(text: &str, state: &str, values: &[&str]) -> Result<()> {
+    let found = code_values(text);
+    for value in values {
+        let shown = crate::permission::value::ValueLine::of(value).text;
+        if !found.contains(&shown) {
+            return Err(format!("Copy at {state} split or changed {value:?}:\n{text}").into());
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn run() -> Result<()> {
     asynchronous_question()?;
@@ -99,6 +119,37 @@ fn save(
     })
 }
 
+/// The asynchronous question: a title, a header and options, one with a
+/// description and one with tricky characters.
+fn request() -> QuestionRequest {
+    QuestionRequest {
+        title: Some("Prepared setup".into()),
+        questions: vec![Question {
+            key: "where".into(),
+            header: Some("Folder".into()),
+            text: "Which folder?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Local folder".into(),
+                    description: Some("Prepared local explanation".into()),
+                },
+                QuestionOption {
+                    label: "Other folder".into(),
+                    description: None,
+                },
+                QuestionOption {
+                    label: TRICKY_LABEL.into(),
+                    description: None,
+                },
+            ],
+            multi_select: true,
+            free_text: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
 fn asynchronous_question() -> Result<()> {
     let data = avcode_engine::stress_data::Data::new()?;
     let mut fixture = fixture(&data, "copy-async", Script::new())?;
@@ -117,26 +168,7 @@ fn asynchronous_question() -> Result<()> {
         &thread,
         ThreadEvent::QuestionRequested {
             id: id.clone(),
-            question: QuestionRequest {
-                title: Some("Prepared setup".into()),
-                questions: vec![Question {
-                    key: "where".into(),
-                    header: Some("Folder".into()),
-                    text: "Which folder?".into(),
-                    options: vec![
-                        QuestionOption {
-                            label: "Local folder".into(),
-                            description: Some("Prepared local explanation".into()),
-                        },
-                        QuestionOption {
-                            label: "Other folder".into(),
-                            description: None,
-                        },
-                    ],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
+            question: request(),
         },
     )?;
     fixture.wait("the waiting question", |view| {
@@ -154,7 +186,7 @@ fn asynchronous_question() -> Result<()> {
             QUESTION_WAITING,
             "Prepared setup",
             "Which folder?",
-            "Local folder: Prepared local explanation",
+            "`Local folder`: Prepared local explanation",
             "Other folder",
         ],
     )?;
@@ -170,8 +202,8 @@ fn asynchronous_question() -> Result<()> {
             outcome: QuestionOutcome::Answered {
                 answers: vec![QuestionResponse {
                     key: "where".into(),
-                    selected: vec!["Local folder".into()],
-                    text: None,
+                    selected: vec!["Local folder".into(), TRICKY_LABEL.into()],
+                    text: Some(TRICKY_TYPED.into()),
                 }],
             },
         },
@@ -184,7 +216,12 @@ fn asynchronous_question() -> Result<()> {
     expect(
         &answered,
         "the answered question",
-        &["Answered", "Which folder?", "> Local folder"],
+        &["Answered", "Which folder?", "- Chosen: `Local folder`"],
+    )?;
+    whole(
+        &answered,
+        "the answered question",
+        &["Local folder", TRICKY_LABEL, TRICKY_TYPED],
     )?;
     if answered.contains(QUESTION_WAITING) {
         return Err(format!("Copy still called the question waiting:\n{answered}").into());
@@ -222,7 +259,7 @@ fn typed_target() -> Result<()> {
             PermissionDetails {
                 kind: ToolKind::Execute,
                 target: Some(PermissionTarget::CommandLine {
-                    command: "rm -rf prepared/build".into(),
+                    command: TRICKY_COMMAND.into(),
                 }),
                 ..PermissionDetails::default()
             },
@@ -240,9 +277,13 @@ fn typed_target() -> Result<()> {
         "a permission with a typed target",
         &[
             "Prepared cleanup",
-            "rm -rf prepared/build",
-            "Choices offered: Allow once · Deny once",
+            "Choices offered:\n\n- `Allow once`\n- `Deny once`",
             PERMISSION_WAITING,
         ],
+    )?;
+    whole(
+        &text,
+        "a permission with a typed target",
+        &[TRICKY_COMMAND, "Allow once", "Deny once"],
     )
 }

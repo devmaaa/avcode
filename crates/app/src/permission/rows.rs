@@ -329,21 +329,51 @@ fn wrap_units(source: &str, units: &[Unit], columns: usize, rows: &mut Vec<Row>)
     }
 }
 
+/// The review's spelling of a whole value on one line.
+pub(crate) struct Spelled {
+    pub(crate) text: String,
+    /// Ranges of `text` whose source is marked.
+    pub(crate) marks: Vec<Range<usize>>,
+    /// Ranges of `text` that are markers (`⟨U+…⟩`, `⟨TAB⟩`, `⟨LF⟩`, `◌`),
+    /// drawn in a style plain text never has.
+    pub(crate) markers: Vec<Range<usize>>,
+}
+
 /// The review's spelling of a whole value on one line (line breaks become
-/// `⟨LF⟩`), with the ranges of that spelling whose source is marked.
-pub(crate) fn spelled(source: &str, notes: &Notes) -> (String, Vec<Range<usize>>) {
+/// `⟨LF⟩`), with its marked and marker ranges.
+pub(crate) fn spelled(source: &str, notes: &Notes) -> Spelled {
     let text = Text::new(source);
     let Some(units) = &text.0 else {
-        return (source.replace('\n', LINE_BREAK), Vec::new());
+        let mut markers = Vec::new();
+        let mut spelling = String::with_capacity(source.len());
+        for line in source.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            spelling.push_str(body);
+            if body.len() != line.len() {
+                markers.push(spelling.len()..spelling.len() + LINE_BREAK.len());
+                spelling.push_str(LINE_BREAK);
+            }
+        }
+        return Spelled {
+            text: spelling,
+            marks: Vec::new(),
+            markers,
+        };
     };
     let mut spelling = String::with_capacity(source.len());
     let mut drawn: Vec<Range<usize>> = Vec::new();
+    let mut markers: Vec<Range<usize>> = Vec::new();
     let mut marks = notes.marks(0).peekable();
     let mut start = 0;
     for &unit in units {
         let piece = at(source, start, unit);
         let from = spelling.len();
         spelling.push_str(&piece.display());
+        match piece.kind {
+            Kind::Escape | Kind::LineBreak => markers.push(from..spelling.len()),
+            Kind::OrphanMark => markers.push(from..from + '\u{25cc}'.len_utf8()),
+            Kind::Text => {}
+        }
         while marks.peek().is_some_and(|mark| mark.end <= piece.start) {
             marks.next();
         }
@@ -358,7 +388,11 @@ pub(crate) fn spelled(source: &str, notes: &Notes) -> (String, Vec<Range<usize>>
         }
         start = unit.end as usize;
     }
-    (spelling, drawn)
+    Spelled {
+        text: spelling,
+        marks: drawn,
+        markers,
+    }
 }
 
 pub(crate) fn window(first: usize, last: usize, margin: usize, count: usize) -> Range<usize> {

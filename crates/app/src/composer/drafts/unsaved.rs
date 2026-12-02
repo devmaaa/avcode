@@ -1,106 +1,241 @@
-//! Drafts the store could not save before the platform ended avcode. The
-//! one termination avcode cannot refuse (the system's quit at logout or
-//! restart, the Dock's Quit) waits for the store a bounded time; what is
-//! still unsaved is then written once, atomically and readable only by the
-//! person, to `drafts.unsaved` beside the store. The next start puts every
-//! row of it that the store does not already hold into the recovery slot,
-//! with its source, and removes the file once those rows are committed.
+//! Drafts the store may not save before the platform ends avcode. At the
+//! termination avcode cannot refuse (the Dock's Quit, logout or restart),
+//! the unsaved drafts are written at once to recovery files beside the
+//! store, before and alongside the store's own save, so a stalled store
+//! cannot use up their time; if the store's save then succeeds within the
+//! bound, the files are removed.
+//!
+//! Each shutdown writes new, uniquely named files and never replaces one
+//! that exists. Every successful open of the store (startup, Retry, reopen
+//! after a lock) imports every recovery file present, each in one
+//! transaction that also records the file's name, so a file whose removal
+//! failed is never imported twice. Rows become recovery rows naming their
+//! source and are never matched to a live thread, so a file from another
+//! store is still offered as the person's text. A file that cannot be read
+//! or is over the size limit is kept untouched under a name ending in
+//! `.damaged`, and the window says where it is.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read as _};
+use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
 
 use rusqlite::Connection;
 
-use super::{Drafts, apply_changes, database, recovery};
+use super::{Drafts, apply_changes, database, recovery, writer::Changes};
 
-/// The largest file read back: drafts hold at most 1 MiB each.
-const MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest recovery file written or read back. A draft holds at most
+/// 1 MiB, so drafts beyond it go to further files.
+pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
+const DAMAGED: &str = ".damaged";
+/// The draft row recording that a recovery file was imported.
+pub(super) const IMPORTED: &str = "\0imported:";
 
-pub(super) fn path(store: &Path) -> PathBuf {
-    store.with_extension("unsaved")
-}
-
-/// Writes `drafts` to the file before `deadline`, on its own thread so a
-/// stuck disk cannot hold the shutdown longer. Logs what could not be done.
-pub(super) fn write(store: &Path, drafts: &Drafts, deadline: Instant) {
-    let rows: BTreeMap<&str, &str> = drafts
-        .iter()
-        .filter(|(_, value)| !value.is_empty())
-        .map(|(key, value)| (key.as_str(), value.as_ref()))
-        .collect();
-    if rows.is_empty() {
-        return;
-    }
-    let text = match serde_json::to_string(&rows) {
-        Ok(text) => text,
-        Err(error) => {
-            log::error!("Could not encode unsaved drafts at shutdown: {error}");
-            return;
-        }
-    };
-    let file = path(store);
+/// Starts writing `rows` to new recovery files beside `store` on their own
+/// thread. The answer lists the files written, once each is synced and in
+/// place.
+pub(super) fn start_write(
+    store: &Path,
+    rows: BTreeMap<String, String>,
+) -> Option<mpsc::Receiver<Vec<PathBuf>>> {
     let (done, written) = mpsc::channel();
+    let store = store.to_owned();
     let started = thread::Builder::new()
         .name("unsaved-drafts".into())
         .spawn(move || {
-            let _ = done.send(crate::data::write_atomically(&file, &text));
+            let mut files = Vec::new();
+            for (index, chunk) in chunks(rows).into_iter().enumerate() {
+                match write_new(&store, index, &chunk) {
+                    Ok(file) => files.push(file),
+                    Err(error) => log::error!("Could not write unsaved drafts: {error}"),
+                }
+            }
+            let _ = done.send(files);
         });
-    if let Err(error) = started {
-        log::error!("Could not write unsaved drafts at shutdown: {error}");
-        return;
-    }
-    let left = deadline.saturating_duration_since(Instant::now());
-    match written.recv_timeout(left) {
-        Ok(Ok(())) => log::warn!("Unsaved drafts were written beside the store at shutdown"),
-        Ok(Err(error)) => log::error!("Could not write unsaved drafts at shutdown: {error}"),
-        Err(_) => log::error!("Unsaved drafts were not written before shutdown ended"),
+    match started {
+        Ok(_) => Some(written),
+        Err(error) => {
+            log::error!("Could not write unsaved drafts: {error}");
+            None
+        }
     }
 }
 
-/// Moves the file's rows into the recovery slot of the opened store, then
-/// removes the file. A file that cannot be read or committed stays for the
-/// next start.
-pub(super) fn import(store: &Path, connection: &mut Connection, drafts: &mut Drafts) {
-    let file = path(store);
-    let rows = match read(&file) {
-        Ok(Some(rows)) => rows,
-        Ok(None) => return,
-        Err(error) => {
-            log::warn!("Could not read the unsaved drafts file: {error}");
-            return;
+/// The rows as encoded files, each within [`MAX_BYTES`].
+fn chunks(rows: BTreeMap<String, String>) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut current = BTreeMap::new();
+    let mut size = 2;
+    for (key, value) in rows {
+        let row = key.len() + value.len() + 16;
+        if size + row > MAX_BYTES && !current.is_empty() {
+            files.extend(encode(&std::mem::take(&mut current)));
+            size = 2;
         }
-    };
-    let changes = match recovery::keep_unsaved(drafts, &rows) {
-        Ok(changes) => changes,
-        Err(error) => {
-            log::warn!("Could not offer the unsaved drafts: {error}");
-            return;
-        }
-    };
-    if !changes.is_empty()
-        && let Err(error) = database::write(connection, &changes)
-    {
-        log::warn!("Could not offer the unsaved drafts: {error}");
-        return;
+        size += row;
+        current.insert(key, value);
     }
-    apply_changes(drafts, &changes);
-    if let Err(error) = std::fs::remove_file(&file) {
-        log::warn!("Could not remove the offered unsaved drafts file: {error}");
+    if !current.is_empty() {
+        files.extend(encode(&current));
     }
+    files
 }
 
-fn read(file: &Path) -> io::Result<Option<BTreeMap<String, String>>> {
+fn encode(rows: &BTreeMap<String, String>) -> Option<String> {
+    serde_json::to_string(rows)
+        .inspect_err(|error| log::error!("Could not encode unsaved drafts: {error}"))
+        .ok()
+        .filter(|text| text.len() <= MAX_BYTES)
+}
+
+/// A new file, synced, put in place without replacing anything.
+fn write_new(store: &Path, index: usize, text: &str) -> io::Result<PathBuf> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let name = format!("{}-{nonce}-{}-{index}", prefix(store), std::process::id());
+    let file = store.with_file_name(&name);
+    let staging = store.with_file_name(format!("{name}.writing"));
+    let mut opened = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&staging)?;
+    let result = (|| {
+        opened.write_all(text.as_bytes())?;
+        opened.sync_all()?;
+        // A link fails if the name exists: an earlier file is never replaced.
+        fs::hard_link(&staging, &file)
+    })();
+    let _ = fs::remove_file(&staging);
+    result.map(|()| file)
+}
+
+/// The name every recovery file of `store` starts with.
+fn prefix(store: &Path) -> String {
+    let stem = store.file_name().map_or_else(
+        || "drafts".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    format!("{stem}.unsaved")
+}
+
+/// The recovery files beside `store` waiting to be imported, and the ones
+/// kept as damaged.
+fn listed(store: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let prefix = prefix(store);
+    let folder = store.parent().unwrap_or_else(|| Path::new("."));
+    let mut waiting = Vec::new();
+    let mut damaged = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return (waiting, damaged);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || name.ends_with(".writing") {
+            continue;
+        }
+        if name.ends_with(DAMAGED) {
+            damaged.push(entry.path());
+        } else {
+            waiting.push(entry.path());
+        }
+    }
+    waiting.sort();
+    (waiting, damaged)
+}
+
+/// What an import found.
+#[derive(Default)]
+pub(super) struct Imported {
+    /// Some rows were added to the recovery slot.
+    pub(super) any: bool,
+    /// Files kept untouched because they could not be read back.
+    pub(super) damaged: Vec<PathBuf>,
+}
+
+/// Imports every recovery file beside the opened store into its recovery
+/// slot, one transaction per file, and removes each once committed.
+pub(super) fn import(store: &Path, connection: &mut Connection, drafts: &mut Drafts) -> Imported {
+    let (waiting, mut damaged) = listed(store);
+    let mut imported = Imported::default();
+    for file in waiting {
+        let id = file
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let record = format!("{IMPORTED}{id}");
+        if drafts.contains_key(&record) {
+            // Imported before; only its removal failed.
+            let _ = fs::remove_file(&file);
+            continue;
+        }
+        let rows = match read(&file) {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("A recovery file could not be read and is kept: {error}");
+                let kept = PathBuf::from(format!("{}{DAMAGED}", file.display()));
+                match fs::rename(&file, &kept) {
+                    Ok(()) => damaged.push(kept),
+                    Err(_) => damaged.push(file),
+                }
+                continue;
+            }
+        };
+        let mut changes = match recovery::keep_unsaved(drafts, &rows) {
+            Ok(changes) => changes,
+            Err(error) => {
+                log::warn!("Could not offer a recovery file: {error}");
+                continue;
+            }
+        };
+        changes.insert(record, "1".into());
+        if let Err(error) = database::write(connection, &changes) {
+            log::warn!("Could not import a recovery file; it is kept: {error}");
+            continue;
+        }
+        apply_changes(drafts, &changes);
+        imported.any = true;
+        if let Err(error) = fs::remove_file(&file) {
+            log::warn!("Could not remove an imported recovery file: {error}");
+        }
+    }
+    imported.damaged = damaged;
+    imported
+}
+
+fn read(file: &Path) -> io::Result<BTreeMap<String, String>> {
     let mut text = String::new();
-    match std::fs::File::open(file) {
-        Ok(opened) => opened.take(MAX_BYTES).read_to_string(&mut text)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(io::Error::other)
+    fs::File::open(file)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_BYTES {
+        return Err(io::Error::other("the recovery file is over the size limit"));
+    }
+    serde_json::from_str(&text).map_err(io::Error::other)
+}
+
+/// Removes recovery files the store's own save made unnecessary.
+pub(super) fn remove(files: &[PathBuf]) {
+    for file in files {
+        if let Err(error) = fs::remove_file(file) {
+            log::warn!("Could not remove a recovery file the store no longer needs: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn files(store: &Path) -> Vec<PathBuf> {
+    listed(store).0
+}
+
+/// Rows to write: every changed draft not yet saved, as text.
+pub(super) fn rows(changes: &Changes) -> BTreeMap<String, String> {
+    changes
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(key, value)| (key.clone(), value.to_string()))
+        .collect()
 }
