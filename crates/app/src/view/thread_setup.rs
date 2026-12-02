@@ -63,6 +63,14 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let value = input.read(cx).value();
+        if self.first_draft_locked() {
+            let saved = self.first_message();
+            if value.as_ref() != saved {
+                let saved = SharedString::from(saved.to_owned());
+                input.update(cx, |input, cx| input.set_value(saved, window, cx));
+            }
+            return;
+        }
         if value.len() > crate::composer::drafts::MAX_DRAFT_BYTES {
             let saved = SharedString::from(self.first_message().to_owned());
             input.update(cx, |input, cx| input.set_value(saved, window, cx));
@@ -81,7 +89,7 @@ impl WorkspaceView {
             {
                 self.change_draft(Edit::InputNotice(None), cx);
             }
-            self.save_first_message(&value);
+            self.save_first_message(&value, cx);
         }
     }
 
@@ -147,6 +155,10 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
+        self.park_draft_preview(window, cx);
+        if !self.flush_drafts(window, cx) {
+            return;
+        }
         let return_focus = if self.new_thread.draft.is_none() {
             window.focused(cx)
         } else {
@@ -207,6 +219,9 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
+        if !self.flush_drafts(window, cx) {
+            return;
+        }
         let return_focus = self.new_thread_return_focus.take();
         self.leave_new_thread();
         return_focus
@@ -247,21 +262,25 @@ impl WorkspaceView {
         self.new_thread.apply(event);
         if settings_changed && !self.first_message().is_empty() {
             let text = self.first_message().to_owned();
-            self.save_first_message(&text);
+            self.save_first_message(&text, cx);
         }
         cx.notify();
     }
 
     pub(super) fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .new_thread
-            .draft
-            .as_ref()
-            .is_some_and(|draft| !draft.busy())
+        if self.first_draft_locked()
+            || !self
+                .new_thread
+                .draft
+                .as_ref()
+                .is_some_and(|draft| !draft.busy())
         {
             return;
         }
         self.persist_first_editor(window, cx);
+        if !self.flush_drafts(window, cx) {
+            return;
+        }
         self.change_draft(Edit::ChooseFolder, cx);
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -311,7 +330,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn submit_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.conversation.disconnected {
+        if self.conversation.disconnected || self.first_draft_locked() {
             return;
         }
         let Some(draft) = self.new_thread.draft.as_ref().filter(|draft| !draft.busy()) else {
@@ -342,6 +361,9 @@ impl WorkspaceView {
     }
 
     fn send_start(&mut self, prompt: Option<String>, cx: &mut Context<Self>) {
+        if self.conversation.disconnected {
+            return;
+        }
         let parent = self
             .new_thread
             .draft
@@ -360,8 +382,38 @@ impl WorkspaceView {
             );
             return;
         };
+        let start_id = if prompt.is_some() {
+            let Some(place) = self.first_place() else {
+                return;
+            };
+            let id = avcode_engine::Engine::new_thread_id();
+            if self
+                .conversation
+                .drafts
+                .record_start(&place, id.clone())
+                .is_err()
+            {
+                self.change_draft(
+                    Edit::Rejected(
+                        "Couldn’t save the first message before sending. Retry saving your drafts."
+                            .into(),
+                    ),
+                    cx,
+                );
+                return;
+            }
+            Some(id)
+        } else {
+            None
+        };
         self.new_thread.apply(Edit::Submitted(request, prompt));
-        self.send_command(command);
+        if self.engine.send_with_start_id(command, start_id).is_err() {
+            if let Some(place) = self.first_place() {
+                self.conversation.drafts.reject_start(&place);
+                self.watch_draft_save(cx);
+            }
+            self.engine_stopped();
+        }
         cx.notify();
     }
 

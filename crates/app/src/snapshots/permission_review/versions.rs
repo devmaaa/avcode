@@ -60,10 +60,19 @@ impl Door {
     }
 }
 
-fn configured() -> EngineConfig {
-    let id = ToolCallId::new(SCRIPT);
-    let mut call = ToolCall::new(id.clone(), "Check the folder", ToolKind::Execute);
+fn initial_call() -> ToolCall {
+    let mut call = ToolCall::new(
+        ToolCallId::new(SCRIPT),
+        "Check the folder",
+        ToolKind::Execute,
+    );
     call.raw_input = Some(r#"{"command":"ls"}"#.into());
+    call
+}
+
+fn configured() -> EngineConfig {
+    let call = initial_call();
+    let id = call.id.clone();
     let options = [
         ("allow", PermissionOptionKind::AllowOnce),
         ("always", PermissionOptionKind::AllowAlways),
@@ -151,7 +160,38 @@ fn exercise(door: Door, allow_current: bool) -> Result<()> {
             else {
                 return false;
             };
-            view.apply_batch(vec![change(&thread, seq.next())], window, cx);
+            let Some(pending) = view
+                .delegation_summary(&thread)
+                .and_then(|summary| {
+                    summary
+                        .pending_permissions
+                        .iter()
+                        .find(|pending| pending.id == id)
+                })
+                .cloned()
+            else {
+                return false;
+            };
+            let change = change(seq.next());
+            view.apply_batch(
+                vec![EngineEvent::Thread {
+                    thread: thread.clone(),
+                    entry: change.clone(),
+                }],
+                window,
+                cx,
+            );
+            let Some(request) = view
+                .active_tab()
+                .and_then(|tab| tab.snapshot_permission_read(&id))
+            else {
+                return false;
+            };
+            view.apply_batch(
+                vec![changed_evidence(&thread, pending, request, change)],
+                window,
+                cx,
+            );
             view.active_tab()
                 .and_then(|tab| tab.permission_review(&id))
                 .is_some_and(|review| review.details.target == "pwd")
@@ -271,16 +311,54 @@ fn prepare_door(
     fixture.permission_ready()
 }
 
-fn change(thread: &ThreadId, seq: Seq) -> EngineEvent {
+fn change(seq: Seq) -> ThreadLogEntry {
     let mut update = ToolCallUpdate::new(ToolCallId::new(SCRIPT));
     update.raw_input = Some(r#"{"command":"pwd"}"#.into());
-    EngineEvent::Thread {
+    ThreadLogEntry {
+        seq,
+        time_ms: 0,
+        event: ThreadEvent::ToolCallUpdate(update),
+    }
+}
+
+// Deliver a prepared reply through the normal request receipt while the
+// previous frame is still mounted. The long-thread check uses the real engine.
+fn changed_evidence(
+    thread: &ThreadId,
+    pending: avcode_events::PendingPermissionSummary,
+    request: avcode_events::RequestId,
+    update: ThreadLogEntry,
+) -> EngineEvent {
+    let id = pending.id;
+    let seq = pending.seq;
+    let saved = ThreadEvent::PermissionRequest {
+        id: id.clone(),
+        tool_call: pending.tool_call,
+        options: pending.options,
+        grant: Some("ls".into()),
+        subagent: None,
+        target: None,
+    };
+    EngineEvent::PermissionReview {
         thread: thread.clone(),
-        entry: ThreadLogEntry {
-            seq,
-            time_ms: 0,
-            event: ThreadEvent::ToolCallUpdate(update),
-        },
+        id,
+        seq,
+        request,
+        version: Some(update.seq),
+        other_waiting: 0,
+        entries: vec![
+            ThreadLogEntry {
+                seq: Seq(seq.0 - 1),
+                time_ms: 0,
+                event: ThreadEvent::ToolCall(initial_call()),
+            },
+            ThreadLogEntry {
+                seq,
+                time_ms: 0,
+                event: saved,
+            },
+            update,
+        ],
     }
 }
 

@@ -185,11 +185,9 @@ fn prepared(scene: &str, dimensions: Size<Pixels>, theme: ThemeMode) -> Result<F
         fixture.prompt("Review the prepared question.")?;
         fixture.wait("the question at its text limit", |view| {
             view.active_tab().is_some_and(|tab| {
-                tab.copy
-                    .borrow()
-                    .pending_decisions()
-                    .iter()
-                    .any(|decision| matches!(decision, DecisionId::Question(_)))
+                tab.decisions.order().iter().any(|decision| {
+                    matches!(decision, DecisionId::Question(id) if view.waiting_question_for_snapshot(&tab.info.id, id))
+                })
             })
         })?;
     } else {

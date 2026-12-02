@@ -20,6 +20,7 @@ use crate::thread::{Applied, Item, Thread};
 use crate::{rejection, theme};
 
 pub(crate) mod copy_notice;
+mod decisions;
 mod permissions;
 mod replay;
 pub(crate) use replay::{PageKind, Preparation, Prepared};
@@ -50,6 +51,7 @@ pub(crate) struct ThreadTab {
     pub(crate) copy_status: Option<copy_notice::CopyNotice>,
     pub(crate) replay: Replay,
     pub(crate) history: replay::History,
+    pub(crate) decisions: decisions::Decisions,
     pub(crate) tool_review: Rc<RefCell<crate::thread::tool_review::ToolReview>>,
     /// The withheld input of waiting requests, read back for review.
     pub(crate) permission_inputs: std::collections::HashMap<
@@ -97,6 +99,7 @@ impl ThreadTab {
             dirty: BTreeSet::new(),
             replay: Replay::Ready,
             history: replay::History::default(),
+            decisions: decisions::Decisions::default(),
             tool_review: Rc::default(),
             permission_inputs: std::collections::HashMap::new(),
             save_failed: false,

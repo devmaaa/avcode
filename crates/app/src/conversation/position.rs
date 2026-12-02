@@ -13,7 +13,6 @@ pub(crate) struct Position {
     pub(crate) drawn_elapsed_second: Cell<Option<u64>>,
     pub(crate) new_reply: Rc<Cell<bool>>,
     pub(crate) decision_shown: Option<crate::thread::questions::DecisionId>,
-    pub(crate) last_pruned_permissions: Option<avcode_events::Seq>,
     pub(crate) delegation_preview: Option<usize>,
     pub(crate) decision_jump: Option<crate::thread::questions::DecisionId>,
     pub(crate) delegation_commands: Commands,

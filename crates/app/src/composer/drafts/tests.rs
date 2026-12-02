@@ -1,10 +1,11 @@
 use std::io::Write as _;
 use std::{fs, io};
 
+use avcode_engine::{Engine, EngineConfig};
 use avcode_events::{DriverSpec, ModelChoice, PermissionMode};
 
 use super::{
-    first::{Place, Settings},
+    first::{Place, Settings, Start},
     *,
 };
 
@@ -29,13 +30,14 @@ fn imports_previous_drafts_once_and_keeps_the_unplaced_first_message() -> io::Re
     let mut old = fs::File::create(&path)?;
     old.write_all(b"avcode drafts 1\n61\t6f6e65\n62\t\xff\n006e657720746872656164\t6669727374\n")?;
     let original = fs::read(&path)?;
-    let mut file = DraftFile::open(&path);
+    let mut file = open(&path)?;
     let thread = ThreadId::new("a");
     assert_eq!(file.get(&thread), "one");
     assert_eq!(file.unplaced_first(), "first");
     file.set(&thread, "");
     file.flush()?;
-    let file = DraftFile::open(&path);
+    drop(file);
+    let file = open(&path)?;
     assert_eq!(file.get(&thread), "");
     assert_eq!(file.unplaced_first(), "first");
     assert_eq!(fs::read(path)?, original);
@@ -46,7 +48,7 @@ fn imports_previous_drafts_once_and_keeps_the_unplaced_first_message() -> io::Re
 fn drafts_survive_reopening_at_their_own_folder_and_parent() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("drafts");
-    let mut file = DraftFile::open(&path);
+    let mut file = open(&path)?;
     let root = Place::new(Some("/root"), None);
     let child = Place::new(Some("/root"), Some(&ThreadId::new("parent")));
     let other = Place::new(Some("/other"), None);
@@ -58,10 +60,11 @@ fn drafts_survive_reopening_at_their_own_folder_and_parent() -> io::Result<()> {
         },
         mode: PermissionMode::ReadOnly,
     };
-    file.set_first(&root, "root", &settings);
-    file.set_first(&child, "child", &settings);
+    file.set_first(&root, "root", settings.clone());
+    file.set_first(&child, "child", settings.clone());
     file.flush()?;
-    let mut file = DraftFile::open(&path);
+    drop(file);
+    let mut file = open(&path)?;
     assert_eq!(file.first(&root).unwrap().text, "root");
     assert_eq!(file.first(&child).unwrap().text, "child");
     assert_eq!(file.first(&root).unwrap().settings, settings);
@@ -69,12 +72,14 @@ fn drafts_survive_reopening_at_their_own_folder_and_parent() -> io::Result<()> {
     assert!(!file.move_first(&root, &child));
     assert!(file.move_first(&root, &other));
     let started = ThreadId::new("started");
-    file.start_first(&other, &started, "root".into());
+    file.record_start(&other, started.clone())?;
+    file.finish_start(&other, &started);
     file.flush()?;
-    let file = DraftFile::open(&path);
+    drop(file);
+    let file = open(&path)?;
     assert!(file.first(&root).is_none() && file.first(&other).is_none());
     assert_eq!(file.first(&child).unwrap().text, "child");
-    assert_eq!(file.get(&started), "root");
+    assert_eq!(file.get(&started), "");
     Ok(())
 }
 
@@ -83,9 +88,125 @@ fn an_unknown_file_is_kept_and_pending_edits_fail_flush() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("drafts");
     fs::write(&path, "avcode drafts 8\n")?;
-    let mut file = DraftFile::open(&path);
+    let mut file = open(&path)?;
     file.set(&ThreadId::new("thread"), "unsaved");
     assert!(file.flush().is_err());
     assert_eq!(fs::read_to_string(path)?, "avcode drafts 8\n");
     Ok(())
 }
+
+#[test]
+fn retry_reopens_after_a_startup_failure_and_preserves_other_rows() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("drafts");
+    let blocked = path.with_extension("sqlite3");
+    fs::create_dir(&blocked)?;
+    fs::write(&path, "avcode drafts 1\n61\t6f6e65\n")?;
+    let mut drafts = open(&path)?;
+    let edit = ThreadId::new("edit");
+    drafts.set(&edit, "keep me");
+    assert!(drafts.flush().is_err());
+    fs::remove_dir(blocked)?;
+    drafts.flush()?;
+    assert_eq!(drafts.get(&ThreadId::new("a")), "one");
+    assert_eq!(drafts.get(&edit), "keep me");
+    Ok(())
+}
+
+#[test]
+fn a_busy_database_reports_failure_before_the_next_save_interval() -> io::Result<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let mut drafts = open(&path)?;
+    let blocker =
+        rusqlite::Connection::open(path.with_extension("sqlite3")).map_err(io::Error::other)?;
+    blocker
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(io::Error::other)?;
+    drafts.set(&ThreadId::new("t"), "kept");
+    let (reply, result) = mpsc::channel();
+    let worker = std::thread::spawn(move || reply.send(drafts.flush()).unwrap());
+    let failure = result.recv_timeout(Duration::from_millis(300));
+    drop(blocker);
+    worker.join().unwrap();
+    assert!(
+        failure
+            .expect("SQLite busy wait exceeded one save interval")
+            .is_err()
+    );
+    Ok(())
+}
+
+fn open(path: &Path) -> io::Result<DraftFile> {
+    let db = path.with_file_name("threads.sqlite3");
+    let (mut engine, _) = avcode_engine::start(EngineConfig::default().database_path(db))?;
+    DraftFile::open(path, engine.take_data_folder_lease().unwrap())
+}
+
+#[test]
+fn the_draft_writer_keeps_the_same_lease_after_the_engine_closes() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("drafts");
+    let holder = open(&path)?;
+    let error = open(&path).err().unwrap();
+    let kind = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<avcode_engine::DatabaseOpenError>())
+        .map(|error| error.kind);
+    assert_eq!(
+        kind,
+        Some(avcode_engine::DatabaseOpenFailure::AlreadyRunning)
+    );
+    drop(holder);
+    assert!(open(&path).is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_version_one_database_keeps_its_rows_and_can_record_a_start() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("drafts");
+    let place = Place::new(Some("/prepared"), None);
+    let sqlite = rusqlite::Connection::open(path.with_extension("sqlite3")).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE drafts (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+        PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    let settings = settings();
+    let legacy = format!("{}\nfirst", serde_json::to_string(&settings).unwrap());
+    sqlite
+        .execute(
+            "INSERT INTO drafts VALUES (?1, ?2)",
+            (place.0.as_str(), legacy),
+        )
+        .unwrap();
+    drop(sqlite);
+    let mut file = open(&path)?;
+    let first = file.first(&place).unwrap();
+    assert_eq!(first.settings, settings);
+    assert_eq!(first.start, Start::Ready);
+    assert_eq!(first.text, "first");
+    let id = Engine::new_thread_id();
+    file.record_start(&place, id.clone())?;
+    drop(file);
+    let file = open(&path)?;
+    assert_eq!(file.first(&place).unwrap().start, Start::Starting(id));
+    Ok(())
+}
+
+fn settings() -> Settings {
+    Settings {
+        driver: Some(DriverSpec::Scripted {
+            script: "markdown-tour".into(),
+        }),
+        choice: ModelChoice::default(),
+        mode: PermissionMode::Ask,
+    }
+}
+
+mod crash;

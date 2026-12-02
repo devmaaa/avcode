@@ -8,6 +8,9 @@ use crate::preferences;
 impl WorkspaceView {
     pub(super) fn close_selected_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.park_draft_preview(window, cx);
+        if !self.flush_drafts(window, cx) {
+            return;
+        }
         self.active = None;
         self.shell.preference(preferences::Change::Selected(None));
         base::TextSelection::clear(window, cx);
@@ -69,6 +72,10 @@ impl WorkspaceView {
         } else {
             self.changed_draft(window, cx);
         }
+        if self.conversation.drafts.unreadable() && self.conversation.drafts.dirty() {
+            self.draft_save_failed_to_quit(window, cx);
+            return;
+        }
         let flushed = self.conversation.drafts.flush_in_background(cx);
         let revision = self.conversation.drafts.revision();
         self.quit_prompt = Some(cx.spawn_in(window, async move |view, cx| {
@@ -90,8 +97,8 @@ impl WorkspaceView {
         let answer = window.prompt(
             PromptLevel::Warning,
             "Couldn’t save your drafts",
-            Some("Your drafts are still open. Check that the data folder is writable and has free space, then try again."),
-            &["Keep avcode open", "Retry and quit", "Show data folder"],
+            Some(QUIT_DRAFT_WARNING),
+            &quit_draft_buttons(),
             cx,
         );
         self.quit_prompt = Some(cx.spawn_in(window, async move |view, cx| {
@@ -99,18 +106,109 @@ impl WorkspaceView {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
                     view.quit_prompt = None;
-                    match answer {
-                        Ok(1) => view.quit_after_saving(window, cx),
-                        Ok(2) => {
+                    match answer.ok().map(quit_draft_choice) {
+                        Some(QuitDraftChoice::Retry) => {
+                            if view.retry_draft_store(window, cx) {
+                                view.quit_after_saving(window, cx);
+                            } else {
+                                view.draft_save_failed_to_quit(window, cx);
+                            }
+                        }
+                        Some(QuitDraftChoice::ShowFolder) => {
                             if let Ok(path) = crate::data::application_directory() {
                                 cx.reveal_path(&path);
                             }
+                        }
+                        Some(QuitDraftChoice::Discard) => {
+                            view.conversation.drafts = Default::default();
+                            cx.quit();
                         }
                         _ => {}
                     }
                 })
             });
         }));
+    }
+
+    pub(super) fn watch_draft_save(&mut self, cx: &mut Context<Self>) {
+        if self.conversation.draft_check.is_some() || !self.conversation.drafts.dirty() {
+            return;
+        }
+        self.conversation.draft_check = Some(cx.spawn(async move |view, cx| {
+            let mut wait = crate::composer::drafts::SAVE_DEADLINE;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let again = view.update(cx, |view, cx| {
+                    cx.notify();
+                    let drafts = &view.conversation.drafts;
+                    let again = drafts.dirty() && !drafts.failed();
+                    if !again {
+                        view.conversation.draft_check = None;
+                    }
+                    again
+                });
+                if !matches!(again, Ok(true)) {
+                    break;
+                }
+                wait = std::time::Duration::from_millis(25);
+            }
+        }));
+    }
+
+    /// Leaving an editor or sending a message waits for its draft revision.
+    pub(super) fn flush_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.conversation.drafts.dirty() || self.retry_draft_store(window, cx)
+    }
+
+    pub(in crate::view) fn retry_draft_store(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = self.conversation.drafts.flush();
+        if matches!(saved, Ok(true)) {
+            self.refresh_first_drafts(true, window, cx);
+            for index in 0..self.tabs.len() {
+                let text = self
+                    .conversation
+                    .drafts
+                    .get(&self.tabs[index].info.id)
+                    .to_owned();
+                if self.tabs[index].draft.as_ref() != text {
+                    self.set_thread_draft(index, text.into(), window, cx);
+                }
+            }
+        }
+        cx.notify();
+        saved.is_ok()
+    }
+}
+
+const QUIT_DRAFT_WARNING: &str = "If you quit without saving, you’ll lose any unsaved draft edits. Keep avcode open to copy them or check that the data folder is writable and has free space.";
+fn quit_draft_buttons() -> [PromptButton; 4] {
+    [
+        PromptButton::cancel("Keep avcode open"),
+        PromptButton::new("Retry and quit"),
+        PromptButton::new("Quit without saving"),
+        // macOS initially focuses the last non-cancel button for Space.
+        PromptButton::new("Show data folder"),
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QuitDraftChoice {
+    KeepOpen,
+    Retry,
+    ShowFolder,
+    Discard,
+}
+
+fn quit_draft_choice(button: usize) -> QuitDraftChoice {
+    match button {
+        1 => QuitDraftChoice::Retry,
+        2 => QuitDraftChoice::Discard,
+        3 => QuitDraftChoice::ShowFolder,
+        _ => QuitDraftChoice::KeepOpen,
     }
 }
 
@@ -140,5 +238,24 @@ mod tests {
         assert_eq!(after_flush(false, 2, 2), AfterFlush::Failed);
         assert_eq!(after_flush(true, 2, 3), AfterFlush::CheckNewerDraft);
         assert_eq!(after_flush(true, 3, 3), AfterFlush::Quit);
+    }
+
+    #[::core::prelude::v1::test]
+    fn quitting_without_saving_is_explicit_and_never_the_default() {
+        assert_eq!(quit_draft_choice(0), QuitDraftChoice::KeepOpen);
+        assert_eq!(quit_draft_choice(1), QuitDraftChoice::Retry);
+        let buttons = quit_draft_buttons();
+        assert!(buttons[0].is_cancel());
+        assert_eq!(quit_draft_choice(2), QuitDraftChoice::Discard);
+        assert_eq!(buttons[2].label().as_ref(), "Quit without saving");
+        let initially_focused = buttons
+            .iter()
+            .rposition(|button| !button.is_cancel())
+            .unwrap();
+        assert_eq!(
+            quit_draft_choice(initially_focused),
+            QuitDraftChoice::ShowFolder
+        );
+        assert!(QUIT_DRAFT_WARNING.contains("lose any unsaved draft edits"));
     }
 }

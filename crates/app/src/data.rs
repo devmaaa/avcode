@@ -14,7 +14,6 @@ const MAX_PREFERENCE_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) struct LocalData {
     pub(crate) engine: EngineConfig,
     pub(crate) preferences: PreferenceFile,
-    pub(crate) drafts: crate::composer::drafts::DraftFile,
 }
 
 pub(crate) fn local_config(directory: &Path, harnesses: bool) -> io::Result<LocalData> {
@@ -25,7 +24,6 @@ pub(crate) fn local_config(directory: &Path, harnesses: bool) -> io::Result<Loca
     Ok(LocalData {
         engine,
         preferences: PreferenceFile::open(directory.join("preferences")),
-        drafts: crate::composer::drafts::DraftFile::open(&directory.join("drafts")),
     })
 }
 

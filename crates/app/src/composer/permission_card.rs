@@ -43,33 +43,31 @@ pub(crate) fn render(
         return Some(resolved_card(deck, cx));
     }
     let thread = tab.copy.borrow();
-    let current = tab.history.is_current(thread.last_seq());
-    let Item::Permission {
-        tool_call,
-        options,
-        subagent,
-        ..
-    } = thread.pending_permission(id)?
-    else {
-        return None;
+    let pending = tab.decisions.permission(id)?;
+    let (position, owner) = match thread.pending_permission(id) {
+        Some(Item::Permission {
+            tool_call,
+            subagent,
+            ..
+        }) => (*tool_call, subagent.as_deref()),
+        _ => (None, pending.subagent.as_deref()),
     };
     let review = tab.permission_review(id)?;
-    let delegated = thread
-        .permission_tool(id)
-        .filter(|call| call.kind == ToolKind::Delegate)
-        .and_then(|call| thread.delegations.for_tool(&call.id));
+    let delegated = thread.delegations.for_tool(&pending.tool_call);
     let delegated_item = delegated.and_then(|card| card.item);
     let opened = delegated_item.map_or(target_open, |item| {
         tab.conversation.delegation_preview == Some(item)
     });
     let frame = tab.conversation.deck_frame.borrow().clone();
     let scroller = (opened || frame.deck).then(|| scroll.open(review.version()));
-    let item = delegated_item.or(*tool_call);
-    let link = actions::show_call(&tab.info.id, id, subagent.as_deref(), item, cx);
+    let item = delegated_item.or(position);
+    let link = actions::show_call(&tab.info.id, id, owner, item, cx);
     let heading = Heading {
         title: question(review.kind, review.kind == Some(ToolKind::Delegate)),
-        count: thread.decision_order(current).len(),
-        page: thread.decision_position(current, &DecisionId::Permission(id.clone()))?,
+        count: tab.decisions.order().len(),
+        page: tab
+            .decisions
+            .position(&DecisionId::Permission(id.clone()))?,
         availability,
     };
     let exposure = scroller
@@ -95,7 +93,7 @@ pub(crate) fn render(
     let (presented, blocked) = review_status(tab, subject, panel, cut, availability, cx);
     let choices = choice_row(
         (&tab.info.id, id),
-        options,
+        &pending.options,
         review.details.scope.is_some(),
         link,
         actions::Look {
@@ -273,13 +271,10 @@ fn choice_row(
 /// What the request's peek strip says behind the front card: the question
 /// and who asks, as plain text.
 pub(crate) fn peek_text(tab: &ThreadTab, id: &PermissionId) -> Option<String> {
-    let thread = tab.copy.borrow();
-    let Item::Permission { subagent, .. } = thread.pending_permission(id)? else {
-        return None;
-    };
-    let kind = thread.permission_tool(id).map(|call| call.kind);
+    let pending = tab.decisions.permission(id)?;
+    let kind = tab.permission_evidence(id).map(|call| call.kind);
     let title = question(kind, kind == Some(ToolKind::Delegate));
-    let owner = if subagent.is_some() {
+    let owner = if pending.subagent.is_some() {
         "Subagent"
     } else {
         crate::discovery::label(&tab.info.driver)

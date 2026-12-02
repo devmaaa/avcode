@@ -8,15 +8,16 @@
 //! are drawn as written (`syntax`). The off-screen checks compare it with
 //! the view's own rendered text over generated documents.
 
-use markdown::ParseOptions;
 use markdown::mdast::Node;
 
-use super::syntax;
+use super::{literal, syntax};
 
 /// The rendered text of `source`, as the view draws it whole.
 pub(crate) fn text(source: &str) -> String {
+    let source = literal::source(source);
+    let source = source.as_ref();
     let mut out = String::new();
-    match parse(source) {
+    match syntax::parse(source) {
         Some(Node::Root(root)) => {
             for block in &root.children {
                 push_block(source, block, &mut out);
@@ -25,23 +26,6 @@ pub(crate) fn text(source: &str) -> String {
         _ => plain(source, &mut out),
     }
     out
-}
-
-/// The view's dialect, reading a character reference as the text it is
-/// written as, as the view draws the source `literal` marks.
-fn options() -> ParseOptions {
-    let mut options = syntax::options();
-    options.constructs.character_reference = false;
-    options
-}
-
-/// The parser's tree, or `None` when it failed. The parser can panic on
-/// some inputs; the view then draws the source as plain lines, and so does
-/// Find.
-fn parse(source: &str) -> Option<Node> {
-    std::panic::catch_unwind(|| markdown::to_mdast(source, &options()))
-        .ok()?
-        .ok()
 }
 
 /// Each line as its own line of text, as the view draws a source the

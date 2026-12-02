@@ -14,31 +14,20 @@ use crate::thread_tab::ThreadTab;
 
 impl WorkspaceView {
     pub(in crate::view) fn deck_decision_count(&self, tab: &ThreadTab) -> usize {
-        if !tab.running() {
-            return 0;
-        }
-        let copy = tab.copy.borrow();
-        copy.decision_order(tab.history.is_current(copy.last_seq()))
-            .len()
+        tab.decisions.order().len()
     }
 
     /// The deck's three drawable cards, the number of decisions it holds,
     /// and whether it draws its tucked bar.
     pub(in crate::view) fn deck_cards(&self, tab: &ThreadTab) -> (Vec<Card>, usize, bool) {
         let shelf = self.shown_shelf();
-        let copy = tab.copy.borrow();
-        let current = tab.history.is_current(copy.last_seq());
-        let decisions = if tab.running() {
-            copy.decision_order(current)
-        } else {
-            &[]
-        };
+        let decisions = tab.decisions.order();
         let count = decisions.len();
         let start = tab
             .conversation
             .decision_shown
             .as_ref()
-            .and_then(|id| copy.decision_position(current, id))
+            .and_then(|id| tab.decisions.position(id))
             .filter(|&index| index < count)
             .unwrap_or(0);
         let tucked = deck::tucked(tab.conversation.deck_tucked, count, shelf.is_some());
@@ -169,7 +158,7 @@ impl WorkspaceView {
             return;
         };
         self.tabs[index].conversation.decision_shown = Some(id.clone());
-        self.load_decision_history(index);
+        self.load_waiting_decisions(index);
         self.dock.hovered = None;
         self.bring_decisions_front(window, cx);
     }

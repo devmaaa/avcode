@@ -1,10 +1,10 @@
 use gpui_kit::base::text::{CodeBlock, Link, SelectionFormat, TextView, TextViewStyle};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use self::streamed::Streamed;
+use self::stream::Kind;
+use self::streamed::{Presentation, Streamed};
 use crate::conversation::file_target;
 use crate::surface::texture_button::{Tone, adopt};
 use crate::theme::scale::{column, radius, space, typography};
@@ -13,11 +13,13 @@ pub(crate) mod literal;
 mod long;
 mod mend;
 mod parts;
+mod reference_links;
 pub(crate) mod search_mark;
 pub(crate) mod shown;
 #[cfg(feature = "snapshots")]
 pub(crate) mod snapshot_stream;
 mod source;
+mod spacing;
 mod stream;
 mod streamed;
 mod syntax;
@@ -40,8 +42,15 @@ pub(crate) fn view(id: impl Into<ElementId>, text: &str, root: Option<&str>, cx:
         streaming: false,
         copy_code: true,
         prose: false,
+        kind: Kind::Plain,
     };
-    decorate(TextView::markdown(id, text), look, None, root, cx)
+    decorate(
+        TextView::markdown(id, literal::source(text).into_owned()),
+        look,
+        None,
+        root,
+        cx,
+    )
 }
 
 /// A tool's text: drawn whole when short, and one bounded part at a time
@@ -59,16 +68,19 @@ pub(crate) fn tool_text(
         return view(id, text, root, cx).into_any_element();
     }
     window.with_element_namespace(id, |window| {
-        let shown = long::shown(text, "", None, (0, false), window, cx);
+        let Some(shown) = long::shown(text, "", None, (0, false), window, cx) else {
+            return view("tool-text", text, root, cx).into_any_element();
+        };
         let look = Look {
             streaming: false,
             copy_code: false,
             prose: false,
+            kind: Kind::Plain,
         };
         v_flex()
             .min_w_0()
             .child(decorate(
-                TextView::markdown("tool-text-part", shown.text.as_ref()),
+                TextView::markdown("tool-text-part", literal::source(&shown.text).into_owned()),
                 look,
                 None,
                 root,
@@ -86,6 +98,7 @@ struct Look {
     streaming: bool,
     copy_code: bool,
     prose: bool,
+    kind: Kind,
 }
 
 /// The current Find result in a message: the part it is drawn in and its
@@ -110,93 +123,77 @@ pub(crate) struct Message<'a> {
 }
 
 pub(crate) fn message(message: Message<'_>, window: &mut Window, cx: &mut App) -> Div {
-    let long = source::needs_parts(message.text).then(|| {
-        long::shown(
-            message.text,
-            message.opening,
-            message.hit,
-            (message.revision, message.streaming),
-            window,
-            cx,
-        )
-    });
+    let long = long::shown(
+        message.text,
+        message.opening,
+        message.hit,
+        (message.revision, message.streaming),
+        window,
+        cx,
+    );
     let whole_hit = message
         .hit
         .filter(|hit| hit.part == 0)
         .map(|hit| (hit.ordinal, hit.query));
-    let (source, hit, footer) = match long {
+    let (source, hit, footer, part, last) = match long {
         Some(shown) => (
             shown.text,
             shown.hit.zip(message.hit.map(|hit| hit.query)),
             Some(shown.footer),
+            shown.index,
+            shown.last,
         ),
-        None if message.opening.is_empty() => {
-            (std::borrow::Cow::Borrowed(message.text), whole_hit, None)
-        }
+        None if message.opening.is_empty() => (
+            std::borrow::Cow::Borrowed(message.text),
+            whole_hit,
+            None,
+            0,
+            true,
+        ),
         None => (
             std::borrow::Cow::Owned(format!("{}{}", message.opening, message.text)),
             whole_hit,
             None,
+            0,
+            true,
         ),
     };
     let text = if message.user {
-        std::borrow::Cow::Owned(source::user(&source).into_owned())
+        source::user(&source)
     } else {
-        source
+        std::borrow::Cow::Borrowed(source.as_ref())
     };
     let shortened = footer.is_some();
     let look = Look {
-        streaming: message.streaming && !shortened,
+        streaming: message.streaming && last,
         copy_code: !shortened && message.opening.is_empty(),
         prose: !message.user,
+        kind: Kind::Plain,
     };
     let wrap = window.use_keyed_state("wrap-answer", cx, |_, _| true);
-    let streamed = window.use_keyed_state(("streamed-message", message.revision), cx, |_, cx| {
-        Streamed::new(cx)
+    let presentation = Presentation {
+        look,
+        wrap: wrap.clone(),
+        root: message.root.map(str::to_owned),
+    };
+    let streamed = window.with_element_namespace(("message-part-view", part), |window| {
+        window.use_keyed_state(("streamed-message", message.revision), cx, |_, _| {
+            Streamed::new()
+        })
     });
     streamed.update(cx, |streamed, cx| {
-        streamed.update(&text, message.streaming, cx);
+        streamed.update(&text, &presentation, cx);
     });
-    let whole = streamed.read(cx).whole(cx).map(str::to_owned);
+    let whole = hit.and_then(|_| streamed.read(cx).whole(cx).map(str::to_owned));
     let body = match (hit, whole) {
         (Some(hit), Some(whole)) => {
             let document = source::needs_document(&whole);
             let view = search_mark::view(&whole, Some(hit), document, window, cx);
             decorate(view, look, Some(wrap), message.root, cx).into_any_element()
         }
-        _ => draw(&streamed, look, wrap, message.root, cx),
+        _ => streamed.read(cx).draw(&presentation, window, cx),
     };
     v_flex().min_w_0().child(body).children(footer)
-}
-
-/// The finished blocks' view and, while a reply streams, the tail's view
-/// under it, spaced as one text view spaces two blocks.
-fn draw(
-    streamed: &Entity<Streamed>,
-    look: Look,
-    wrap: Entity<bool>,
-    root: Option<&str>,
-    cx: &mut App,
-) -> AnyElement {
-    let views = streamed.update(cx, |streamed, cx| streamed.views(cx));
-    let gap = views.settled.is_some();
-    v_flex()
-        .min_w_0()
-        .children(
-            views
-                .settled
-                .map(|state| decorate(TextView::new(&state), look, Some(wrap.clone()), root, cx)),
-        )
-        .children(views.tail.map(|state| {
-            div().when(gap, |this| this.pt(views.gap)).child(decorate(
-                TextView::new(&state),
-                look,
-                Some(wrap),
-                root,
-                cx,
-            ))
-        }))
-        .into_any_element()
 }
 
 fn decorate(
@@ -210,6 +207,7 @@ fn decorate(
         streaming,
         copy_code,
         prose,
+        kind,
     } = look;
     let colors = cx.theme();
     let palette = crate::theme::tokens::Palette::of(cx);
@@ -226,6 +224,14 @@ fn decorate(
             space::XS
         })
         .rounded(radius::MD);
+    let continuation = matches!(kind, Kind::FenceMiddle | Kind::FenceEnd);
+    let continues = matches!(kind, Kind::FenceStart | Kind::FenceMiddle);
+    if continuation {
+        code = code.pt(px(0.)).border_t_0().rounded_t(px(0.));
+    }
+    if continues {
+        code = code.pb(px(0.)).border_b_0().rounded_b(px(0.));
+    }
     if !wrapped {
         code = code.whitespace_nowrap();
         code.overflow.x = Some(Overflow::Scroll);
@@ -265,9 +271,18 @@ fn decorate(
         .selection_format(SelectionFormat::Plain)
         .markdown_extensions(crate::chart::extensions(streaming).raw_html(false))
         .image_source(|_| ImageSource::from("blocked-markdown-image"))
-        .link(move |link, _| destination_link(link, link_root.as_deref()))
+        .link(move |link, _cx| {
+            let destination = destination_link(link, link_root.as_deref());
+            #[cfg(feature = "snapshots")]
+            if let Some(destination) = &destination {
+                snapshot_stream::note_link(_cx, &destination.url);
+            }
+            destination
+        })
         .on_link_click(move |url, _, _, cx| file_target::activate(url, root.as_deref(), cx));
-    let view = if copy_code {
+    let view = if continuation {
+        view.code_block_actions(|_, _, _| div())
+    } else if copy_code && !continues {
         view.code_block_actions(move |block, window, cx| {
             code_actions(block, wrap.clone(), window, cx)
         })

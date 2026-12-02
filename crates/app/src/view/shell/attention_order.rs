@@ -1,6 +1,10 @@
 //! The arrival order and the layout reservation for resolved requests.
 
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
 use avcode_events::{PendingPermissionSummary, ThreadId, ThreadSummary};
 
@@ -24,6 +28,7 @@ pub(super) struct Entry {
     /// "shown" fact.
     pub(super) presented: Rc<Cell<Option<Presented>>>,
     pub(super) review_visible: Rc<Cell<bool>>,
+    pub(super) last_review: RefCell<Option<Rc<crate::permission::subject::Review>>>,
     pub(super) review_scroll: crate::permission::scroll::ReviewScroll,
     pub(super) answer_bounds: Rc<Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     discard_at: Option<Instant>,
@@ -59,6 +64,7 @@ impl Order {
                 expanded: false,
                 presented: Rc::default(),
                 review_visible: Rc::default(),
+                last_review: RefCell::default(),
                 review_scroll: Default::default(),
                 answer_bounds: Rc::default(),
                 discard_at: None,
@@ -98,6 +104,7 @@ impl Order {
                 entry.presented.set(None);
                 entry.answer_bounds.set(None);
                 entry.review_visible.set(false);
+                entry.last_review.take();
                 entry.review_scroll.hide();
             } else if moved || entry.shown.get().is_none() {
                 entry.shown.set(Some(now));
@@ -121,13 +128,6 @@ impl Order {
     pub(in crate::view) fn answerable(&self, key: &Key) -> Option<Instant> {
         let entry = self.cards.iter().find(|entry| &entry.key == key)?;
         (!entry.resolved).then(|| entry.shown.get()).flatten()
-    }
-
-    pub(in crate::view) fn options(&self, key: &Key) -> Option<&[avcode_events::PermissionOption]> {
-        self.cards
-            .iter()
-            .find(|entry| &entry.key == key && !entry.resolved)
-            .map(|entry| entry.request.options.as_slice())
     }
 
     pub(in crate::view) fn follows(&self, thread: &ThreadId) -> bool {

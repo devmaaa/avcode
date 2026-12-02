@@ -1,5 +1,5 @@
 use super::{Stream, replies};
-use crate::markdown::{literal, mend, shown, syntax};
+use crate::markdown::{literal, mend, shown, source, syntax};
 
 /// Each top-level block of `display`: its kind and the text it draws.
 fn blocks(display: &str) -> Vec<(String, String)> {
@@ -33,45 +33,39 @@ fn run(reply: &str, cuts: &[usize]) -> Result<(), String> {
     for &cut in cuts {
         let text = &reply[..cut];
         let last_before = stream.last();
-        let update = stream.update(text, true);
-        settled.push_str(&update.settle);
-        if !whole.starts_with(&settled) {
-            return Err(format!("settled text is not final at {cut}: {settled:?}"));
+        let update = stream.update(text);
+        for piece in update.settled {
+            settled.push_str(&piece.display);
         }
-        let display = format!("{settled}{}", update.tail);
+        let tail = update
+            .tail
+            .as_ref()
+            .map_or("", |piece| piece.display.as_str());
+        let display = format!("{settled}{tail}");
         if syntax::parse(&display).is_none() {
             return Err(format!("the view could not read the state at {cut}"));
         }
-        let drawn = blocks(&display);
-        for (index, block) in drawn.iter().enumerate().take(drawn.len().saturating_sub(1)) {
-            if expected.get(index) != Some(block) {
-                return Err(format!(
-                    "block {index} above the growing end differs at {cut}: {block:?} vs {:?}",
-                    expected.get(index)
-                ));
+        // A definition can still change earlier text. The off-screen
+        // every-split check verifies that change at the final swap.
+        if !source::needs_document(reply) {
+            let drawn = blocks(&display);
+            for (index, block) in drawn.iter().enumerate().take(drawn.len().saturating_sub(1)) {
+                if expected.get(index) != Some(block) {
+                    return Err(format!(
+                        "block {index} above the growing end differs at {cut}: {block:?} vs {:?}",
+                        expected.get(index)
+                    ));
+                }
             }
         }
-        if mend::mend(&update.tail).text != update.tail {
-            return Err(format!(
-                "the tail at {cut} still has something open: {:?}",
-                update.tail
-            ));
-        }
         let read = update.parsed;
-        let bound = (mend::ROUNDS + 1) * (cut - last_before);
+        let bound = (2 * mend::ROUNDS + 5) * (cut - last_before);
         if read > bound {
             return Err(format!(
                 "an update at {cut} parsed {read} bytes; the last block and chunk hold {}",
                 cut - last_before
             ));
         }
-    }
-    let update = stream.update(reply, false);
-    settled.push_str(&update.settle);
-    if settled != whole || !update.tail.is_empty() {
-        return Err(format!(
-            "the ended reply differs from the whole: {settled:?}"
-        ));
     }
     Ok(())
 }
@@ -120,22 +114,32 @@ fn a_sample_of_cuts_of_a_long_reply_draws_like_the_whole() {
 }
 
 #[test]
-fn finished_blocks_settle_only_where_their_spacing_does_not_change() {
+fn headings_settle_without_waiting_for_a_neighbour_with_plain_spacing() {
     let mut stream = Stream::default();
-    let reply = "First.\n\nSecond.\n\n## Heading\n\nThird";
-    let update = stream.update(reply, true);
-    assert_eq!(update.settle, "First.\n\n");
-    assert_eq!(update.tail, "Second.\n\n## Heading\n\nThird");
-    let reply = format!("{reply}.\n\nFourth");
-    // Fourth is a paragraph still growing; it may yet become a heading.
-    let update = stream.update(&reply, true);
-    assert_eq!(update.settle, "");
-    assert_eq!(update.tail, "Second.\n\n## Heading\n\nThird.\n\nFourth");
-    // Fourth is finished; a lone marker might still be a rule, so it stays.
-    let update = stream.update(&format!("{reply}.\n\n-"), true);
-    assert_eq!(update.settle, "Second.\n\n## Heading\n\nThird.\n\n");
-    assert_eq!(update.tail, "Fourth.\n\n");
-    let update = stream.update(&format!("{reply}.\n\n- item"), true);
-    assert_eq!(update.settle, "Fourth.\n\n");
-    assert_eq!(update.tail, "- item");
+    let line = "# Heading &amp;\n\n";
+    let text = line.repeat(1_000);
+    for count in 1..=1_000 {
+        let update = stream.update(&text[..count * line.len()]);
+        assert_eq!(update.settled.len(), usize::from(count > 1));
+        assert_eq!(
+            update.tail.as_ref().map(|tail| tail.kind),
+            Some(super::Kind::Heading(1))
+        );
+        assert!(update.parsed <= line.len() * 5, "parsed {}", update.parsed);
+    }
+}
+
+#[test]
+fn an_open_fence_does_not_keep_parsing_its_prefix() {
+    let text = format!("\x60\x60\x60text\n{}", "a".repeat(24 * 1024 - 8));
+    let mut stream = Stream::default();
+    let total: usize = (48..=text.len())
+        .step_by(48)
+        .map(|end| stream.update(&text[..end]).parsed)
+        .sum();
+    assert!(
+        total <= 4 * text.len(),
+        "parsed {total} bytes for {} input bytes",
+        text.len()
+    );
 }

@@ -19,32 +19,9 @@ pub(crate) enum DecisionId {
 /// view for a thread that is still catching up.
 #[derive(Debug, Default)]
 pub(super) struct Decisions {
-    all: Order,
-    permissions: Order,
-    pub(super) grants: HashMap<String, usize>,
-}
-
-#[derive(Debug, Default)]
-struct Order {
+    #[cfg(feature = "snapshots")]
     ids: Vec<DecisionId>,
-    positions: HashMap<DecisionId, usize>,
-}
-
-impl Order {
-    fn push(&mut self, id: DecisionId) {
-        self.positions.insert(id.clone(), self.ids.len());
-        self.ids.push(id);
-    }
-}
-
-impl Decisions {
-    fn order(&self, current: bool) -> &Order {
-        if current {
-            &self.all
-        } else {
-            &self.permissions
-        }
-    }
+    pub(super) grants: HashMap<String, usize>,
 }
 
 #[derive(Debug, Default)]
@@ -63,36 +40,20 @@ impl Questions {
 impl Thread {
     #[cfg(feature = "snapshots")]
     pub(crate) fn pending_decisions(&self) -> Vec<DecisionId> {
-        self.decision_order(true).to_vec()
-    }
-
-    pub(crate) fn decision_order(&self, current: bool) -> &[DecisionId] {
-        &self.decisions().order(current).ids
-    }
-
-    pub(crate) fn decision_position(&self, current: bool, id: &DecisionId) -> Option<usize> {
-        self.decisions().order(current).positions.get(id).copied()
-    }
-
-    pub(crate) fn permission_revision(&self) -> Option<avcode_events::Seq> {
-        self.permission_revision
-    }
-
-    #[cfg(feature = "snapshots")]
-    pub(crate) fn decision_records_inspected(&self) -> usize {
-        self.decision_records_inspected.get()
+        self.decisions().ids.clone()
     }
 
     pub(super) fn decisions(&self) -> &Decisions {
         self.decisions.get_or_init(|| {
             let mut result = Decisions::default();
             for &index in self.pending.union(&self.questions.pending) {
-                #[cfg(feature = "snapshots")]
-                self.decision_records_inspected
-                    .set(self.decision_records_inspected.get() + 1);
                 match &self.items[index] {
                     Item::Permission {
-                        id, grant, options, ..
+                        #[cfg(feature = "snapshots")]
+                        id,
+                        grant,
+                        options,
+                        ..
                     } => {
                         if let Some(grant) = grant
                             && options.iter().any(|option| {
@@ -101,12 +62,12 @@ impl Thread {
                         {
                             *result.grants.entry(grant.clone()).or_default() += 1;
                         }
-                        let id = DecisionId::Permission(id.clone());
-                        result.permissions.push(id.clone());
-                        result.all.push(id);
+                        #[cfg(feature = "snapshots")]
+                        result.ids.push(DecisionId::Permission(id.clone()));
                     }
+                    #[cfg(feature = "snapshots")]
                     Item::Question { id, .. } => {
-                        result.all.push(DecisionId::Question(id.clone()));
+                        result.ids.push(DecisionId::Question(id.clone()));
                     }
                     _ => {}
                 }
@@ -119,6 +80,7 @@ impl Thread {
         self.pending.len() + self.questions.pending.len()
     }
 
+    #[cfg(any(test, feature = "snapshots"))]
     pub(crate) fn pending_question(&self, id: &QuestionId) -> Option<&QuestionRequest> {
         let index = self.questions.rows.get(id)?;
         match self.items.get(*index)? {
@@ -133,11 +95,6 @@ impl Thread {
 
     pub(super) fn has_question_request(&self, id: &QuestionId) -> bool {
         self.questions.rows.contains_key(id)
-    }
-
-    pub(crate) fn question_resolved(&self, id: &QuestionId) -> bool {
-        self.questions.orphaned.contains_key(id)
-            || (self.questions.rows.contains_key(id) && self.pending_question(id).is_none())
     }
 
     pub(super) fn question_owner(&self, id: &QuestionId) -> Option<&str> {

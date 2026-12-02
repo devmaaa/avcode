@@ -6,7 +6,7 @@ use gpui_kit::{App, Context, Window};
 use super::{Page, WorkspaceView};
 use crate::permission::subject::Review;
 use crate::thread_index::activity_key;
-use crate::thread_tab::{Replay, ThreadTab};
+use crate::thread_tab::ThreadTab;
 use crate::view::permissions::Key;
 
 impl WorkspaceView {
@@ -41,11 +41,12 @@ impl WorkspaceView {
 impl WorkspaceView {
     #[cfg(feature = "snapshots")]
     pub(crate) fn snapshot_attention_reviews_ready(&self) -> bool {
-        self.shell
-            .attention
-            .cards
-            .iter()
-            .all(|entry| entry.resolved || self.attention_review(&entry.key).is_some())
+        self.shell.attention.cards.iter().all(|entry| {
+            entry.resolved
+                || self
+                    .attention_tab(&entry.key)
+                    .is_some_and(|tab| tab.permission_read_finished(&entry.key.permission))
+        })
     }
 
     pub(in crate::view) fn attention_follows(&self, thread: &ThreadId) -> bool {
@@ -86,20 +87,12 @@ impl WorkspaceView {
                 None => continue,
             };
             self.recover_thread(index);
-            self.load_decision_history(index);
+            self.load_waiting_decisions(index);
         }
     }
 
     pub(super) fn attention_review_loading(&self, key: &Key) -> bool {
         self.attention_tab(key)
-            .is_some_and(|tab| tab.replay == Replay::Waiting || tab.history.waiting())
-    }
-
-    pub(in crate::view) fn attention_needs_older_page(&self, index: usize) -> bool {
-        let tab = &self.tabs[index];
-        self.attention_follows(&tab.info.id)
-            && self.shell.attention.visible_keys().any(|key| {
-                key.thread == tab.info.id && tab.permission_needs_history(&key.permission)
-            })
+            .is_some_and(|tab| tab.decisions.loading(&key.permission))
     }
 }

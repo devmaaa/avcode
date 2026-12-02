@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 use super::{Drafts, legacy, writer::Changes};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 pub(super) fn open(path: &Path) -> io::Result<(Connection, Drafts)> {
     let database = path.with_extension("sqlite3");
@@ -24,12 +24,19 @@ pub(super) fn open(path: &Path) -> io::Result<(Connection, Drafts)> {
         Err(error) => return Err(error),
     }
     let mut connection = Connection::open(database).map_err(io::Error::other)?;
+    // The writer owns the retry deadline. SQLite's default wait is five seconds.
+    connection
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(io::Error::other)?;
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(io::Error::other)?;
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(io::Error::other)?;
     match version {
-        0 => migrate(path, &mut connection).map_err(io::Error::other)?,
-        VERSION => {}
+        0 => migrate(path, &mut connection)?,
+        1 | VERSION => {}
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -38,6 +45,12 @@ pub(super) fn open(path: &Path) -> io::Result<(Connection, Drafts)> {
         }
     }
     let drafts = read(&connection).map_err(io::Error::other)?;
+    if version == 1 {
+        // Version 1 settings are valid version 2 rows with no start recorded.
+        connection
+            .pragma_update(None, "user_version", VERSION)
+            .map_err(io::Error::other)?;
+    }
     Ok((connection, drafts))
 }
 

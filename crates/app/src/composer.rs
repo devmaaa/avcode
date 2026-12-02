@@ -390,7 +390,7 @@ fn state_line(tab: &ThreadTab, cx: &Context<WorkspaceView>) -> impl IntoElement 
         State::new(
             running,
             tab.stopping(),
-            copy.pending_decision_count(),
+            tab.decisions.order().len(),
             elapsed,
         )
         .stalled(copy.stalled())

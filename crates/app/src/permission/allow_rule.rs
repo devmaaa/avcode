@@ -110,7 +110,7 @@ impl Blocked {
     pub(crate) fn words(self) -> &'static str {
         match self {
             Self::CallLoading => {
-                "Loading the tool call from history. Allow waits until all of it is shown; \
+                "Loading the permission details. Allow waits until all of it is shown; \
                  you can deny it now."
             }
             Self::CallUnknown => {

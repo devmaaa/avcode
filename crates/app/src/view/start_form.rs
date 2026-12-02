@@ -27,6 +27,7 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let busy = draft.busy();
+        let first_locked = self.first_draft_locked();
         let parent = draft.parent.as_ref();
         let fold = bar::fold(f32::from(
             width.min(column::WIDTH) - column::gutter(window.viewport_size().width) * 2.,
@@ -83,11 +84,11 @@ impl WorkspaceView {
                         Textarea::new(&self.draft_input.entity)
                             .appearance(false)
                             .aria_label("First message")
-                            .disabled(busy),
+                            .disabled(busy || first_locked),
                         Bar {
                             pills: vec![
                                 self.folder_pill(draft, fold, cx),
-                                self.mode_pill(!busy, fold, cx),
+                                self.mode_pill(!busy && !first_locked, fold, cx),
                                 self.draft_harness_pill(draft, fold, cx),
                             ],
                             limit: None,
@@ -100,6 +101,7 @@ impl WorkspaceView {
 
     fn recover_first_button(&self, draft: &Draft, cx: &Context<Self>) -> Option<Div> {
         if draft.busy()
+            || self.first_draft_locked()
             || !self.first_message().is_empty()
             || self.conversation.drafts.unplaced_first().is_empty()
         {
@@ -225,7 +227,7 @@ impl WorkspaceView {
                 detail: None,
                 show_label: fold.folder,
                 open: self.shown_shelf() == Some(Shelf::Folder),
-                enabled: !draft.busy(),
+                enabled: !draft.busy() && !self.first_draft_locked(),
                 accessible: path.as_ref().map_or_else(
                     || "Choose working folder".into(),
                     |path| format!("Working folder, {path}"),
@@ -255,7 +257,8 @@ impl WorkspaceView {
                 None => {
                     return draft
                         .input_notice
-                        .as_ref()
+                        .as_deref()
+                        .or_else(|| (!draft.busy()).then(|| self.first_draft_notice()).flatten())
                         .map(|notice| input_notice(notice, cx));
                 }
             },
@@ -320,7 +323,7 @@ impl WorkspaceView {
             _ => composer::bar_view::send(
                 button,
                 label,
-                draft.busy() || self.conversation.disconnected,
+                draft.busy() || self.conversation.disconnected || self.first_draft_locked(),
                 cx,
             )
             .map(|send| {

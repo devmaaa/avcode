@@ -58,6 +58,7 @@ impl Render for WorkspaceView {
             .on_drop(cx.listener(|this, _: &SidebarResize, _, cx| this.finish_sidebar_resize(cx)))
             .child(self.title_row(tab, show_panel, panel_available, window, cx))
             .children(self.connection_notice(cx))
+            .children(self.draft_store_notice(window, cx))
             .children(self.list_failure(window, cx))
             .child(
                 h_flex()

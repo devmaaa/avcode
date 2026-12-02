@@ -3,61 +3,128 @@
 use std::{
     collections::BTreeMap,
     io,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+use avcode_engine::DataFolderLease;
 use gpui_kit::SharedString;
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
-use super::database;
+use super::{Drafts, database};
 
-const DEBOUNCE: Duration = Duration::from_millis(300);
+pub(super) const SAVE_INTERVAL: Duration = Duration::from_millis(300);
+pub(super) const BUSY_BUDGET: Duration = Duration::from_millis(50);
+const BUSY_RETRY: Duration = Duration::from_millis(5);
 pub(super) type Changes = BTreeMap<String, SharedString>;
 
 #[derive(Clone)]
-pub(super) struct Writer {
+pub(super) struct Writer(Arc<Worker>);
+
+struct Worker {
     send: Sender<Message>,
-    queued: Arc<Mutex<Changes>>,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    queued: Mutex<Edits>,
+    saved: AtomicU64,
+    failed: AtomicBool,
+}
+
+#[derive(Default)]
+struct Edits {
+    changes: Changes,
+    revision: u64,
 }
 
 enum Message {
-    Save,
-    Flush(Sender<io::Result<()>>),
+    Save(Instant),
+    Flush(Sender<io::Result<Option<Drafts>>>),
+    Stop,
 }
 
 impl Writer {
-    pub(super) fn start(connection: Connection) -> io::Result<Self> {
+    pub(super) fn start(
+        path: PathBuf,
+        lease: Option<DataFolderLease>,
+    ) -> io::Result<(Self, Option<Drafts>)> {
+        let (connection, drafts) = match database::open(&path) {
+            Ok((connection, drafts)) => (Some(connection), Some(drafts)),
+            Err(error) => {
+                log::warn!("Could not open composer drafts: {error}");
+                (None, None)
+            }
+        };
         let (send, receive) = mpsc::channel();
-        let queued = Arc::new(Mutex::new(Changes::new()));
-        let inbox = queued.clone();
-        std::thread::Builder::new()
+        let shared = Arc::new(Shared::default());
+        shared.failed.store(connection.is_none(), Ordering::Release);
+        let inbox = shared.clone();
+        let thread = thread::Builder::new()
             .name("composer-drafts".into())
-            .spawn(move || run(connection, &receive, &inbox))?;
-        Ok(Self { send, queued })
+            .spawn(move || {
+                let _lease = lease;
+                run(&path, connection, &receive, &inbox);
+            })?;
+        Ok((
+            Self(Arc::new(Worker {
+                send,
+                shared,
+                thread: Some(thread),
+            })),
+            drafts,
+        ))
     }
 
-    pub(super) fn save(&self, changes: Changes) {
+    pub(super) fn save(&self, changes: Changes, revision: u64) {
         let mut queued = self
+            .0
+            .shared
             .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wake = queued.is_empty();
-        queued.extend(changes);
-        if wake && self.send.send(Message::Save).is_err() {
-            log::warn!("The composer drafts writer is unavailable");
+        let wake = queued.changes.is_empty();
+        queued.changes.extend(changes);
+        queued.revision = revision;
+        if wake && self.0.send.send(Message::Save(Instant::now())).is_err() {
+            self.0.shared.failed.store(true, Ordering::Release);
         }
     }
 
-    pub(super) fn flush(&self) -> io::Result<()> {
+    pub(super) fn flush(&self) -> io::Result<Option<Drafts>> {
         let (send, receive) = mpsc::channel();
-        self.send
+        self.0
+            .send
             .send(Message::Flush(send))
             .map_err(|_| unavailable())?;
         receive.recv().map_err(|_| unavailable())?
+    }
+
+    pub(super) fn saved(&self, revision: u64) -> bool {
+        self.0.shared.saved.load(Ordering::Acquire) >= revision
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.0.shared.failed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.send.send(Message::Stop);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            log::error!("The composer drafts writer stopped unexpectedly");
+        }
     }
 }
 
@@ -68,43 +135,104 @@ fn unavailable() -> io::Error {
     )
 }
 
-fn run(mut connection: Connection, messages: &Receiver<Message>, queued: &Mutex<Changes>) {
-    let mut pending = Changes::new();
+fn run(path: &Path, connection: Option<Connection>, messages: &Receiver<Message>, shared: &Shared) {
+    let mut disk = Disk {
+        needs_rows: connection.is_none(),
+        connection,
+    };
+    let mut pending = Edits::default();
     while let Ok(message) = messages.recv() {
-        let flush = next_flush(message, messages);
-        pending.append(
-            &mut queued
+        let flush = match wait_until_due(message, messages) {
+            Message::Stop => break,
+            Message::Flush(reply) => Some(reply),
+            Message::Save(_) => None,
+        };
+        let queued = std::mem::take(
+            &mut *shared
+                .queued
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let result = if pending.is_empty() {
-            Ok(())
-        } else {
-            database::write(&mut connection, &pending).map_err(io::Error::other)
-        };
+        pending.revision = pending.revision.max(queued.revision);
+        pending.changes.extend(queued.changes);
+        let reopen = flush.is_some() && shared.failed.load(Ordering::Acquire);
+        let result = disk.save(path, &pending.changes, reopen);
+        shared.failed.store(result.is_err(), Ordering::Release);
         match &result {
-            Ok(()) => pending.clear(),
+            Ok(_) => {
+                shared.saved.store(pending.revision, Ordering::Release);
+                pending.changes.clear();
+            }
             Err(error) => log::warn!("Could not save composer drafts: {error}"),
         }
-        if let Some(ack) = flush {
-            let _ = ack.send(result);
+        if let Some(reply) = flush {
+            let _ = reply.send(result);
         }
     }
 }
 
-fn next_flush(message: Message, messages: &Receiver<Message>) -> Option<Sender<io::Result<()>>> {
-    if let Message::Flush(ack) = message {
-        return Some(ack);
+struct Disk {
+    connection: Option<Connection>,
+    needs_rows: bool,
+}
+
+impl Disk {
+    fn save(&mut self, path: &Path, pending: &Changes, reopen: bool) -> io::Result<Option<Drafts>> {
+        if self.needs_rows && !reopen {
+            return Err(unavailable());
+        }
+        let mut rows = if reopen {
+            self.connection = None;
+            let (connection, rows) = database::open(path)?;
+            self.connection = Some(connection);
+            self.needs_rows.then_some(rows)
+        } else {
+            None
+        };
+        let connection = self.connection.as_mut().ok_or_else(unavailable)?;
+        if !pending.is_empty() {
+            retry_busy(|| database::write(connection, pending)).map_err(io::Error::other)?;
+        }
+        if let Some(rows) = &mut rows {
+            self.needs_rows = false;
+            super::apply_changes(rows, pending);
+        }
+        Ok(rows)
     }
-    let deadline = Instant::now() + DEBOUNCE;
+}
+
+fn retry_busy(mut operation: impl FnMut() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + BUSY_BUDGET;
+    loop {
+        let result = operation();
+        let busy = result.as_ref().is_err_and(|error| {
+            matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            )
+        });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !busy || remaining.is_zero() {
+            return result;
+        }
+        thread::sleep(remaining.min(BUSY_RETRY));
+    }
+}
+
+fn wait_until_due(message: Message, messages: &Receiver<Message>) -> Message {
+    let Message::Save(queued) = message else {
+        return message;
+    };
+    let deadline = queued + SAVE_INTERVAL;
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         match messages.recv_timeout(remaining) {
-            Ok(Message::Flush(ack)) => return Some(ack),
-            Ok(Message::Save) => {}
-            Err(_) => break,
+            Ok(Message::Save(_)) => {}
+            Ok(other) => return other,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Message::Stop,
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
         }
     }
-    None
+    message
 }
 
 #[cfg(test)]
@@ -115,7 +243,7 @@ mod tests {
     fn a_failed_write_is_reported_and_can_be_retried() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("drafts");
-        let (connection, _) = database::open(&path).unwrap();
+        database::open(&path).unwrap();
         let blocker = Connection::open(path.with_extension("sqlite3")).unwrap();
         blocker
             .execute_batch(
@@ -123,8 +251,8 @@ mod tests {
             BEGIN SELECT RAISE(ABORT, 'test fault'); END;",
             )
             .unwrap();
-        let writer = Writer::start(connection).unwrap();
-        writer.save(Changes::from([("thread".into(), "kept".into())]));
+        let (writer, _) = Writer::start(path.clone(), None).unwrap();
+        writer.save(Changes::from([("thread".into(), "kept".into())]), 1);
         assert!(writer.flush().is_err());
         blocker.execute("DROP TRIGGER refuse", []).unwrap();
         writer.flush().unwrap();
@@ -135,10 +263,11 @@ mod tests {
     fn a_missing_writer_cannot_acknowledge_a_flush() {
         let (send, receive) = mpsc::channel();
         drop(receive);
-        let writer = Writer {
+        let writer = Writer(Arc::new(Worker {
             send,
-            queued: Default::default(),
-        };
+            shared: Arc::default(),
+            thread: None,
+        }));
         assert_eq!(
             writer.flush().unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
@@ -148,16 +277,17 @@ mod tests {
     #[test]
     fn repeated_edits_leave_one_pending_value_per_key_and_one_wake() {
         let (send, receive) = mpsc::channel();
-        let writer = Writer {
+        let writer = Writer(Arc::new(Worker {
             send,
-            queued: Default::default(),
-        };
+            shared: Arc::default(),
+            thread: None,
+        }));
         for i in 0..1_000 {
-            writer.save(Changes::from([("thread".into(), i.to_string().into())]));
+            writer.save(Changes::from([("thread".into(), i.to_string().into())]), 1);
         }
         assert_eq!(receive.try_iter().count(), 1);
         assert_eq!(
-            *writer.queued.lock().unwrap(),
+            writer.0.shared.queued.lock().unwrap().changes,
             Changes::from([("thread".into(), "999".into())])
         );
     }
@@ -166,11 +296,15 @@ mod tests {
     fn a_burst_is_written_while_edits_continue() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("drafts");
-        let (connection, _) = database::open(&path).unwrap();
+        database::open(&path).unwrap();
         let reader = Connection::open(path.with_extension("sqlite3")).unwrap();
-        let writer = Writer::start(connection).unwrap();
+        let (writer, _) = Writer::start(path, None).unwrap();
+        let started = Instant::now();
         for edit in 0..40 {
-            writer.save(Changes::from([("thread".into(), edit.to_string().into())]));
+            writer.save(
+                Changes::from([("thread".into(), edit.to_string().into())]),
+                1,
+            );
             let saved = reader
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM drafts WHERE key = ?1)",
@@ -179,11 +313,47 @@ mod tests {
                 )
                 .unwrap();
             if saved {
+                assert!(started.elapsed() <= SAVE_INTERVAL + Duration::from_millis(100));
                 return;
             }
-            std::thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(40));
         }
         panic!("the writer did not save during continuous editing");
+    }
+
+    #[test]
+    fn sustained_typing_cannot_extend_the_busy_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("drafts");
+        let (writer, _) = Writer::start(path.clone(), None).unwrap();
+        let blocker = Connection::open(path.with_extension("sqlite3")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let deadline = super::super::SAVE_DEADLINE;
+        assert_eq!(deadline, Duration::from_millis(350));
+        let started = Instant::now();
+        let tolerance = Duration::from_millis(100);
+        let mut revision = 0;
+        while !writer.failed() && started.elapsed() <= deadline + tolerance {
+            revision += 1;
+            writer.save(
+                Changes::from([("thread".into(), revision.to_string().into())]),
+                revision,
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            writer.failed(),
+            "continuous typing extended the 350 ms busy deadline"
+        );
+        assert!(!writer.saved(revision));
+        drop(blocker);
+        writer.flush().unwrap();
+        assert!(writer.saved(revision));
+        assert!(!writer.failed());
+        assert_eq!(
+            database::open(&path).unwrap().1["thread"],
+            revision.to_string()
+        );
     }
 
     #[test]
@@ -202,8 +372,8 @@ mod tests {
             WHEN OLD.key = 'untouched' BEGIN SELECT RAISE(ABORT, 'untouched'); END;",
             )
             .unwrap();
-        let writer = Writer::start(connection).unwrap();
-        writer.save(Changes::from([("thread".into(), "new".into())]));
+        let (writer, _) = Writer::start(path.clone(), None).unwrap();
+        writer.save(Changes::from([("thread".into(), "new".into())]), 1);
         writer.flush().unwrap();
         assert_eq!(database::open(&path).unwrap().1["untouched"], "old");
     }

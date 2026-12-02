@@ -1,159 +1,299 @@
-//! The text views of one message, kept while it is on screen: one for the
-//! finished blocks, which only ever grows by whole blocks (the text view
-//! then parses only its last block again), and one for the tail, the
-//! mended last block (`stream`, `mend`). Until the finished blocks' view
-//! has parsed what it was given, the tail view draws that text too, so a
-//! block is never missing or drawn twice.
+//! The live preview owns one retained view per finished block, so updating
+//! a tail neither reparses nor rebuilds the finished blocks' text layouts.
+//! Once the message ends a cold whole-part parse replaces the live preview.
 
-use gpui_kit::base::text::{TextViewState, TextViewStyle};
+mod retained;
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::base::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
-use super::source;
-use super::stream::Stream;
+use super::stream::{Kind, Piece, Stream};
+use super::{Look, decorate, literal, spacing};
+use retained::{Metrics, Retained};
 
-pub(super) struct Streamed {
-    /// The source given last, and whether it was still streaming.
-    source: String,
-    streaming: bool,
-    stream: Stream,
-    settled: Entity<TextViewState>,
-    /// Everything handed to `settled`.
-    settled_text: String,
-    /// Made when a tail is first drawn.
-    tail: Option<Entity<TextViewState>>,
-    /// The text handed to `tail` last.
-    tail_given: String,
-    /// The stream's tail after the finished blocks.
-    tail_text: String,
-    /// A whole parse of an ended reply that holds reference definitions,
-    /// which replaces `settled` once it has landed: a definition can link
-    /// text above it, which appending blocks does not see.
-    fresh: Option<Entity<TextViewState>>,
-    /// Whether anything was drawn yet: until then there is nothing for the
-    /// tail to keep on screen while the finished blocks parse.
-    drawn: bool,
+#[derive(Clone)]
+pub(super) struct Presentation {
+    pub(super) look: Look,
+    pub(super) wrap: Entity<bool>,
+    pub(super) root: Option<String>,
 }
 
-/// The text views to draw for a message, in order, and the space between
-/// them when there are two.
-pub(super) struct Views {
-    pub(super) settled: Option<Entity<TextViewState>>,
-    pub(super) tail: Option<Entity<TextViewState>>,
-    pub(super) gap: Rems,
+impl Presentation {
+    fn view(&self, state: &Entity<TextViewState>, kind: Kind, cx: &App) -> TextView {
+        let mut look = self.look;
+        look.kind = kind;
+        decorate(
+            TextView::new(state),
+            look,
+            Some(self.wrap.clone()),
+            self.root.as_deref(),
+            cx,
+        )
+    }
+}
+
+struct BlockView {
+    piece: Piece,
+    state: Entity<TextViewState>,
+    presentation: Presentation,
+    metrics: Option<Metrics>,
+}
+
+impl BlockView {
+    fn new(piece: Piece, presentation: Presentation, cx: &mut App) -> Entity<Self> {
+        note_view_parse(cx, piece.display.len());
+        let state = cx.new(|cx| TextViewState::markdown(&piece.display, cx));
+        cx.new(|_| Self {
+            piece,
+            state,
+            presentation,
+            metrics: None,
+        })
+    }
+
+    fn update(&mut self, piece: Piece, cx: &mut Context<Self>) {
+        if self.piece == piece {
+            return;
+        }
+        note_view_parse(cx, piece.display.len());
+        self.state
+            .update(cx, |state, cx| state.set_text(&piece.display, cx));
+        self.piece = piece;
+        cx.notify();
+    }
+
+    fn retained(entity: &Entity<Self>, metrics: &Metrics, cx: &App) -> AnyElement {
+        let block = entity.read(cx);
+        let state = block.state.read(cx);
+        let size = state.bounds().size;
+        if block.metrics.as_ref() == Some(metrics)
+            && size.width > Pixels::ZERO
+            && state.rendered_text().source().len() == block.piece.display.len()
+        {
+            Retained {
+                block: entity.clone(),
+                size,
+            }
+            .into_any_element()
+        } else {
+            entity.clone().into_any_element()
+        }
+    }
+}
+
+impl Render for BlockView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.metrics = Some(Metrics::new(window, *self.presentation.wrap.read(cx)));
+        #[cfg(feature = "snapshots")]
+        super::snapshot_stream::note_layout(cx, self.state.read(cx).rendered_text().source().len());
+        self.presentation.view(&self.state, self.piece.kind, cx)
+    }
+}
+
+pub(super) struct Streamed {
+    stream: Stream,
+    bytes: usize,
+    settled: Vec<(Kind, Entity<BlockView>)>,
+    tail: Option<(Kind, Entity<BlockView>)>,
+    /// Keep the live preview mounted until this parse is ready to replace it.
+    final_view: Option<Final>,
+}
+
+struct Final {
+    written: String,
+    display: SharedString,
+    state: Entity<TextViewState>,
+    /// Large replies must parse with the view's chart and raw HTML settings
+    /// already installed. Mount an empty TextView to give it those settings.
+    needs_mount: Rc<Cell<bool>>,
+}
+
+impl Final {
+    fn new(written: &str, cx: &mut App) -> Self {
+        let (display, work) = literal::prepared(written);
+        note_stream_parse(cx, work);
+        let deferred = display.len() > 4 * 1024;
+        let initial = if deferred { "" } else { &display };
+        note_view_parse(cx, initial.len());
+        Self {
+            written: written.to_owned(),
+            state: cx.new(|cx| TextViewState::markdown(initial, cx)),
+            display: display.into_owned().into(),
+            needs_mount: Rc::new(Cell::new(deferred)),
+        }
+    }
+
+    fn mount(&self, presentation: &Presentation, cx: &App) -> Option<AnyElement> {
+        if !self.needs_mount.get() {
+            return None;
+        }
+        let state = self.state.clone();
+        let display = self.display.clone();
+        let needs_mount = self.needs_mount.clone();
+        Some(
+            div()
+                .absolute()
+                .size(px(0.))
+                .overflow_hidden()
+                .on_children_prepainted(move |_, window, _| {
+                    if needs_mount.replace(false) {
+                        let state = state.clone();
+                        let display = display.clone();
+                        window.on_next_frame(move |_, cx| {
+                            note_view_parse(cx, display.len());
+                            state.update(cx, |state, cx| state.set_text(&display, cx));
+                        });
+                    }
+                })
+                .child(presentation.view(&self.state, Kind::Plain, cx))
+                .into_any_element(),
+        )
+    }
 }
 
 impl Streamed {
-    pub(super) fn new(cx: &mut App) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            source: String::new(),
-            streaming: false,
             stream: Stream::default(),
-            settled: cx.new(|cx| TextViewState::markdown("", cx)),
-            settled_text: String::new(),
+            bytes: 0,
+            settled: Vec::new(),
             tail: None,
-            tail_given: String::new(),
-            tail_text: String::new(),
-            fresh: None,
-            drawn: false,
+            final_view: None,
         }
     }
 
-    /// Brings the views up to date with `text`. A text that does not
-    /// extend the last one, or that grew after its reply ended, starts
-    /// over.
-    pub(super) fn update(&mut self, text: &str, streaming: bool, cx: &mut App) {
-        if text.len() == self.source.len() && streaming == self.streaming && text == self.source {
+    /// The source grows within a single revision and message part.
+    pub(super) fn update(&mut self, text: &str, presentation: &Presentation, cx: &mut App) {
+        if !presentation.look.streaming {
+            if self
+                .final_view
+                .as_ref()
+                .is_none_or(|view| view.written != text)
+            {
+                self.final_view = Some(Final::new(text, cx));
+            }
+            if self.whole(cx).is_some() {
+                self.settled.clear();
+                self.tail = None;
+            }
             return;
         }
-        let grew_after_end = !self.streaming && !self.source.is_empty() && text != self.source;
-        if grew_after_end || !text.starts_with(self.source.as_str()) {
-            *self = Self::new(cx);
+        if self.final_view.is_some() || self.bytes > text.len() {
+            *self = Self::new();
         }
-        let update = self.stream.update(text, streaming);
-        self.source.push_str(&text[self.source.len()..]);
-        self.streaming = streaming;
-        if !update.settle.is_empty() {
-            self.settled_text.push_str(&update.settle);
-            let settled_text = &self.settled_text;
-            self.settled
-                .update(cx, |state, cx| state.set_text(settled_text, cx));
+        if self.bytes == text.len() {
+            return;
         }
-        self.tail_text = update.tail;
-        if !streaming && source::needs_document(text) && self.fresh.is_none() {
-            let whole = self.settled_text.clone();
-            self.fresh = Some(cx.new(|cx| TextViewState::markdown(&whole, cx)));
-        }
-    }
-
-    /// The views to draw this frame.
-    pub(super) fn views(&mut self, cx: &mut App) -> Views {
-        if let Some(fresh) = &self.fresh
-            && fresh.read(cx).rendered_text().source() == self.settled_text
-        {
-            self.settled = fresh.clone();
-            self.fresh = None;
-        }
-        let committed = self.settled.read(cx).rendered_text().source().len();
-        let pending = if self.drawn {
-            self.settled_text.get(committed..).unwrap_or_default()
-        } else {
-            ""
-        };
-        let tail = format!("{pending}{}", self.tail_text);
-        if tail != self.tail_given {
-            let state = self
-                .tail
-                .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown("", cx)))
-                .clone();
-            state.update(cx, |state, cx| state.set_text(&tail, cx));
-            self.tail_given = tail;
-        }
-        // A replaced tail still parsing would draw blocks the finished
-        // view now holds; it is left out until its parse lands.
-        let tail = self.tail.clone().filter(|state| {
-            let drawn = state.read(cx).rendered_text();
-            let drawn = drawn.source();
-            !drawn.is_empty() && self.tail_given.starts_with(drawn)
+        self.bytes = text.len();
+        let update = self.stream.update(text);
+        note_stream_parse(cx, update.parsed);
+        self.settled.extend(
+            update
+                .settled
+                .into_iter()
+                .map(|piece| (piece.kind, BlockView::new(piece, presentation.clone(), cx))),
+        );
+        self.tail = update.tail.map(|piece| {
+            let kind = piece.kind;
+            let view = match self.tail.take() {
+                Some((_, view)) => {
+                    view.update(cx, |view, cx| view.update(piece, cx));
+                    view
+                }
+                None => BlockView::new(piece, presentation.clone(), cx),
+            };
+            (kind, view)
         });
-        let settled = (committed > 0).then(|| self.settled.clone());
-        self.drawn |= settled.is_some() || tail.is_some();
-        Views {
-            settled,
-            tail,
-            gap: TextViewStyle::default().paragraph_gap(),
+    }
+
+    pub(super) fn draw(
+        &self,
+        presentation: &Presentation,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        if let Some(view) = &self.final_view
+            && self.whole(cx).is_some()
+        {
+            return presentation
+                .view(&view.state, Kind::Plain, cx)
+                .into_any_element();
         }
+        let mut prior = spacing::Prior::default();
+        let font = window.text_style().font_size.to_pixels(window.rem_size());
+        let gap = TextViewStyle::default()
+            .paragraph_gap()
+            .to_pixels(window.rem_size());
+        let metrics = Metrics::new(window, *presentation.wrap.read(cx));
+        v_flex()
+            .min_w_0()
+            .children(self.settled.iter().map(|(kind, view)| {
+                let before = prior.before(*kind, font, gap);
+                div()
+                    .pt(before)
+                    .child(BlockView::retained(view, &metrics, cx))
+            }))
+            .children(self.tail.iter().map(|(kind, view)| {
+                let before = prior.before(*kind, font, gap);
+                div().pt(before).child(view.clone())
+            }))
+            .children(
+                self.final_view
+                    .as_ref()
+                    .and_then(|view| view.mount(presentation, cx)),
+            )
+            .into_any_element()
     }
 
-    /// The text handed to the views, finished blocks and tail.
+    pub(super) fn whole(&self, cx: &App) -> Option<&str> {
+        let view = self.final_view.as_ref()?;
+        (view.state.read(cx).rendered_text().source().len() == view.display.len())
+            .then_some(view.display.as_str())
+    }
+
     #[cfg(feature = "snapshots")]
-    pub(super) fn display(&self) -> String {
-        format!("{}{}", self.settled_text, self.tail_text)
+    pub(super) fn display(&self, cx: &App) -> String {
+        if let Some(view) = &self.final_view {
+            return view.display.to_string();
+        }
+        self.settled
+            .iter()
+            .chain(&self.tail)
+            .map(|(_, view)| view.read(cx).piece.display.as_str())
+            .collect()
     }
 
-    /// Whether both views have parsed everything they were given.
     #[cfg(feature = "snapshots")]
     pub(super) fn current(&self, cx: &App) -> bool {
-        let settled = self.settled.read(cx).rendered_text().source() == self.settled_text;
-        let tail = self
-            .tail
-            .as_ref()
-            .is_none_or(|tail| tail.read(cx).rendered_text().source() == self.tail_given);
-        settled && tail && self.fresh.is_none()
+        if self.final_view.is_some() {
+            return self.whole(cx).is_some();
+        }
+        self.settled.iter().chain(&self.tail).all(|(_, view)| {
+            let view = view.read(cx);
+            view.state.read(cx).rendered_text().source() == view.piece.display
+        })
     }
 
-    /// The text the finished blocks' view draws.
     #[cfg(feature = "snapshots")]
     pub(super) fn rendered(&self, cx: &App) -> String {
-        self.settled.read(cx).rendered_text().as_str().to_owned()
+        self.final_view
+            .as_ref()
+            .map(|view| view.state.read(cx).rendered_text().as_str().to_owned())
+            .unwrap_or_default()
     }
+}
 
-    /// Whether every block has been handed to the finished blocks' view
-    /// and parsed there: the message draws as one text view.
-    pub(super) fn whole(&self, cx: &App) -> Option<&str> {
-        let done = !self.streaming
-            && self.tail_text.is_empty()
-            && self.fresh.is_none()
-            && self.settled.read(cx).rendered_text().source() == self.settled_text;
-        done.then_some(self.settled_text.as_str())
-    }
+// The counters are only collected in the off-screen work regression.
+fn note_stream_parse(_cx: &App, _bytes: usize) {
+    #[cfg(feature = "snapshots")]
+    super::snapshot_stream::note_stream_parse(_cx, _bytes);
+}
+
+fn note_view_parse(_cx: &App, _bytes: usize) {
+    #[cfg(feature = "snapshots")]
+    super::snapshot_stream::note_view_parse(_cx, _bytes);
 }

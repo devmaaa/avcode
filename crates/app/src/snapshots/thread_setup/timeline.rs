@@ -116,6 +116,15 @@ pub(in crate::snapshots) fn apply_at(
     events: Vec<ThreadEvent>,
     time_ms: u64,
 ) -> Result<()> {
+    let prepared_permissions = events.iter().any(|event| {
+        matches!(
+            event,
+            ThreadEvent::PermissionRequest { .. }
+                | ThreadEvent::PermissionResolved { .. }
+                | ThreadEvent::ToolCallUpdate(_)
+                | ThreadEvent::TurnEnd { .. }
+        )
+    });
     fixture.update(|view, window, cx| {
         let tab = view
             .active_tab()
@@ -138,6 +147,9 @@ pub(in crate::snapshots) fn apply_at(
             })
             .collect();
         view.apply_batch(batch, window, cx);
+        if prepared_permissions {
+            view.snapshot_apply_permission_timeline(&thread, window, cx);
+        }
         Ok(())
     })?
 }

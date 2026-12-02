@@ -1,5 +1,7 @@
 //! The permission review and choices on the Needs you page.
 
+use std::rc::Rc;
+
 use avcode_events::{Command, PermissionOptionKind, PermissionOutcome};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -36,8 +38,14 @@ pub(super) fn request_card(
         (false, Some(since)) => view.permission_availability(&entry.key, since, cx),
         _ => Availability::Settling,
     };
-    let facts = view.attention_review(&entry.key);
-    let (review, presented, scroll_pending) = review(entry, facts.as_ref(), width, view, cx);
+    let facts = if entry.resolved {
+        entry.last_review.borrow().clone()
+    } else {
+        let facts = view.attention_review(&entry.key).map(Rc::new);
+        entry.last_review.replace(facts.clone());
+        facts
+    };
+    let (review, presented, scroll_pending) = review(entry, facts.as_deref(), width, view, cx);
     let blocked = facts.as_ref().map_or(Some(Blocked::CallUnknown), |review| {
         review.blocked(presented, cx.background_executor().now())
     });
@@ -298,7 +306,9 @@ fn review(
                 presentation,
                 cx.background_executor().now(),
             );
-            entry.presented.set(presented);
+            if presented.is_some() {
+                entry.presented.set(presented);
+            }
             (
                 div()
                     .on_children_prepainted(track_review(entry, scroll, paint))

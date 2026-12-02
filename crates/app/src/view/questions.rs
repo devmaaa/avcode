@@ -33,13 +33,20 @@ impl WorkspaceView {
         let DecisionId::Question(id) = &key.id else {
             return;
         };
-        if self.questions.get(&key.thread, id).is_some() {
-            return;
-        }
-        let Some(request) = self.active_tab_question(&key.thread, id) else {
+        let Some(seq) = self.question_sequence(&key.thread, id) else {
             return;
         };
-        let form = Form::new(&request, window, cx);
+        let request = self.active_tab_question(&key.thread, id);
+        let source = (seq, request.is_some());
+        if self.questions.get(&key.thread, id).is_some_and(|form| {
+            form.source == Some(source)
+                || (form.source.is_some_and(|(at, _)| at == seq)
+                    && matches!(form.delivery, Delivery::Sending(_)))
+        }) {
+            return;
+        }
+        let mut form = Form::new(&request.unwrap_or_default(), window, cx);
+        form.source = Some(source);
         self.questions
             .forms
             .entry(key.thread.clone())
@@ -51,11 +58,7 @@ impl WorkspaceView {
         if self.active.as_ref() != Some(thread) {
             return None;
         }
-        let tab = &self.tabs[self.visible_thread_index()?];
-        let copy = tab.copy.borrow();
-        (tab.running() && tab.history.is_current(copy.last_seq()))
-            .then(|| copy.pending_question(id).cloned())
-            .flatten()
+        self.waiting_question(thread, id).cloned()
     }
 
     pub(super) fn draw_question_card(
@@ -73,7 +76,9 @@ impl WorkspaceView {
         }
         let form = self.questions.get(&tab.info.id, id)?;
         let copy = tab.copy.borrow();
-        let request = copy.pending_question(id)?;
+        let empty = QuestionRequest::default();
+        let saved = self.waiting_question(&tab.info.id, id);
+        let request = saved.unwrap_or(&empty);
         let owner = request.subagent.as_ref().map(|owner| {
             copy.native
                 .get(owner)
@@ -94,16 +99,20 @@ impl WorkspaceView {
                     ),
                 request,
                 owner,
-                count: copy.decision_order(true).len(),
-                page: copy.decision_position(true, &key.id)?,
+                count: tab.decisions.order().len(),
+                page: tab.decisions.position(&key.id)?,
                 step: form.page,
                 fields: &form.fields,
                 actions: &form.actions,
                 sending,
                 editable: form.delivery.editable() && !self.conversation.disconnected,
                 ready: self.can_send_question(since, cx),
-                complete: form.complete(request, cx),
-                notice: form.delivery.notice(),
+                complete: saved.is_some() && form.complete(request, cx),
+                notice: form.delivery.notice().or_else(|| {
+                    saved
+                        .is_none()
+                        .then_some("Question details are unavailable.")
+                }),
                 field_room: tab.conversation.deck_frame.borrow().room,
                 focused: window.focused(cx),
                 deck: tab.conversation.deck_frame.borrow().deck,
@@ -139,21 +148,22 @@ impl WorkspaceView {
         {
             return;
         }
-        let Some(request) = self.active_tab_question(thread, id) else {
+        let Some(seq) = self.question_sequence(thread, id) else {
             return;
         };
+        let request = self.active_tab_question(thread, id);
         let receipt = self.request_id();
-        let Some(form) = self
-            .questions
-            .get_mut(thread, id)
-            .filter(|form| form.delivery.editable())
-        else {
+        let Some(form) = self.questions.get_mut(thread, id).filter(|form| {
+            form.delivery.editable() && form.source.is_some_and(|(at, _)| at == seq)
+        }) else {
             return;
         };
         let answer = if decline {
             Some(QuestionAnswer::Declined)
         } else {
-            form.answer(&request, cx)
+            request
+                .as_ref()
+                .and_then(|request| form.answer(request, cx))
         };
         let Some(answer) = answer else { return };
         form.delivery = Delivery::Sending(receipt);
@@ -287,15 +297,9 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn questions_in_copy(&mut self, index: usize) {
-        let tab = &self.tabs[index];
-        let copy = tab.copy.borrow();
-        if let Some(forms) = self.questions.forms.get_mut(&tab.info.id) {
-            forms.retain(|id, _| !copy.question_resolved(id));
-            if forms.is_empty() {
-                self.questions.forms.remove(&tab.info.id);
-            }
-        }
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn waiting_question_for_snapshot(&self, thread: &ThreadId, id: &QuestionId) -> bool {
+        self.waiting_question(thread, id).is_some()
     }
 
     #[cfg(feature = "snapshots")]
@@ -325,8 +329,23 @@ impl WorkspaceView {
         self.questions.get(&key.thread, id)?.delivery.notice()
     }
 
+    pub(super) fn retain_question_forms(&mut self, summary: &avcode_events::ThreadSummary) {
+        let thread = &summary.info.id;
+        if let Some(forms) = self.questions.forms.get_mut(thread) {
+            forms.retain(|id, form| {
+                summary.pending_questions.iter().any(|question| {
+                    &question.id == id && form.source.is_some_and(|(seq, _)| seq == question.seq)
+                })
+            });
+            if forms.is_empty() {
+                self.questions.forms.remove(thread);
+            }
+        }
+    }
+
     pub(super) fn forget_questions(&mut self, thread: &ThreadId) {
         self.questions.forms.remove(thread);
+        self.forget_question_sources(thread);
     }
 }
 

@@ -1,13 +1,7 @@
 //! A delegated launch must show the assignment as recorded, including expanded controls.
 
-use std::time::Duration;
-
-use avcode_engine::{EngineConfig, PermissionDetails, Script};
-use avcode_events::{
-    DelegationRequest, DelegationSelection, EngineEvent, Harness, PermissionMode, PermissionOption,
-    PermissionOptionId, PermissionOptionKind, Seq, ThreadEvent, ThreadLogEntry, ToolCall,
-    ToolCallContent, ToolCallId, ToolKind,
-};
+use avcode_engine::{EngineConfig, Script, ScriptDelegation, ScriptDelegationMatch, ScriptTool};
+use avcode_events::{Delegate, DelegationCall, Harness, PermissionMode};
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{ScrollDelta, point, px, size};
@@ -15,66 +9,31 @@ use gpui_kit::{ScrollDelta, point, px, size};
 use super::{Fixture, Result};
 
 const SCRIPT: &str = "assignment-review";
-const PREVIEW: &str = "This is only the tool preview";
 const TAIL: &str = "End of the actual assignment";
 
-fn configured() -> EngineConfig {
-    let id = ToolCallId::new(SCRIPT);
-    let mut call = ToolCall::new(id.clone(), "Launch delegation", ToolKind::Delegate);
-    call.content.push(ToolCallContent::Text {
-        text: PREVIEW.into(),
-    });
+fn configured(assignment: String) -> EngineConfig {
     let script = Script::new()
-        .emit(Duration::ZERO, ThreadEvent::ToolCall(call))
-        .ask_permission_with_details(
-            Duration::ZERO,
-            id,
-            vec![PermissionOption {
-                id: PermissionOptionId::new("allow"),
-                label: "Allow".into(),
-                kind: PermissionOptionKind::AllowOnce,
-            }],
-            PermissionDetails {
-                kind: ToolKind::Delegate,
-                ..Default::default()
-            },
-        );
+        .delegation(ScriptDelegation::Submit {
+            bind: SCRIPT.into(),
+            tool: ScriptTool::Call(DelegationCall::Delegate(Delegate {
+                client_request_id: SCRIPT.into(),
+                task: assignment,
+                title: Some("Review the assignment".into()),
+                harness: Some(Harness::Codex),
+                model: Some("prepared".into()),
+                permission_mode: Some(PermissionMode::Ask),
+            })),
+        })
+        .delegation(ScriptDelegation::Branch {
+            bind: SCRIPT.into(),
+            outcome: ScriptDelegationMatch::Success,
+            matched: Vec::new(),
+            otherwise: Vec::new(),
+        });
     EngineConfig::default()
         .script_delay_factor(0.)
         .script(SCRIPT, script)
-}
-
-// DelegationRequested belongs to the engine and cannot be emitted by a driver.
-fn attach_assignment(fixture: &mut Fixture, assignment: String) -> Result<()> {
-    let delegation = DelegationRequest {
-        tool_call: ToolCallId::new(SCRIPT),
-        title: "Review the assignment".into(),
-        assignment: Some(assignment.into_boxed_str()),
-        selection: DelegationSelection {
-            harness: Harness::Codex,
-            model: "prepared".into(),
-        },
-        requested_mode: PermissionMode::Ask,
-        ..Default::default()
-    };
-    fixture.update(|view, window, cx| -> Result<()> {
-        let tab = view.active_tab().ok_or("missing delegation thread")?;
-        let thread = tab.info.id.clone();
-        let seq = tab.copy.borrow().last_seq().map_or(Seq::FIRST, Seq::next);
-        view.apply_batch(
-            vec![EngineEvent::Thread {
-                thread,
-                entry: ThreadLogEntry {
-                    seq,
-                    time_ms: 0,
-                    event: ThreadEvent::DelegationRequested(delegation),
-                },
-            }],
-            window,
-            cx,
-        );
-        Ok(())
-    })?
+        .delegation_script(Harness::Codex, "prepared", Script::new())
 }
 
 pub(super) fn check() -> Result<()> {
@@ -84,18 +43,22 @@ pub(super) fn check() -> Result<()> {
 
 fn front_card() -> Result<()> {
     // Every invisible character becomes a visible control in the review.
-    let mut fixture =
-        Fixture::with_config(configured(), size(px(1080.), px(760.)), ThemeMode::Light)?;
+    let config = configured(format!("Review {} {TAIL}", "\u{200b}".repeat(850)));
+    let mut fixture = Fixture::with_config(config, size(px(1080.), px(760.)), ThemeMode::Light)?;
     fixture.start(SCRIPT, None)?;
     fixture.prompt("Review the prepared delegation")?;
     fixture.wait("the delegation permission", |view| {
         view.active_tab()
             .is_some_and(|tab| tab.copy.borrow().pending_count() == 1)
     })?;
-    attach_assignment(
-        &mut fixture,
-        format!("Review {} {TAIL}", "\u{200b}".repeat(850)),
-    )?;
+    fixture.wait("the saved delegated assignment", |view| {
+        view.active_tab().is_some_and(|tab| {
+            tab.decisions.order().iter().any(|id| {
+                matches!(id, crate::thread::questions::DecisionId::Permission(id)
+                    if tab.permission_evidence_version(id).is_some())
+            })
+        })
+    })?;
     fixture.permission_ready()?;
     if !fixture.window(|window, _| {
         window.find("permission-allow").disabled() == Some(true)
@@ -135,8 +98,11 @@ fn attention() -> Result<()> {
         "{}\n{TAIL}\nRead the last line too.",
         "Review the first part.\n".repeat(24)
     );
-    let mut fixture =
-        Fixture::with_config(configured(), size(px(1080.), px(760.)), ThemeMode::Light)?;
+    let mut fixture = Fixture::with_config(
+        configured(assignment),
+        size(px(1080.), px(760.)),
+        ThemeMode::Light,
+    )?;
     let thread = fixture.start(SCRIPT, None)?;
     fixture.prompt("Review the prepared delegation")?;
     fixture.wait("the delegation summary", |view| {
@@ -148,7 +114,6 @@ fn attention() -> Result<()> {
     fixture.wait("the delegation review on Needs you", |view| {
         view.snapshot_attention_reviews_ready()
     })?;
-    attach_assignment(&mut fixture, assignment)?;
     fixture.permission_ready()?;
     fixture.click("permission-expand-target")?;
     fixture.frame()?;
@@ -156,11 +121,7 @@ fn attention() -> Result<()> {
         window
             .find("permission-details")
             .label()
-            .is_some_and(|text| {
-                text.contains(TAIL)
-                    && text.contains("Read the last line too.")
-                    && !text.contains(PREVIEW)
-            })
+            .is_some_and(|text| text.contains(TAIL) && text.contains("Read the last line too."))
     })? {
         return Err("Needs you did not show the saved assignment beyond its tool preview".into());
     }

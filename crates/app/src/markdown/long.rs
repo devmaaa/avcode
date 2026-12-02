@@ -23,6 +23,8 @@ struct At {
 }
 
 pub(super) struct Shown<'a> {
+    pub(super) index: usize,
+    pub(super) last: bool,
     /// The part's Markdown, with the fence it starts inside of.
     pub(super) text: Cow<'a, str>,
     /// The find result as an occurrence of the part's own text.
@@ -40,9 +42,12 @@ pub(super) fn shown<'a>(
     (revision, streaming): (usize, bool),
     window: &mut Window,
     cx: &mut App,
-) -> Shown<'a> {
+) -> Option<Shown<'a>> {
     let parts = window.use_keyed_state(("message-parts", revision), cx, |_, _| Parts::default());
     parts.update(cx, |parts, _| parts.extend(text));
+    if parts.read(cx).count() == 1 {
+        return None;
+    }
     let at = window.use_keyed_state(("message-part", revision), cx, |_, _| At::default());
     // Find names the part its result is drawn in: move there once per
     // result, and leave the person free to move away from it.
@@ -90,11 +95,13 @@ pub(super) fn shown<'a>(
     } else {
         Cow::Owned(format!("{opening}{}", part.text))
     };
-    Shown {
+    Some(Shown {
+        index: part.index,
+        last: part.index == last,
         text,
         hit: part_hit,
         footer: footer(part.index, part.count, &at, cx),
-    }
+    })
 }
 
 fn footer(index: usize, count: usize, at: &Entity<At>, cx: &App) -> AnyElement {

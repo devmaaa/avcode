@@ -15,6 +15,7 @@ use gpui_kit::{ClipboardItem, InputEvent as _, KeyDownEvent, Keystroke, Pixels, 
 use super::{Fixture, Result};
 
 mod assignment;
+mod history;
 mod input;
 mod versions;
 mod withheld;
@@ -45,6 +46,7 @@ pub(super) fn check() -> Result<()> {
     withheld::check()?;
     versions::check()?;
     assignment::check()?;
+    history::check()?;
     log::info!(
         "Permission, save retry and draft limit checks passed (5 cases, a withheld input, 4 full-input scenarios in 4 display configurations, and 8 stale controls)."
     );
@@ -88,7 +90,8 @@ fn open(fixture: &mut Fixture, count: usize) -> Result<ThreadId> {
     fixture.prompt("Review the prepared tool input")?;
     fixture.wait("permission cards", |view| {
         view.active_tab()
-            .is_some_and(|tab| tab.copy.borrow().pending_count() == count)
+            .is_some_and(|tab| tab.decisions.order().len() == count)
+            && !view.snapshot_permission_evidence_pending()
     })?;
     Ok(id)
 }

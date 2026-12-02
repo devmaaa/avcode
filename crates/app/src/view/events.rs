@@ -1,6 +1,8 @@
 //! Applies engine events and schedules one redraw per frame.
 
-use avcode_events::{EngineEvent, RejectionKind, RequestId, ThreadActivity, ThreadId, ThreadInfo};
+use avcode_events::{
+    EngineEvent, RejectionKind, RequestId, ThreadActivity, ThreadId, ThreadInfo, ThreadSummary,
+};
 use gpui_kit::*;
 
 use super::WorkspaceView;
@@ -35,7 +37,10 @@ impl WorkspaceView {
                 EngineEvent::ThreadList { request, threads }
                     if Some(request) == self.pending_list =>
                 {
-                    restore |= self.replace_thread_list(threads);
+                    let (position, removed_active) = self.remove_unlisted_threads(&threads);
+                    deleted_cursor = deleted_cursor.or(position);
+                    lost_focus |= removed_active;
+                    restore |= self.replace_thread_list(threads, window, cx);
                     rebuild = true;
                     check_folders = true;
                     true
@@ -43,32 +48,23 @@ impl WorkspaceView {
                 EngineEvent::ThreadSummaryChanged { summary }
                     if !self.shell.deleted.contains(&summary.info.id) =>
                 {
-                    self.permissions_in_summary(&summary);
-                    let resumed = summary.activity != ThreadActivity::Failed
-                        && self
-                            .tab_index(&summary.info.id)
-                            .is_some_and(|index| self.tabs[index].clear_save_failure());
-                    self.delegation_summary_changed(&summary);
+                    let resumed = self.observe_thread_summary(&summary, window, cx);
                     check_folders |= self
                         .summary(&summary.info.id)
                         .and_then(|row| row.working_directory.as_ref())
                         != summary.working_directory.as_ref();
-                    self.summary_for_actions(&summary, window, cx);
                     let applied = self.shell.apply_summary(summary);
                     rebuild |= applied == super::shell::Applied::Changed;
                     patched |= applied == super::shell::Applied::Patched;
                     applied != super::shell::Applied::Same || resumed
                 }
                 EngineEvent::ThreadDeleted { thread } => {
-                    self.dock.model_picks.remove(&thread);
-                    self.forget_questions(&thread);
-                    self.forget_rebind(&thread);
                     check_folders |= self
                         .summary(&thread)
                         .is_some_and(|row| row.working_directory.is_some());
                     deleted_cursor =
                         deleted_cursor.or_else(|| self.deleted_cursor_position(&thread));
-                    lost_focus |= self.remove_thread(&thread);
+                    lost_focus |= self.forget_deleted_thread(&thread);
                     rebuild = true;
                     true
                 }
@@ -110,6 +106,9 @@ impl WorkspaceView {
         if restore {
             self.restore_thread(window, cx);
         }
+        if let Some(index) = self.visible_thread_index() {
+            self.load_waiting_decisions(index);
+        }
         self.mark_active_read(window);
         if changed || (was_connected && self.conversation.disconnected) {
             self.queue_paint(window, cx);
@@ -143,17 +142,73 @@ impl WorkspaceView {
         }
     }
 
-    fn replace_thread_list(&mut self, threads: Vec<avcode_events::ThreadSummary>) -> bool {
+    fn remove_unlisted_threads(&mut self, threads: &[ThreadSummary]) -> (Option<usize>, bool) {
+        let listed: std::collections::HashSet<_> = threads.iter().map(|row| &row.info.id).collect();
+        let missing: std::collections::HashSet<_> = self
+            .shell
+            .summaries
+            .values()
+            .map(|summary| &summary.info.id)
+            .chain(self.tabs.iter().map(|tab| &tab.info.id))
+            .filter(|id| !listed.contains(id))
+            .cloned()
+            .collect();
+        let mut position = None;
+        let mut lost_focus = false;
+        for id in missing {
+            position = position.or_else(|| self.deleted_cursor_position(&id));
+            lost_focus |= self.forget_deleted_thread(&id);
+        }
+        (position, lost_focus)
+    }
+
+    fn forget_deleted_thread(&mut self, thread: &ThreadId) -> bool {
+        self.dock.model_picks.remove(thread);
+        self.forget_questions(thread);
+        self.forget_rebind(thread);
+        self.remove_thread(thread)
+    }
+
+    fn observe_thread_summary(
+        &mut self,
+        summary: &ThreadSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.waiting_decisions_changed(summary);
+        self.delegation_summary_changed(summary);
+        self.summary_for_actions(summary, window, cx);
+        summary.activity != ThreadActivity::Failed
+            && self
+                .tab_index(&summary.info.id)
+                .is_some_and(|index| self.tabs[index].clear_save_failure())
+    }
+
+    fn replace_thread_list(
+        &mut self,
+        threads: Vec<ThreadSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let first = !self.shell.loaded;
         self.pending_list = None;
         self.list_failed = false;
         self.shell.loaded = true;
+        for summary in &threads {
+            self.observe_thread_summary(summary, window, cx);
+            if summary.activity == ThreadActivity::Failed
+                && let Some(index) = self.tab_index(&summary.info.id)
+            {
+                self.tabs[index].end_unsaved_turn();
+            }
+        }
         self.shell.summaries.clear();
         self.shell.families.clear();
         self.shell.working.clear();
         for summary in threads {
             self.shell.apply_summary(summary);
         }
+        self.refresh_first_drafts(false, window, cx);
         first
     }
 
@@ -179,7 +234,7 @@ impl WorkspaceView {
             return open;
         };
         summary.mark_save_failed();
-        self.permissions_in_summary(&summary);
+        self.waiting_decisions_changed(&summary);
         self.shell.apply_summary(summary);
         true
     }
@@ -203,7 +258,10 @@ impl WorkspaceView {
         let mut tab = ThreadTab::new(info, prompt.is_none());
         if let Some(prompt) = prompt {
             tab.opening = true;
-            tab.draft = prompt.clone().into();
+            if stop.active() {
+                tab.draft = prompt.clone().into();
+                self.conversation.drafts.set(&id, tab.draft.clone());
+            }
             tab.submission.start(prompt, Some(request));
             if stop.active() {
                 tab.submission.keep_draft();
@@ -214,9 +272,8 @@ impl WorkspaceView {
         let index = self.insert_tab(tab);
         self.remember_new_thread();
         if let Some(place) = place.filter(|_| self.tabs[index].opening) {
-            self.conversation
-                .drafts
-                .start_first(&place, &id, self.tabs[index].draft.clone());
+            self.conversation.drafts.finish_start(&place, &id);
+            self.watch_draft_save(cx);
         }
         self.leave_new_thread();
         self.draft_input
@@ -303,8 +360,10 @@ impl WorkspaceView {
             }
             return true;
         }
-        if thread.is_some_and(|thread| self.finish_tool_content(thread, request, None, None))
-            || self.finish_delegation_command(thread, request, Some(kind))
+        if thread.is_some_and(|thread| {
+            self.reject_permission_read(thread, request)
+                || self.finish_tool_content(thread, request, None, None)
+        }) || self.finish_delegation_command(thread, request, Some(kind))
         {
             return true;
         }
@@ -320,6 +379,10 @@ impl WorkspaceView {
             return true;
         }
         if Some(request) == self.new_thread.pending() {
+            if let Some(place) = self.first_place() {
+                self.conversation.drafts.reject_start(&place);
+                self.watch_draft_save(cx);
+            }
             let scope = if self
                 .new_thread
                 .draft

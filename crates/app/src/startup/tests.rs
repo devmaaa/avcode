@@ -49,7 +49,10 @@ fn another_avcode_engine_leaves_the_database_untouched_and_retryable() {
     let database = data::database_path(directory.path());
     let first = open(directory.path(), false).ok().unwrap();
     let original = fs::read(&database).unwrap();
-    assert_eq!(open(directory.path(), false).err(), Some(Failure::Locked));
+    assert_eq!(
+        open(directory.path(), false).err(),
+        Some(Failure::AlreadyOpen)
+    );
     assert_eq!(fs::read(database).unwrap(), original);
     drop(first);
     assert!(open(directory.path(), false).is_ok());
@@ -77,4 +80,22 @@ fn unreadable_preferences_and_drafts_do_not_block_launch() {
         b"avcode preferences 77\nwidth\t"
     );
     assert_eq!(fs::read(drafts).unwrap(), [0xff, 0x00]);
+}
+
+#[test]
+fn a_second_app_cannot_create_or_migrate_drafts() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = data::database_path(directory.path());
+    let legacy = directory.path().join("drafts");
+    fs::write(legacy, "avcode drafts 1\n61\t6f6e65\n")?;
+    let (engine, _) =
+        avcode_engine::start(avcode_engine::EngineConfig::default().database_path(database))?;
+    assert_eq!(
+        open(directory.path(), false).err(),
+        Some(Failure::AlreadyOpen)
+    );
+    assert!(!directory.path().join("drafts.sqlite3").exists());
+    drop(engine);
+    assert!(open(directory.path(), false).is_ok());
+    Ok(())
 }

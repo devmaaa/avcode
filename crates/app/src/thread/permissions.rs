@@ -45,7 +45,6 @@ impl Thread {
             .or_default()
             .push(self.items.len());
         self.pending.insert(self.items.len());
-        self.permission_revision = self.last_seq;
         self.decisions.take();
         self.push(Item::Permission {
             id: id.clone(),
@@ -98,21 +97,6 @@ impl Thread {
         matching.saturating_sub(usize::from(this_matches))
     }
 
-    /// Older pages from this turn can still hold the named call or an early update.
-    pub(crate) fn permission_call_before_window(&self, id: &PermissionId) -> bool {
-        (self.permission_position(id).is_none() || self.pending_permission(id).is_some())
-            && self.turn_start.is_some_and(|start| {
-                matches!(
-                    self.items.get(start),
-                    Some(Item::HistoryNotice(super::replay::HistoryNotice::Continued))
-                )
-            })
-    }
-
-    pub(crate) fn permission_history_changed(&self, first: Seq) -> bool {
-        self.pending.iter().next().is_some() && self.permission_gap.is_some_and(|gap| gap >= first)
-    }
-
     /// A missing entry from this turn could contain an early input update.
     /// Gaps before its opening do not affect this request.
     pub(crate) fn permission_call_gap(&self, id: &PermissionId) -> bool {
@@ -159,7 +143,6 @@ impl Thread {
             return Applied::Skipped;
         }
         self.pending.remove(&index);
-        self.permission_revision = self.last_seq;
         self.decisions.take();
         *answer = Some(outcome.clone());
         *automatic = AutomaticPermission::new(by, outcome, options, self.mode.effective);
@@ -168,7 +151,6 @@ impl Thread {
 
     pub(super) fn settle_permissions(&mut self) {
         if !self.pending.is_empty() {
-            self.permission_revision = self.last_seq;
             self.decisions.take();
         }
         for index in std::mem::take(&mut self.pending) {

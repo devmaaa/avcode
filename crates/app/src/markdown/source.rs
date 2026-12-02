@@ -51,7 +51,7 @@ pub(super) fn user(text: &str) -> Cow<'_, str> {
         }
         if fenced.is_none() && !list && indented && !trimmed.trim().is_empty() {
             display.push_str(&text[unchanged..offset]);
-            display.push_str("&#160;");
+            display.push('\u{a0}');
             if indentation.starts_with('\t') {
                 display.push_str("   ");
             }
@@ -145,7 +145,7 @@ mod tests {
         let text = "\tindented prose\n    continued prose\n\n```rust\n    let x = 1;\n```\n";
         assert_eq!(
             user(text),
-            "&#160;   indented prose\n&#160;   continued prose\n\n```rust\n    let x = 1;\n```\n"
+            "\u{a0}   indented prose\n\u{a0}   continued prose\n\n```rust\n    let x = 1;\n```\n"
         );
         assert_eq!(user("- list\n  continuation"), "- list\n  continuation");
         assert_eq!(user("- list\n    continuation"), "- list\n    continuation");

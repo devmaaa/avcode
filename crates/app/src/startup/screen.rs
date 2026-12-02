@@ -23,7 +23,7 @@ impl Failure {
     /// person; damage or a missing folder is a failure.
     fn state(self) -> StateKind {
         match self {
-            Self::Locked | Self::Newer => StateKind::Attention,
+            Self::AlreadyOpen | Self::Locked | Self::Newer => StateKind::Attention,
             Self::Damaged | Self::Unavailable => StateKind::Failure,
         }
     }

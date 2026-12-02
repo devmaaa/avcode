@@ -210,6 +210,56 @@ fn catch_up(fixture: &mut Fixture) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn resynchronize_waiting_decisions(mode: ThemeMode) -> Result<()> {
+    let mut fixture = Fixture::with_config(
+        EngineConfig::default().script_delay_factor(0.),
+        size(px(960.), px(660.)),
+        mode,
+    )?;
+    let permission = fixture.start("permission", None)?;
+    fixture.prompt("Check a permission.")?;
+    let question = fixture.start("question-options", None)?;
+    fixture.prompt("Ask a question.")?;
+    let decisions = |view: &crate::view::WorkspaceView| {
+        view.thread_rows().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.summary.info.id == permission && !row.summary.pending_permissions.is_empty()
+            }) && rows.iter().any(|row| {
+                row.summary.info.id == question && !row.summary.pending_questions.is_empty()
+            })
+        })
+    };
+    fixture.wait("both waiting decisions", decisions)?;
+    let stale = fixture.read(|view| {
+        view.thread_rows()
+            .unwrap_or_default()
+            .iter()
+            .filter(|row| row.summary.info.id == permission || row.summary.info.id == question)
+            .map(|row| {
+                let mut summary = (*row.summary).clone();
+                summary.pending_permissions.clear();
+                summary.pending_questions.clear();
+                EngineEvent::ThreadSummaryChanged { summary }
+            })
+            .collect()
+    });
+    fixture.update(|view, window, cx| view.apply_batch(stale, window, cx))?;
+    if fixture.read(decisions) {
+        return Err("the test did not hide the summaries' decisions".into());
+    }
+    fixture.update(|view, window, cx| {
+        view.apply_batch(vec![EngineEvent::ThreadStreamLagged], window, cx);
+    })?;
+    fixture.wait("a fresh list and both replayed open threads", |view| {
+        view.sidebar_idle()
+            && decisions(view)
+            && [&permission, &question].into_iter().all(|id| {
+                view.snapshot_thread_tab(id)
+                    .is_some_and(|tab| !tab.history.recovering())
+            })
+    })
+}
+
 pub(super) fn history_markers(mode: ThemeMode) -> Result<()> {
     let mut call = ToolCall::new(
         ToolCallId::new("shortened"),

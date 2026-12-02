@@ -187,8 +187,8 @@ fn header(card: &Card<'_>, cx: &Context<WorkspaceView>) -> Div {
 
 /// What the question's peek strip says behind the front card.
 pub(crate) fn peek_text(tab: &crate::thread_tab::ThreadTab, id: &QuestionId) -> Option<String> {
-    let copy = tab.copy.borrow();
-    copy.pending_question(id)?;
+    tab.decisions
+        .position(&crate::thread::questions::DecisionId::Question(id.clone()))?;
     Some("Answer a question?".into())
 }
 

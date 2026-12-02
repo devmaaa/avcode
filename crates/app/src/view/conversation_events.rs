@@ -17,6 +17,29 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         match event {
+            EngineEvent::PermissionReview {
+                thread,
+                id,
+                seq,
+                request,
+                version,
+                other_waiting,
+                entries,
+            } => {
+                let Some(index) = self.tab_index(&thread) else {
+                    return false;
+                };
+                let applied = self.tabs[index].accept_permission_read(
+                    (&id, seq, request),
+                    version,
+                    other_waiting,
+                    &entries,
+                );
+                if applied {
+                    self.load_waiting_decisions(index);
+                }
+                applied
+            }
             EngineEvent::ToolContent {
                 thread,
                 seq,
@@ -60,15 +83,18 @@ impl WorkspaceView {
                 page,
             } => self.apply_replay_page(thread, request, page, window, cx),
             EngineEvent::ThreadStreamLagged => {
+                self.pending_list = None;
+                self.refresh_threads();
+                let request = self.request_id();
+                self.send_command(avcode_events::Command::ListHarnessCatalogues { request });
                 for tab in &mut self.tabs {
                     tab.history.lagged();
                     tab.tool_review.borrow_mut().interrupted();
-                    for input in tab.permission_inputs.values_mut() {
-                        input.interrupted();
-                    }
+                    tab.invalidate_permission_reads();
                 }
-                if let Some(index) = self.visible_thread_index() {
+                for index in 0..self.tabs.len() {
                     self.recover_thread(index);
+                    self.load_waiting_decisions(index);
                 }
                 self.load_attention_reviews(cx);
                 true
@@ -118,7 +144,6 @@ impl WorkspaceView {
         if !self.tabs[index].receive_page(request, page, |command| commands.push(command)) {
             return rebound;
         }
-        self.permission_history_applied(&thread);
         if self
             .summary(&thread)
             .is_some_and(|summary| summary.activity == avcode_events::ThreadActivity::Failed)
@@ -241,14 +266,7 @@ impl WorkspaceView {
         for entry in entries {
             changed |= tab.apply_live(entry, |command| commands.push(command));
         }
-        let permission_stale = {
-            let tab = &self.tabs[index];
-            let copy = tab.copy.borrow();
-            (copy.pending().next().is_some() && !tab.history.is_current(copy.last_seq()))
-                || entries
-                    .first()
-                    .is_some_and(|entry| copy.permission_history_changed(entry.seq))
-        };
+        let permission_stale = self.tabs[index].observe_permission_changes(entries);
         self.thread_entries_applied(index, thread, commands);
         self.focus_delegated_permission(thread, window, cx);
         let visible = rebound
@@ -266,15 +284,13 @@ impl WorkspaceView {
         thread: &ThreadId,
         commands: Vec<avcode_events::Command>,
     ) {
-        self.permissions_in_copy(index);
-        self.questions_in_copy(index);
         if let Some(mode) = self.tabs[index].copy.borrow().waiting_mode() {
             self.shell.waiting_modes.insert(thread.clone(), mode);
         } else {
             self.shell.waiting_modes.remove(thread);
         }
         self.recover_thread(index);
-        self.load_decision_history(index);
+        self.load_waiting_decisions(index);
         for command in commands {
             self.send_command(command);
         }
@@ -289,7 +305,10 @@ impl WorkspaceView {
 
     pub(super) fn recover_thread(&mut self, index: usize) {
         let tab = &self.tabs[index];
-        if self.visible_thread_index() != Some(index) && !self.attention_follows(&tab.info.id) {
+        if !tab.history.recovering()
+            && self.visible_thread_index() != Some(index)
+            && !self.attention_follows(&tab.info.id)
+        {
             return;
         }
         if tab.replay == Replay::Ready && tab.history.recover(tab.copy.borrow().last_seq()) {
@@ -405,7 +424,7 @@ impl WorkspaceView {
         true
     }
 
-    fn set_thread_draft(
+    pub(super) fn set_thread_draft(
         &mut self,
         index: usize,
         text: SharedString,
@@ -419,6 +438,7 @@ impl WorkspaceView {
                 .update(cx, |input, cx| input.set_value(text, window, cx));
         }
         self.save_draft(index);
+        self.watch_draft_save(cx);
     }
 
     fn stop_accepted(&mut self, thread: Option<&ThreadId>, request: RequestId) -> bool {

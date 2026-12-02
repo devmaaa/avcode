@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use super::Result;
 use crate::markdown::literal;
-use crate::markdown::snapshot_stream::{Probe, probe};
+use crate::markdown::snapshot_stream::{self, Probe, probe};
 use crate::markdown::stream_replies as replies;
 use crate::theme;
 
@@ -27,14 +27,35 @@ const WIDTH: f32 = 560.;
 struct Host {
     probe: Probe,
     cold: Option<Entity<TextViewState>>,
+    enable_raw_html: bool,
+    tool: Option<String>,
 }
 
 impl Render for Host {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
-        let streamed = self.probe.draw(cx);
-        let cold = self.cold.as_ref().map(|state| self.probe.cold(state, cx));
-        div().size_full().bg(background).p(px(16.)).child(
+        let body = div().size_full().bg(background).p(px(16.));
+        if let Some(tool) = &self.tool {
+            return body
+                .child(div().w(px(WIDTH)).child(crate::markdown::tool_text(
+                    "literal-tool-output",
+                    tool,
+                    None,
+                    window,
+                    cx,
+                )))
+                .into_any_element();
+        }
+        let streamed = self.probe.draw(window, cx);
+        let cold = self.cold.as_ref().map(|state| {
+            let view = self.probe.cold(state, cx);
+            if self.enable_raw_html {
+                view.markdown_raw_html(true)
+            } else {
+                view
+            }
+        });
+        body.child(
             v_flex()
                 .w(px(WIDTH))
                 .child(div().id("streamed").test_support().child(streamed))
@@ -48,6 +69,7 @@ impl Render for Host {
                         .child(cold)
                 })),
         )
+        .into_any_element()
     }
 }
 
@@ -71,7 +93,12 @@ impl Window2 {
         });
         let window = cx.open_window(size(px(2. * WIDTH + 128.), px(900.)), |_, cx| {
             let probe = probe(cx);
-            cx.new(|_| Host { probe, cold: None })
+            cx.new(|_| Host {
+                probe,
+                cold: None,
+                enable_raw_html: false,
+                tool: None,
+            })
         })?;
         Ok(Self {
             cx,
@@ -213,13 +240,142 @@ fn check_reply(window: &mut Window2, reply: &str) -> Result<()> {
 /// The streaming views lay out as one text view at every state.
 pub(super) fn check() -> Result<()> {
     let mut window = Window2::open(ThemeMode::Light)?;
+    final_cuts(&mut window)?;
+    bounded_work(&mut window)?;
+    raw_html_is_disabled(&mut window)?;
     for reply in replies::SHORT {
         check_reply(&mut window, reply).map_err(|error| format!("{reply:?}: {error}"))?;
     }
     check_reply(&mut window, &replies::long())?;
     html_is_drawn_as_written(&mut window)?;
+    tool_html_is_literal(&mut window)?;
     pictures()?;
     log::info!("markdown stream checks passed");
+    Ok(())
+}
+
+fn tool_html_is_literal(window: &mut Window2) -> Result<()> {
+    let source = "<a title=\"**attribute**\">tool</a> <!-- `comment` --> &#169;\n\n";
+    for extra in [0, 160] {
+        let written = format!("{source}{}", "next\n".repeat(extra));
+        let escaped = literal::source(&written);
+        window.host(|host, _| host.tool = Some(written.clone()))?;
+        window.frame()?;
+        let actual = window.cx.capture_screenshot(window.window.into())?;
+        window.host(|host, _| host.tool = Some(escaped.into_owned()))?;
+        window.frame()?;
+        let expected = window.cx.capture_screenshot(window.window.into())?;
+        window.host(|host, _| host.tool = None)?;
+        if actual != expected {
+            return Err(
+                format!("tool Markdown with {extra} added lines changed literal HTML").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn bounded_work(window: &mut Window2) -> Result<()> {
+    let fence = format!("\x60\x60\x60text\n{}", "a".repeat(24 * 1024 - 8));
+    let heading = "# Heading with &amp; and several words in it.\n\n";
+    for (label, reply, stride) in [
+        ("open fence", fence, 48),
+        ("headings", heading.repeat(1_000), heading.len()),
+    ] {
+        window.host(|host, cx| {
+            host.probe = probe(cx);
+            snapshot_stream::start(cx);
+        })?;
+        let mut max_layouts = 0;
+        let mut layouts = 0;
+        for at in (stride..=reply.len()).step_by(stride) {
+            window.feed(&reply[..at], true)?;
+            let total = window.host(|_, cx| snapshot_stream::work(cx).layouts)?;
+            max_layouts = max_layouts.max(total - layouts);
+            layouts = total;
+        }
+        let work = window.host(|_, cx| snapshot_stream::work(cx))?;
+        let bytes = reply.len();
+        log::info!(
+            "{label}: {bytes} source bytes, {work:?}, at most {max_layouts} layout requests per chunk"
+        );
+        if work.stream_parse > 5 * bytes
+            || work.view_input > 9 * bytes
+            || work.layout > 20 * bytes
+            || max_layouts > 16
+        {
+            return Err(format!("{label}: repeated work for {bytes} bytes: {work:?}").into());
+        }
+    }
+    Ok(())
+}
+
+fn raw_html_is_disabled(window: &mut Window2) -> Result<()> {
+    let written = "Before <b>raw tag</b> <!-- raw comment --> after.";
+    for raw_html in [false, true] {
+        window.host(|host, cx| {
+            host.probe = probe(cx);
+            host.enable_raw_html = raw_html;
+            // The input reaches decoration unescaped so it exercises the guard.
+            host.cold = Some(cx.new(|cx| TextViewState::markdown(written, cx)));
+        })?;
+        window.frames()?;
+        let drawn = window.host(|host, cx| {
+            host.enable_raw_html = false;
+            host.cold
+                .take()
+                .map(|cold| cold.read(cx).rendered_text().as_str().to_owned())
+        })?;
+        let literal = drawn.as_deref().map(str::trim_end) == Some(written);
+        if literal == raw_html {
+            return Err(
+                format!("raw HTML override {raw_html} drew {drawn:?} for {written:?}").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn final_cuts(window: &mut Window2) -> Result<()> {
+    for reply in std::iter::once("[x][r&copy;]\n\n> quote\n\n[r&copy;]: /url".to_owned())
+        .chain((0..4).map(|n| format!(
+            "[label &amp;][r{n}&#169;] and [^n{n}].\n\n> *note*\n\n[r{n}&#169;]: /url-{n}\n\n[^n{n}]: \x60&lt;\x60 **footnote**."
+        )))
+    {
+        window.host(|host, cx| host.probe = probe(cx))?;
+        window.host(|host, cx| {
+            snapshot_stream::start(cx);
+            let display = literal::source(&reply);
+            host.cold = Some(cx.new(|cx| TextViewState::markdown(&display, cx)));
+        })?;
+        window.frames()?;
+        let (cold, cold_links) = window.host(|host, cx| {
+            let text = host.cold.as_ref().map(|state| state.read(cx).rendered_text().as_str().to_owned());
+            host.cold = None;
+            (text.unwrap_or_default(), snapshot_stream::links(cx))
+        })?;
+        if !cold_links.iter().any(|link| link.starts_with('/')) {
+            return Err(format!("the cold view drew {cold:?} with {cold_links:?} for {reply:?}").into());
+        }
+        for cut in 0..=reply.len() {
+            if !reply.is_char_boundary(cut) {
+                continue;
+            }
+            window.host(|host, cx| host.probe = probe(cx))?;
+            window.feed(&reply[..cut], true)?;
+            window.feed(&reply, true)?;
+            window.host(|_, cx| snapshot_stream::start(cx))?;
+            window.feed(&reply, false)?;
+            let (streamed, links) = window.host(|host, cx| {
+                (host.probe.rendered(cx), snapshot_stream::links(cx))
+            })?;
+            if streamed != cold || links != cold_links {
+                return Err(format!(
+                    "cut {cut} of {reply:?} drew {streamed:?} and {links:?}; cold drew {cold:?} and {cold_links:?}"
+                ).into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -243,6 +399,15 @@ fn html_is_drawn_as_written(window: &mut Window2) -> Result<()> {
                 "<i>x</i> &copy;",
                 "<br> &gt;",
                 "<em>quoted</em> &amp; <!-- c -->",
+            ][..],
+        ),
+        (
+            "<!-- **comment** --> and **ordinary emphasis**\n\n> <a title=\"**quote**\">x</a>\n\n- <i title=\"_list_\">y</i>\n\n| <s title=\"`table`\">z</s> | &copy; |\n| --- | --- |",
+            &[
+                "<!-- **comment** --> and ordinary emphasis",
+                "<a title=\"**quote**\">x</a>",
+                "<i title=\"_list_\">y</i>",
+                "<s title=\"`table`\">z</s> &copy;",
             ][..],
         ),
     ] {

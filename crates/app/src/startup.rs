@@ -18,6 +18,7 @@ mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
+    AlreadyOpen,
     Locked,
     Damaged,
     Newer,
@@ -33,7 +34,8 @@ impl Failure {
             .and_then(|error| error.downcast_ref::<DatabaseOpenError>())
             .map(|error| error.kind)
         {
-            Some(DatabaseOpenFailure::AlreadyRunning | DatabaseOpenFailure::Locked) => Self::Locked,
+            Some(DatabaseOpenFailure::AlreadyRunning) => Self::AlreadyOpen,
+            Some(DatabaseOpenFailure::Locked) => Self::Locked,
             Some(DatabaseOpenFailure::NewerSchema { .. }) => Self::Newer,
             Some(DatabaseOpenFailure::Damaged) => Self::Damaged,
             _ => Self::Unavailable,
@@ -42,6 +44,10 @@ impl Failure {
 
     fn words(self) -> (&'static str, &'static str) {
         match self {
+            Self::AlreadyOpen => (
+                "avcode is already open with this data",
+                "Your threads and drafts are unavailable here. Close the other window, then try again.",
+            ),
             Self::Locked => (
                 "Another app is using the thread database",
                 "Close the app using this database, then try again.",
@@ -72,12 +78,16 @@ struct Started {
 fn open(directory: &Path, harnesses: bool) -> Result<Started, Failure> {
     let open = || {
         let data = data::local_config(directory, harnesses)?;
-        let (engine, events) = avcode_engine::start(data.engine)?;
+        let (mut engine, events) = avcode_engine::start(data.engine)?;
+        let lease = engine
+            .take_data_folder_lease()
+            .ok_or_else(|| io::Error::other("the data folder has no owner lock"))?;
+        let drafts = crate::composer::drafts::DraftFile::open(&directory.join("drafts"), lease)?;
         Ok(Started {
             engine,
             events,
             preferences: data.preferences,
-            drafts: data.drafts,
+            drafts,
         })
     };
     open().map_err(|error| {
@@ -206,7 +216,7 @@ impl StartupView {
                         window,
                         cx,
                     );
-                    view.use_drafts(started.drafts, cx);
+                    view.use_drafts(started.drafts);
                     view
                 });
                 WorkspaceView::observe_appearance(&view, window);

@@ -12,6 +12,45 @@ use crate::theme::scale::{border, control, icon, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind, SurfaceRole};
 
 impl WorkspaceView {
+    pub(super) fn draft_store_notice(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let drafts = &self.conversation.drafts;
+        if !drafts.failed() {
+            return None;
+        }
+        let text = if drafts.unreadable() {
+            "Saved drafts are unavailable. Retry to open them."
+        } else {
+            "Couldn’t save your drafts. Unsaved edits are held in avcode."
+        };
+        let failure = Palette::of(cx).state.tone(StateKind::Failure);
+        let retry = Button::new("retry-drafts")
+            .small()
+            .label("Retry")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.retry_draft_store(window, cx);
+            }));
+        let retry = texture_button::adopt("retry-drafts", retry, Tone::Raised, radius::SM, cx);
+        Some(
+            banner(
+                message(text.into(), failure.mark.into(), failure.foreground.into()),
+                [retry.into_any_element()],
+            )
+            .id("draft-store-failure")
+            .test_support()
+            .role(Role::Alert)
+            .flex_none()
+            .px(space::MD)
+            .py(space::XXS)
+            .bg(failure.background)
+            .border_b(border::hairline(window.scale_factor()))
+            .border_color(failure.border),
+        )
+    }
+
     pub(super) fn shell_notice(
         &self,
         window: &Window,

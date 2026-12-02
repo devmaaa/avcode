@@ -59,6 +59,11 @@ struct Recovery {
 }
 
 impl History {
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn snapshot_entries(&self) -> Vec<ThreadLogEntry> {
+        self.archive.snapshot_entries()
+    }
+
     pub(crate) fn has_older(&self) -> bool {
         self.older.is_some()
     }
@@ -87,14 +92,6 @@ impl History {
             Some((_, PageKind::Older | PageKind::Newer | PageKind::Around(_)))
         ) {
             self.pending = None;
-        }
-    }
-
-    pub(crate) fn live_has_older(&self) -> bool {
-        if self.detached() {
-            self.archive.first().is_some_and(|first| first > Seq::FIRST)
-        } else {
-            self.has_older()
         }
     }
 
@@ -153,7 +150,6 @@ impl History {
         (archive.first(), archive.last(), archive.size())
     }
 
-    #[cfg(feature = "snapshots")]
     pub(crate) fn recovering(&self) -> bool {
         self.recovery.is_some() || self.lagged
     }

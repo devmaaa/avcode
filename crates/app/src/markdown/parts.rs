@@ -94,6 +94,9 @@ impl Parts {
     /// Counts one more line, or starts a new part before it. Returns false
     /// when only an unfinished line within the budget is left.
     fn step(&mut self, text: &str) -> bool {
+        if self.position == text.len() {
+            return false;
+        }
         let start = self.part_start();
         // A line break past the part's budget changes nothing: the line
         // does not fit either way. Looking no further keeps a long line from

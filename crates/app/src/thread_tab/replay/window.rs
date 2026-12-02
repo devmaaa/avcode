@@ -155,6 +155,13 @@ impl HistoryWindow {
             .flat_map(|page| records(page.entries.iter(), page.gaps.iter().copied()))
     }
 
+    #[cfg(feature = "snapshots")]
+    pub(super) fn snapshot_entries(&self) -> Vec<ThreadLogEntry> {
+        self.logs()
+            .flat_map(|page| page.entries.iter().cloned())
+            .collect()
+    }
+
     fn logs(&self) -> impl Iterator<Item = &ThreadLogPage> {
         self.pages
             .iter()

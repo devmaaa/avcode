@@ -71,7 +71,9 @@ pub(super) fn verify() -> Result<()> {
     let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let folder = std::env::temp_dir().join(format!("avcode-shell-startup-{unique}"));
     fs::create_dir(&folder)?;
-    let result = damaged_retry(&folder).and_then(|()| locked_retry(&folder.join("locked")));
+    let result = damaged_retry(&folder)
+        .and_then(|()| locked_retry(&folder.join("locked")))
+        .and_then(|()| drafts_retry(&folder.join("drafts")));
     let cleanup = fs::remove_dir_all(folder);
     result.and_then(|()| Ok(cleanup?))
 }
@@ -104,12 +106,49 @@ fn locked_retry(folder: &Path) -> Result<()> {
     let original = fs::read(&database)?;
     let mut cx = headless(ThemeMode::Dark);
     let window = mount(folder, &mut cx)?;
-    assert_failure("Another app is using the thread database", window, &mut cx)?;
+    assert_failure("avcode is already open with this data", window, &mut cx)?;
     if fs::read(&database)? != original {
         return Err("opening a locked database changed its bytes".into());
     }
     drop(holder);
     click_retry(window, &mut cx)
+}
+
+fn drafts_retry(folder: &Path) -> Result<()> {
+    fs::create_dir(folder)?;
+    let database = folder.join("drafts.sqlite3");
+    fs::create_dir(&database)?;
+    let mut cx = headless(ThemeMode::Light);
+    let window = mount(folder, &mut cx)?;
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        if window.try_find("draft-store-failure").is_none() {
+            return Err("a failed draft store did not show Retry".into());
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+
+    fs::remove_dir(&database)?;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("retry-drafts", cx);
+        window.render_frame(cx);
+        if window.try_find("draft-store-failure").is_some() {
+            return Err("Retry did not reopen the draft store".into());
+        }
+        window.press("cmd-n", cx);
+        window.render_frame(cx);
+        window.input("A draft immediately before closing.", cx);
+        window.press("escape", cx);
+        let sqlite = rusqlite::Connection::open(database)?;
+        let value: String = sqlite.query_row("SELECT value FROM drafts", [], |row| row.get(0))?;
+        if !value.ends_with("\nA draft immediately before closing.") {
+            return Err("closing New Thread before the save interval lost the edit".into());
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    log::info!("Draft Retry reopened the store and closing New Thread saved its edit");
+    Ok(())
 }
 
 fn mount(folder: &Path, cx: &mut HeadlessAppContext) -> Result<WindowHandle<base::Root>> {

@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, time::Instant};
 
-use avcode_events::{PermissionId, PermissionTarget, ToolCall, ToolCallContent, ToolKind};
+use avcode_events::{PermissionId, PermissionTarget, Seq, ToolCall, ToolCallContent, ToolKind};
 
 use crate::thread::{Item, Thread};
 
@@ -24,6 +24,23 @@ pub(crate) struct Review {
 }
 
 impl Review {
+    pub(crate) fn unavailable(title: &str, loading: bool) -> Self {
+        let mut details = review_details(None, None, None);
+        details.title = Some(super::visible_label(title).into_owned());
+        Self {
+            details,
+            kind: None,
+            other_waiting: 0,
+            version: None,
+            call: if loading {
+                Call::Loading
+            } else {
+                Call::Unknown
+            },
+            input: Input::Whole,
+        }
+    }
+
     pub(crate) fn version(&self) -> Option<Version> {
         self.version
     }
@@ -61,18 +78,28 @@ impl Review {
 #[derive(Clone, Copy)]
 pub(crate) enum History {
     Current,
-    Loading,
     Unavailable,
 }
 
 /// Build the exact material to display and classify the same material. A
 /// read-back replaces only the fields it restored. A delegated launch is
 /// described by its request event, which carries the actual assignment.
+#[cfg(test)]
 pub(crate) fn review(
     thread: &Thread,
     id: &PermissionId,
     history: History,
     loaded: Option<&FullInput>,
+) -> Option<Review> {
+    review_evidence(thread, id, history, loaded, None)
+}
+
+pub(crate) fn review_evidence(
+    thread: &Thread,
+    id: &PermissionId,
+    history: History,
+    loaded: Option<&FullInput>,
+    authority: Option<(Seq, usize)>,
 ) -> Option<Review> {
     let Item::Permission {
         grant,
@@ -98,9 +125,14 @@ pub(crate) fn review(
     } else {
         review_details(call, grant.as_deref(), target.as_ref())
     };
-    let waiting = grant
-        .as_deref()
-        .map_or(0, |key| thread.other_requests_for_grant(id, key));
+    let waiting = authority.map_or_else(
+        || {
+            grant
+                .as_deref()
+                .map_or(0, |key| thread.other_requests_for_grant(id, key))
+        },
+        |(_, waiting)| waiting,
+    );
     if let Some(key) = grant {
         details.scope = Some(super::grant::scope(key).words(waiting));
     }
@@ -115,6 +147,7 @@ pub(crate) fn review(
     // The source digest includes immutable saved-entry references. Formatting
     // can make distinct inputs look the same, such as a spelled-out control code.
     let version = Version::of(&(
+        authority,
         tool.map(|(position, call)| {
             (
                 position,
@@ -138,7 +171,6 @@ pub(crate) fn review(
         (subagent, requester),
     ));
     let call_fact = match history {
-        History::Loading => Call::Loading,
         History::Unavailable => Call::Unknown,
         History::Current if thread.permission_call_gap(id) || version.is_none() => Call::Unknown,
         History::Current => match call {

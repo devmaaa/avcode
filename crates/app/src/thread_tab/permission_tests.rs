@@ -1,282 +1,142 @@
-//! The thread tab's facts for the permission rule, on paged replay.
+//! The app accepts evidence only for the waiting request and its current receipt.
+
+use std::time::Instant;
 
 use avcode_events::{
-    DriverSpec, PermissionId, PermissionOption, PermissionOptionId, PermissionOptionKind,
-    PermissionTarget, RequestId, Seq, ThreadEvent, ThreadId, ThreadInfo, ThreadLogEntry,
-    ThreadLogPage, ToolCall, ToolCallId, ToolKind, ToolPayload,
+    DriverSpec, PendingPermissionSummary, PermissionId, RequestId, Seq, ThreadEvent, ThreadId,
+    ThreadInfo, ThreadLogEntry, ThreadSummary, ToolCall, ToolCallId, ToolCallUpdate, ToolKind,
 };
 
-use super::{PageKind, ThreadTab};
-use crate::permission::allow_rule::{Blocked, Shown};
+use super::ThreadTab;
+use crate::permission::allow_rule::{Blocked, Presentation, SETTLING_TIME, Shown};
 
 fn entry(seq: u64, event: ThreadEvent) -> ThreadLogEntry {
     ThreadLogEntry {
         seq: Seq(seq),
-        time_ms: seq * 10,
+        time_ms: seq,
         event,
     }
 }
 
-fn request(seq: u64) -> ThreadLogEntry {
-    let option = |id: &str, kind| PermissionOption {
-        id: PermissionOptionId::new(id),
-        label: id.into(),
-        kind,
-    };
-    entry(
-        seq,
-        ThreadEvent::PermissionRequest {
-            id: PermissionId::new("write"),
-            tool_call: ToolCallId::new("write"),
-            options: vec![
-                option("allow", PermissionOptionKind::AllowOnce),
-                option("deny", PermissionOptionKind::RejectOnce),
-            ],
-            grant: None,
-            subagent: None,
-            // A short typed path: the strip could show it on one line.
-            target: Some(PermissionTarget::Path {
-                path: "a.rs".into(),
-            }),
+fn tab() -> (ThreadTab, PermissionId, ToolCallId) {
+    let info = ThreadInfo {
+        id: ThreadId::new("waiting"),
+        parent: None,
+        driver: DriverSpec::Scripted {
+            script: "permission".into(),
         },
-    )
-}
-
-/// The write whose input was left out of its log entry for size.
-fn omitted_call(seq: u64) -> ThreadLogEntry {
-    let mut call = ToolCall::new(ToolCallId::new("write"), "Write a.rs", ToolKind::Edit);
-    call.payload = ToolPayload {
-        raw_input_bytes: Some(70_000),
-        raw_input_at: Some(Seq(seq)),
-        ..ToolPayload::default()
     };
-    entry(seq, ThreadEvent::ToolCall(call))
+    let id = PermissionId::new("p400");
+    let tool = ToolCallId::new("read");
+    let mut summary = ThreadSummary::new(info.clone(), "Waiting".into(), 0);
+    summary.pending_permissions.push(PendingPermissionSummary {
+        id: id.clone(),
+        tool_call: tool.clone(),
+        seq: Seq(400),
+        title: "List the folder".into(),
+        options: Vec::new(),
+        subagent: None,
+    });
+    let mut tab = ThreadTab::new(info, false);
+    tab.update_waiting(&summary);
+    (tab, id, tool)
 }
 
-fn page(entries: Vec<ThreadLogEntry>, older_before: Option<u64>) -> ThreadLogPage {
-    ThreadLogPage {
-        entries,
-        older_before: older_before.map(Seq),
-        turn_started_before: older_before.map(|_| Seq(1)),
-        turn_open_after: Some(Seq(1)),
-        gaps: Vec::new(),
-    }
-}
-
-fn tab() -> ThreadTab {
-    ThreadTab::new(
-        ThreadInfo {
-            id: ThreadId::new("paged"),
-            parent: None,
-            driver: DriverSpec::Scripted {
-                script: "permission".into(),
+fn evidence(id: &PermissionId, tool: &ToolCallId) -> Vec<ThreadLogEntry> {
+    let mut call = ToolCall::new(tool.clone(), "List the folder", ToolKind::Execute);
+    call.raw_input = Some(r#"{"command":"ls"}"#.into());
+    vec![
+        entry(3, ThreadEvent::ToolCall(call)),
+        entry(
+            400,
+            ThreadEvent::PermissionRequest {
+                id: id.clone(),
+                tool_call: tool.clone(),
+                options: Vec::new(),
+                grant: None,
+                subagent: None,
+                target: None,
             },
-        },
-        false,
-    )
-}
-
-fn blocked(tab: &ThreadTab) -> Option<Blocked> {
-    tab.permission_review(&PermissionId::new("write"))
-        .unwrap()
-        .blocked_as(Shown::Whole)
-}
-
-#[test]
-fn a_request_whose_call_is_in_an_unloaded_page_cannot_be_allowed() {
-    let mut tab = tab();
-    tab.prepare_page(RequestId(1), PageKind::Newest);
-    tab.receive_page(Some(RequestId(1)), page(vec![request(3)], Some(3)), |_| {});
-    let id = PermissionId::new("write");
-    assert!(tab.running());
-    assert!(tab.permission_needs_history(&id));
-    assert_eq!(blocked(&tab), Some(Blocked::CallLoading));
-
-    tab.prepare_page(RequestId(2), PageKind::Older);
-    tab.receive_page(
-        Some(RequestId(2)),
-        page(
-            vec![
-                entry(1, ThreadEvent::UserMessage { text: "Go".into() }),
-                omitted_call(2),
-            ],
-            None,
         ),
-        |_| {},
-    );
-    assert!(!tab.permission_needs_history(&id));
-    // Loaded, but its input still has to be read back before Allow.
-    assert_eq!(blocked(&tab), Some(Blocked::InputElsewhere));
-}
-
-#[test]
-fn a_call_absent_from_the_whole_log_or_behind_a_gap_is_unknown() {
-    let mut tab = tab();
-    tab.apply_live(
-        &entry(1, ThreadEvent::UserMessage { text: "Go".into() }),
-        |_| {},
-    );
-    tab.apply_live(&request(2), |_| {});
-    assert_eq!(blocked(&tab), Some(Blocked::CallUnknown));
-
-    let mut tab = self::tab();
-    let mut call = ToolCall::new(ToolCallId::new("write"), "Write a.rs", ToolKind::Edit);
-    call.raw_input = Some(r#"{"file_path":"a.rs","content":"done"}"#.into());
-    for event in [
-        ThreadEvent::UserMessage { text: "Go".into() },
-        ThreadEvent::ToolCall(call),
     ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, event)| entry(index as u64 + 1, event))
-    {
-        tab.apply_live(&event, |_| {});
-    }
-    tab.apply_live(&request(3), |_| {});
-    assert_eq!(blocked(&tab), None);
-    let id = PermissionId::new("write");
+}
+
+#[test]
+fn permission_remains_in_the_deck_while_evidence_is_missing() {
+    let (mut tab, id, _) = tab();
+    assert_eq!(tab.decisions.order().len(), 1);
+    assert_eq!(tab.permission_read_needed(&id), Some(Seq(400)));
     assert_eq!(
-        tab.permission_review(&id)
-            .unwrap()
-            .blocked_as(Shown::Shortened),
-        Some(Blocked::Shortened)
+        tab.permission_review(&id).unwrap().blocked_as(Shown::Whole),
+        Some(Blocked::CallLoading)
     );
+    tab.begin_permission_read(&id, RequestId(1));
+    assert!(tab.reject_permission_read(RequestId(1)));
     assert_eq!(
-        tab.permission_review(&id).unwrap().blocked_as(Shown::No),
-        Some(Blocked::NotShown)
+        tab.permission_review(&id).unwrap().blocked_as(Shown::Whole),
+        Some(Blocked::CallUnknown)
     );
-    // An update of the call could be in an entry that cannot be read.
-    tab.apply_live(&entry(4, ThreadEvent::LogEntryUnreadable), |_| {});
-    assert_eq!(blocked(&tab), Some(Blocked::CallUnknown));
+    assert_eq!(tab.decisions.order().len(), 1);
 }
 
 #[test]
-fn a_seen_request_waits_for_an_observed_forward_gap() {
-    for (native, delegated) in [(false, false), (true, false), (false, true)] {
-        let mut tab = tab();
-        if delegated {
-            tab.info.parent = Some(ThreadId::new("parent"));
-        }
-        let item = |item: avcode_events::NativeSubagentItem| -> ThreadEvent {
-            if native {
-                ThreadEvent::NativeSubagentEntry {
-                    id: "native".into(),
-                    item,
-                    owning_turn_start: Some(Seq(1)),
-                }
-            } else {
-                item.into()
-            }
-        };
-        let mut call = ToolCall::new(ToolCallId::new("write"), "Write a.rs", ToolKind::Edit);
-        call.raw_input = Some(r#"{"file_path":"a.rs","content":"first"}"#.into());
-        let mut decision = request(3);
-        if let ThreadEvent::PermissionRequest { subagent, .. } = &mut decision.event {
-            *subagent = native.then(|| "native".into());
-        }
-        tab.apply_live(
-            &entry(1, ThreadEvent::UserMessage { text: "Go".into() }),
-            |_| {},
-        );
-        tab.apply_live(
-            &entry(2, item(avcode_events::NativeSubagentItem::ToolCall(call))),
-            |_| {},
-        );
-        tab.apply_live(&decision, |_| {});
-        assert_eq!(blocked(&tab), None);
-        let update = avcode_events::ToolCallUpdate::new(ToolCallId::new("write"))
-            .content(vec![avcode_events::ToolCallContent::Unknown]);
-        tab.apply_live(
-            &entry(
-                5,
-                item(avcode_events::NativeSubagentItem::ToolCallUpdate(update)),
-            ),
-            |_| {},
-        );
-        tab.prepare_page(RequestId(2), PageKind::CatchUp);
-        assert_eq!(
-            blocked(&tab),
-            Some(Blocked::CallLoading),
-            "native={native}, delegated={delegated}"
-        );
-    }
+fn a_new_input_invalidates_the_old_receipt_and_requires_a_new_presentation() {
+    let (mut tab, id, tool) = tab();
+    let mut entries = evidence(&id, &tool);
+    let now = Instant::now();
+    tab.begin_permission_read(&id, RequestId(1));
+    assert!(tab.accept_permission_read((&id, Seq(400), RequestId(1)), Some(Seq(400)), 0, &entries));
+    let review = tab.permission_review(&id).unwrap();
+    let shown = review.present(None, Presentation::new(true, true), now);
+    assert_eq!(review.blocked(shown, now + SETTLING_TIME), None);
+
+    let mut update = ToolCallUpdate::new(tool);
+    update.raw_input = Some(r#"{"command":"pwd"}"#.into());
+    entries.push(entry(5000, ThreadEvent::ToolCallUpdate(update)));
+    assert!(tab.observe_permission_changes(&entries[2..]));
+    tab.begin_permission_read(&id, RequestId(2));
+    assert!(!tab.accept_permission_read(
+        (&id, Seq(400), RequestId(1)),
+        Some(Seq(400)),
+        0,
+        &entries
+    ));
+    assert!(!tab.accept_permission_read(
+        (&id, Seq(401), RequestId(2)),
+        Some(Seq(5000)),
+        0,
+        &entries
+    ));
+    assert!(tab.accept_permission_read(
+        (&id, Seq(400), RequestId(2)),
+        Some(Seq(5000)),
+        0,
+        &entries
+    ));
+
+    let review = tab.permission_review(&id).unwrap();
+    assert_eq!(review.details.target, "pwd");
+    assert_eq!(
+        review.blocked(shown, now + SETTLING_TIME),
+        Some(Blocked::Changed)
+    );
+    let shown = review.present(shown, Presentation::new(true, true), now);
+    assert_eq!(review.blocked(shown, now + SETTLING_TIME), None);
 }
 
 #[test]
-fn only_gaps_that_can_affect_the_waiting_call_block_it() {
-    for gap in [1, 3, 6] {
-        let mut tab = tab();
-        let mut call = ToolCall::new(ToolCallId::new("write"), "Write a.rs", ToolKind::Edit);
-        call.raw_input = Some(r#"{"file_path":"a.rs","content":"complete"}"#.into());
-        let mut source = page(
-            vec![
-                entry(2, ThreadEvent::UserMessage { text: "Go".into() }),
-                entry(4, ThreadEvent::ToolCall(call)),
-                request(5),
-            ],
-            None,
-        );
-        // Fill both sequence slots around the call. Exactly one is a gap.
-        for seq in [1, 3, 6] {
-            if seq == gap {
-                source.gaps.push(avcode_events::ReplayGap {
-                    first: Seq(seq),
-                    last: Seq(seq),
-                });
-            } else {
-                source
-                    .entries
-                    .push(entry(seq, ThreadEvent::TurnProgress { stalled: false }));
-            }
-        }
-        source.entries.sort_by_key(|entry| entry.seq);
-        source.turn_open_after = Some(Seq(2));
-        tab.prepare_page(RequestId(1), PageKind::Newest);
-        tab.receive_page(Some(RequestId(1)), source, |_| {});
-        let review = tab.permission_review(&PermissionId::new("write")).unwrap();
-        let now = std::time::Instant::now();
-        let drawn = review.present(
-            None,
-            crate::permission::allow_rule::Presentation::new(true, true),
-            now,
-        );
-        assert_eq!(
-            review.blocked(drawn, now + crate::permission::allow_rule::SETTLING_TIME),
-            (gap >= 2).then_some(Blocked::CallUnknown),
-            "gap={gap}"
-        );
-    }
-}
-
-#[test]
-fn a_found_call_waits_for_older_pages_from_its_turn() {
-    let mut tab = tab();
-    let mut call = ToolCall::new(ToolCallId::new("write"), "Write a.rs", ToolKind::Edit);
-    call.raw_input = Some(r#"{"file_path":"a.rs","content":"preview"}"#.into());
-    tab.prepare_page(RequestId(1), PageKind::Newest);
-    tab.receive_page(
-        Some(RequestId(1)),
-        page(
-            vec![entry(3, ThreadEvent::ToolCall(call)), request(4)],
-            Some(3),
-        ),
-        |_| {},
+fn evidence_without_an_engine_version_never_allows() {
+    let (mut tab, id, tool) = tab();
+    tab.begin_permission_read(&id, RequestId(1));
+    assert!(tab.accept_permission_read(
+        (&id, Seq(400), RequestId(1)),
+        None,
+        0,
+        &evidence(&id, &tool)
+    ));
+    assert_eq!(
+        tab.permission_review(&id).unwrap().blocked_as(Shown::Whole),
+        Some(Blocked::CallUnknown)
     );
-    assert_eq!(blocked(&tab), Some(Blocked::CallLoading));
-
-    let mut early_update = avcode_events::ToolCallUpdate::new(ToolCallId::new("write"));
-    early_update.payload.raw_input_bytes = Some(70_000);
-    tab.prepare_page(RequestId(2), PageKind::Older);
-    tab.receive_page(
-        Some(RequestId(2)),
-        page(
-            vec![
-                entry(1, ThreadEvent::UserMessage { text: "Go".into() }),
-                entry(2, ThreadEvent::ToolCallUpdate(early_update)),
-            ],
-            None,
-        ),
-        |_| {},
-    );
-    assert_eq!(blocked(&tab), Some(Blocked::InputUnavailable));
+    assert_eq!(tab.permission_evidence_version(&id), None);
 }

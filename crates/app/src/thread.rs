@@ -128,9 +128,6 @@ pub(crate) struct Thread {
     revisions: HashMap<usize, usize>,
     pending: BTreeSet<usize>,
     decisions: std::cell::OnceCell<questions::Decisions>,
-    permission_revision: Option<Seq>,
-    #[cfg(feature = "snapshots")]
-    decision_records_inspected: std::cell::Cell<usize>,
     tool_calls: HashMap<ToolCallId, usize>,
     early_updates: HashMap<ToolCallId, ToolCallUpdate>,
     permissions: HashMap<PermissionId, usize>,
@@ -175,9 +172,6 @@ impl Thread {
             revisions: HashMap::new(),
             pending: BTreeSet::new(),
             decisions: Default::default(),
-            permission_revision: None,
-            #[cfg(feature = "snapshots")]
-            decision_records_inspected: Default::default(),
             tool_calls: HashMap::new(),
             early_updates: HashMap::new(),
             permissions: HashMap::new(),
@@ -288,6 +282,16 @@ impl Thread {
 
     pub(crate) fn waiting_mode(&self) -> Option<PermissionMode> {
         self.waiting_mode
+    }
+
+    /// Apply only the evidence entries selected by the engine for one request.
+    pub(crate) fn permission_evidence(id: ThreadId, entries: &[ThreadLogEntry]) -> Self {
+        let mut copy = Self::new(id);
+        for entry in entries {
+            copy.last_seq = (entry.seq > Seq::FIRST).then(|| Seq(entry.seq.0 - 1));
+            copy.apply(entry);
+        }
+        copy
     }
 
     /// Applies the next log entry. Entries already applied are skipped, so a

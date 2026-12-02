@@ -247,6 +247,19 @@ pub(super) fn sidebar(fixture: &mut Fixture) -> Result<()> {
         ),
         open,
     );
+    if let Some((permissions, questions)) = fixture.read(|view| {
+        let summary = view.delegation_summary(&selected.info.id)?;
+        Some((
+            summary.pending_permissions.clone(),
+            summary.pending_questions.clone(),
+        ))
+    }) {
+        selected.pending_permissions = permissions;
+        selected.pending_questions = questions;
+        if !selected.pending_permissions.is_empty() {
+            selected.activity = ThreadActivity::WaitingForPermission;
+        }
+    }
     selected.model = Some(super::catalogues::MODEL.into());
     selected.reasoning_level = Some(super::catalogues::LEVEL.into());
     summaries.push(selected);

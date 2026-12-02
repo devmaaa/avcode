@@ -87,7 +87,7 @@ impl WorkspaceView {
         self.close_thread_actions(window, cx);
         if deletion(&self.shell.summaries, &id).busy {
             self.shell.notice = Some(delete_notice().into());
-        } else {
+        } else if !self.conversation.drafts.unreadable() && self.flush_drafts(window, cx) {
             let request = Some(self.request_id());
             self.send_command(Command::DeleteThread {
                 thread: id,

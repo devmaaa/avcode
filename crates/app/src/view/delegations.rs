@@ -169,37 +169,23 @@ impl WorkspaceView {
             return;
         };
         let tab = &self.tabs[index];
-        let copy = tab.copy.borrow();
-        let (pending, item) = match &decision {
-            DecisionId::Permission(id) => (
-                copy.pending_permission(id).is_some(),
-                copy.permission_position(id).map(|(item, _)| item),
-            ),
-            DecisionId::Question(id) => (copy.pending_question(id).is_some(), None),
-        };
-        drop(copy);
-        if !pending {
-            let waiting = self.summary(child).is_some_and(|summary| match &decision {
-                DecisionId::Permission(id) => summary
-                    .pending_permissions
-                    .iter()
-                    .any(|pending| &pending.id == id),
-                DecisionId::Question(id) => summary
-                    .pending_questions
-                    .iter()
-                    .any(|pending| &pending.id == id),
-            });
-            if waiting && tab.history.has_older() && tab.history.retry().is_none() {
-                self.request_history(index, crate::thread_tab::PageKind::Older);
-            } else if !waiting {
-                self.tabs[index].conversation.decision_jump = None;
-            }
+        if tab.decisions.position(&decision).is_none() {
+            self.tabs[index].conversation.decision_jump = None;
             return;
         }
+        let item = match &decision {
+            DecisionId::Permission(id) => tab
+                .copy
+                .borrow()
+                .permission_position(id)
+                .map(|(item, _)| item),
+            DecisionId::Question(_) => None,
+        };
         let tab = &mut self.tabs[index];
         tab.conversation.decision_jump = None;
         tab.conversation.decision_shown = Some(decision);
         tab.sync_list();
+        self.load_waiting_decisions(index);
         if let Some(item) = item {
             self.reveal_conversation_item(child, item, false, cx);
         }

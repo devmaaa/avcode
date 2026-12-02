@@ -161,13 +161,37 @@ impl FullInput {
             full.raw_input.clone_from(&call.raw_input);
         }
         if self.saved.content.is_some() {
-            full.content.clone_from(self.content.as_ref()?);
+            full.content = with_plan_tail(self.content.as_ref()?, &call.content)?;
             full.payload.content_at = None;
         } else {
             full.content.clone_from(&call.content);
         }
         (!super::input_withheld(&full)).then_some(full)
     }
+}
+
+// The saved content replaces the preview marker. Proposed-plan chunks
+// appended to that marker arrived later and are still part of the review.
+fn with_plan_tail(
+    original: &[ToolCallContent],
+    preview: &[ToolCallContent],
+) -> Option<Vec<ToolCallContent>> {
+    let added = match preview {
+        [] => &[][..],
+        [ToolCallContent::Truncated { .. }, added @ ..] => added,
+        _ => return None,
+    };
+    let mut content = original.to_vec();
+    for part in added {
+        let ToolCallContent::Text { text } = part else {
+            return None;
+        };
+        match content.last_mut() {
+            Some(ToolCallContent::Text { text: previous }) => previous.push_str(text),
+            _ => content.push(part.clone()),
+        }
+    }
+    Some(content)
 }
 
 /// One answer from the engine for a saved entry.
@@ -196,6 +220,30 @@ mod tests {
             }];
         }
         call
+    }
+
+    #[test]
+    fn read_back_keeps_plan_chunks_after_the_retained_content() {
+        let text = |text: &str| ToolCallContent::Text { text: text.into() };
+        let mut call = withheld(None, Some(6));
+        call.payload.raw_input_bytes = None;
+        call.content.push(text(" plus the later plan"));
+        let saved = Saved::of(&call).unwrap();
+        let mut input = FullInput::new(saved, vec![(RequestId(1), Seq(6))]);
+        input.receive(
+            Answer {
+                request: RequestId(1),
+                seq: Seq(6),
+                content: Some(vec![text("Initial plan")]),
+                raw_input: None,
+            },
+            &call,
+        );
+        let complete = input.completed_call(&call).unwrap();
+        assert_eq!(
+            complete.content,
+            vec![text("Initial plan plus the later plan")]
+        );
     }
 
     #[test]

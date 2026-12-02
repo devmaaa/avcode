@@ -365,7 +365,9 @@ impl Fixture {
     }
 
     fn permission_ready(&mut self) -> Result<()> {
-        self.frame()?;
+        self.wait("the visible permission evidence", |view| {
+            !view.snapshot_permission_evidence_pending()
+        })?;
         for _ in 0..2 {
             self.cx
                 .advance_clock(crate::view::permissions::SETTLING_TIME);

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+use avcode_engine::DataFolderLease;
 use avcode_events::ThreadId;
 use gpui_kit::{App, AppContext as _, SharedString, Task};
 
@@ -17,49 +18,29 @@ use writer::{Changes, Writer};
 pub(crate) const MAX_DRAFT_BYTES: usize = 1024 * 1024;
 /// What the person is told when an edit would take a draft past the limit.
 pub(crate) const LIMIT_NOTICE: &str = "Drafts can contain up to 1 MiB. This edit was skipped.";
+pub(crate) const SAVE_DEADLINE: std::time::Duration =
+    writer::SAVE_INTERVAL.saturating_add(writer::BUSY_BUDGET);
 
 type Drafts = BTreeMap<String, SharedString>;
 
 #[derive(Default)]
 pub(crate) struct DraftFile {
-    storage: Storage,
+    writer: Option<Writer>,
     drafts: Drafts,
     revision: u64,
-}
-
-#[derive(Default)]
-enum Storage {
-    #[default]
-    Memory,
-    Disk(Writer),
-    Unavailable,
+    in_flight: Option<ThreadId>,
+    unreadable: bool,
 }
 
 impl DraftFile {
-    pub(crate) fn open(path: &Path) -> Self {
-        match database::open(path) {
-            Ok((connection, drafts)) => {
-                let storage = Writer::start(connection).map_or_else(
-                    |error| {
-                        log::warn!("Could not start the composer drafts writer: {error}");
-                        Storage::Unavailable
-                    },
-                    Storage::Disk,
-                );
-                Self {
-                    storage,
-                    drafts,
-                    revision: 0,
-                }
-            }
-            Err(error) => {
-                log::warn!("Could not open composer drafts: {error}");
-                Self {
-                    storage: Storage::Unavailable,
-                    ..Self::default()
-                }
-            }
-        }
+    pub(crate) fn open(path: &Path, lease: DataFolderLease) -> io::Result<Self> {
+        let (writer, drafts) = Writer::start(path.to_owned(), Some(lease))?;
+        Ok(Self {
+            writer: Some(writer),
+            unreadable: drafts.is_none(),
+            drafts: drafts.unwrap_or_default(),
+            ..Self::default()
+        })
     }
 
     pub(crate) fn get(&self, thread: &ThreadId) -> &str {
@@ -78,24 +59,17 @@ impl DraftFile {
     }
 
     fn write(&mut self, edits: impl IntoIterator<Item = (String, SharedString)>) {
-        let mut changes = Changes::new();
-        for (key, value) in edits {
-            if self.read(&key) == value.as_ref() {
-                continue;
-            }
-            if value.is_empty() {
-                self.drafts.remove(&key);
-            } else {
-                self.drafts.insert(key.clone(), value.clone());
-            }
-            changes.insert(key, value);
-        }
+        let changes: Changes = edits
+            .into_iter()
+            .filter(|(key, value)| self.read(key) != value.as_ref())
+            .collect();
         if changes.is_empty() {
             return;
         }
+        apply_changes(&mut self.drafts, &changes);
         self.revision += 1;
-        if let Storage::Disk(writer) = &self.storage {
-            writer.save(changes);
+        if let Some(writer) = &self.writer {
+            writer.save(changes, self.revision);
         }
     }
 
@@ -103,47 +77,52 @@ impl DraftFile {
         self.revision
     }
 
+    pub(crate) fn dirty(&self) -> bool {
+        self.writer
+            .as_ref()
+            .is_some_and(|writer| !writer.saved(self.revision))
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.writer.as_ref().is_some_and(Writer::failed)
+    }
+
+    pub(crate) fn unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Returns whether reopening made previously unreadable rows available.
+    pub(crate) fn flush(&mut self) -> io::Result<bool> {
+        let Some(writer) = &self.writer else {
+            return Ok(false);
+        };
+        let Some(rows) = writer.flush()? else {
+            return Ok(false);
+        };
+        self.drafts = rows;
+        self.unreadable = false;
+        Ok(true)
+    }
+
     pub(crate) fn flush_in_background(&self, cx: &App) -> Task<io::Result<()>> {
-        match &self.storage {
-            Storage::Memory => Task::ready(Ok(())),
-            Storage::Disk(writer) => {
+        match &self.writer {
+            Some(writer) if self.dirty() => {
                 let writer = writer.clone();
-                cx.background_spawn(async move { writer.flush() })
+                cx.background_spawn(async move { writer.flush().map(drop) })
             }
-            Storage::Unavailable if self.revision == 0 => Task::ready(Ok(())),
-            Storage::Unavailable => Task::ready(Err(unavailable())),
-        }
-    }
-
-    /// The normal quit path has already checked its flush before quitting.
-    /// This also attempts a final save on a platform-initiated shutdown.
-    pub(crate) fn flush_on_shutdown(&self, cx: &App) {
-        if let Storage::Disk(writer) = &self.storage {
-            let writer = writer.clone();
-            cx.on_app_quit(move |cx| {
-                let writer = writer.clone();
-                cx.background_spawn(async move {
-                    if let Err(error) = writer.flush() {
-                        log::warn!("Could not flush drafts on shutdown: {error}");
-                    }
-                })
-            })
-            .detach();
-        }
-    }
-
-    #[cfg(test)]
-    fn flush(&self) -> io::Result<()> {
-        match &self.storage {
-            Storage::Disk(writer) => writer.flush(),
-            Storage::Unavailable => Err(unavailable()),
-            Storage::Memory => Ok(()),
+            _ => Task::ready(Ok(())),
         }
     }
 }
 
-fn unavailable() -> io::Error {
-    io::Error::other("composer draft storage is unavailable")
+fn apply_changes(drafts: &mut Drafts, changes: &Changes) {
+    for (key, value) in changes {
+        if value.is_empty() {
+            drafts.remove(key);
+        } else {
+            drafts.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 pub(crate) fn accepts_edit(bytes: usize, replaced: usize, inserted: usize) -> bool {

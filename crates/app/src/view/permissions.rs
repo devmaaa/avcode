@@ -24,7 +24,7 @@ use self::state::{Answers, ThreadCard};
 use super::{WorkspaceView, shell::Page};
 pub(crate) use crate::permission::allow_rule::SETTLING_TIME;
 use crate::thread::questions::DecisionId;
-use crate::{composer::permission_card, thread::Item, thread_tab::ThreadTab};
+use crate::{composer::permission_card, thread_tab::ThreadTab};
 pub(crate) use state::Availability;
 pub(super) use state::{DecisionKey, Key};
 
@@ -62,7 +62,6 @@ impl WorkspaceView {
             if next.is_some() {
                 tab.conversation.decision_shown.clone_from(&next);
             }
-            let pending = tab.copy.borrow();
             let next = next.map(|id| DecisionKey {
                 thread: tab.info.id.clone(),
                 id,
@@ -75,7 +74,7 @@ impl WorkspaceView {
             self.permissions
                 .thread
                 .show(next, Some(&tab.info.id), now, |id| {
-                    tab.running() && decision_pending(&pending, id)
+                    tab.decisions.position(id).is_some()
                 });
             if previous
                 .as_ref()
@@ -298,14 +297,14 @@ impl WorkspaceView {
     ) -> Option<(Command, Option<Presented>)> {
         let tab = &self.tabs[self.active_index()?];
         let id = selected(tab)?;
-        let copy = tab.copy.borrow();
-        let Item::Permission { options, grant, .. } = copy.pending_permission(&id)? else {
-            return None;
-        };
-        if kind == PermissionOptionKind::AllowAlways && grant.is_none() {
+        let pending = tab.decisions.permission(&id)?;
+        if kind == PermissionOptionKind::AllowAlways
+            && tab.permission_review(&id)?.details.scope.is_none()
+        {
             return None;
         }
-        let option = options
+        let option = pending
+            .options
             .iter()
             .find(|option| option.kind == kind)?
             .id
@@ -369,10 +368,9 @@ impl WorkspaceView {
         };
         let index = self.tab_index(&key.thread);
         if changed && let Some(index) = index {
-            self.tabs[index].history.lagged();
-            self.tabs[index].conversation.presented.set(None);
+            self.tabs[index].invalidate_permission_reads();
             self.shell.attention.clear_presentation(&key);
-            self.recover_thread(index);
+            self.load_waiting_decisions(index);
         }
         if self.shell.page == Page::Attention {
             self.shell.notice = Some(notice.into());
@@ -382,7 +380,15 @@ impl WorkspaceView {
         true
     }
 
-    pub(super) fn permissions_in_summary(&mut self, summary: &avcode_events::ThreadSummary) {
+    pub(super) fn waiting_decisions_changed(&mut self, summary: &avcode_events::ThreadSummary) {
+        self.permissions_in_summary(summary);
+        self.retain_waiting_questions(summary);
+        if let Some(index) = self.tab_index(&summary.info.id) {
+            self.tabs[index].update_waiting(summary);
+        }
+    }
+
+    fn permissions_in_summary(&mut self, summary: &avcode_events::ThreadSummary) {
         let thread = &summary.info.id;
         let Some(previous) = self.shell.summaries.get(thread) else {
             return;
@@ -407,35 +413,12 @@ impl WorkspaceView {
             .retain(|key| &key.thread != thread || pending(&key.permission));
     }
 
-    pub(super) fn permissions_in_copy(&mut self, index: usize) {
-        let tab = &mut self.tabs[index];
-        let copy = tab.copy.borrow();
-        let revision = copy.permission_revision();
-        if revision == tab.conversation.last_pruned_permissions
-            || !tab.history.is_current(copy.last_seq())
-        {
-            return;
-        }
-        let pending = |id: &PermissionId| {
-            copy.permission_position(id).is_none() || copy.pending_permission(id).is_some()
-        };
-        self.permissions.answers.retain(&tab.info.id, pending);
-        self.permissions
-            .review_scroll
-            .get_mut()
-            .retain(|key, _| key.thread != tab.info.id || pending(&key.permission));
-        self.permissions
-            .expanded
-            .retain(|key| key.thread != tab.info.id || pending(&key.permission));
-        tab.permission_inputs
-            .retain(|id, _| copy.pending_permission(id).is_some());
-        tab.conversation.last_pruned_permissions = revision;
-    }
-
     fn permission_resolved(&self, thread: &ThreadId, id: &PermissionId) -> bool {
-        self.tab_index(thread).is_some_and(|index| {
-            let copy = self.tabs[index].copy.borrow();
-            copy.permission_position(id).is_some() && copy.pending_permission(id).is_none()
+        self.summary(thread).is_none_or(|summary| {
+            !summary
+                .pending_permissions
+                .iter()
+                .any(|pending| &pending.id == id)
         })
     }
 }
@@ -448,24 +431,12 @@ fn selected(tab: &ThreadTab) -> Option<PermissionId> {
 }
 
 pub(super) fn selected_decision(tab: &ThreadTab) -> Option<DecisionId> {
-    if !tab.running() {
-        return None;
-    }
-    let copy = tab.copy.borrow();
-    let current = tab.history.is_current(copy.last_seq());
     tab.conversation
         .decision_shown
         .as_ref()
-        .filter(|id| copy.decision_position(current, id).is_some())
+        .filter(|id| tab.decisions.position(id).is_some())
         .cloned()
-        .or_else(|| copy.decision_order(current).first().cloned())
-}
-
-fn decision_pending(copy: &crate::thread::Thread, id: &DecisionId) -> bool {
-    match id {
-        DecisionId::Permission(id) => copy.pending_permission(id).is_some(),
-        DecisionId::Question(id) => copy.pending_question(id).is_some(),
-    }
+        .or_else(|| tab.decisions.order().first().cloned())
 }
 
 #[cfg(feature = "snapshots")]
@@ -497,13 +468,23 @@ impl WorkspaceView {
         self.permissions.wakes
     }
 
+    pub(crate) fn snapshot_permission_evidence_pending(&self) -> bool {
+        if self.shell.page == Page::Attention {
+            return self.shell.attention.visible_keys().any(|key| {
+                self.tab_index(&key.thread)
+                    .is_some_and(|index| self.tabs[index].decisions.loading(&key.permission))
+            });
+        }
+        self.visible_thread_index().is_some_and(|index| {
+            let tab = &self.tabs[index];
+            selected(tab).is_some_and(|id| {
+                tab.decisions.loading(&id) || tab.permission_read_needed(&id).is_some()
+            })
+        })
+    }
+
     pub(crate) fn snapshot_decision_records_inspected(&self) -> Option<usize> {
-        Some(
-            self.active_tab()?
-                .copy
-                .borrow()
-                .decision_records_inspected(),
-        )
+        Some(self.active_tab()?.decisions.inspected)
     }
 
     pub(crate) fn snapshot_lag_decision_history(&mut self, cx: &mut Context<Self>) {

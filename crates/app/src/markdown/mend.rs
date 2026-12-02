@@ -51,15 +51,15 @@ pub(super) struct Mended {
 /// The text to draw for `block`, the last top-level block of a reply that
 /// is still streaming.
 pub(super) fn mend(block: &str) -> Mended {
-    let mut text = block.to_owned();
-    let mut parsed = 0;
+    let (marked, mut parsed) = literal::html(block);
+    let mut text = marked.into_owned();
     for _ in 0..ROUNDS {
         parsed += text.len();
         let Some(root) = syntax::parse(&text) else {
             return Mended {
                 text,
                 parsed,
-                last: Some(Kind::Spaced),
+                last: Some(Kind::Plain),
             };
         };
         let held = lines::held(&text, &root);
@@ -69,23 +69,23 @@ pub(super) fn mend(block: &str) -> Mended {
         }
         let edits = inline::edits(&text, &root);
         if edits.is_empty() {
-            let marks = literal::references(&text, &root, 0);
             let last = root
                 .children()
                 .and_then(|children| children.last())
                 .map(kind);
             return Mended {
-                text: literal::apply(&text, &marks).into_owned(),
+                text: literal::text(&text, &root).into_owned(),
                 parsed,
                 last,
             };
         }
         text = apply(&text, &edits);
     }
+    let (display, work) = literal::prepared(&text);
     Mended {
-        text: literal::source(&text).into_owned(),
-        parsed: parsed + text.len(),
-        last: Some(Kind::Spaced),
+        text: display.into_owned(),
+        parsed: parsed + work,
+        last: Some(Kind::Plain),
     }
 }
 

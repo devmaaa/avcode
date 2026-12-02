@@ -6,6 +6,9 @@ use crate::thread_tab::ThreadTab;
 use avcode_events::{Command, ThreadId};
 use gpui_kit::Focusable as _;
 
+#[path = "snapshot_controls/decisions.rs"]
+mod decisions;
+
 impl WorkspaceView {
     pub(crate) fn active_tab(&self) -> Option<&ThreadTab> {
         self.active_index().map(|index| &self.tabs[index])

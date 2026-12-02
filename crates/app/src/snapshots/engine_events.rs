@@ -23,6 +23,7 @@ pub(super) fn check() -> Result<()> {
         rejected_draft(mode)?;
         disconnected(mode)?;
         history::paging(mode)?;
+        history::resynchronize_waiting_decisions(mode)?;
         history::history_markers(mode)?;
         history::children(mode)?;
     }

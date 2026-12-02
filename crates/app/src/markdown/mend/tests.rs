@@ -23,7 +23,7 @@ fn open_constructs_draw_without_markers_that_would_vanish() {
         ("a &amp; b", "a \\&amp; b"),
         // A tag is text: cut in the middle it is drawn as written so far.
         ("a <scr", "a \\<scr"),
-        ("a <script>al", "a \\<script>al"),
+        ("a <script>al", "a \\<script\\>al"),
         ("ends with \\", "ends with "),
     ] {
         assert_eq!(mended(received), drawn, "{received:?}");

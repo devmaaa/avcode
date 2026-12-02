@@ -102,7 +102,13 @@ impl WorkspaceView {
         // Quitting must not leave a harness working on the person's files with
         // nobody watching, and a quit does not reliably drop this view.
         let quit = cx.on_app_quit(|this, _| {
+            if this.conversation.drafts.dirty()
+                && let Err(error) = this.conversation.drafts.flush()
+            {
+                log::warn!("Could not save drafts during platform shutdown: {error}");
+            }
             this.engine.shutdown();
+            this.conversation.drafts = Default::default();
             async {}
         });
 
@@ -213,6 +219,10 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
+        self.park_draft_preview(window, cx);
+        if !self.flush_drafts(window, cx) {
+            return;
+        }
         self.leave_new_thread();
         self.dismiss_cancel_delegation(cx);
         let index = match self.tab_index(id) {
@@ -233,20 +243,19 @@ impl WorkspaceView {
         if self.active.as_ref() == Some(id) {
             self.thread_selected(id, cx);
             self.recover_thread(index);
-            self.load_decision_history(index);
+            self.load_waiting_decisions(index);
             self.focus_input(window, cx);
             self.mark_active_read(window);
             cx.notify();
             return;
         }
-        self.park_draft_preview(window, cx);
         self.tabs[index].clear_save_failure();
         self.active = Some(id.clone());
         self.thread_selected(id, cx);
         self.select_editor(index, window, cx);
         self.load_search(index, window, cx);
         self.recover_thread(index);
-        self.load_decision_history(index);
+        self.load_waiting_decisions(index);
         self.restore_reading_position(index);
         self.trim_loaded_threads(id, cx);
         base::TextSelection::clear(window, cx);
@@ -319,7 +328,9 @@ impl WorkspaceView {
     }
 
     fn load_saved_tab(&mut self, id: &ThreadId) -> Option<usize> {
-        let mut tab = ThreadTab::new(self.summary(id)?.info.clone(), false);
+        let summary = self.summary(id)?;
+        let mut tab = ThreadTab::new(summary.info.clone(), false);
+        tab.update_waiting(summary);
         tab.draft = self.conversation.drafts.get(id).to_owned().into();
         tab.draft_cursor = self.loaded_threads.draft_cursors.remove(id);
         tab.submission = self
@@ -384,6 +395,10 @@ impl WorkspaceView {
             }
         }
         if self.model_pick_waiting(index, cx) {
+            return;
+        }
+        self.changed_draft(window, cx);
+        if !self.flush_drafts(window, cx) {
             return;
         }
         let tab = &self.tabs[index];

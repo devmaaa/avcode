@@ -5,7 +5,7 @@ use std::time::Instant;
 use avcode_events::{Command, PermissionOutcome, Seq};
 use gpui_kit::{Context, Window};
 
-use super::{Availability, DecisionId, Item, Key, Page, Presented, WorkspaceView};
+use super::{Availability, DecisionId, Key, Page, Presented, WorkspaceView};
 
 enum ReviewAnswer {
     Refuse,
@@ -124,16 +124,14 @@ impl WorkspaceView {
         now: Instant,
     ) -> Option<ReviewAnswer> {
         let tab = self.tab_index(&key.thread).map(|index| &self.tabs[index]);
-        let copy = tab.map(|tab| tab.copy.borrow());
-        let options = copy
-            .as_deref()
-            .and_then(|copy| copy.pending_permission(&key.permission))
-            .and_then(|item| match item {
-                Item::Permission { options, .. } => Some(options.as_slice()),
-                _ => None,
-            })
-            .or_else(|| self.shell.attention.options(key));
-        if !crate::permission::allowed(outcome, options?)? {
+        let options = self
+            .summary(&key.thread)?
+            .pending_permissions
+            .iter()
+            .find(|pending| pending.id == key.permission)?
+            .options
+            .as_slice();
+        if !crate::permission::allowed(outcome, options)? {
             return Some(ReviewAnswer::Refuse);
         }
         let tab = tab?;
@@ -149,7 +147,9 @@ impl WorkspaceView {
         if current != presented || review.blocked(presented, now).is_some() {
             return None;
         }
-        Some(ReviewAnswer::Allow(copy?.last_seq()?))
+        Some(ReviewAnswer::Allow(
+            tab.permission_evidence_version(&key.permission)?,
+        ))
     }
 
     fn shown_thread_permission(&self, key: &Key) -> Option<Instant> {

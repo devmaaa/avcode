@@ -13,6 +13,7 @@ pub(super) struct ConversationControls {
     pub(super) search: Entity<InputState>,
     pub(super) permission_focus: FocusHandle,
     pub(super) drafts: DraftFile,
+    pub(super) draft_check: Option<Task<()>>,
     pub(super) editor_owner: Option<ThreadId>,
     pub(super) editors: Recent<Entity<TextareaState>>,
     pub(super) disconnected: bool,
@@ -33,6 +34,7 @@ impl ConversationControls {
             search,
             permission_focus: cx.focus_handle(),
             drafts: DraftFile::default(),
+            draft_check: None,
             editor_owner: None,
             editors: Recent::default(),
             disconnected: false,
@@ -80,8 +82,7 @@ impl WorkspaceView {
         true
     }
 
-    pub(crate) fn use_drafts(&mut self, drafts: DraftFile, cx: &App) {
-        drafts.flush_on_shutdown(cx);
+    pub(crate) fn use_drafts(&mut self, drafts: DraftFile) {
         self.conversation.drafts = drafts;
     }
 
@@ -112,6 +113,7 @@ impl WorkspaceView {
             tab.return_while_running = false;
             tab.draft = value;
             self.save_draft(index);
+            self.watch_draft_save(cx);
             cx.notify();
         }
     }
@@ -350,14 +352,8 @@ impl WorkspaceView {
     }
 
     fn waiting_permissions(&self) -> usize {
-        self.active_index().map_or(0, |index| {
-            let tab = &self.tabs[index];
-            if tab.running() {
-                tab.copy.borrow().pending_decision_count()
-            } else {
-                0
-            }
-        })
+        self.active_index()
+            .map_or(0, |index| self.tabs[index].decisions.order().len())
     }
 
     pub(super) fn focus_permission(&self, window: &mut Window, cx: &mut App) {
@@ -372,20 +368,17 @@ impl WorkspaceView {
         let Some(selected) = tab.conversation.decision_shown.as_ref() else {
             return;
         };
-        let copy = tab.copy.borrow();
-        let current = tab.history.is_current(copy.last_seq());
-        let Some(position) = copy.decision_position(current, selected) else {
+        let Some(position) = tab.decisions.position(selected) else {
             return;
         };
-        let queue = copy.decision_order(current);
+        let queue = tab.decisions.order();
         let next = if back {
             position.checked_sub(1).unwrap_or(queue.len() - 1)
         } else {
             (position + 1) % queue.len()
         };
         tab.conversation.decision_shown = queue.get(next).cloned();
-        drop(copy);
-        self.load_decision_history(index);
+        self.load_waiting_decisions(index);
         cx.notify();
     }
 
