@@ -289,3 +289,113 @@ exit 0
     );
     assert_eq!(env.path[0], Path::new("/captured"));
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn profile_jobs_can_finish_until_the_original_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join(".zshrc"),
+        r#"
+{ /bin/sleep 0.4; printf done > "$ZDOTDIR/short"; } &!
+{ /bin/sleep 0.4; printf done > "$ZDOTDIR/normal"; } 3>&- &
+/bin/sleep 300 &
+echo $! > "$ZDOTDIR/pid"
+export CODEX_HOME=/probe/codex
+"#,
+    )
+    .unwrap();
+    let mut env = environment(root.path());
+    env.variables = vec![("ZDOTDIR".into(), root.path().as_os_str().to_owned())];
+    let started = Instant::now();
+    assert_eq!(
+        merge_login_shell(&mut env, Path::new("/bin/zsh"), CAPTURE_DEADLINE, 11).await,
+        Ok(())
+    );
+    assert!(started.elapsed() < CAPTURE_DEADLINE);
+    assert!(
+        env.variables
+            .iter()
+            .any(|(key, value)| key == "CODEX_HOME" && value == "/probe/codex")
+    );
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        started + CAPTURE_DEADLINE + Duration::from_millis(200),
+    ))
+    .await;
+    let pid = fs::read_to_string(root.path().join("pid")).unwrap();
+    let status = std::process::Command::new("/bin/ps")
+        .args(["-o", "state=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(
+        !status.status.success()
+            || String::from_utf8_lossy(&status.stdout)
+                .trim_start()
+                .starts_with('Z'),
+        "the long profile job survived its deadline"
+    );
+    assert!(
+        root.path().join("short").exists(),
+        "the short disowned job did not finish"
+    );
+    assert!(
+        root.path().join("normal").exists(),
+        "the short job that closed fd 3 did not finish"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_profile_deadline_survives_the_caller_exiting() {
+    const HOME: &str = "AVCODE_PROFILE_EXIT_TEST_HOME";
+    if let Some(root) = std::env::var_os(HOME) {
+        let root = PathBuf::from(root);
+        let mut env = environment(&root);
+        env.variables = vec![("ZDOTDIR".into(), root.into_os_string())];
+        assert_eq!(
+            merge_login_shell(&mut env, Path::new("/bin/zsh"), CAPTURE_DEADLINE, 9).await,
+            Ok(())
+        );
+        std::process::exit(0);
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join(".zshrc"),
+        r#"
+{ /bin/sleep 0.4; printf done > "$ZDOTDIR/short"; } 3>&- &!
+/bin/sleep 300 3>&- &!
+echo $! > "$ZDOTDIR/pid"
+"#,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "the_profile_deadline_survives_the_caller_exiting",
+        ])
+        .env(HOME, root.path())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+    assert!(started.elapsed() < CAPTURE_DEADLINE);
+    let pid = fs::read_to_string(root.path().join("pid")).unwrap();
+    let grace = started + CAPTURE_DEADLINE + Duration::from_millis(300);
+    tokio::time::sleep_until(tokio::time::Instant::from_std(grace)).await;
+    let status = std::process::Command::new("/bin/ps")
+        .args(["-o", "state=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(
+        !status.status.success()
+            || String::from_utf8_lossy(&status.stdout)
+                .trim_start()
+                .starts_with('Z')
+    );
+    assert!(root.path().join("short").exists());
+}

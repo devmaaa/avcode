@@ -10,12 +10,13 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::process::{ChildStdout, Command};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::Environment;
 use crate::ProbeFailure;
-use crate::process::{OUTPUT_LIMIT, Process, check_limit, missing_pipe};
+use crate::process::{OUTPUT_LIMIT, Output, Process, check_limit, missing_pipe};
 
 const PROXIES: &[&str] = &[
     "http_proxy",
@@ -123,7 +124,20 @@ pub async fn merge_login_shell(
     // capture, or output that merely resembles a marker, irrelevant.
     let mut command = Command::new("/bin/sh");
     command
-        .args(["-c", r#"exec 3>&1; exec "$@" >/dev/null 2>&1"#, "avcode"])
+        .args([
+            "-c",
+            // The watchdog is in the capture's new session. It still cleans
+            // up its own group if avcode itself exits before the deadline.
+            r#"( /bin/sleep "$1" && kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
+               shift
+               exec 3>&1; exec "$@" >/dev/null 2>&1"#,
+            "avcode",
+        ])
+        .arg(format!(
+            "{}.{:09}",
+            deadline.as_secs(),
+            deadline.subsec_nanos()
+        ))
         .arg(shell)
         .args(["-l", "-i", "-c", &capture])
         .env_clear()
@@ -154,13 +168,75 @@ pub async fn merge_login_shell(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (bytes, status) = capture_environment(&mut command, deadline, async |process| {
-        capture_marked(process, begin.as_bytes(), end.as_bytes()).await
-    })
-    .await?;
+    let (bytes, status) = capture_shell(command, deadline, begin.clone(), end.clone()).await?;
     require_success(status)?;
     let variables = parse(&bytes, begin.as_bytes(), end.as_bytes()).ok_or(InvalidOutput)?;
     merge(environment, variables).then_some(()).ok_or(NoPath)
+}
+
+type ShellAnswer = Result<(Vec<u8>, Option<i32>), ShellEnvironmentUnavailable>;
+
+async fn capture_shell(
+    command: Command,
+    deadline: Duration,
+    begin: String,
+    end: String,
+) -> ShellAnswer {
+    use ShellEnvironmentUnavailable::Unavailable;
+
+    let (ready, result) = oneshot::channel();
+    // Discovery can return or its runtime can shut down while the profile's
+    // jobs are still using the pipe. Keep the leader and drain with the worker.
+    std::thread::Builder::new()
+        .name("avcode-login-shell".into())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = ready.send(Err(Unavailable));
+                return;
+            };
+            runtime.block_on(read_shell(command, deadline, &begin, &end, ready));
+        })
+        .map_err(|_| Unavailable)?;
+    result.await.map_err(|_| Unavailable)?
+}
+
+async fn read_shell(
+    mut command: Command,
+    deadline: Duration,
+    begin: &str,
+    end: &str,
+    ready: oneshot::Sender<ShellAnswer>,
+) {
+    let end_at = Instant::now() + deadline;
+    let Ok(mut process) = Process::spawn_in_session(&mut command) else {
+        let _ = ready.send(Err(ShellEnvironmentUnavailable::Unavailable));
+        return;
+    };
+    let capture = timeout_at(
+        end_at,
+        capture_marked(&mut process, begin.as_bytes(), end.as_bytes()),
+    )
+    .await
+    .unwrap_or(Err(ProbeFailure::TimedOut));
+    match capture {
+        Ok((bytes, status, mut reader)) => {
+            let _ = ready.send(Ok((bytes, status)));
+            // EOF only says no job holds fd 3. Jobs can close that descriptor
+            // and still finish independently before the original deadline.
+            let _ = timeout_at(end_at, tokio::io::copy(&mut reader, &mut tokio::io::sink())).await;
+            sleep_until(end_at).await;
+            if let Err(error) = process.finish(Ok(())).await {
+                log::warn!("could not clean up the login shell group: {error:?}");
+            }
+        }
+        Err(error) => {
+            let result = process.finish(Err(error)).await.map_err(capture_failure);
+            let _ = ready.send(result);
+        }
+    }
 }
 
 /// Read only PATH from the macOS login session when the shell supplies none.
@@ -182,10 +258,7 @@ pub async fn merge_launchctl_path(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = capture_environment(&mut command, deadline, async |process| {
-        process.capture().await
-    })
-    .await?;
+    let output = capture_command(&mut command, deadline).await?;
     require_success(output.code)?;
     let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
     if path.contains(&0) || path.contains(&b'\n') {
@@ -195,21 +268,23 @@ pub async fn merge_launchctl_path(
     prepend_path(environment, &path).then_some(()).ok_or(NoPath)
 }
 
-async fn capture_environment<T>(
+async fn capture_command(
     command: &mut Command,
     deadline: Duration,
-    capture: impl AsyncFnOnce(&mut Process) -> Result<T, ProbeFailure>,
-) -> Result<T, ShellEnvironmentUnavailable> {
-    use ShellEnvironmentUnavailable::{InvalidOutput, TimedOut, Unavailable};
-
-    let mut process = Process::spawn_in_session(command).map_err(|_| Unavailable)?;
-    let captured = timeout(deadline, capture(&mut process)).await;
+) -> Result<Output, ShellEnvironmentUnavailable> {
+    let mut process =
+        Process::spawn_in_session(command).map_err(|_| ShellEnvironmentUnavailable::Unavailable)?;
+    let captured = timeout(deadline, process.capture()).await;
     let result = captured.unwrap_or(Err(ProbeFailure::TimedOut));
-    process.finish(result).await.map_err(|error| match error {
-        ProbeFailure::TimedOut => TimedOut,
-        ProbeFailure::OutputLimit => InvalidOutput,
-        _ => Unavailable,
-    })
+    process.finish(result).await.map_err(capture_failure)
+}
+
+fn capture_failure(error: ProbeFailure) -> ShellEnvironmentUnavailable {
+    match error {
+        ProbeFailure::TimedOut => ShellEnvironmentUnavailable::TimedOut,
+        ProbeFailure::OutputLimit => ShellEnvironmentUnavailable::InvalidOutput,
+        _ => ShellEnvironmentUnavailable::Unavailable,
+    }
 }
 
 fn require_success(status: Option<i32>) -> Result<(), ShellEnvironmentUnavailable> {
@@ -222,12 +297,12 @@ async fn capture_marked(
     process: &mut Process,
     begin: &[u8],
     end: &[u8],
-) -> Result<(Vec<u8>, Option<i32>), ProbeFailure> {
+) -> Result<(Vec<u8>, Option<i32>, BufReader<ChildStdout>), ProbeFailure> {
     let stdout = process.child.stdout.take().ok_or_else(missing_pipe)?;
     let mut reader = BufReader::new(stdout);
     let bytes = read_through_marker(&mut reader, begin, end).await?;
     // Jobs may still own the descriptor. Discard anything further while
-    // the shell exits and leave signalling and reaping to Process::finish.
+    // the shell exits. The same reader is then drained until cleanup.
     let mut exit = std::pin::pin!(process.wait_for_exit());
     let mut sink = tokio::io::sink();
     let status = tokio::select! {
@@ -235,7 +310,7 @@ async fn capture_marked(
         status = &mut exit => status?,
         _ = tokio::io::copy(&mut reader, &mut sink) => exit.await?,
     };
-    Ok((bytes, status.code))
+    Ok((bytes, status.code, reader))
 }
 
 async fn read_through_marker(
