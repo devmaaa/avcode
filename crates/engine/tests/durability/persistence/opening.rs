@@ -129,7 +129,7 @@ fn unavailable_databases_have_typed_failures_and_keep_their_bytes() {
         opening_kind(config(&path)),
         DatabaseOpenFailure::NewerSchema {
             found: 100,
-            supported: 17
+            supported: 18
         },
     );
     assert_eq!(fs::read(&path).unwrap(), before);

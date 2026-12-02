@@ -194,13 +194,19 @@ async fn a_cancelled_opening_is_durable_and_never_calls_the_driver() {
         let entries = through_end(&mut events, &thread).await;
         assert!(matches!(
             &entries[..],
-            [ThreadLogEntry {
-                event: ThreadEvent::TurnEnd {
-                    reason: StopReason::Cancelled,
+            [
+                ThreadLogEntry {
+                    event: ThreadEvent::TurnStopRequested,
                     ..
                 },
-                ..
-            }]
+                ThreadLogEntry {
+                    event: ThreadEvent::TurnEnd {
+                        reason: StopReason::Cancelled,
+                        ..
+                    },
+                    ..
+                }
+            ]
         ));
     }
 }

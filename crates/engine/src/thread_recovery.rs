@@ -1,13 +1,44 @@
 //! What must be recorded when opening a log whose last turn was interrupted.
 
 use avcode_events::{
-    PendingPermissionSummary, PendingQuestionSummary, PermissionId, PermissionOutcome,
-    PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason, ThreadEvent, ThreadId,
-    ThreadLogEntry, ToolCallId, ToolCallUpdate, ToolStatus,
+    NativeTimelineGapReason, PendingPermissionSummary, PendingQuestionSummary, PermissionId,
+    PermissionOutcome, PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason,
+    ThreadEvent, ThreadId, ThreadLogEntry, ToolCallId, ToolCallUpdate, ToolStatus,
 };
+use avcode_storage::{NativeRestartWork, TerminalCheckpoint};
 
 use crate::tool_settlement::OpenTools;
 pub(crate) use avcode_storage::UNTITLED;
+
+pub(crate) struct RestartWork<'a> {
+    pub(crate) thread: &'a ThreadId,
+    pub(crate) native: NativeRestartWork,
+    pub(crate) checkpoints: Vec<TerminalCheckpoint>,
+}
+
+impl RestartWork<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.native.scopes.is_empty() && self.native.tools.is_empty() && self.checkpoints.is_empty()
+    }
+
+    pub(crate) fn settle(self, mut tools: OpenTools) -> impl Iterator<Item = ThreadEvent> {
+        tools.restore_native(self.native.tools);
+        for checkpoint in self.checkpoints {
+            tools.recover(self.thread, checkpoint);
+        }
+        tools
+            .settle(StopReason::Interrupted)
+            .chain(
+                self.native
+                    .scopes
+                    .into_iter()
+                    .map(|id| ThreadEvent::NativeTimelineGap {
+                        id,
+                        reason: NativeTimelineGapReason::DriverDisconnected,
+                    }),
+            )
+    }
+}
 
 /// Resolves unanswered requests and closes the open turn, in log order.
 pub(crate) fn close_interrupted(entries: &[ThreadLogEntry]) -> Vec<ThreadEvent> {
@@ -48,11 +79,7 @@ pub(crate) fn interrupted_entries(
     permissions: Vec<PendingPermissionSummary>,
     questions: Vec<PendingQuestionSummary>,
     open: &[ThreadLogEntry],
-    (thread, background, checkpoints): (
-        &ThreadId,
-        Vec<ToolCallId>,
-        Vec<avcode_storage::TerminalCheckpoint>,
-    ),
+    (background, work): (Vec<ToolCallId>, RestartWork<'_>),
     last: Option<Seq>,
     time_ms: u64,
 ) -> Vec<ThreadLogEntry> {
@@ -76,13 +103,10 @@ pub(crate) fn interrupted_entries(
     for entry in open {
         tools.observe(&entry.event);
     }
-    for checkpoint in checkpoints {
-        tools.recover(thread, checkpoint);
-    }
     pending
         .into_iter()
         .map(|(_, event)| event)
-        .chain(tools.settle(StopReason::Interrupted))
+        .chain(work.settle(tools))
         .chain([interrupted_end()])
         .map(|event| {
             let entry = ThreadLogEntry {

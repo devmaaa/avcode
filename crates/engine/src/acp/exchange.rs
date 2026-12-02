@@ -101,11 +101,7 @@ impl<'a> Exchange<'a> {
                 turn.emit(event);
             }
             turn.keep_root_tools_open(self.translator.running_tools());
-            let ids = self.subagents.running();
-            if !ids.is_empty() {
-                turn.emit(ThreadEvent::NativeWorkContinues { ids: ids.clone() });
-                turn.keep_native_tools_open(ids);
-            }
+            turn.keep_native_tools_open(self.subagents.running());
         }
         self.translator
     }

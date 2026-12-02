@@ -349,6 +349,12 @@ impl Engine {
         self.kept_upgrade_copy.as_deref()
     }
 
+    /// Startup guidance for a previous store copy that could not be retired.
+    pub fn kept_upgrade_copy_notice(&self) -> Option<String> {
+        self.kept_upgrade_copy()
+            .map(avcode_storage::kept_upgrade_copy_notice)
+    }
+
     /// Sends a command. Never blocks; the answer arrives as engine events.
     pub fn send(&self, command: Command) -> Result<(), EngineSendError> {
         self.send_with_start_id(command, None)

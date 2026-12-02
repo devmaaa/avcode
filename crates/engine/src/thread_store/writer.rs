@@ -1,21 +1,21 @@
 //! The SQLite connection and its bounded work queue.
 
+mod recovery;
+use recovery::recover_thread;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use avcode_events::{Seq, ThreadActivity, ThreadEvent, ThreadId, ThreadLogEntry};
-use avcode_storage::{StorageError, Store, TerminalCheckpoint, ThreadProjection, ThreadRecord};
+use avcode_events::ThreadActivity;
+use avcode_storage::{StorageError, Store, ThreadRecord};
 use tokio::sync::mpsc;
 
 use crate::event_delivery::EventSender;
 use crate::harness_process::{ProcessJournal, RestartRecovery};
 use crate::thread_log::LogError;
-use crate::thread_log::recording::now_ms;
-use crate::thread_recovery::interrupted_entries;
-use crate::tool_settlement::OpenTools;
 
 use super::backend::{Backend, MemoryThreads, Tables};
 use super::opening::{DataFolderLease, DatabaseOpenError, StorageUpgradeNotice, lock_database};
@@ -133,6 +133,7 @@ fn load(
     let records = retry_locked(|| store.list_threads())?;
     let retirement = store.check_upgrade_copy();
     let mut repairs = Vec::new();
+    let mut examined = Vec::with_capacity(records.len());
     let mut ids = Vec::with_capacity(records.len());
     let mut archived = std::collections::HashSet::new();
     for record in records {
@@ -141,6 +142,10 @@ fn load(
         if record.projection.archived {
             archived.insert(id.clone());
         }
+        examined.push((
+            id.clone(),
+            record.projection.activity != ThreadActivity::Unknown,
+        ));
         let entries = recover_thread(&store, &id, record.projection, journal, notice)?;
         if !entries.is_empty() {
             repairs.push((id.clone(), entries));
@@ -151,7 +156,7 @@ fn load(
         .iter()
         .flat_map(|(id, entries)| entries.iter().map(move |entry| (id, entry)))
         .collect();
-    retry_locked(|| store.append_batch(&batch))?;
+    retry_locked(|| store.commit_restart_repair(&batch, &examined))?;
     let kept_upgrade_copy =
         retirement.and_then(|retirement| store.finish_upgrade_copy_retirement(retirement));
     Ok((
@@ -163,152 +168,6 @@ fn load(
             kept_upgrade_copy,
         },
     ))
-}
-
-fn recover_thread(
-    store: &Store,
-    id: &ThreadId,
-    projection: ThreadProjection,
-    journal: &ProcessJournal,
-    notice: Option<&str>,
-) -> Result<Vec<ThreadLogEntry>, StorageError> {
-    let checkpoints = retry_locked(|| store.terminal_checkpoints(id))?;
-    if projection.has_live_turn() {
-        return recover_open(store, id, projection, checkpoints, notice);
-    }
-    if projection.activity == ThreadActivity::Unknown {
-        // A newer activity value does not establish that the thread was idle.
-        // Leave its saved projection and decisions intact.
-        for checkpoint in checkpoints {
-            log::warn!(
-                "thread {id}: skipped terminal checkpoint for tool {} in scope {:?} because thread activity is unknown",
-                checkpoint.tool.0,
-                checkpoint.native
-            );
-        }
-        return recover_unknown(store, id, journal, notice);
-    }
-    if notice.is_none()
-        && projection.pending_questions.is_empty()
-        && projection.pending_permissions.is_empty()
-        && projection.background_tools().next().is_none()
-        && checkpoints.is_empty()
-    {
-        return Ok(Vec::new());
-    }
-    let last = retry_locked(|| store.last_seq(id))?;
-    Ok(recover_idle(
-        projection,
-        (id, checkpoints),
-        notice,
-        last,
-        now_ms(),
-    ))
-}
-
-fn recover_open(
-    store: &Store,
-    id: &ThreadId,
-    projection: ThreadProjection,
-    checkpoints: Vec<TerminalCheckpoint>,
-    notice: Option<&str>,
-) -> Result<Vec<ThreadLogEntry>, StorageError> {
-    let background = projection.background_tools().cloned().collect();
-    let last = retry_locked(|| store.last_seq(id))?;
-    let open = retry_locked(|| store.read_after(id, projection.turn_started_seq))?;
-    let mut interrupted = interrupted_entries(
-        projection.pending_permissions,
-        projection.pending_questions,
-        &open,
-        (id, background, checkpoints),
-        last,
-        now_ms(),
-    );
-    if let Some(notice) = notice
-        && let Some(ThreadLogEntry {
-            event: ThreadEvent::TurnEnd { detail, .. },
-            ..
-        }) = interrupted.last_mut()
-    {
-        *detail = Some(format!("The turn was interrupted by a restart. {notice}"));
-    }
-    Ok(interrupted)
-}
-
-fn recover_unknown(
-    store: &Store,
-    id: &ThreadId,
-    journal: &ProcessJournal,
-    notice: Option<&str>,
-) -> Result<Vec<ThreadLogEntry>, StorageError> {
-    let Some(notice) = notice else {
-        return Ok(Vec::new());
-    };
-    if !journal.unreadable() {
-        log::info!("thread {id}: {notice}");
-        return Ok(Vec::new());
-    }
-    let last = retry_locked(|| store.last_seq(id))?;
-    Ok(vec![ThreadLogEntry {
-        seq: last.map_or(Seq::FIRST, Seq::next),
-        time_ms: now_ms(),
-        event: ThreadEvent::EngineNotice {
-            text: notice.into(),
-        },
-    }])
-}
-
-fn recover_idle(
-    projection: ThreadProjection,
-    (thread, checkpoints): (&ThreadId, Vec<TerminalCheckpoint>),
-    notice: Option<&str>,
-    last: Option<Seq>,
-    time_ms: u64,
-) -> Vec<ThreadLogEntry> {
-    let mut tools = OpenTools::default();
-    for id in projection.background_tools() {
-        tools.mark_projected_root(id);
-    }
-    for checkpoint in checkpoints {
-        if checkpoint.native.is_none() && projection.tool_is_active(&checkpoint.tool) {
-            tools.mark_projected_root(&checkpoint.tool);
-        }
-        tools.recover(thread, checkpoint);
-    }
-    let mut seq = last.map_or(Seq::FIRST, Seq::next);
-    let questions = projection
-        .pending_questions
-        .into_iter()
-        .filter(|question| question.id.is_asynchronous())
-        .map(|question| ThreadEvent::QuestionResolved {
-            id: question.id,
-            outcome: avcode_events::QuestionOutcome::Interrupted,
-        });
-    let permissions =
-        projection
-            .pending_permissions
-            .into_iter()
-            .map(|pending| ThreadEvent::PermissionResolved {
-                id: pending.id,
-                outcome: avcode_events::PermissionOutcome::Cancelled,
-                by: avcode_events::PermissionResolver::Person,
-            });
-    let settled = tools.settle(avcode_events::StopReason::Interrupted);
-    let notice = notice.map(|text| ThreadEvent::EngineNotice { text: text.into() });
-    questions
-        .chain(permissions)
-        .chain(settled)
-        .chain(notice)
-        .map(|event| {
-            let entry = ThreadLogEntry {
-                seq,
-                time_ms,
-                event,
-            };
-            seq = seq.next();
-            entry
-        })
-        .collect()
 }
 
 fn restart_notice(journal: &ProcessJournal, record: &ThreadRecord) -> Option<&'static str> {

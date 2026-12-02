@@ -1,6 +1,6 @@
 //! Records the outcome of tool calls that a harness left open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use avcode_events::{
@@ -69,6 +69,21 @@ impl OpenTools {
 
     pub(crate) fn mark_projected_root(&mut self, id: &avcode_events::ToolCallId) {
         self.mark(None, &id.0, Some(ToolStatus::InProgress));
+    }
+
+    pub(crate) fn restore_native(&mut self, open: Vec<(String, avcode_events::ToolCallId)>) {
+        let keys: HashSet<_> = open
+            .iter()
+            .map(|(scope, tool)| (scope.as_str(), tool.0.as_str()))
+            .collect();
+        self.0.retain(|(scope, id), _| {
+            scope
+                .as_ref()
+                .is_none_or(|scope| keys.contains(&(scope.as_str(), id.as_str())))
+        });
+        for (scope, tool) in open {
+            self.mark(Some(&scope), &tool.0, Some(ToolStatus::InProgress));
+        }
     }
 
     pub(crate) fn recover(

@@ -134,6 +134,9 @@ impl ThreadTask {
         reason: StopReason,
         stop: &TurnStop,
     ) -> Result<(), LogError> {
+        if stop.cancelled() {
+            self.log.record(ThreadEvent::TurnStopRequested).await?;
+        }
         let seq = self.log.next_seq();
         let detail = (reason == StopReason::Failed)
             .then(|| "The initial prompt could not run in the effective permission mode.".into());
