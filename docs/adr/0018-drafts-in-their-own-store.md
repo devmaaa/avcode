@@ -52,17 +52,30 @@ read or is over the 64 MiB limit both sides use is kept untouched as
 short before it was linked (still `….writing`) is read the same way:
 imported once when whole, kept and named when partial; a staging copy
 beside its linked file shares that file's record and is only removed. A
-change that decides what runs and is still saving at that termination gets
-the same bounded wait, in parallel; its intent (the setting's name and the
-intended preferences file) is recorded at once as a row in its own
-recovery file, removed if the setting is written in time. At the next
-start, the first time Settings opens, the row is told once beside the
-setting, unless the preferences file holds the intended value after all,
-and then removed. No separate marker file exists. The quit choice names
-what is actually unsaved: the drafts, a named setting, or both. "Quit without saving" cancels
-the writer's queued edits, and the writer checks again before any
-transaction, so nothing is written after the choice; a save that had
-already committed stays.
+file whose import fails (no room, a busy store) stays and is told as
+waiting, with Retry, which reopens the store and imports it then, with no
+restart. The files a shutdown writes are that shutdown's own: if its
+writer reopens a failed store meanwhile, it does not import them, so a
+draft is not both saved live and offered; they stay for the next start.
+
+Pending changes that decide what runs have one owner, the preferences
+writer, which tracks each field (the installation pinned for a harness,
+the harness chosen for a working folder) until a write covers it, and
+tells the window when one clears, so a "Not saved" line follows the file
+even while the app is idle. Settings' line, the quit choice and the
+shutdown all read this owner and name every field that remains. At a
+termination avcode cannot refuse, those fields get the drafts' bounded
+wait, in parallel, and each is recorded at once with its intended value in
+its own recovery file, removed if every field is written in time. At the
+next start, the first time Settings opens, each field whose persisted
+value differs from the intended one is told; unrelated preferences never
+are. The words stay until the person closes Settings, then they are gone.
+No separate marker file exists. The quit choice names what is actually
+unsaved: the drafts, the named settings, or both. "Quit without saving"
+cancels the draft writer's queued edits and the preferences writer's
+pending work alike, and each checks again before it writes, so nothing is
+written after the choice and the shutdown that follows does not wait on
+it; a value already committed stays.
 
 Deleting a thread saves the drafts first within the same bound. From
 confirmation until the thread list shows the outcome, the composers of the
