@@ -432,11 +432,16 @@ impl<'a> Exchange<'a> {
         match action {
             Some(Action::End { reason, detail }) => return Ok(Some((reason, detail))),
             Some(Action::Permission(request)) => {
-                if request.undescribed() && log::log_enabled!(log::Level::Debug) {
-                    self.notice(format_args!(
-                        "undescribed permission request shape: {}",
-                        crate::permission_contract::shape(&value["request"])
-                    ));
+                if log::log_enabled!(log::Level::Debug) {
+                    if let Some(shape) = request.extra_shape() {
+                        self.notice(format_args!("Extra permission fields: {shape}"));
+                    }
+                    if request.undescribed() {
+                        self.notice(format_args!(
+                            "Undescribed permission shape: {}",
+                            crate::permission_contract::shape(&value["request"])
+                        ));
+                    }
                 }
                 if !cancelling && let Some(tool) = request.avcode_tool(self.tool_server) {
                     self.writes.send(protocol::allow_permission(&request))?;

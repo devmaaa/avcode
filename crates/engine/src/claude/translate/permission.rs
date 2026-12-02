@@ -9,7 +9,7 @@ use crate::driver::PermissionDetails;
 
 use super::{
     Action, Notice, Permission, Translation, Translator, child_entry, inspect_fields, parent_tool,
-    string, tools,
+    permission_contract, string, tools,
 };
 
 impl Translator {
@@ -53,19 +53,7 @@ impl Translator {
         inspect_fields(
             request,
             "control request",
-            &[
-                "subtype",
-                "tool_name",
-                "tool_use_id",
-                "input",
-                "permission_suggestions",
-                "blocked_path",
-                "decision_reason",
-                "title",
-                "description",
-                "display_name",
-                "agent_id",
-            ],
+            permission_contract::REQUEST_FIELDS,
             out,
         );
         if request["subtype"] == "can_use_tool" && request["tool_name"] == "AskUserQuestion" {
@@ -134,12 +122,18 @@ impl Translator {
             self.root.tools.permission_tool(request, request_id, out)
         }?;
         let name = string(request, "tool_name").unwrap_or_default();
-        let description = super::permission_contract::describe(request, name);
-        if let Err(reason) = description {
-            out.notices.push(Notice::MissingData(reason));
+        let description = permission_contract::describe(request, name);
+        if description.is_err() {
+            out.notices
+                .push(Notice::MissingData("complete permission input"));
         }
         Some(Permission {
             description,
+            extra: crate::permission_contract::extras(
+                request,
+                permission_contract::REQUEST_FIELDS,
+                true,
+            ),
             request_id: request_id.to_owned(),
             tool_call,
             input: request["input"].clone(),
@@ -172,8 +166,23 @@ impl Permission {
         self.description.is_err()
     }
 
+    pub(in crate::claude) fn extra_shape(&self) -> Option<String> {
+        let fields = self.extra.as_object()?;
+        (!fields.is_empty()).then(|| crate::permission_contract::shape(&self.extra))
+    }
+
+    fn has_extras(&self) -> bool {
+        self.extra
+            .as_object()
+            .is_some_and(|fields| fields.values().any(|value| !value.is_null()))
+    }
+
     pub(in crate::claude) fn avcode_tool(&self, server: Option<&str>) -> Option<&str> {
-        if self.description.is_err() || self.additional_scope || self.subagent.is_some() {
+        if self.description.is_err()
+            || self.additional_scope
+            || self.subagent.is_some()
+            || self.has_extras()
+        {
             return None;
         }
         crate::tool_server::own_tool(server, &self.name)
@@ -188,6 +197,7 @@ impl Permission {
             ..PermissionDetails::default()
         }
         .describe(&self.name, self.description)
+        .review_extras(&self.extra)
     }
 
     fn target(&self) -> Option<avcode_events::PermissionTarget> {
@@ -291,6 +301,7 @@ mod tests {
             subagent: None,
             additional_scope: false,
             description: Ok(()),
+            extra: Value::Null,
         }
         .details()
         .grant

@@ -12,9 +12,11 @@ fn command_scope_and_network_context_are_checked() {
             input[key] = bad;
             assert!(command(&input).is_err(), "{key}");
         }
-        let mut moved = normal.clone();
-        moved["newAction"] = moved.as_object_mut().unwrap().remove(key).unwrap();
-        assert!(command(&moved).is_err(), "{key} moved");
+        if matches!(key, "command" | "cwd") {
+            let mut moved = normal.clone();
+            moved["newAction"] = moved.as_object_mut().unwrap().remove(key).unwrap();
+            assert!(command(&moved).is_err(), "{key} moved");
+        }
     }
     for protocol in ["https", "socks5Udp"] {
         assert_eq!(
@@ -74,7 +76,7 @@ fn profile_is_granted_only_when_well_formed_and_nonempty() {
     ] {
         assert!(additional(&json!({"cwd":"/prepared","permissions":permissions})).is_err());
     }
-    let kind = super::super::Kind::AdditionalPermissions(additional(&input));
+    let kind = Kind::AdditionalPermissions(additional(&input));
     let id = super::super::protocol::request_id(&json!("scope")).unwrap();
     for (option, profile) in [("accept", requested), ("decline", json!({}))] {
         let outcome = avcode_events::PermissionOutcome::Selected {

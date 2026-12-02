@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use super::Evidence;
 
 #[test]
-fn each_acp_kind_requires_its_identity_and_action() {
+fn each_acp_kind_checks_its_action_and_any_supplied_name() {
     for (kind, input, locations, content) in [
         (
             "execute",
@@ -16,7 +16,7 @@ fn each_acp_kind_requires_its_identity_and_action() {
             "edit",
             json!({"path":"/prepared/a"}),
             None,
-            Some(json!([{"type":"diff","path":"/prepared/a","newText":""}])),
+            Some(json!([{"type":"diff","path":"/prepared/a","oldText":"previous","newText":""}])),
         ),
         ("delete", json!({"path":"/prepared/a"}), None, None),
         (
@@ -50,7 +50,7 @@ fn each_acp_kind_requires_its_identity_and_action() {
         let check = |value: &Value| {
             let mut state = Evidence::default();
             state.update(value, serde_json::from_value(value["kind"].clone()).ok());
-            state.describe()
+            state.describe(None)
         };
         assert_eq!(check(&tool), Ok(()), "{kind}");
         for key in [
@@ -66,9 +66,10 @@ fn each_acp_kind_requires_its_identity_and_action() {
         ] {
             let mut missing = tool.clone();
             let former = missing.as_object_mut().unwrap().remove(key).unwrap();
-            assert!(check(&missing).is_err(), "{kind} {key} missing");
+            let optional = key == "name" || (kind == "other" && key == "rawInput");
+            assert_eq!(check(&missing).is_ok(), optional, "{kind} {key} missing");
             missing["unknown"] = former;
-            assert!(check(&missing).is_err(), "{kind} {key} moved");
+            assert_eq!(check(&missing).is_ok(), key == "name", "{kind} {key} moved");
             let mut invalid = tool.clone();
             invalid[key] = Value::Null;
             assert!(check(&invalid).is_err(), "{kind} {key} null");
@@ -93,6 +94,6 @@ fn sparse_updates_inherit_and_invalid_fields_poison_earlier_evidence() {
         let mut state = Evidence::default();
         state.update(&start, Some(avcode_events::ToolKind::Execute));
         state.update(&update, serde_json::from_value(update["kind"].clone()).ok());
-        assert_eq!(state.describe().is_ok(), valid, "{update}");
+        assert_eq!(state.describe(None).is_ok(), valid, "{update}");
     }
 }

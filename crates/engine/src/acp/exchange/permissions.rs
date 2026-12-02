@@ -32,7 +32,7 @@ impl Exchange<'_> {
         let (reply, drift) =
             self.permissions
                 .request(self.turn, translator, id, (params, child), cancelling);
-        if (drift || protocol::has_extra(params, &["sessionId", "toolCall", "options"]))
+        if (drift || protocol::has_extra(params, permission::REQUEST_FIELDS))
             && log::log_enabled!(log::Level::Debug)
         {
             inbox.notice(&format!(

@@ -156,16 +156,38 @@ impl Pending {
     }
 }
 
+pub(super) const REQUEST_FIELDS: &[&str] = &["sessionId", "toolCall", "options", "_meta"];
+pub(super) const REQUEST_EXTRAS: &str = "\0avcode:acp-request-extras";
+
+pub(super) fn permission_conflict(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key(crate::permission_contract::CONFLICT)
+                || fields
+                    .iter()
+                    .any(|(key, value)| key != "_meta" && permission_conflict(value))
+        }
+        Value::Array(items) => items.iter().any(permission_conflict),
+        _ => false,
+    }
+}
+
 pub(super) fn tool_request(params: &Value) -> Cow<'_, Value> {
     let tool = &params["toolCall"];
-    if crate::permission_contract::keys(params, &["sessionId", "toolCall", "options"])
-        && !crate::permission_contract::conflict(params)
-    {
+    let extra = crate::permission_contract::extras(params, REQUEST_FIELDS, false);
+    let conflicting = permission_conflict(params);
+    let has_extra = extra.as_object().is_some_and(|fields| !fields.is_empty());
+    if !conflicting && !has_extra {
         return Cow::Borrowed(tool);
     }
     let mut tool = tool.clone();
     if let Some(fields) = tool.as_object_mut() {
-        fields.insert("unrecognizedPermissionFields".into(), Value::Bool(true));
+        if conflicting {
+            fields.insert(crate::permission_contract::CONFLICT.into(), Value::Null);
+        }
+        if has_extra {
+            fields.insert(REQUEST_EXTRAS.into(), extra);
+        }
     }
     Cow::Owned(tool)
 }
@@ -191,7 +213,7 @@ pub(super) fn options(choices: &[Value], drift: &mut bool) -> Vec<PermissionOpti
                 *drift = true;
                 return None;
             };
-            *drift |= protocol::has_extra(choice, &["optionId", "name", "kind"]);
+            *drift |= protocol::has_extra(choice, &["optionId", "name", "kind", "_meta"]);
             if counts[id] != 1 {
                 *drift = true;
                 return None;

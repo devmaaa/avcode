@@ -115,7 +115,8 @@ pub(super) struct Permission {
     name: String,
     pub subagent: Option<String>,
     additional_scope: bool,
-    description: Result<(), &'static str>,
+    description: Result<(), avcode_events::PermissionIssue>,
+    extra: Value,
 }
 
 impl Translator {

@@ -445,11 +445,14 @@ impl Exchange<'_> {
             _ => None,
         };
         let mut update = self.translator.translate(message);
-        if update.notice == Some("undescribed app-server permission request")
-            && let Some(shape) = request_shape
+        if let Some(
+            notice @ ("undescribed app-server permission request"
+            | "extra app-server permission fields"),
+        ) = update.notice
         {
-            self.notices
-                .log(&format!("undescribed permission request shape: {shape}"));
+            if let Some(shape) = request_shape {
+                self.notices.log(&format!("{notice}, shape: {shape}"));
+            }
             update.notice = None;
         }
         update

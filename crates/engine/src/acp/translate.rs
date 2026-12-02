@@ -19,6 +19,7 @@ use super::protocol;
 
 #[derive(Debug, Default)]
 pub(super) struct Translator {
+    working_folder: Option<String>,
     tools: HashMap<ToolCallId, ToolState>,
     checklists: HashSet<String>,
     compactions: compaction::Compactions,
@@ -81,6 +82,13 @@ impl Shape {
 }
 
 impl Translator {
+    pub(super) fn with_working_folder(mut self, folder: &str) -> Self {
+        if std::path::Path::new(folder).is_absolute() && !folder.contains('\0') {
+            self.working_folder = Some(folder.into());
+        }
+        self
+    }
+
     pub(super) fn begin_prompt(&mut self) {
         self.checklists.clear();
         self.last_message = None;

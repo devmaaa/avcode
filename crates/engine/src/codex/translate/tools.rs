@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use crate::driver::tool_output::EditProgress;
 
-use super::super::approval::contract;
 use super::super::protocol::identity;
 use super::diffs;
 use super::{Translation, field, presentation};
@@ -35,7 +34,39 @@ pub(super) struct Tools {
     edit_progress: HashMap<ToolCallId, EditProgress>,
     plans: HashMap<ToolCallId, PlanOutput>,
     denied: HashMap<ToolCallId, String>,
-    mcp: HashMap<ToolCallId, Option<String>>,
+    mcp: HashMap<ToolCallId, McpCall>,
+}
+
+struct McpCall {
+    server: Option<String>,
+    tool: Option<String>,
+    has_arguments: bool,
+    environment: Value,
+}
+
+impl McpCall {
+    fn from_item(item: &Value) -> Self {
+        let name = |key| {
+            identity(item, key)
+                .filter(|_| crate::permission_contract::path(&item[key]))
+                .map(str::to_owned)
+        };
+        Self {
+            server: name("server"),
+            tool: name("tool"),
+            has_arguments: !item["arguments"].is_null()
+                && !crate::permission_contract::conflict(item)
+                && crate::permission_contract::optional(
+                    &item["environmentId"],
+                    crate::permission_contract::path,
+                ),
+            environment: item["environmentId"].clone(),
+        }
+    }
+
+    fn name(&self) -> Option<String> {
+        Some(json!([self.server.as_deref()?, self.tool.as_deref()?]).to_string())
+    }
 }
 
 impl Tools {
@@ -68,12 +99,10 @@ impl Tools {
         if let Some(exit_code) = item["exitCode"].as_i64() {
             call.raw_output = Some(json!({ "exitCode": exit_code }).to_string());
         }
-        if field(item, "type") == "mcpToolCall" {
-            if call.status.is_finished() {
-                self.mcp.remove(&id);
-            } else {
-                self.mcp.insert(id.clone(), contract::mcp_item(item));
-            }
+        if finished || call.status.is_finished() {
+            self.mcp.remove(&id);
+        } else if field(item, "type") == "mcpToolCall" {
+            self.mcp.insert(id.clone(), McpCall::from_item(item));
         }
         if call.status.is_finished() {
             self.active.remove(&id);

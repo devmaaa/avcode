@@ -243,7 +243,7 @@ impl AcpSession {
                 choices,
                 subagents: translate::native::Subagents::default(),
                 announcements: Vec::new(),
-                translator: Default::default(),
+                translator: translate::Translator::default().with_working_folder(cwd),
                 decisions: Default::default(),
                 deferred: Default::default(),
                 sending: None,

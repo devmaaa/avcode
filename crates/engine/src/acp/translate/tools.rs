@@ -181,9 +181,7 @@ impl Translator {
         value: &Value,
     ) -> Option<(ThreadEvent, ToolCallId, PermissionDetails)> {
         let mut update = fields(shape, value)?;
-        let unknown = !crate::permission_contract::keys(value, permission_contract::TOOL_FIELDS)
-            || crate::permission_contract::conflict(value);
-        if unknown || value.get("rawInput").is_some_and(Value::is_null) {
+        if value.get("rawInput").is_some_and(Value::is_null) {
             update.title = update.title.or_else(|| Some("ACP tool call".into()));
             update.raw_input = update.raw_input.or_else(|| Some("null".into()));
         }
@@ -199,9 +197,22 @@ impl Translator {
         let state = self.tools.get(&id)?;
         let mut details = state.permission.clone();
         details.target = permission_target(value, details.kind);
-        let description = state.evidence.describe();
+        let folder = self.working_folder.as_deref();
+        let description = state.evidence.describe(folder);
         shape.drift |= description.is_err();
         details = details.describe(state.evidence.name(), description);
+        if state.evidence.name().is_empty() {
+            details = details.review_note("The agent gave no tool name.");
+        }
+        if let Some(folder) = state.evidence.inherited_folder(folder) {
+            let folder = Value::String(folder.to_owned());
+            details = details.review_note(&format!(
+                "Working folder inherited from this session:\n{folder}"
+            ));
+        }
+        details = details
+            .review_extras(&state.evidence.extras())
+            .review_extras(&value[super::super::permission::REQUEST_EXTRAS]);
         Some((event, id, details))
     }
 
@@ -383,7 +394,7 @@ fn tool_kind(shape: &mut Shape, value: &Value) -> ToolKind {
 }
 
 fn location(shape: &mut Shape, location: &Value) -> Option<Location> {
-    shape.fields(location, &["path", "line"]);
+    shape.fields(location, &["path", "line", "_meta"]);
     Some(Location {
         path: location["path"].as_str()?.to_owned(),
         line: location["line"]
@@ -395,13 +406,13 @@ fn location(shape: &mut Shape, location: &Value) -> Option<Location> {
 fn contents(shape: &mut Shape, value: &Value) -> Option<ToolCallContent> {
     match value["type"].as_str()? {
         "content" => {
-            shape.fields(value, &["type", "content"]);
+            shape.fields(value, &["type", "content", "_meta"]);
             block_text(shape, &value["content"])
                 .map(|text| ToolCallContent::Text { text })
                 .or(Some(ToolCallContent::Unknown))
         }
         "diff" => {
-            shape.fields(value, &["type", "path", "oldText", "newText"]);
+            shape.fields(value, &["type", "path", "oldText", "newText", "_meta"]);
             let old_text = shape.optional_text(&value["oldText"]);
             let operation = match &value["oldText"] {
                 Value::Null => DiffOperation::Created,
@@ -418,7 +429,7 @@ fn contents(shape: &mut Shape, value: &Value) -> Option<ToolCallContent> {
         }
         "terminal" => {
             // ACP embeds a terminal by id. Some harnesses also give inline output.
-            shape.fields(value, &["type", "terminalId", "output"]);
+            shape.fields(value, &["type", "terminalId", "output", "_meta"]);
             if let Some(output) = shape.optional_text(&value["output"]) {
                 Some(ToolCallContent::Terminal {
                     exit_code: None,

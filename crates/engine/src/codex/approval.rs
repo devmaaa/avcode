@@ -21,7 +21,7 @@ const PERMISSIONS: &str = "item/permissions/requestApproval";
 pub(super) enum Kind {
     Command(CommandChoices),
     FileChange,
-    AdditionalPermissions(Result<Value, &'static str>),
+    AdditionalPermissions(Result<Value, avcode_events::PermissionIssue>),
     McpElicitation,
     McpQuestion(String),
 }
@@ -81,6 +81,10 @@ impl Kind {
             USER_INPUT => mcp_question(params).map(|id| Self::McpQuestion(id.into())),
             _ => None,
         }
+    }
+
+    pub(super) fn is_mcp(&self) -> bool {
+        matches!(self, Self::McpElicitation | Self::McpQuestion(_))
     }
 
     pub(super) fn answer(&self, id: &RequestId, outcome: &PermissionOutcome) -> Value {
@@ -180,6 +184,9 @@ pub(super) fn avcode_tool<'a>(
     if crate::permission_contract::conflict(params)
         || Some(params["serverName"].as_str()?) != server
         || !crate::tool_server::is_tool(tool)
+        || contract::request_extras(&Kind::McpElicitation, params, false)
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
         || !matches!(
             Kind::for_request(method, params),
             Some(Kind::McpElicitation)
@@ -216,6 +223,7 @@ fn mcp_question(params: &Value) -> Option<&str> {
     };
     let id = identity(question, "id")?;
     (id.starts_with("mcp_tool_call_approval_")
+        && (params["isBlocking"].is_null() || params["isBlocking"] == true)
         && question["isSecret"] == false
         && question["isOther"] == false
         && question["options"].as_array().is_some_and(|options| {

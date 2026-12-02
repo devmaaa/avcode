@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use avcode_events::{
-    PermissionTarget, ThreadEvent, ToolCall, ToolCallContent, ToolCallId, ToolCallUpdate, ToolKind,
-    ToolStatus,
+    PermissionIssue, PermissionTarget, ThreadEvent, ToolCall, ToolCallContent, ToolCallId,
+    ToolCallUpdate, ToolKind, ToolStatus,
 };
 use serde_json::{Value, json};
 
@@ -18,12 +18,54 @@ use super::{Tools, Translation, identity, presentation, update};
 const MAX_GRANT_COMMAND_BYTES: usize = 4096;
 
 impl Tools {
+    pub(in crate::codex::translate) fn mcp_approval_tool(
+        &self,
+        params: &Value,
+        kind: &Kind,
+        addressed: &ToolCallId,
+    ) -> Option<ToolCallId> {
+        if crate::permission_contract::conflict(params) {
+            return None;
+        }
+        match kind {
+            Kind::McpQuestion(_) => self
+                .mcp
+                .get(addressed)
+                .filter(|call| call.has_arguments && call.server.is_some() && call.tool.is_some())
+                .map(|_| addressed.clone()),
+            Kind::McpElicitation => {
+                let server = identity(params, "serverName")?;
+                let environment = params.get("environmentId");
+                let metadata = &params["_meta"];
+                let tool = identity(metadata, "tool_name");
+                if metadata.get("tool_name").is_some() && tool.is_none() {
+                    return None;
+                }
+                let mut matches = self.mcp.iter().filter(|(_, call)| {
+                    call.server.as_deref().is_none_or(|known| known == server)
+                        && tool.is_none_or(|tool| {
+                            call.tool.as_deref().is_none_or(|known| known == tool)
+                        })
+                });
+                let (id, call) = matches.next()?;
+                (matches.next().is_none()
+                    && call.has_arguments
+                    && call.server.is_some()
+                    && call.tool.is_some()
+                    && environment.is_none_or(|environment| environment == &call.environment))
+                .then(|| id.clone())
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::codex::translate) fn approval(
         &mut self,
         id: &ToolCallId,
         params: &Value,
         kind: &Kind,
         inherited: bool,
+        mcp_bound: bool,
     ) -> (Translation, PermissionDetails) {
         let mut result = Translation::default();
         let details = match kind {
@@ -61,20 +103,27 @@ impl Tools {
                 )
             }
             Kind::McpElicitation | Kind::McpQuestion(_) => {
-                let title = identity(&params["_meta"], "tool_name").unwrap_or("MCP tool");
-                self.ensure(id, title, ToolKind::Other, &mut result);
-                let name = contract::mcp_name(params).unwrap_or_default();
-                let known = matches!(kind, Kind::McpElicitation)
-                    && self.mcp.get(id).and_then(Option::as_deref) == Some(name.as_str())
-                    && !name.is_empty()
-                    && !crate::permission_contract::conflict(params);
-                let description = known
-                    .then_some(())
-                    .ok_or("missing or conflicting Codex MCP tool identity or arguments");
-                PermissionDetails::default().describe(&name, description)
+                if let Some(call) = self.mcp.get(id).filter(|_| mcp_bound)
+                    && let Some(name) = call.name()
+                {
+                    let mut details = PermissionDetails::default().describe(&name, Ok(()));
+                    if !call.environment.is_null() {
+                        details = details.review_note(&format!(
+                            "Tool registration environment:\n{}",
+                            call.environment
+                        ));
+                    }
+                    details
+                } else {
+                    self.ensure(id, "Tool server request", ToolKind::Other, &mut result);
+                    PermissionDetails::default().describe("", Err(PermissionIssue::MissingToolCall))
+                }
             }
         };
-        (result, details)
+        (
+            result,
+            details.review_extras(&contract::request_extras(kind, params, false)),
+        )
     }
 
     fn file_approval(&self, id: &ToolCallId, params: &Value) -> PermissionDetails {

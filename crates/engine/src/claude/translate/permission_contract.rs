@@ -1,10 +1,11 @@
 //! Claude Code's can_use_tool input contracts.
 
+use avcode_events::PermissionIssue as Issue;
 use serde_json::Value;
 
 use crate::permission_contract::{conflict, keys, path, text};
 
-const REQUEST_FIELDS: &[&str] = &[
+pub(super) const REQUEST_FIELDS: &[&str] = &[
     "subtype",
     "tool_name",
     "tool_use_id",
@@ -20,15 +21,15 @@ const REQUEST_FIELDS: &[&str] = &[
 
 type Field = (&'static str, fn(&Value) -> bool);
 
-pub(super) fn describe(request: &Value, name: &str) -> Result<(), &'static str> {
-    if conflict(request) || !keys(request, REQUEST_FIELDS) {
-        return Err("ambiguous Claude Code permission fields");
+pub(super) fn describe(request: &Value, name: &str) -> Result<(), Issue> {
+    if conflict(request) {
+        return Err(Issue::Invalid);
     }
     if request
         .get("blocked_path")
         .is_some_and(|value| !value.is_null() && !path(value))
     {
-        return Err("invalid blocked path");
+        return Err(Issue::Invalid);
     }
     let input = &request["input"];
     if name
@@ -40,11 +41,27 @@ pub(super) fn describe(request: &Value, name: &str) -> Result<(), &'static str> 
     {
         return Ok(());
     }
-    let (required, optional) = fields(name).ok_or("unknown Claude Code tool")?;
-    let input = input.as_object().ok_or("missing or invalid tool input")?;
+    if name.is_empty() {
+        return Err(Issue::MissingToolName);
+    }
+    let (required, optional) = fields(name).ok_or(Issue::Unsupported)?;
+    let input = input.as_object().ok_or(if input.is_null() {
+        Issue::MissingInput
+    } else {
+        Issue::Invalid
+    })?;
     for (key, check) in required {
         if !input.get(*key).is_some_and(check) {
-            return Err(key);
+            return Err(if input.contains_key(*key) {
+                Issue::Invalid
+            } else {
+                match *key {
+                    "command" => Issue::MissingCommand,
+                    "file_path" | "notebook_path" => Issue::MissingFile,
+                    "url" => Issue::MissingUrl,
+                    _ => Issue::MissingInput,
+                }
+            });
         }
     }
     for (key, value) in input {
@@ -52,10 +69,10 @@ pub(super) fn describe(request: &Value, name: &str) -> Result<(), &'static str> 
             continue;
         }
         let Some((_, check)) = optional.iter().find(|(name, _)| name == key) else {
-            return Err("unknown built-in tool input field");
+            return Err(Issue::Unsupported);
         };
         if !check(value) {
-            return Err("invalid optional built-in tool input field");
+            return Err(Issue::Invalid);
         }
     }
     Ok(())
@@ -152,7 +169,19 @@ fn other_fields(name: &str) -> Option<(&'static [Field], &'static [Field])> {
             ],
         ),
         "TaskList" | "EnterPlanMode" => (&[], &[]),
-        "ExitPlanMode" => (&[], &[("allowedPrompts", allowed_prompts)]),
+        "ExitPlanMode" => (
+            &[],
+            &[
+                ("plan", text),
+                ("planFilePath", path),
+                ("allowedPrompts", allowed_prompts),
+            ],
+        ),
+        "TaskOutput" => (
+            &[("task_id", text)],
+            &[("block", boolean), ("timeout", unsigned)],
+        ),
+        "TaskStop" => (&[("task_id", text)], &[]),
         "Skill" => (&[("skill", text)], &[("args", string)]),
         _ => return None,
     })

@@ -76,7 +76,11 @@ async fn restore(
     root: &str,
     turn: &crate::driver::Turn,
 ) -> Result<Restored, Error> {
-    let mut state = Setup::default();
+    let mut state = Setup {
+        translator: Translator::default()
+            .with_working_folder(params["cwd"].as_str().unwrap_or_default()),
+        ..Setup::default()
+    };
     let result = if method == RESUME {
         match state.resume(connection, inbox, params, root, turn).await {
             Err(_) if state.published => return Err(Error::ResumeAfterActivity),

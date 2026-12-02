@@ -1,9 +1,9 @@
 //! Permission evidence retained across sparse ACP tool updates.
 
-use avcode_events::ToolKind;
+use avcode_events::{PermissionIssue as Issue, ToolKind};
 use serde_json::Value;
 
-use crate::permission_contract::{conflict, keys, path, text};
+use crate::permission_contract::{conflict, extras, keys, path, text};
 
 pub(super) const TOOL_FIELDS: &[&str] = &[
     "sessionUpdate",
@@ -16,24 +16,48 @@ pub(super) const TOOL_FIELDS: &[&str] = &[
     "locations",
     "rawInput",
     "rawOutput",
+    "_meta",
+    super::super::permission::REQUEST_EXTRAS,
 ];
 
 #[derive(Debug, Default)]
 pub(super) struct Evidence {
     name: Option<String>,
     kind: Option<ToolKind>,
-    input: Option<Result<Vec<String>, &'static str>>,
-    locations: Option<Result<Vec<String>, &'static str>>,
-    diffs: Option<Result<Vec<String>, &'static str>>,
+    input: Option<Value>,
+    extra: serde_json::Map<String, Value>,
+    locations: Option<Result<Vec<String>, Issue>>,
+    diffs: Option<Result<DiffEvidence, Issue>>,
     ambiguous: bool,
 }
 
 impl Evidence {
     pub(super) fn update(&mut self, value: &Value, kind: Option<ToolKind>) {
-        self.ambiguous |= !keys(value, TOOL_FIELDS) || conflict(value);
+        let extra = extras(value, TOOL_FIELDS, false);
+        self.ambiguous |= !value.is_object()
+            || super::super::permission::permission_conflict(value)
+            || (extra.as_object().is_some_and(|fields| !fields.is_empty())
+                && ["rawInput", "locations", "content"]
+                    .iter()
+                    .all(|key| value[*key].is_null()));
+        if let Value::Object(extra) = extra
+            && !extra.is_empty()
+        {
+            self.extra.extend(extra);
+            let retained = Value::Object(std::mem::take(&mut self.extra));
+            // A call can accumulate fields across sparse frames. Bound the
+            // retained evidence to the same order of size as one wire frame.
+            if retained.to_string().len() <= 1024 * 1024 {
+                if let Value::Object(retained) = retained {
+                    self.extra = retained;
+                }
+            } else {
+                self.ambiguous = true;
+            }
+        }
         if let Some(name) = value.get("name") {
             let name = valid_path(name).map(str::to_owned);
-            if self.name.is_some() && self.name != name {
+            if name.is_none() || (self.name.is_some() && self.name != name) {
                 self.ambiguous = true;
             }
             self.name = name;
@@ -62,7 +86,7 @@ impl Evidence {
             self.kind = kind;
         }
         if let Some(input) = value.get("rawInput") {
-            self.input = Some(raw(self.kind, input));
+            self.input = Some(input.clone());
         }
         if let Some(locations) = value.get("locations") {
             self.locations = Some(paths(locations));
@@ -76,45 +100,116 @@ impl Evidence {
         self.name.as_deref().unwrap_or_default()
     }
 
-    pub(super) fn describe(&self) -> Result<(), &'static str> {
+    pub(super) fn extras(&self) -> Value {
+        Value::Object(self.extra.clone())
+    }
+
+    pub(super) fn inherited_folder<'a>(&self, folder: Option<&'a str>) -> Option<&'a str> {
+        if self.kind == Some(ToolKind::Execute) {
+            let input = self.input.as_ref()?;
+            if COMMAND.iter().any(|key| !input[*key].is_null()) {
+                return FOLDER
+                    .iter()
+                    .all(|key| input.get(*key).is_none())
+                    .then_some(folder)
+                    .flatten();
+            }
+        }
+        None
+    }
+
+    pub(super) fn describe(&self, folder: Option<&str>) -> Result<(), Issue> {
         if self.ambiguous {
-            return Err("unknown or conflicting ACP tool fields");
+            return Err(Issue::Invalid);
         }
-        if self.name.is_none() {
-            return Err("missing ACP programmatic tool name");
-        }
-        let kind = self.kind.ok_or("missing or unknown ACP tool kind")?;
-        let input = evidence(&self.input)?;
+        let kind = self.kind.ok_or(Issue::Unsupported)?;
+        let input = self.input.as_ref().map(raw_input).transpose()?;
         let locations = evidence(&self.locations)?;
-        let diffs = evidence(&self.diffs)?;
-        if !consistent(input, locations)
-            || !consistent(input, diffs)
-            || !consistent(diffs, locations)
-        {
-            return Err("conflicting ACP tool paths");
-        }
-        let complete = match kind {
-            ToolKind::Execute
-            | ToolKind::Fetch
-            | ToolKind::SwitchMode
-            | ToolKind::Think
-            | ToolKind::Other => self.input.is_some(),
-            ToolKind::Read | ToolKind::Delete => !input.is_empty() || !locations.is_empty(),
-            ToolKind::Search => self.input.is_some(),
-            ToolKind::Edit => !diffs.is_empty(),
-            ToolKind::Move => input.len() == 2,
-            _ => false,
+        let diffs = self
+            .diffs
+            .as_ref()
+            .map(|value| value.as_ref().map_err(|issue| *issue))
+            .transpose()?;
+        let diff_paths = diffs.map_or(&[][..], |diffs| diffs.paths.as_slice());
+        let input = input.unwrap_or(&Value::Null);
+        let paths = match kind {
+            ToolKind::Read | ToolKind::Delete | ToolKind::Edit => {
+                one_path(input, FILE)?.into_iter().collect()
+            }
+            ToolKind::Move => {
+                let from = one_path(input, &["from"])?.ok_or(Issue::MissingFile)?;
+                let to = one_path(input, &["to"])?.ok_or(Issue::MissingFile)?;
+                if from == to {
+                    return Err(Issue::Invalid);
+                }
+                vec![from, to]
+            }
+            ToolKind::Search => one_path(input, &["path"])?.into_iter().collect(),
+            _ => Vec::new(),
         };
-        complete.then_some(()).ok_or("missing ACP action evidence")
+        if !consistent(&paths, locations)
+            || !consistent(&paths, diff_paths)
+            || !consistent(diff_paths, locations)
+        {
+            return Err(Issue::Invalid);
+        }
+        match kind {
+            ToolKind::Execute => execution(input, folder),
+            ToolKind::Read | ToolKind::Delete => require(
+                !paths.is_empty() || !locations.is_empty(),
+                Issue::MissingFile,
+            ),
+            ToolKind::Edit => {
+                let replacement = checked(input, "old_string", Value::is_string)?
+                    & checked(input, "new_string", Value::is_string)?;
+                let write = checked(input, "content", Value::is_string)?;
+                checked(input, "replace_all", Value::is_boolean)?;
+                require(
+                    diffs.is_some_and(|diffs| diffs.has_change)
+                        || ((!paths.is_empty() || !locations.is_empty()) && (replacement || write)),
+                    Issue::MissingInput,
+                )
+            }
+            ToolKind::Move => Ok(()),
+            ToolKind::Search => require(checked(input, "pattern", text)?, Issue::MissingInput),
+            ToolKind::Fetch => require(checked(input, "url", url)?, Issue::MissingUrl),
+            ToolKind::SwitchMode => {
+                let mode = checked(input, "mode", text)?;
+                let plan = checked(input, "plan", text)?;
+                require(mode || plan, Issue::MissingInput)
+            }
+            ToolKind::Think => require(checked(input, "plan", text)?, Issue::MissingInput),
+            ToolKind::Other => require(
+                self.name.is_some() || !input.is_null(),
+                Issue::MissingToolName,
+            ),
+            _ => Err(Issue::Unsupported),
+        }
     }
 }
 
-fn evidence<'a>(
-    value: &'a Option<Result<Vec<String>, &'static str>>,
-) -> Result<&'a [String], &'static str> {
+fn require(present: bool, missing: Issue) -> Result<(), Issue> {
+    present.then_some(()).ok_or(missing)
+}
+
+fn evidence(value: &Option<Result<Vec<String>, Issue>>) -> Result<&[String], Issue> {
     value
         .as_ref()
         .map_or(Ok(&[]), |value| value.as_deref().map_err(|error| *error))
+}
+
+fn raw_input(input: &Value) -> Result<&Value, Issue> {
+    (!input.is_null() && !conflict(input))
+        .then_some(input)
+        .ok_or(Issue::Invalid)
+}
+
+fn checked(input: &Value, field: &str, valid: fn(&Value) -> bool) -> Result<bool, Issue> {
+    match input.get(field) {
+        Some(value) if valid(value) => Ok(true),
+        Some(_) => Err(Issue::Invalid),
+        None => Ok(false),
+    }
 }
 
 fn consistent(a: &[String], b: &[String]) -> bool {
@@ -134,16 +229,16 @@ fn absolute_path(value: &Value) -> Option<&str> {
     valid_path(value).filter(|path| std::path::Path::new(path).is_absolute())
 }
 
-fn paths(value: &Value) -> Result<Vec<String>, &'static str> {
+fn paths(value: &Value) -> Result<Vec<String>, Issue> {
     let items = value
         .as_array()
         .filter(|items| items.len() <= 32)
-        .ok_or("invalid ACP locations")?;
+        .ok_or(Issue::Invalid)?;
     items
         .iter()
         .map(|location| {
             let line = location.get("line");
-            if !keys(location, &["path", "line"])
+            if !keys(location, &["path", "line", "_meta"])
                 || line.is_some_and(|line| {
                     !line.is_null()
                         && !line
@@ -151,116 +246,97 @@ fn paths(value: &Value) -> Result<Vec<String>, &'static str> {
                             .is_some_and(|n| n > 0 && u32::try_from(n).is_ok())
                 })
             {
-                return Err("invalid ACP location");
+                return Err(Issue::Invalid);
             }
             absolute_path(&location["path"])
                 .map(str::to_owned)
-                .ok_or("invalid ACP location path")
+                .ok_or(Issue::Invalid)
         })
         .collect()
 }
 
-fn diffs(value: &Value) -> Result<Vec<String>, &'static str> {
-    let items = value.as_array().ok_or("invalid ACP content")?;
+#[derive(Debug, Default)]
+struct DiffEvidence {
+    paths: Vec<String>,
+    has_change: bool,
+}
+
+fn diffs(value: &Value) -> Result<DiffEvidence, Issue> {
+    let items = value.as_array().ok_or(Issue::Invalid)?;
     items
         .iter()
         .filter(|part| part["type"] == "diff")
         .map(|part| {
-            if !keys(part, &["type", "path", "oldText", "newText"])
+            if !keys(part, &["type", "path", "oldText", "newText", "_meta"])
                 || !(part["oldText"].is_null() || part["oldText"].is_string())
                 || !part["newText"].is_string()
             {
-                return Err("invalid ACP diff");
+                return Err(Issue::Invalid);
             }
             absolute_path(&part["path"])
-                .map(str::to_owned)
-                .ok_or("invalid ACP diff path")
+                .map(|path| {
+                    (
+                        path.to_owned(),
+                        !part["oldText"].is_null() || part["newText"] != "",
+                    )
+                })
+                .ok_or(Issue::Invalid)
         })
         .take(33)
         .collect::<Result<Vec<_>, _>>()
         .and_then(|paths| {
-            (paths.len() <= 32)
-                .then_some(paths)
-                .ok_or("too many ACP diff paths")
+            if paths.len() > 32 {
+                return Err(Issue::Invalid);
+            }
+            // An empty creation can also be a placeholder for an agent-specific patch.
+            // Keep its path for consistency checks, and require the action in raw input.
+            let has_change = !paths.is_empty() && paths.iter().all(|(_, change)| *change);
+            Ok(DiffEvidence {
+                paths: paths.into_iter().map(|(path, _)| path).collect(),
+                has_change,
+            })
         })
 }
 
-fn raw(kind: Option<ToolKind>, input: &Value) -> Result<Vec<String>, &'static str> {
-    let paths = match kind {
-        Some(ToolKind::Execute) if execution(input) => vec![],
-        Some(ToolKind::Read | ToolKind::Delete | ToolKind::Edit) => {
-            let keys = ["path", "file_path", "AbsolutePath", "TargetFile"];
-            if !crate::permission_contract::keys(input, &keys) {
-                return Err("unknown ACP file input field");
-            }
-            vec![one_path(input, &keys)?]
-        }
-        Some(ToolKind::Move) if keys(input, &["from", "to"]) => {
-            let from = one_path(input, &["from"])?;
-            let to = one_path(input, &["to"])?;
-            if from == to {
-                return Err("identical ACP move paths");
-            }
-            vec![from, to]
-        }
-        Some(ToolKind::Search) if keys(input, &["pattern", "path"]) && text(&input["pattern"]) => {
-            input
-                .get("path")
-                .map(|_| one_path(input, &["path"]))
-                .transpose()?
-                .into_iter()
-                .collect()
-        }
-        Some(ToolKind::Fetch) if keys(input, &["url"]) && url(&input["url"]) => vec![],
-        Some(ToolKind::Think) if keys(input, &["plan"]) && text(&input["plan"]) => vec![],
-        Some(ToolKind::SwitchMode) if keys(input, &["mode"]) && text(&input["mode"]) => vec![],
-        Some(ToolKind::Other) if !input.is_null() => vec![],
-        _ => return Err("missing or invalid ACP raw input"),
-    };
-    Ok(paths)
-}
+const FILE: &[&str] = &["path", "file_path", "AbsolutePath", "TargetFile"];
+const COMMAND: &[&str] = &["CommandLine", "commandLine", "command_line", "command"];
+const FOLDER: &[&str] = &["cwd", "Cwd"];
 
-fn one_path(input: &Value, keys: &[&str]) -> Result<String, &'static str> {
+fn one_path(input: &Value, keys: &[&str]) -> Result<Option<String>, Issue> {
     let mut paths = keys.iter().filter_map(|key| input.get(*key));
-    let path = paths
-        .next()
-        .and_then(absolute_path)
-        .ok_or("missing ACP action path")?;
+    let Some(first) = paths.next() else {
+        return Ok(None);
+    };
+    let path = absolute_path(first).ok_or(Issue::Invalid)?;
     if paths.any(|other| absolute_path(other) != Some(path)) {
-        return Err("conflicting ACP action paths");
+        return Err(Issue::Invalid);
     }
-    Ok(path.into())
+    Ok(Some(path.into()))
 }
 
-fn execution(input: &Value) -> bool {
-    const COMMAND: &[&str] = &["CommandLine", "commandLine", "command_line", "command"];
-    const FOLDER: &[&str] = &["cwd", "Cwd"];
-    if !keys(
-        input,
-        &[
-            "CommandLine",
-            "commandLine",
-            "command_line",
-            "command",
-            "cwd",
-            "Cwd",
-            "WaitMsBeforeAsync",
-            "SafeToAutoRun",
-        ],
-    ) || input
-        .get("WaitMsBeforeAsync")
-        .is_some_and(|value| !value.is_u64())
-        || input
-            .get("SafeToAutoRun")
-            .is_some_and(|value| !value.is_boolean())
-    {
-        return false;
-    }
+fn execution(input: &Value, folder: Option<&str>) -> Result<(), Issue> {
+    checked(input, "WaitMsBeforeAsync", Value::is_u64)?;
+    checked(input, "SafeToAutoRun", Value::is_boolean)?;
+    let cwd = one_path(input, FOLDER)?;
     let mut commands = COMMAND.iter().filter_map(|key| input.get(*key));
-    let Some(command) = commands.next().filter(|command| path(command)) else {
-        return false;
+    let Some(command) = commands.next() else {
+        // Some ACP agents report an MCP invocation as execute. The raw input
+        // contains the action independently of the optional ACP tool name.
+        let server = checked(input, "server", path)?;
+        let tool = checked(input, "tool", path)?;
+        let arguments = checked(input, "arguments", Value::is_object)?;
+        require(server && tool && arguments, Issue::MissingCommand)?;
+        return require(cwd.is_none(), Issue::Invalid);
     };
-    commands.all(|other| other == command) && one_path(input, FOLDER).is_ok()
+    if !path(command)
+        || commands.any(|other| other != command)
+        || ["server", "tool", "arguments"]
+            .iter()
+            .any(|key| input.get(*key).is_some())
+    {
+        return Err(Issue::Invalid);
+    }
+    require(cwd.is_some() || folder.is_some(), Issue::MissingFolder)
 }
 
 fn url(value: &Value) -> bool {

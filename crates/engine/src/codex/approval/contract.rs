@@ -1,11 +1,12 @@
 //! What app-server approval requests authorize.
 
-use serde_json::{Value, json};
+use avcode_events::PermissionIssue as Issue;
+use serde_json::Value;
 use std::path::Path;
 
 use crate::permission_contract::{conflict, keys, optional, path, text};
 
-use super::protocol::identity;
+use super::Kind;
 
 const COMMAND_FIELDS: &[&str] = &[
     "threadId",
@@ -26,33 +27,39 @@ const COMMAND_FIELDS: &[&str] = &[
     "additionalPermissions",
 ];
 
-pub(in crate::codex) fn command(params: &Value) -> Result<(), &'static str> {
-    if !keys(params, COMMAND_FIELDS) || conflict(params) {
-        return Err("unknown or conflicting Codex command fields");
+pub(in crate::codex) fn command(params: &Value) -> Result<(), Issue> {
+    if conflict(params) {
+        return Err(Issue::Invalid);
     }
     if params.get("kind").is_some_and(|kind| kind != "command") {
-        return Err("unsupported Codex command kind");
+        return Err(Issue::Unsupported);
     }
     if !valid_environment(&params["environmentId"]) {
-        return Err("invalid Codex execution environment");
+        return Err(Issue::Invalid);
     }
     let scope = &params["networkApprovalContext"];
     if !optional(scope, network) {
-        return Err("invalid Codex managed network context");
+        return Err(Issue::Invalid);
     }
     if !optional(&params["additionalPermissions"], |value| {
         profile(value).is_ok()
     }) {
-        return Err("invalid Codex command permissions");
+        return Err(Issue::Invalid);
     }
     if !optional(&params["availableDecisions"], decisions) {
-        return Err("invalid Codex command decisions");
+        return Err(Issue::Invalid);
     }
     if params["command"].is_null() && network(scope) && optional(&params["cwd"], absolute) {
         return Ok(());
     }
+    if params["command"].is_null() {
+        return Err(Issue::MissingCommand);
+    }
+    if params["cwd"].is_null() {
+        return Err(Issue::MissingFolder);
+    }
     if !path(&params["command"]) || !absolute(&params["cwd"]) {
-        return Err("missing or invalid Codex command or working folder");
+        return Err(Issue::Invalid);
     }
     Ok(())
 }
@@ -116,20 +123,9 @@ fn valid_port(value: &str) -> bool {
     value.parse::<u16>().is_ok_and(|port| port != 0)
 }
 
-pub(in crate::codex) fn file(params: &Value, has_patch: bool) -> Result<(), &'static str> {
-    if !keys(
-        params,
-        &[
-            "threadId",
-            "turnId",
-            "itemId",
-            "startedAtMs",
-            "reason",
-            "grantRoot",
-        ],
-    ) || conflict(params)
-    {
-        return Err("unknown or conflicting Codex file change fields");
+pub(in crate::codex) fn file(params: &Value, has_patch: bool) -> Result<(), Issue> {
+    if conflict(params) {
+        return Err(Issue::Invalid);
     }
     if !optional(&params["grantRoot"], |root| {
         absolute(root)
@@ -138,32 +134,20 @@ pub(in crate::codex) fn file(params: &Value, has_patch: bool) -> Result<(), &'st
                 .and_then(crate::permission_target::path)
                 .is_some()
     }) {
-        return Err("invalid Codex session write root");
+        return Err(Issue::Invalid);
     }
-    has_patch
-        .then_some(())
-        .ok_or("missing or invalid Codex patch")
+    has_patch.then_some(()).ok_or(Issue::MissingFile)
 }
 
-pub(in crate::codex) fn additional(params: &Value) -> Result<Value, &'static str> {
-    if !keys(
-        params,
-        &[
-            "threadId",
-            "turnId",
-            "itemId",
-            "environmentId",
-            "startedAtMs",
-            "cwd",
-            "reason",
-            "permissions",
-        ],
-    ) || conflict(params)
-    {
-        return Err("unknown or conflicting Codex permission fields");
+pub(in crate::codex) fn additional(params: &Value) -> Result<Value, Issue> {
+    if conflict(params) {
+        return Err(Issue::Invalid);
+    }
+    if params["cwd"].is_null() {
+        return Err(Issue::MissingFolder);
     }
     if !absolute(&params["cwd"]) || !valid_environment(&params["environmentId"]) {
-        return Err("invalid Codex working folder or environment");
+        return Err(Issue::Invalid);
     }
     profile(&params["permissions"])
 }
@@ -202,9 +186,9 @@ fn valid_environment(value: &Value) -> bool {
     optional(value, path)
 }
 
-fn profile(value: &Value) -> Result<Value, &'static str> {
+fn profile(value: &Value) -> Result<Value, Issue> {
     if !keys(value, &["network", "fileSystem"]) || conflict(value) {
-        return Err("missing or invalid Codex permission profile");
+        return Err(Issue::Invalid);
     }
     let network = &value["network"];
     let filesystem = &value["fileSystem"];
@@ -212,7 +196,7 @@ fn profile(value: &Value) -> Result<Value, &'static str> {
         keys(value, &["enabled"]) && value["enabled"].is_boolean()
     }) || !optional(filesystem, file_system)
     {
-        return Err("invalid Codex permission profile");
+        return Err(Issue::Invalid);
     }
     let grants = network["enabled"] == true
         || ["read", "write"].iter().any(|key| {
@@ -226,7 +210,7 @@ fn profile(value: &Value) -> Result<Value, &'static str> {
                 .any(|entry| matches!(entry["access"].as_str(), Some("read" | "write")))
         });
     if !grants {
-        return Err("empty Codex permission profile");
+        return Err(Issue::Invalid);
     }
     let fields = value
         .as_object()
@@ -287,26 +271,56 @@ fn special_path(value: &Value) -> bool {
     }
 }
 
-pub(in crate::codex) fn mcp_name(params: &Value) -> Option<String> {
-    mcp_identity(
-        identity(params, "serverName")?,
-        identity(&params["_meta"], "tool_name")?,
-    )
+const FILE_FIELDS: &[&str] = &[
+    "threadId",
+    "turnId",
+    "itemId",
+    "startedAtMs",
+    "reason",
+    "grantRoot",
+];
+const PROFILE_FIELDS: &[&str] = &[
+    "threadId",
+    "turnId",
+    "itemId",
+    "environmentId",
+    "startedAtMs",
+    "cwd",
+    "reason",
+    "permissions",
+];
+const ELICITATION_FIELDS: &[&str] = &[
+    "threadId",
+    "turnId",
+    "serverName",
+    "environmentId",
+    "mode",
+    "message",
+    "requestedSchema",
+    "_meta",
+];
+const USER_INPUT_FIELDS: &[&str] = &[
+    "threadId",
+    "turnId",
+    "itemId",
+    "questions",
+    "isBlocking",
+    "autoResolutionMs",
+];
+
+pub(in crate::codex) fn command_extras(params: &Value, include_null: bool) -> Value {
+    crate::permission_contract::extras(params, COMMAND_FIELDS, include_null)
 }
 
-pub(in crate::codex) fn mcp_item(item: &Value) -> Option<String> {
-    if conflict(item) || item.get("arguments").is_none_or(Value::is_null) {
-        return None;
-    }
-    mcp_identity(identity(item, "server")?, identity(item, "tool")?)
-}
-
-fn mcp_identity(server: &str, tool: &str) -> Option<String> {
-    (!server.trim().is_empty()
-        && !tool.trim().is_empty()
-        && !server.contains('\0')
-        && !tool.contains('\0'))
-    .then(|| json!([server, tool]).to_string())
+pub(in crate::codex) fn request_extras(kind: &Kind, params: &Value, include_null: bool) -> Value {
+    let allowed = match kind {
+        Kind::Command(_) => COMMAND_FIELDS,
+        Kind::FileChange => FILE_FIELDS,
+        Kind::AdditionalPermissions(_) => PROFILE_FIELDS,
+        Kind::McpElicitation => ELICITATION_FIELDS,
+        Kind::McpQuestion(_) => USER_INPUT_FIELDS,
+    };
+    crate::permission_contract::extras(params, allowed, include_null)
 }
 
 #[cfg(test)]

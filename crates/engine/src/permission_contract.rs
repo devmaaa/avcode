@@ -1,12 +1,12 @@
 //! Common wire evidence used by each harness's permission contract.
 
-use avcode_events::{PermissionDescription, PermissionTarget};
+use avcode_events::{PermissionDescription, PermissionIssue, PermissionTarget};
 use serde::de::{self, Deserialize, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::driver::PermissionDetails;
 
-const CONFLICT: &str = "\0avcode:conflicting-field";
+pub(crate) const CONFLICT: &str = "\0avcode:conflicting-field";
 
 impl PermissionDetails {
     pub(crate) fn prepared(mut self) -> Self {
@@ -18,12 +18,12 @@ impl PermissionDetails {
         self
     }
 
-    pub(crate) fn describe(mut self, tool: &str, result: Result<(), &'static str>) -> Self {
+    pub(crate) fn describe(mut self, tool: &str, result: Result<(), PermissionIssue>) -> Self {
         let description = match result {
             Ok(()) => PermissionDescription::Described { tool: tool.into() },
             Err(reason) => PermissionDescription::Undescribed {
                 tool: tool.into(),
-                reason: reason.into(),
+                reason,
             },
         };
         self.target = Some(PermissionTarget::Review {
@@ -33,6 +33,52 @@ impl PermissionDetails {
         });
         self
     }
+
+    pub(crate) fn review_note(mut self, note: &str) -> Self {
+        if let Some(PermissionTarget::Review { scope, .. }) = &mut self.target {
+            match scope {
+                Some(scope) => {
+                    scope.push_str("\n\n");
+                    scope.push_str(note);
+                }
+                None => *scope = Some(note.to_owned()),
+            }
+        }
+        self
+    }
+
+    pub(crate) fn review_extras(mut self, extras: &Value) -> Self {
+        let fields = extras
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        if !fields.is_empty() {
+            self.grant = None;
+            self.engine_decides = false;
+            self = self.review_note(&format!(
+                "The harness also sent these fields:\n{}",
+                Value::Object(fields)
+            ));
+        }
+        self
+    }
+}
+
+pub(crate) fn extras(value: &Value, allowed: &[&str], include_null: bool) -> Value {
+    Value::Object(
+        value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| {
+                (include_null || !value.is_null()) && !allowed.contains(&key.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 pub(crate) fn keys(value: &Value, allowed: &[&str]) -> bool {

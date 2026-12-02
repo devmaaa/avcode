@@ -65,6 +65,7 @@ impl Translator {
             let item = identity(params, "itemId")
                 .or_else(|| matches!(kind, Kind::McpElicitation).then_some(synthetic_id.as_str()));
             if let Some(item) = item {
+                let is_scoped_to_turn = turn.is_some();
                 let turn = turn
                     .map(str::to_owned)
                     .unwrap_or_else(|| self.root.turn.clone());
@@ -83,8 +84,20 @@ impl Translator {
                     Some(&mut self.root)
                 };
                 if let Some(activity) = activity {
-                    let (mut update, mut details) =
-                        activity.tools.approval(&tool, params, &kind, inherited);
+                    let bound = (kind.is_mcp() && is_scoped_to_turn)
+                        .then(|| activity.tools.mcp_approval_tool(params, &kind, &tool))
+                        .flatten();
+                    let mcp_bound = bound.is_some();
+                    let tool = bound.unwrap_or_else(|| {
+                        if matches!(kind, Kind::McpElicitation) {
+                            tool_id(thread, &turn, &synthetic_id)
+                        } else {
+                            tool
+                        }
+                    });
+                    let (mut update, mut details) = activity
+                        .tools
+                        .approval(&tool, params, &kind, inherited, mcp_bound);
                     if child {
                         details.subagent = Some(thread.to_owned());
                         update.tag(thread);
@@ -96,6 +109,11 @@ impl Translator {
                     }) = &details.target
                     {
                         result.notice = Some("undescribed app-server permission request");
+                    } else if approval::contract::request_extras(&kind, params, true)
+                        .as_object()
+                        .is_some_and(|fields| !fields.is_empty())
+                    {
+                        result.notice = Some("extra app-server permission fields");
                     }
                     result.action = Some(Action::Approve(Approval {
                         id,
@@ -113,6 +131,9 @@ impl Translator {
 
     fn inherited_working_folder(&self, method: &str, params: &Value) -> Option<&str> {
         (params.get("cwd").is_none()
+            && approval::contract::command_extras(params, false)
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
             && params["threadId"] == self.root.thread
             && (params["environmentId"].is_null() || params["environmentId"] == "local")
             && crate::permission_contract::text(&params["command"])
