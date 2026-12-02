@@ -479,3 +479,67 @@ async fn an_allow_only_callback_can_be_refused_without_answering_its_neighbor() 
     }
     assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
 }
+
+#[tokio::test]
+async fn an_unnamed_command_uses_the_session_folder_and_reviews_extra_input() {
+    use avcode_events::{PermissionDescription, PermissionTarget};
+
+    let mut replay = Replay::start(|dir| {
+        turn(dir, &[
+            stdout(&json!({"jsonrpc":"2.0","id":"ordinary","method":"session/request_permission","params":{
+                "sessionId":SESSION,"_meta":{"private":"opaque"},
+                "annotation":{"line":"exact\nvalue"},"absent":null,
+                "toolCall":{"toolCallId":"command","kind":"execute","title":"List files",
+                    "_meta":{"irrelevant":true},"rawInput":{"command":"ls -la","description":"List files"}},
+                "options":[{"optionId":"allow","kind":"allow_once","name":"Allow"},
+                           {"optionId":"reject","kind":"reject_once","name":"Reject"}]
+            }})),
+            json!({"expect":{"jsonrpc":"2.0","id":"ordinary","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}}),
+            completed(4),
+        ])
+    }).await;
+    replay.prompt(PROMPT);
+    let mut command = None;
+    loop {
+        match replay.event().await {
+            ThreadEvent::ToolCall(call) if call.id.0 == "command" => command = Some(call),
+            ThreadEvent::PermissionRequest { id, target, .. } => {
+                let Some(PermissionTarget::Review {
+                    description: PermissionDescription::Described { tool },
+                    scope: Some(scope),
+                    ..
+                }) = target
+                else {
+                    panic!("the command requires a complete review");
+                };
+                assert!(tool.is_empty());
+                assert!(scope.contains("The agent gave no tool name."));
+                assert!(scope.contains("Working folder inherited from this session"));
+                assert!(scope.contains(&json!(replay.directory.path()).to_string()));
+                assert!(scope.contains(r#"{"annotation":{"line":"exact\nvalue"}}"#));
+                assert!(!scope.contains("opaque"));
+                let raw = command.unwrap().raw_input.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&raw).unwrap(),
+                    json!({"command":"ls -la","description":"List files"})
+                );
+                replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        thread: replay.thread.clone(),
+                        request: None,
+                        id,
+                        outcome: PermissionOutcome::Selected {
+                            option: avcode_events::PermissionOptionId::new("allow"),
+                        },
+                    })
+                    .unwrap();
+                break;
+            }
+            ThreadEvent::TurnEnd { .. } => panic!("expected a request for the command"),
+            _ => {}
+        }
+    }
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}

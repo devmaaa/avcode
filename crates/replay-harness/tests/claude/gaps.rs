@@ -301,3 +301,71 @@ async fn a_failed_compact_command_keeps_its_owned_reason() {
         if update.status == Some(ToolStatus::Failed)))
     );
 }
+
+#[tokio::test]
+async fn exit_plan_mode_reviews_the_whole_plan_and_echoes_only_its_input() {
+    use avcode_events::{PermissionDescription, PermissionTarget};
+
+    let input = json!({
+        "plan":"# Plan\n1. Check notes.\n2. Preserve the final newline.\n",
+        "planFilePath":"/prepared/plan.md",
+        "allowedPrompts":[{"tool":"Bash","prompt":"run the checks"}]
+    });
+    let mut replay = Replay::start(&[
+        message(PROMPT), started("prompt"),
+        frame(&json!({"type":"control_request","request_id":"plan","request":{
+            "subtype":"can_use_tool","tool_use_id":"plan-call","tool_name":"ExitPlanMode",
+            "input":input,"future":{"hint":"Review this plan"},"unused":null
+        }})),
+        json!({"expect":{"type":"control_response","response":{
+            "subtype":"success","request_id":"plan","response":{"behavior":"allow","updatedInput":input}
+        }}}),
+        modes::success(),
+    ]).await;
+    replay.prompt(PROMPT);
+    let mut raw_input = None;
+    loop {
+        match replay.event().await {
+            ThreadEvent::ToolCall(call) if call.id.0 == "plan-call" => raw_input = call.raw_input,
+            ThreadEvent::PermissionRequest {
+                id,
+                target,
+                options,
+                ..
+            } => {
+                let Some(PermissionTarget::Review {
+                    description: PermissionDescription::Described { tool },
+                    scope: Some(scope),
+                    ..
+                }) = target
+                else {
+                    panic!("the plan requires a complete review");
+                };
+                assert_eq!(tool, "ExitPlanMode");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&raw_input.unwrap()).unwrap(),
+                    input
+                );
+                assert!(scope.contains(r#"{"future":{"hint":"Review this plan"}}"#));
+                let choice = options
+                    .into_iter()
+                    .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                    .unwrap();
+                replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        thread: replay.thread.clone(),
+                        request: None,
+                        id,
+                        outcome: PermissionOutcome::Selected { option: choice.id },
+                    })
+                    .unwrap();
+                break;
+            }
+            ThreadEvent::TurnEnd { .. } => panic!("expected a request to approve the plan"),
+            _ => {}
+        }
+    }
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}

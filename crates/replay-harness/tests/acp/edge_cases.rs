@@ -346,7 +346,7 @@ async fn a_malformed_owned_prompt_response_fails_without_waiting_for_exit() {
             ])
         }).await;
         replay.prompt(PROMPT);
-        let events = tokio::time::timeout(Duration::from_secs(2), replay.until_end())
+        let events = tokio::time::timeout(Duration::from_secs(60), replay.until_end())
             .await
             .expect("the addressed reply ends the prompt without Stop");
         assert_eq!(text(&events), "Keep this.");

@@ -174,3 +174,140 @@ async fn a_long_command_approval_keeps_its_review_after_paging() {
         .unwrap();
     assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
 }
+
+const MCP_CASES: [(bool, usize, &str, bool); 6] = [
+    (true, 1, "mcp-0-0", true),
+    (false, 2, "mcp-1-0", true),
+    (true, 2, "mcp-2-0", false),
+    (false, 1, "unknown", false),
+    (true, 0, "unknown", false),
+    (true, 2, "mcp-5-0", true),
+];
+
+fn mcp_approval_plan(arguments: &Value) -> Vec<Value> {
+    let mut steps = vec![turn(3, PROMPT), turn_reply(3, "turn-1")];
+    for (case, (form, candidates, addressed, allow)) in MCP_CASES.into_iter().enumerate() {
+        let rpc = 50 + case;
+        for index in 0..candidates {
+            let tool = if case == 5 && index == 1 {
+                "read"
+            } else {
+                "write"
+            };
+            steps.push(frame(&json!({"method":"item/started","params":{
+                "threadId":SESSION,"turnId":"turn-1",
+                "item":{"id":format!("mcp-{case}-{index}"),"type":"mcpToolCall","server":"docs",
+                        "tool":tool,"status":"inProgress","arguments":arguments}
+            }})));
+        }
+        if form {
+            let mut request = json!({"id":rpc,"method":"mcpServer/elicitation/request","params":{
+                "threadId":SESSION,"turnId":"turn-1","serverName":"docs","environmentId":null,
+                "mode":"form","message":"Allow this tool call?",
+                "_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session"]},
+                "requestedSchema":{"type":"object","properties":{}}
+            }});
+            if case == 5 {
+                request["params"]["_meta"]["tool_name"] = json!("write");
+            }
+            steps.push(frame(&request));
+            let result = if allow {
+                json!({"action":"accept","content":{}})
+            } else {
+                json!({"action":"decline","content":null})
+            };
+            steps.push(json!({"expect":{"id":rpc,"result":result}}));
+        } else {
+            let question = format!("mcp_tool_call_approval_{addressed}");
+            steps.push(frame(&json!({"id":rpc,"method":"item/tool/requestUserInput","params":{
+                "threadId":SESSION,"turnId":"turn-1","itemId":addressed,
+                "questions":[{"id":question,"header":"Approve app tool call?","question":"Allow this tool call?",
+                  "isOther":false,"isSecret":false,"options":[{"label":"Allow","description":"Run once."},
+                  {"label":"Cancel","description":"Cancel."}]}],
+                "isBlocking":true,"autoResolutionMs":null
+            }})));
+            let selection = if allow { "Allow" } else { "Cancel" };
+            steps.push(json!({"expect":{"id":rpc,"result":{
+                "answers":{(question):{"answers":[selection]}}
+            }}}));
+        }
+        for index in 0..candidates {
+            steps.push(frame(&json!({"method":"item/completed","params":{
+                "threadId":SESSION,"turnId":"turn-1",
+                "item":{"id":format!("mcp-{case}-{index}"),"type":"mcpToolCall",
+                        "server":"docs","tool":"write","status":"completed","arguments":arguments}
+            }})));
+        }
+    }
+    steps.push(turn_end("turn-1", "completed"));
+    steps
+}
+
+#[tokio::test]
+async fn tool_server_approvals_review_the_running_calls_and_echo_the_addressed_replies() {
+    use avcode_events::{PermissionDescription, PermissionTarget};
+
+    let arguments = json!({"query":"acp","lines":["line 1","line 2"],"limits":{"top":2}});
+    let mut replay = Replay::start(&mcp_approval_plan(&arguments)).await;
+    replay.prompt(PROMPT);
+    let mut calls = std::collections::HashMap::new();
+    for (case, (_, _, _, allow)) in MCP_CASES.into_iter().enumerate() {
+        loop {
+            match replay.event().await {
+                ThreadEvent::ToolCall(call) => {
+                    calls.insert(call.id.clone(), call);
+                }
+                ThreadEvent::PermissionRequest {
+                    id,
+                    tool_call,
+                    target,
+                    options,
+                    ..
+                } => {
+                    let Some(PermissionTarget::Review { description, .. }) = target else {
+                        panic!("tool-server approval has no review");
+                    };
+                    if allow {
+                        assert_eq!(
+                            description,
+                            PermissionDescription::Described {
+                                tool: r#"["docs","write"]"#.into(),
+                            }
+                        );
+                        assert!(tool_call.0.ends_with(&format!("mcp-{case}-0")));
+                        let raw = calls[&tool_call].raw_input.as_deref().unwrap();
+                        assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), arguments);
+                    } else {
+                        assert!(matches!(
+                            description,
+                            PermissionDescription::Undescribed { .. }
+                        ));
+                    }
+                    let kind = if allow {
+                        PermissionOptionKind::AllowOnce
+                    } else {
+                        PermissionOptionKind::RejectOnce
+                    };
+                    let option = options
+                        .into_iter()
+                        .find(|option| option.kind == kind)
+                        .unwrap();
+                    replay
+                        .engine
+                        .answer_fixture_permission(Command::AnswerPermission {
+                            reviewed_through: None,
+                            thread: replay.thread.clone(),
+                            request: None,
+                            id,
+                            outcome: PermissionOutcome::Selected { option: option.id },
+                        })
+                        .unwrap();
+                    break;
+                }
+                ThreadEvent::TurnEnd { .. } => panic!("expected tool-server approval {case}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
