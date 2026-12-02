@@ -158,7 +158,7 @@ A thread log entry about an engine observation that needs the person's attention
 The saved listing information for a thread, including its title, turn activity, pending permissions and questions, and whether it is unread. The app can use it without opening the thread log.
 
 **Thread control facts**:
-The saved facts the engine uses to reopen a thread or recover after an interruption, including its permission modes, grants, native ownership and unfinished work.
+The saved facts the engine uses to reopen a thread or recover after an interruption, including its permission modes, grants, native ownership and unfinished work. The thread record carries their format version and the last sequence applied.
 
 **Active step**:
 The one-line tool title shown while the tool is running in a child thread. A terminal command uses its tool label so the summary carries no shell command or environment values.
@@ -187,6 +187,9 @@ A diagnostic turn may have reached Codex before avcode could confirm the matchin
 A harness asking to allow or reject one tool call. The person, the permission mode or a thread grant can answer.
 _Avoid_: approval, confirmation, prompt
 
+**Permission description**:
+A driver's account of whether a permission request identifies its tool and defines the action, scope and input completely. An undescribed request can still be refused.
+
 **Permission target**:
 A command line, path, diff reference or network host reported for a permission request.
 
@@ -197,7 +200,7 @@ The part of a waiting permission request's tool payload that its log entry left 
 At most 64 permission requests wait in one thread. One more is refused at once with the harness's refusing answer and recorded; the thread shows one line counting the requests declined in the turn. A delegated launch refused this way tells the parent's model it hit a limit, not that the person declined.
 
 **Allow rule**:
-The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A scrollable review is shown when it holds the whole input and the person reaches the last row in the current layout. An end jump counts. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.
+The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its permission description is complete, its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A scrollable review is shown when it holds the whole input and the person reaches the last row in the current layout. An end jump counts. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.
 
 **Question request**:
 A harness asking the person for one or more choices or pieces of text. The person answers or declines it. An asynchronous question can stay open between turns on its owning harness connection.

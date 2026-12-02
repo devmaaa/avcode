@@ -48,7 +48,18 @@ exactly once even if its removal fails. The rows become recovery rows
 naming their source and are never matched to a live thread, so a file from
 another store is still offered as the person's text. A file that cannot be
 read or is over the 64 MiB limit both sides use is kept untouched as
-`….damaged`, and the window says where it is. "Quit without saving" cancels
+`….damaged`, and the window says where it is. A file whose write was cut
+short before it was linked (still `….writing`) is read the same way:
+imported once when whole, kept and named when partial; a staging copy
+beside its linked file shares that file's record and is only removed. A
+change that decides what runs and is still saving at that termination gets
+the same bounded wait, in parallel; its intent (the setting's name and the
+intended preferences file) is recorded at once as a row in its own
+recovery file, removed if the setting is written in time. At the next
+start, the first time Settings opens, the row is told once beside the
+setting, unless the preferences file holds the intended value after all,
+and then removed. No separate marker file exists. The quit choice names
+what is actually unsaved: the drafts, a named setting, or both. "Quit without saving" cancels
 the writer's queued edits, and the writer checks again before any
 transaction, so nothing is written after the choice; a save that had
 already committed stays.
