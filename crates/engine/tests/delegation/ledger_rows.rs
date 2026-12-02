@@ -14,7 +14,7 @@ async fn unreadable_and_newer_ledgers_leave_other_roots_available() {
         (ThreadId::new("a-corrupt"), " {\"requests\": "),
         (
             ThreadId::new("b-newer"),
-            r#"{"schema_version":2,"requests":[],"cohorts":[],"wakes":[],"future":true}"#,
+            r#"{"schema_version":99,"requests":[],"cohorts":[],"wakes":[],"future":true}"#,
         ),
         (
             ThreadId::new("c-good"),

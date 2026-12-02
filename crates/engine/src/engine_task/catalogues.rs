@@ -7,7 +7,7 @@ use avcode_events::{
 };
 use avcode_storage::ThreadRecord;
 
-use crate::catalogue::{Reporter, key_for, valid_id};
+use crate::catalogue::{Report, Reporter, key_for, valid_id};
 
 use super::{EngineTask, Rejection};
 
@@ -26,11 +26,15 @@ impl EngineTask {
         }
     }
 
-    pub(super) async fn catalogue_report(&mut self, report: HarnessCatalogue) {
-        let Some(changed) = self.catalogues.apply(report) else {
+    pub(super) async fn catalogue_report(&mut self, report: Report) {
+        let Some(changed) = self
+            .catalogues
+            .apply_report(report.catalogue, report.complete)
+        else {
             return;
         };
-        if matches!(changed.key, CatalogueKey::Harness { .. })
+        if report.complete
+            && matches!(changed.key, CatalogueKey::Harness { .. })
             && let Err(error) = self.store.save_harness_catalogue(changed.clone()).await
         {
             log::warn!("could not save a harness catalogue: {error}");
@@ -85,6 +89,7 @@ impl EngineTask {
         };
         let wanted = self.catalogues.wanted(&key, version.as_deref());
         Reporter::new(key, version, wanted, self.catalogue_reports.0.clone())
+            .with_known(self.catalogues.get(&key))
     }
 
     fn release(&self, harness: Harness, declared: Option<&str>) -> Option<String> {

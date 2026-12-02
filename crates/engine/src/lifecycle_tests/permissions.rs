@@ -333,3 +333,45 @@ async fn thread_grant_covers_waiting_matches_after_their_count_was_reviewed() {
         [PermissionResolver::Person, PermissionResolver::Grant]
     );
 }
+
+#[tokio::test]
+async fn a_saved_permission_answer_reports_a_closed_driver_reply() {
+    let (blocked, gate) = gate(|event| {
+        matches!(
+            event,
+            ThreadEvent::PermissionResolved {
+                outcome: PermissionOutcome::Selected { .. },
+                ..
+            }
+        )
+    });
+    let (engine, mut events) = start(make_engine_config().log_store(Arc::new(gate))).unwrap();
+    create(&engine, 1, None);
+    let thread = started(&mut events, 1).await;
+    prompt(&engine, &thread, "drop permission reply", 2);
+    let id = pending(&mut events).await;
+    answer(&engine, &thread, id.clone(), 3);
+    let release = blocked.entered().await;
+    stop(&engine, &thread, 4);
+    within(async {
+        while !engine.stops.driver_has_returned(&thread) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    drop(release);
+    let _ = through_end(&mut events, &thread).await;
+    let entries = replay(&engine, &mut events, &thread, None).await;
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event,
+        ThreadEvent::PermissionResolved { id: saved, outcome: PermissionOutcome::Selected { .. }, .. }
+            if saved == &id
+    )));
+    let notice = format!(
+        "Permission answer {} was saved but could not reach the harness.",
+        id.0
+    );
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event, ThreadEvent::EngineNotice { text } if text == &notice
+    )));
+}

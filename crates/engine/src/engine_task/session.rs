@@ -51,7 +51,10 @@ impl EngineTask {
             ));
         }
         if *driver == DriverSpec::Unknown {
-            return Err(Rejection(RejectionKind::Other, "unknown driver".into()));
+            return Err(Rejection(
+                RejectionKind::Other,
+                "this thread's saved driver metadata is invalid or unsupported".into(),
+            ));
         }
         let directory = record.working_directory.as_deref().ok_or_else(|| {
             Rejection(
@@ -59,7 +62,7 @@ impl EngineTask {
                 "a harness requires a working folder".into(),
             )
         })?;
-        let groups = self.config.groups.clone();
+        let groups = self.config.groups.with_thread(record.info.id.clone());
         let grace = self.config.cancel_grace;
         let saved = record.harness_session_id.clone();
         let tools = self.register_tool_server(record);
@@ -76,6 +79,7 @@ impl EngineTask {
                 Box::new(
                     ClaudeSession::new(config, directory.into(), groups, grace, saved)
                         .map_err(not_ready)?
+                        .with_saved_log(self.store.clone(), record.info.id.clone())
                         .with_tool_server(tools)
                         .with_catalogue(reporter),
                 )

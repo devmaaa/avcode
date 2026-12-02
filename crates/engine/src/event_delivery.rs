@@ -1,18 +1,24 @@
-//! Bounds live delivery. The log can repair any dropped streaming chunks.
+//! Delivers committed entries without making the writer wait for the app.
 
 use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use avcode_events::{EngineEvent, NativeSubagentItem, ThreadEvent};
+use serde::Serialize;
 use tokio::sync::Notify;
 
 pub(crate) const CAPACITY: usize = 512;
+const BYTE_CAPACITY: usize = 32 * 1024 * 1024;
+const LIVE_CAPACITY: usize = CAPACITY - 64;
+const LIVE_BYTE_CAPACITY: usize = 16 * 1024 * 1024;
 const BATCH_LIMIT: usize = 128;
 
 #[derive(Debug, Default)]
 struct Queue {
-    events: VecDeque<EngineEvent>,
+    events: VecDeque<(EngineEvent, usize)>,
+    bytes: usize,
     lagged: bool,
     closed: bool,
 }
@@ -23,7 +29,6 @@ struct Delivery {
     queue: Mutex<Queue>,
     readable: Notify,
     writable: Notify,
-    writer_ready: Condvar,
 }
 
 #[derive(Debug)]
@@ -58,26 +63,32 @@ impl Drop for EventSender {
 
 impl EventSender {
     pub(crate) async fn publish(&self, event: EngineEvent) {
+        let size = serialized_size(&event);
         let mut event = Some(event);
+        if size > BYTE_CAPACITY {
+            self.0.overflow(&mut self.0.lock());
+            return;
+        }
         loop {
             let writable = self.0.writable.notified();
-            if self.0.offer(&mut self.0.lock(), &mut event) {
+            tokio::pin!(writable);
+            writable.as_mut().enable();
+            if self.0.offer(&mut self.0.lock(), &mut event, size) {
                 return;
             }
             writable.await;
         }
     }
 
-    // Only the dedicated storage thread publishes synchronously.
+    // Preserve commit order, including snapshots and command replies. If the
+    // app exhausts even their reserve, end its stream instead of losing one
+    // of those events or stalling all storage operations behind it.
     pub(crate) fn publish_from_writer(&self, event: EngineEvent) {
+        let size = serialized_size(&event);
         let mut event = Some(event);
         let mut queue = self.0.lock();
-        while !self.0.offer(&mut queue, &mut event) {
-            queue = self
-                .0
-                .writer_ready
-                .wait(queue)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.0.offer(&mut queue, &mut event, size) {
+            self.0.overflow(&mut queue);
         }
     }
 
@@ -93,52 +104,63 @@ impl Delivery {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn offer(&self, queue: &mut Queue, event: &mut Option<EngineEvent>) -> bool {
+    fn offer(&self, queue: &mut Queue, event: &mut Option<EngineEvent>, size: usize) -> bool {
         if queue.closed {
             return true;
         }
-        if event.as_ref().is_some_and(replayable_chunk)
-            && (queue.lagged || queue.events.len() >= CAPACITY - 1)
+        let bytes = queue.bytes.saturating_add(size);
+        let live = matches!(event, Some(EngineEvent::Thread { .. }));
+        if live
+            && (queue.events.len() >= LIVE_CAPACITY
+                || bytes > LIVE_BYTE_CAPACITY
+                || (queue.lagged && event.as_ref().is_some_and(replayable_chunk)))
         {
             if !queue.lagged {
                 if queue.events.len() == CAPACITY {
                     return false;
                 }
                 queue.lagged = true;
-                queue.events.push_back(EngineEvent::ThreadStreamLagged);
+                queue.events.push_back((EngineEvent::ThreadStreamLagged, 0));
                 self.readable.notify_one();
             }
             return true;
         }
-        if queue.events.len() == CAPACITY {
+        if queue.events.len() == CAPACITY || bytes > BYTE_CAPACITY {
             return false;
         }
         if let Some(event) = event.take() {
-            queue.events.push_back(event);
+            queue.events.push_back((event, size));
+            queue.bytes = bytes;
             self.readable.notify_one();
         }
         true
     }
 
     fn close(&self) {
-        let mut queue = self.lock();
+        self.close_queue(&mut self.lock());
+    }
+
+    fn overflow(&self, queue: &mut Queue) {
+        if !queue.closed {
+            log::warn!("the app exhausted the engine event queue; closing its event stream");
+            self.close_queue(queue);
+        }
+    }
+
+    fn close_queue(&self, queue: &mut Queue) {
         queue.closed = true;
         self.readable.notify_one();
-        self.wake_senders();
+        self.writable.notify_waiters();
     }
 
     fn pop(&self, queue: &mut Queue) -> Option<EngineEvent> {
-        let event = queue.events.pop_front()?;
+        let (event, size) = queue.events.pop_front()?;
+        queue.bytes -= size;
         if event == EngineEvent::ThreadStreamLagged {
             queue.lagged = false;
         }
-        self.wake_senders();
-        Some(event)
-    }
-
-    fn wake_senders(&self) {
         self.writable.notify_waiters();
-        self.writer_ready.notify_all();
+        Some(event)
     }
 }
 
@@ -192,4 +214,23 @@ fn replayable_chunk(event: &EngineEvent) -> bool {
             }
         )
     )
+}
+
+pub(crate) fn serialized_size(value: &impl Serialize) -> usize {
+    #[derive(Default)]
+    struct Size(usize);
+
+    impl Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut size = Size::default();
+    serde_json::to_writer(&mut size, value).map_or(usize::MAX, |()| size.0)
 }

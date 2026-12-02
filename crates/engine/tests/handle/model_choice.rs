@@ -224,8 +224,15 @@ async fn an_unusable_id_is_rejected_and_the_same_choice_writes_nothing() {
     let _ = engine.send(Command::SetModelChoice {
         thread: thread.clone(),
         choice: choice(Some("  "), None),
-        request: None,
+        request: Some(RequestId(4)),
     });
+    assert_eq!(
+        next(&mut events).await,
+        EngineEvent::ModelChoiceAccepted {
+            thread: thread.clone(),
+            request: RequestId(4),
+        }
+    );
     prompt(&engine, &thread);
     let turn = until_turn_end(&mut events, &thread).await;
     assert!(matches!(turn[0].event, ThreadEvent::UserMessage { .. }));

@@ -171,7 +171,10 @@ impl DriverSession for TestDriver {
                 }
                 return Ok(StopReason::Cancelled);
             }
-            if matches!(text.as_str(), "ask" | "unknown failure" | "late tool title") {
+            if matches!(
+                text.as_str(),
+                "ask" | "drop permission reply" | "unknown failure" | "late tool title"
+            ) {
                 let answer = turn.request_permission(
                     ToolCallId::new("tool"),
                     vec![PermissionOption {
@@ -191,6 +194,11 @@ impl DriverSession for TestDriver {
                         ToolKind::Read,
                     )));
                 }
+                if text == "drop permission reply" {
+                    turn.cancelled().await;
+                    drop(answer);
+                    return Ok(StopReason::Cancelled);
+                }
                 answer.await;
                 return Ok(StopReason::Completed);
             }
@@ -200,6 +208,20 @@ impl DriverSession for TestDriver {
                         text: format!("chunk {i}"),
                     });
                 }
+            }
+            if matches!(text.as_str(), "start background" | "end background") {
+                let status = if text == "start background" {
+                    avcode_events::SubagentStatus::Running
+                } else {
+                    avcode_events::SubagentStatus::Completed
+                };
+                turn.emit(ThreadEvent::Subagent {
+                    id: "background".into(),
+                    parent: None,
+                    status,
+                    title: None,
+                    tool_call: None,
+                });
             }
             let chunk = if text == "lock" {
                 text.clone()

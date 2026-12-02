@@ -489,3 +489,67 @@ impl DriverSession for EndsOnCancel {
         })
     }
 }
+
+struct ExcessOutput {
+    by_bytes: bool,
+}
+
+impl DriverSession for ExcessOutput {
+    fn supported_permission_mode(&self, requested: PermissionMode) -> Option<PermissionMode> {
+        Some(requested)
+    }
+
+    fn run_turn(
+        &mut self,
+        _prompt: Prompt,
+        turn: Turn,
+    ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
+        Box::pin(async move {
+            if self.by_bytes {
+                turn.emit(ThreadEvent::ThoughtChunk {
+                    text: "x".repeat(17 * 1024 * 1024),
+                });
+            } else {
+                for _ in 0..=crate::driver::output_budget::MAX_EVENTS {
+                    turn.emit(ThreadEvent::ThoughtChunk { text: "x".into() });
+                }
+            }
+            let _reply =
+                turn.request_permission(avcode_events::ToolCallId::new("preserved"), vec![]);
+            Ok(StopReason::Completed)
+        })
+    }
+}
+
+#[tokio::test]
+async fn translated_output_has_count_and_byte_limits_and_records_decision_requests() {
+    for by_bytes in [false, true] {
+        let (commands, mut events) = spawn(Box::new(ExcessOutput { by_bytes })).await;
+        commands
+            .send(
+                ThreadAction::Prompt {
+                    text: "go".into(),
+                    recorded: None,
+                }
+                .into(),
+            )
+            .unwrap();
+        let mut permission = None;
+        loop {
+            match next_thread_event(&mut events).await {
+                ThreadEvent::PermissionRequest { id, .. } => permission = Some(id),
+                ThreadEvent::PermissionResolved { id, outcome, .. } => {
+                    assert_eq!(permission.as_ref(), Some(&id));
+                    assert_eq!(outcome, PermissionOutcome::Cancelled);
+                }
+                ThreadEvent::TurnEnd { reason, detail, .. } => {
+                    assert_eq!(reason, StopReason::Failed, "by_bytes={by_bytes}");
+                    assert!(detail.is_some_and(|detail| detail.contains("translated output")));
+                    assert!(permission.is_some());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+}

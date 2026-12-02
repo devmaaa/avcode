@@ -34,7 +34,7 @@ pub(crate) fn level_label(id: &str) -> String {
         .join(" ")
 }
 
-pub(super) fn bound(catalogue: HarnessCatalogue) -> HarnessCatalogue {
+pub(crate) fn bound(catalogue: HarnessCatalogue) -> HarnessCatalogue {
     let reasoning_levels = levels(catalogue.reasoning_levels);
     let known: HashSet<&str> = reasoning_levels
         .iter()

@@ -516,7 +516,11 @@ async fn archive_and_delete_follow_the_tree_even_with_a_waiting_descendant() {
 #[tokio::test]
 async fn ten_thousand_chunks_publish_only_turn_boundary_summaries() {
     let directory = tempfile::tempdir().unwrap();
-    let script = Script::new().stream_message(Duration::ZERO, &"x".repeat(10_000), &[1]);
+    let half = "x".repeat(5_000);
+    let script = Script::new()
+        .stream_message(Duration::ZERO, &half, &[1])
+        .flush_output()
+        .stream_message(Duration::ZERO, &half, &[1]);
     let (engine, mut events) = start(
         EngineConfig::default()
             .database_path(directory.path().join("threads.sqlite"))

@@ -38,6 +38,11 @@ impl OpenTools {
         }
     }
 
+    pub(crate) fn keep_root_open(&mut self, ids: &[avcode_events::ToolCallId]) {
+        self.0
+            .retain(|(native, id), _| native.is_some() || !ids.iter().any(|tool| &tool.0 == id));
+    }
+
     pub(crate) fn keep_native_open(&mut self, ids: &[String]) {
         self.0
             .retain(|(native, _), _| native.as_ref().is_none_or(|id| !ids.contains(id)));

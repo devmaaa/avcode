@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use avcode_discovery::{ExecutableIdentity, InspectedHarness};
 use avcode_events::{Harness, VersionState};
 
-use crate::harness_version::{MIN_CLAUDE_VERSION, MIN_CODEX_VERSION, supported, supported_codex};
+use crate::harness_version::{
+    MIN_ANTIGRAVITY_VERSION, MIN_CLAUDE_VERSION, MIN_CODEX_VERSION, supported, supported_codex,
+};
 
 #[derive(Debug, Default)]
 pub(super) struct Versions([BTreeMap<PathBuf, (ExecutableIdentity, String)>; 3]);
@@ -52,6 +54,9 @@ pub(super) fn check_floors(inspected: &mut [InspectedHarness; 3]) {
                     supported(version, MIN_CLAUDE_VERSION)
                 }),
                 Harness::Codex => (MIN_CODEX_VERSION, supported_codex),
+                Harness::Antigravity => (MIN_ANTIGRAVITY_VERSION, |version| {
+                    supported(version, MIN_ANTIGRAVITY_VERSION)
+                }),
                 _ => continue,
             };
             let VersionState::Known { version } = &installation.version else {

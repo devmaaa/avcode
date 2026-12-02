@@ -42,6 +42,7 @@ fn split_activity(event: ThreadEvent, budget: usize, mut emit: impl FnMut(Thread
     let address = match &event {
         ThreadEvent::MessageItem { id }
         | ThreadEvent::MessageCorrected { id, .. }
+        | ThreadEvent::AnswerRetracted { id }
         | ThreadEvent::ThoughtItem { id }
         | ThreadEvent::ThoughtCorrected { id, .. }
         | ThreadEvent::Subagent { id, .. }

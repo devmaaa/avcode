@@ -47,12 +47,18 @@ pub(crate) fn channel<T>() -> (Sender<T>, Receiver<T>) {
 
 impl<T> Sender<T> {
     pub(crate) fn offer(&self, frame: T) {
-        if matches!(
-            self.output.try_send(frame),
-            Err(mpsc::error::TrySendError::Full(_))
-        ) {
-            self.overflow.pending.store(true, Ordering::Release);
-            self.overflow.wake.notify_one();
+        self.try_offer(frame);
+    }
+
+    pub(crate) fn try_offer(&self, frame: T) -> bool {
+        match self.output.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.overflow.pending.store(true, Ordering::Release);
+                self.overflow.wake.notify_one();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 }

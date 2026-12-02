@@ -161,7 +161,11 @@ async fn pages(
                 thread: thread.clone(),
                 after,
                 request: Some(RequestId(2)),
-                page: Some(ReplayPage { before, limit: 2 }),
+                page: Some(ReplayPage {
+                    before,
+                    limit: 2,
+                    forward: false,
+                }),
             })
             .unwrap();
         let EngineEvent::ThreadReplayPage {

@@ -79,7 +79,10 @@ pub(crate) enum Notice {
     Invoke(Origin, Invocation),
     Permission(ThreadId, DelegationId, PermissionAnswer),
     WakeAccepted(Origin, WakeId),
-    WakeDispatched(Origin, WakeId),
+    WakeUnwritten(Origin, WakeId),
+    WakeReceiptCandidates(ThreadId, oneshot::Sender<Vec<WakeId>>),
+    ConfirmedWakeReceipts(ThreadId, Vec<WakeId>),
+    WakeDispatched(Origin, WakeId, oneshot::Sender<bool>),
     Retired(ThreadId, Vec<ThreadCommand>),
 }
 

@@ -70,6 +70,20 @@ impl<K: Eq, C> QuestionReplies<K, C> {
         }
     }
 
+    pub(crate) fn remove_matching(
+        &mut self,
+        turn: &Turn,
+        matches: impl Fn(&C) -> bool,
+    ) -> Vec<(K, C)> {
+        self.0
+            .extract_if(.., |pending| matches(&pending.context))
+            .map(|pending| {
+                turn.withdraw_question(pending.key);
+                (pending.id, pending.context)
+            })
+            .collect()
+    }
+
     pub(crate) async fn next(&mut self) -> Reply<K, C> {
         poll_fn(|cx| {
             let answered =

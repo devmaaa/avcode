@@ -12,10 +12,10 @@ mod tool_server;
 
 use std::collections::{HashMap, HashSet};
 
-use avcode_events::{EngineEvent, HarnessCatalogue, RejectionKind, RequestId, ThreadId};
+use avcode_events::{EngineEvent, RejectionKind, RequestId, ThreadId};
 use tokio::sync::mpsc;
 
-use crate::catalogue::Catalogues;
+use crate::catalogue::{Catalogues, Report};
 use crate::delegation::Supervisor;
 use crate::discovery::Discovery;
 use crate::driver::DriverSession;
@@ -50,8 +50,8 @@ pub(crate) struct EngineTask {
     tool_server: crate::tool_server::ServerSlot,
     catalogues: Catalogues,
     catalogue_reports: (
-        mpsc::UnboundedSender<HarnessCatalogue>,
-        mpsc::UnboundedReceiver<HarnessCatalogue>,
+        mpsc::UnboundedSender<Report>,
+        mpsc::UnboundedReceiver<Report>,
     ),
 }
 
@@ -102,6 +102,7 @@ impl EngineTask {
             let _ = inbox.send(first);
         }
         let task = ThreadTask::new(session, commands, log, mode, self.config.cancel_grace)
+            .with_idle_timeout(self.config.idle_timeout)
             .with_stops(self.stops.clone())
             .with_delegation(self.delegation.sender.clone());
         self.threads.insert(id, Some(inbox));

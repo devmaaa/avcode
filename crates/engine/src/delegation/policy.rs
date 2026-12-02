@@ -240,6 +240,15 @@ pub(crate) fn overview(ledger: &DelegationLedger) -> DelegationOverview {
                 && matches!(assignment.status.state, DelegationState::Settled { .. }),
         );
     }
+    summary.resend_may_repeat = ready_cohort(ledger, true).is_some_and(|cohort| {
+        ledger.wakes.iter().any(|wake| {
+            wake.cohort == cohort
+                && wake.state == avcode_events::WakeState::Unconfirmed
+                && assignments(ledger).any(|assignment| {
+                    !assignment.reported && wake.delegations.contains(&assignment.status.id)
+                })
+        })
+    });
     summary
 }
 

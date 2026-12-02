@@ -79,6 +79,13 @@ impl ThreadLogRecorder {
             .await?;
             self.model_choice = choice;
         }
+        if let Some(request) = self.request {
+            self.publish(EngineEvent::ModelChoiceAccepted {
+                thread: self.id.clone(),
+                request,
+            })
+            .await;
+        }
         Ok(())
     }
 
@@ -320,6 +327,16 @@ impl ThreadLogRecorder {
             entries,
         })
         .await;
+    }
+
+    pub(crate) async fn background_stop_accepted(&self) {
+        if let Some(request) = self.request {
+            self.publish(EngineEvent::TurnStopAccepted {
+                thread: Some(self.id.clone()),
+                request,
+            })
+            .await;
+        }
     }
 
     pub(crate) async fn reject(&self, kind: RejectionKind, reason: &str) {

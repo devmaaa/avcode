@@ -52,7 +52,11 @@ async fn history_page(
         thread: thread.clone(),
         after: None,
         request: Some(RequestId(7)),
-        page: Some(ReplayPage { before, limit }),
+        page: Some(ReplayPage {
+            before,
+            limit,
+            forward: false,
+        }),
     });
     let EngineEvent::ThreadReplayPage {
         thread: found,

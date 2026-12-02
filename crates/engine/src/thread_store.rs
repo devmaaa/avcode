@@ -41,6 +41,7 @@ pub(crate) struct ThreadStore {
 pub(crate) struct SavedThreads {
     pub(crate) ids: Vec<ThreadId>,
     pub(crate) archived: HashSet<ThreadId>,
+    pub(crate) process_journal: Option<crate::harness_process::ProcessJournal>,
 }
 
 enum Work {
@@ -298,6 +299,26 @@ impl ThreadStore {
                     raw_input: review.raw_input,
                 });
             Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn recent_entries(
+        &self,
+        thread: ThreadId,
+        limit: u32,
+    ) -> Result<Vec<ThreadLogEntry>, LogError> {
+        self.ask(move |store| {
+            let page = store.read_page(
+                &thread,
+                None,
+                ReplayPage {
+                    before: None,
+                    limit,
+                    forward: false,
+                },
+            )?;
+            Ok(page.entries)
         })
         .await
     }

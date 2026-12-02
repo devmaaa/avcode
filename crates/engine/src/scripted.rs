@@ -47,6 +47,8 @@ pub struct Script {
 /// One step of a script. Each waits for its delay, then acts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptStep {
+    /// Wait for the recorder to commit the events already emitted.
+    FlushOutput,
     /// Emit a thread event.
     Emit {
         after: Duration,
@@ -176,6 +178,12 @@ impl Script {
     pub fn report_permission_mode(mut self, after: Duration, mode: PermissionMode) -> Self {
         self.steps
             .push(ScriptStep::ReportPermissionMode { after, mode });
+        self
+    }
+
+    /// Separate zero-delay bursts without exhausting the outstanding-output budget.
+    pub fn flush_output(mut self) -> Self {
+        self.steps.push(ScriptStep::FlushOutput);
         self
     }
 
@@ -313,11 +321,19 @@ impl ScriptedSession {
         let script = match prompt.origin {
             Some(EngineMessageSource::DelegationResults { .. }) => {
                 match self.script.wake_acceptance {
-                    delegation::WakeAcceptance::Accept => turn.acknowledge_prompt(),
+                    delegation::WakeAcceptance::Accept => {
+                        turn.may_write_prompt().await?;
+                        turn.acknowledge_prompt();
+                    }
                     delegation::WakeAcceptance::Fail => {
                         return Err(DriverError::new(
                             "The scripted driver could not accept the wake.",
                         ));
+                    }
+                    delegation::WakeAcceptance::HoldAfterDispatch => {
+                        turn.may_write_prompt().await?;
+                        turn.cancelled().await;
+                        return Ok(StopReason::Cancelled);
                     }
                     delegation::WakeAcceptance::Hold => {
                         turn.cancelled().await;
@@ -346,7 +362,7 @@ impl ScriptedSession {
                 | ScriptStep::ReportPermissionMode { after, .. }
                 | ScriptStep::Question { after, .. }
                 | ScriptStep::Fail { after, .. } => *after,
-                ScriptStep::Delegation(_) => Duration::ZERO,
+                ScriptStep::Delegation(_) | ScriptStep::FlushOutput => Duration::ZERO,
                 #[cfg(test)]
                 ScriptStep::QuestionBoundary(_) | ScriptStep::PermissionBoundary(_) => {
                     Duration::ZERO
@@ -377,6 +393,10 @@ async fn play_step(
     delay_factor: f64,
 ) -> Result<bool, DriverError> {
     let (call, options, details, allowed, rejected) = match step {
+        ScriptStep::FlushOutput => {
+            turn.flush_output().await?;
+            return Ok(true);
+        }
         ScriptStep::Delegation(step) => return bindings.play(step, turn).await,
         ScriptStep::Emit { event, .. } => {
             turn.emit(event.clone());

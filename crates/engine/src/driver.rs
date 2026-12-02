@@ -30,7 +30,9 @@
 //! [`ThreadEvent::TurnEnd`]; the thread task writes those, so every turn in a
 //! thread log has the same frame whatever the driver does.
 
+pub(crate) mod output_budget;
 pub(crate) mod progress;
+mod prompt_receipt;
 
 use std::fmt;
 use std::future::Future;
@@ -40,13 +42,14 @@ use std::task::{Context, Poll};
 use avcode_events::{
     DelegationCall, DelegationErrorCode, DelegationReply, EngineMessageSource, ModelChoice,
     PermissionMode, PermissionOption, PermissionOutcome, QuestionOutcome, QuestionRequest,
-    StopReason, ThreadEvent, ToolCallId, ToolKind, TurnFailure,
+    StopReason, ThreadEvent, ToolCallId, ToolKind, TurnFailure, WakeId,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::delegation::channel::{Caller, Invocation};
 use crate::delegation::policy::error;
 use crate::question_form::QuestionForm;
+use output_budget::{OutputBudget, Reservation};
 
 /// A boxed future, so that sessions of different drivers fit behind one trait
 /// object.
@@ -65,6 +68,16 @@ pub trait DriverSession: Send + 'static {
     /// Native activity and driver notices between turns. An idle frame cannot start a turn.
     fn next_native_events(&mut self) -> BoxFuture<'_, Vec<ThreadEvent>> {
         Box::pin(std::future::pending())
+    }
+
+    /// Activity between turns, including an input explicitly requested by the person.
+    fn next_idle(&mut self) -> BoxFuture<'_, IdleOutput> {
+        Box::pin(async move { IdleOutput::Events(self.next_native_events().await) })
+    }
+
+    /// Stops work the harness continues between turns, if the live protocol supports it.
+    fn stop_idle(&mut self) -> BoxFuture<'_, Option<Vec<ThreadEvent>>> {
+        Box::pin(async { None })
     }
 
     /// The requested mode or the closest narrower mode the driver can run.
@@ -103,7 +116,23 @@ pub trait DriverSession: Send + 'static {
     ) -> BoxFuture<'_, Result<StopReason, DriverError>>;
 }
 
-/// What the person sent to start a turn.
+/// Activity sent to the thread task while the driver has no open turn.
+#[derive(Debug)]
+pub enum IdleOutput {
+    Events(Vec<ThreadEvent>),
+    AsyncAnswer(Prompt),
+    Decision(Box<IdleDecision>),
+    WithdrawDecision(String),
+    SessionClosed(Vec<ThreadEvent>),
+}
+
+#[derive(Debug)]
+pub enum IdleDecision {
+    Permission(Box<ThreadEvent>, PermissionRequest),
+    Question(AskedQuestion),
+}
+
+/// What the person or engine sent to start a turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
     pub text: String,
@@ -127,8 +156,10 @@ impl Prompt {
             Some(EngineMessageSource::DelegationResults { .. }) => {
                 format!("{WAKE_FRAMING}{}", self.text).into()
             }
-            Some(_) => format!("avcode wrote this message.\n{}", self.text).into(),
-            None => self.text.as_str().into(),
+            Some(EngineMessageSource::AsyncQuestionAnswer) | None => self.text.as_str().into(),
+            Some(EngineMessageSource::Unknown) => {
+                format!("avcode wrote this message.\n{}", self.text).into()
+            }
         }
     }
 }
@@ -172,9 +203,11 @@ impl std::error::Error for DriverError {}
 #[derive(Debug)]
 pub struct Turn {
     output: mpsc::UnboundedSender<TurnOutput>,
+    output_budget: Option<OutputBudget>,
     cancel: watch::Receiver<bool>,
     mode: watch::Receiver<PermissionMode>,
     wake_receipt: bool,
+    reply_receipt: bool,
     choice: ModelChoice,
 }
 
@@ -194,7 +227,7 @@ pub struct PermissionDetails {
 }
 
 #[derive(Debug)]
-pub(crate) struct PermissionRequest {
+pub struct PermissionRequest {
     pub(crate) tool_call: ToolCallId,
     pub(crate) options: Vec<PermissionOption>,
     pub(crate) reply: oneshot::Sender<PermissionOutcome>,
@@ -203,7 +236,7 @@ pub(crate) struct PermissionRequest {
 }
 
 #[derive(Debug)]
-pub(crate) struct AskedQuestion {
+pub struct AskedQuestion {
     pub(crate) question: QuestionRequest,
     pub(crate) form: Option<QuestionForm>,
     pub(crate) key: String,
@@ -213,11 +246,17 @@ pub(crate) struct AskedQuestion {
 /// What a driver sends to the thread task during a turn.
 #[derive(Debug)]
 pub(crate) enum TurnOutput {
+    Flush(oneshot::Sender<()>),
     Event(ThreadEvent),
+    BoundedEvent(ThreadEvent, Reservation),
     NativeToolsContinue(Vec<String>),
+    RootToolsContinue(Vec<ToolCallId>),
     Delegation(Invocation),
-    PromptDispatched,
+    PromptDispatched(oneshot::Sender<bool>),
     PromptAccepted,
+    PromptNotWritten,
+    WakeReceiptCandidates(oneshot::Sender<Vec<WakeId>>),
+    ConfirmedWakeReceipts(Vec<WakeId>),
     HarnessSessionId {
         id: String,
         replaced: bool,
@@ -226,6 +265,9 @@ pub(crate) enum TurnOutput {
     Permission(PermissionRequest),
     PermissionWithdrawn(String),
     Question(AskedQuestion),
+    AsyncQuestion(AskedQuestion),
+    AsyncQuestionsClosed,
+    AsyncAnswerReceived,
     QuestionWithdrawn(String),
     QuestionsEnded(oneshot::Sender<()>),
     PermissionMode {
@@ -243,9 +285,11 @@ impl Turn {
     ) -> Self {
         Self {
             output,
+            output_budget: None,
             cancel,
             mode,
             wake_receipt: false,
+            reply_receipt: false,
             choice: ModelChoice::default(),
         }
     }
@@ -253,6 +297,15 @@ impl Turn {
     pub(crate) fn with_model_choice(mut self, choice: ModelChoice) -> Self {
         self.choice = choice;
         self
+    }
+
+    pub(crate) fn with_output_budget(mut self, budget: OutputBudget) -> Self {
+        self.output_budget = Some(budget);
+        self
+    }
+
+    pub(crate) fn output_budget(&self) -> Option<OutputBudget> {
+        self.output_budget.clone()
     }
 
     /// The person's model choice for this turn. A driver passes what is set
@@ -265,6 +318,11 @@ impl Turn {
 
     pub(crate) fn with_wake_receipt(mut self, requested: bool) -> Self {
         self.wake_receipt = requested;
+        self
+    }
+
+    pub(crate) fn with_reply_receipt(mut self, requested: bool) -> Self {
+        self.reply_receipt = requested;
         self
     }
 
@@ -285,20 +343,6 @@ impl Turn {
             reply: Caller::Driver(reply),
         }));
         answer
-    }
-
-    /// The driver accepted the current prompt. The engine uses this receipt
-    /// to mark a wake as delivered.
-    pub fn acknowledge_prompt(&self) {
-        if self.wake_receipt {
-            let _ = self.output.send(TurnOutput::PromptAccepted);
-        }
-    }
-
-    pub(crate) fn dispatch_prompt(&self) {
-        if self.wake_receipt {
-            let _ = self.output.send(TurnOutput::PromptDispatched);
-        }
     }
 
     /// The current effective mode. Read it before starting harness work.
@@ -336,12 +380,35 @@ impl Turn {
             .map_err(|_| DriverError::new("the turn stopped while setting its permission mode"))
     }
 
-    /// Records a thread event. It is numbered, appended to the thread log and
-    /// published in the order of the calls. Never blocks.
+    /// Queues a thread event without waiting for the recorder. Exhausting the
+    /// output budget stops the turn and records that its output is incomplete.
     pub fn emit(&self, event: ThreadEvent) {
-        // The receiver lives as long as the turn; an error means the engine is
-        // shutting down and nobody is left to tell.
-        let _ = self.output.send(TurnOutput::Event(event));
+        if self.output.is_closed() {
+            return;
+        }
+        let output = match &self.output_budget {
+            Some(budget) => {
+                let Some(reservation) = budget.reserve(&event) else {
+                    return;
+                };
+                TurnOutput::BoundedEvent(event, reservation)
+            }
+            None => TurnOutput::Event(event),
+        };
+        let _ = self.output.send(output);
+    }
+
+    pub(crate) async fn flush_output(&self) -> Result<(), DriverError> {
+        let (flushed, ack) = oneshot::channel();
+        let _ = self.output.send(TurnOutput::Flush(flushed));
+        ack.await
+            .map_err(|_| DriverError::new("the turn stopped while flushing scripted output"))
+    }
+
+    pub(crate) fn keep_root_tools_open(&self, ids: Vec<ToolCallId>) {
+        if !ids.is_empty() {
+            let _ = self.output.send(TurnOutput::RootToolsContinue(ids));
+        }
     }
 
     pub(crate) fn keep_native_tools_open(&self, ids: Vec<String>) {
@@ -421,6 +488,18 @@ impl Turn {
         PermissionReply { answer }
     }
 
+    pub(crate) fn request_setup_decision(&self, decision: IdleDecision) {
+        match decision {
+            IdleDecision::Permission(event, request) => {
+                self.emit(*event);
+                let _ = self.output.send(TurnOutput::Permission(request));
+            }
+            IdleDecision::Question(request) => {
+                let _ = self.output.send(TurnOutput::Question(request));
+            }
+        }
+    }
+
     pub fn withdraw_permission(&self, key: String) {
         let _ = self.output.send(TurnOutput::PermissionWithdrawn(key));
     }
@@ -444,6 +523,25 @@ impl Turn {
             reply,
         }));
         answer
+    }
+
+    pub(crate) fn ask_async_question(
+        &self,
+        key: String,
+        question: QuestionRequest,
+    ) -> oneshot::Receiver<QuestionOutcome> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.output.send(TurnOutput::AsyncQuestion(AskedQuestion {
+            question,
+            form: None,
+            key,
+            reply,
+        }));
+        answer
+    }
+
+    pub(crate) fn close_async_questions(&self) {
+        let _ = self.output.send(TurnOutput::AsyncQuestionsClosed);
     }
 
     pub fn withdraw_question(&self, key: String) {

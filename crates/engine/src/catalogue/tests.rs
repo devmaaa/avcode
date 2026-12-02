@@ -240,7 +240,9 @@ fn a_reporter_stamps_the_key_release_and_time() {
     let reporter = Reporter::new(key, Some("2.1.322".into()), true, sender);
     assert!(reporter.wanted());
     reporter.report(codex(Some("forged")));
-    let sent = receiver.try_recv().unwrap();
+    let report = receiver.try_recv().unwrap();
+    assert!(report.complete);
+    let sent = report.catalogue;
     assert_eq!(sent.key, key);
     assert_eq!(sent.harness_version.as_deref(), Some("2.1.322"));
     assert!(sent.reported_at_ms > 0);

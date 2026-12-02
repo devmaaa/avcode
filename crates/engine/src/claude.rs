@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::driver::{BoxFuture, DriverError, DriverSession, Prompt, Turn};
 use crate::harness_process::{LaunchGuard, ProcessGroups};
 
-use self::connection::{Connection, Frame};
+use self::connection::{Connection, RoutedPrompt};
 use self::error::Error;
 use self::exchange::Exchange;
 use self::mode::Mode;
@@ -104,6 +104,7 @@ pub(crate) struct ClaudeSession {
     session: HarnessSession,
     interrupt_grace: Duration,
     reporter: Option<crate::catalogue::Reporter>,
+    saved_log: Option<(crate::thread_store::ThreadStore, avcode_events::ThreadId)>,
 }
 
 #[derive(Debug)]
@@ -111,6 +112,7 @@ struct HarnessSession {
     id: String,
     saved: bool,
     reset_pending: bool,
+    reasoning_reported: bool,
     history: translate::History,
 }
 
@@ -119,6 +121,7 @@ impl HarnessSession {
         Self {
             saved: saved_id.is_some(),
             reset_pending: false,
+            reasoning_reported: false,
             history: translate::History::default(),
             id: saved_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         }
@@ -149,6 +152,7 @@ impl ClaudeSession {
             // Reserve the rest of the engine deadline for TERM and KILL.
             interrupt_grace: (cancel_grace / 2).min(Duration::from_secs(2)),
             reporter: None,
+            saved_log: None,
         })
     }
 
@@ -156,6 +160,29 @@ impl ClaudeSession {
     pub(crate) fn with_catalogue(mut self, reporter: crate::catalogue::Reporter) -> Self {
         self.reporter = Some(reporter);
         self
+    }
+
+    pub(crate) fn with_saved_log(
+        mut self,
+        store: crate::thread_store::ThreadStore,
+        thread: avcode_events::ThreadId,
+    ) -> Self {
+        if self.session.saved {
+            self.saved_log = Some((store, thread));
+        }
+        self
+    }
+
+    async fn restore_native_tasks(&mut self) {
+        if let Some((store, thread)) = self.saved_log.take() {
+            match store.recent_entries(thread, 256).await {
+                Ok(entries) => self
+                    .session
+                    .history
+                    .restore_tasks(entries, &self.session.id),
+                Err(error) => log::debug!("Could not read the saved native task links: {error}"),
+            }
+        }
     }
 
     pub(crate) fn with_tool_server(
@@ -183,7 +210,15 @@ impl ClaudeSession {
         if let Some((registration, _)) = &self.tool_server {
             registration.attach_process(&process);
         }
-        let mut connection = Connection::new(process, reader, mode, self.session.id.clone());
+        let mut connection = Connection::new(
+            process,
+            reader,
+            mode,
+            self.session.id.clone(),
+            self.tool_server
+                .as_ref()
+                .map(|(registration, _)| registration.name.clone()),
+        );
         let reply = connection.initialize().await?;
         if let Some(reporter) = &self.reporter
             && let Some(catalogue) = catalogue::from_initialize(&reply)
@@ -231,6 +266,7 @@ impl ClaudeSession {
         if turn.is_cancelled() {
             return Ok(StopReason::Cancelled);
         }
+        self.restore_native_tasks().await;
         let text = prompt.framed_text();
         // Take ownership from the session so dropping the turn future stops
         // its process group. Retry a cached connection only if no prompt
@@ -284,13 +320,21 @@ impl ClaudeSession {
         startup: bool,
     ) -> Result<StopReason, Error> {
         let id = Uuid::new_v4().to_string();
-        let Some(frames) = prepare_prompt(&mut connection, turn, &id, startup).await? else {
+        let Some(frames) = prepare_prompt(
+            &mut connection,
+            turn,
+            &id,
+            startup,
+            &mut self.session.reasoning_reported,
+        )
+        .await?
+        else {
             connection.stop().await;
             return Ok(StopReason::Cancelled);
         };
         let mut history = std::mem::take(&mut self.session.history);
         if startup {
-            history.clear_background_tasks();
+            history.reconnect();
         }
         for event in history.drain_late(&mut connection.late) {
             turn.emit(event);
@@ -345,10 +389,19 @@ async fn apply_choice(
     connection: &mut Connection,
     turn: &Turn,
     startup: bool,
+    reasoning_reported: &mut bool,
 ) -> Result<(), Error> {
+    if startup && std::mem::take(reasoning_reported) {
+        turn.emit(ThreadEvent::ReasoningLevelCleared);
+    }
     match connection.apply_choice(turn.model_choice()).await {
         Ok(events) => {
             for event in events {
+                match &event {
+                    ThreadEvent::ReasoningLevelReported { .. } => *reasoning_reported = true,
+                    ThreadEvent::ReasoningLevelCleared => *reasoning_reported = false,
+                    _ => {}
+                }
                 turn.emit(event);
             }
             Ok(())
@@ -369,8 +422,9 @@ async fn prepare_prompt(
     turn: &Turn,
     id: &str,
     startup: bool,
-) -> Result<Option<tokio::sync::mpsc::Receiver<Frame>>, Error> {
-    apply_choice(connection, turn, startup).await?;
+    reasoning_reported: &mut bool,
+) -> Result<Option<RoutedPrompt>, Error> {
+    apply_choice(connection, turn, startup, reasoning_reported).await?;
     route_prompt(connection, turn, id, startup).await
 }
 
@@ -379,7 +433,7 @@ async fn route_prompt(
     turn: &Turn,
     id: &str,
     startup: bool,
-) -> Result<Option<tokio::sync::mpsc::Receiver<Frame>>, Error> {
+) -> Result<Option<RoutedPrompt>, Error> {
     tokio::select! {
         biased;
         () = turn.cancelled() => Ok(None),

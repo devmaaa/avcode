@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use avcode_storage::{StorageError, Store};
+use avcode_events::{Seq, ThreadActivity, ThreadEvent, ThreadLogEntry};
+use avcode_storage::{StorageError, Store, ThreadRecord};
 use tokio::sync::mpsc;
 
 use crate::event_delivery::EventSender;
+use crate::harness_process::{ProcessJournal, RestartRecovery};
 use crate::thread_log::LogError;
 use crate::thread_log::recording::now_ms;
 use crate::thread_recovery::interrupted_entries;
@@ -66,8 +68,8 @@ impl StorageThread {
 impl Drop for StorageThread {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        // Wake an idle writer. If the queue is full it already has work to
-        // wake it. The flag also discards queued work on shutdown.
+        // Wake an idle writer. A full queue already wakes it. It closes
+        // intake and drains the work already accepted before releasing SQLite.
         let _ = self.sender.try_send(Work::Shutdown);
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
@@ -89,18 +91,30 @@ fn open(
         }
     };
     let (resolved, lock) = lock_database(&path)?;
-    let (backend, ids) =
-        load(&resolved, events).map_err(|error| DatabaseOpenError::storage(&path, error))?;
+    let mut journal = ProcessJournal::open(&resolved)
+        .map_err(|error| DatabaseOpenError::process_journal(&path, error))?;
+    let (backend, mut ids) = load(&resolved, events, &journal)
+        .map_err(|error| DatabaseOpenError::storage(&path, error))?;
+    journal
+        .clear()
+        .map_err(|error| DatabaseOpenError::process_journal(&path, error))?;
+    ids.process_journal = Some(journal);
     Ok((backend, ids, Some(lock)))
 }
 
-fn load(path: &Path, events: EventSender) -> Result<(Backend, SavedThreads), StorageError> {
+fn load(
+    path: &Path,
+    events: EventSender,
+    journal: &ProcessJournal,
+) -> Result<(Backend, SavedThreads), StorageError> {
     let mut store = retry_locked(|| Store::open(path))?;
     let records = retry_locked(|| store.list_threads())?;
     let mut repairs = Vec::new();
     let mut ids = Vec::with_capacity(records.len());
     let mut archived = std::collections::HashSet::new();
     for record in records {
+        let notice = restart_notice(journal, &record);
+        let background: Vec<_> = record.projection.background_tools().cloned().collect();
         let id = record.info.id;
         if record.projection.archived {
             archived.insert(id.clone());
@@ -108,16 +122,77 @@ fn load(path: &Path, events: EventSender) -> Result<(Backend, SavedThreads), Sto
         if record.projection.has_live_turn() {
             let last = retry_locked(|| store.last_seq(&id))?;
             let open = retry_locked(|| store.read_after(&id, record.projection.turn_started_seq))?;
-            repairs.push((
-                id.clone(),
-                interrupted_entries(
-                    record.projection.pending_permissions,
-                    record.projection.pending_questions,
-                    &open,
-                    last,
-                    now_ms(),
-                ),
-            ));
+            let mut interrupted = interrupted_entries(
+                record.projection.pending_permissions,
+                record.projection.pending_questions,
+                &open,
+                background,
+                last,
+                now_ms(),
+            );
+            if let Some(notice) = notice
+                && let Some(ThreadLogEntry {
+                    event: ThreadEvent::TurnEnd { detail, .. },
+                    ..
+                }) = interrupted.last_mut()
+            {
+                *detail = Some(format!("The turn was interrupted by a restart. {notice}"));
+            }
+            repairs.push((id.clone(), interrupted));
+        } else if record.projection.activity == ThreadActivity::Unknown {
+            // A newer activity value does not establish that the thread was idle.
+            // Leave its saved projection and decisions intact.
+            if let Some(notice) = notice {
+                log::info!("thread {id}: {notice}");
+            }
+        } else if notice.is_some()
+            || !record.projection.pending_questions.is_empty()
+            || !record.projection.pending_permissions.is_empty()
+            || !background.is_empty()
+        {
+            let last = retry_locked(|| store.last_seq(&id))?;
+            let mut seq = last.map_or(Seq::FIRST, Seq::next);
+            let questions = record
+                .projection
+                .pending_questions
+                .into_iter()
+                .filter(|question| question.id.is_asynchronous())
+                .map(|question| ThreadEvent::QuestionResolved {
+                    id: question.id,
+                    outcome: avcode_events::QuestionOutcome::Interrupted,
+                });
+            let permissions = record
+                .projection
+                .pending_permissions
+                .into_iter()
+                .map(|pending| ThreadEvent::PermissionResolved {
+                    id: pending.id,
+                    outcome: avcode_events::PermissionOutcome::Cancelled,
+                    by: avcode_events::PermissionResolver::Person,
+                });
+            let notice = notice.map(|text| ThreadEvent::EngineNotice { text: text.into() });
+            let time_ms = now_ms();
+            let settled = background.into_iter().map(|id| {
+                ThreadEvent::ToolCallUpdate(
+                    avcode_events::ToolCallUpdate::new(id)
+                        .status(avcode_events::ToolStatus::Unresolved),
+                )
+            });
+            let entries = questions
+                .chain(permissions)
+                .chain(settled)
+                .chain(notice)
+                .map(|event| {
+                    let entry = ThreadLogEntry {
+                        seq,
+                        time_ms,
+                        event,
+                    };
+                    seq = seq.next();
+                    entry
+                })
+                .collect();
+            repairs.push((id.clone(), entries));
         }
         ids.push(id);
     }
@@ -128,23 +203,46 @@ fn load(path: &Path, events: EventSender) -> Result<(Backend, SavedThreads), Sto
     retry_locked(|| store.append_batch(&batch))?;
     Ok((
         Backend::new(Tables::Disk(store), events),
-        SavedThreads { ids, archived },
+        SavedThreads {
+            ids,
+            archived,
+            process_journal: None,
+        },
     ))
+}
+
+fn restart_notice(journal: &ProcessJournal, record: &ThreadRecord) -> Option<&'static str> {
+    let may_hold_session = record.harness_session_id.is_some();
+    match journal.stop_for(&record.info.id)? {
+        RestartRecovery::Stopped => {
+            Some("avcode stopped the previous harness process group after restart.")
+        }
+        RestartRecovery::Unverified if may_hold_session => Some(
+            "avcode could not verify the previous harness process. It may still hold this harness session.",
+        ),
+        RestartRecovery::StopFailed if may_hold_session => Some(
+            "avcode could not confirm that the previous harness process stopped. It may still hold this harness session.",
+        ),
+        _ => None,
+    }
 }
 
 fn run(mut backend: Backend, mut inbox: mpsc::Receiver<Work>, stopping: &AtomicBool) {
     let mut deferred = None;
-    while let Some(work) = deferred.take().or_else(|| inbox.blocking_recv()) {
+    loop {
         if stopping.load(Ordering::Acquire) {
-            break;
+            inbox.close();
         }
+        let Some(work) = deferred.take().or_else(|| inbox.blocking_recv()) else {
+            break;
+        };
         match work {
             Work::Operation(run) => run(&mut backend),
             Work::Append(first) => {
                 let batch = collect_batch(first, &mut inbox, &mut deferred);
                 commit(&mut backend, batch);
             }
-            Work::Shutdown => break,
+            Work::Shutdown => inbox.close(),
         }
     }
 }
@@ -189,13 +287,22 @@ fn commit(backend: &mut Backend, batch: Vec<Append>) {
         // an invalid entry on one thread does not stop its neighbors.
         for item in batch {
             let result = append(backend, std::slice::from_ref(&item));
-            let _ = item.ack.send(result.map_err(LogError::from));
+            acknowledge(item.ack, result.map_err(LogError::from));
         }
     } else {
         let result = result.map_err(LogError::from);
         for item in batch {
-            let _ = item.ack.send(result.clone());
+            acknowledge(item.ack, result.clone());
         }
+    }
+}
+
+fn acknowledge(
+    ack: tokio::sync::oneshot::Sender<Result<(), LogError>>,
+    result: Result<(), LogError>,
+) {
+    if let Err(Err(error)) = ack.send(result) {
+        log::error!("a submitted thread append could not be saved: {error}");
     }
 }
 

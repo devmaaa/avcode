@@ -42,28 +42,23 @@ impl AnswerExcerpt {
             } => {
                 self.correct(id, text, *continued);
             }
-            ThreadEvent::ModelRefusalRetried { retracted, .. } => {
-                let retracted: std::collections::HashSet<_> = retracted.iter().collect();
-                self.fragments.retain(|fragment| {
-                    fragment
-                        .item
-                        .as_ref()
-                        .is_none_or(|id| !retracted.contains(id))
-                });
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|id| retracted.contains(id))
-                {
-                    self.active = None;
-                }
-            }
+            ThreadEvent::ModelRefusalRetried { retracted, .. } => self.retract(retracted),
+            ThreadEvent::AnswerRetracted { id } => self.retract(std::slice::from_ref(id)),
             ThreadEvent::ToolCall(_)
             | ThreadEvent::ThoughtChunk { .. }
             | ThreadEvent::Plan { .. } => {
                 self.starts_answer = true;
             }
             _ => {}
+        }
+    }
+
+    fn retract(&mut self, ids: &[String]) {
+        let ids: std::collections::HashSet<_> = ids.iter().collect();
+        self.fragments
+            .retain(|fragment| fragment.item.as_ref().is_none_or(|id| !ids.contains(id)));
+        if self.active.as_ref().is_some_and(|id| ids.contains(id)) {
+            self.active = None;
         }
     }
 

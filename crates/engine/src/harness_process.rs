@@ -6,9 +6,11 @@ mod detached;
 #[cfg(target_os = "linux")]
 pub(crate) use detached::process_parent_and_start;
 mod groups;
+mod identity;
 mod input;
+mod journal;
 mod launch;
-mod leader;
+pub(crate) mod leader;
 mod lines;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -30,8 +32,10 @@ use tokio::time::Instant;
 use self::groups::Group;
 pub(crate) use self::groups::ProcessGroups;
 pub(crate) use self::input::{Input, WriteError};
+pub(crate) use self::journal::{ProcessJournal, RestartRecovery};
 pub(crate) use self::launch::{LaunchGuard, LaunchPlan};
-use self::lines::{Lines, Stdout};
+pub(crate) use self::lines::Lines;
+use self::lines::Stdout;
 use self::stderr::{ErrorTail, Stderr};
 
 pub(crate) const MAX_TURN_BYTES: usize = 32 * 1024 * 1024;
@@ -52,6 +56,7 @@ pub(crate) struct Reader {
     stdout: Lines<Stdout>,
     stderr: Stderr,
     drain: ExitDrain,
+    first_line: bool,
     utf8_notices: Utf8Notices,
     #[cfg(target_os = "macos")]
     observe_at: Instant,
@@ -146,6 +151,7 @@ impl Process {
             stdout: Lines::new(Stdout::new(stdout)),
             stderr: Stderr::new(stderr),
             drain: ExitDrain::Running,
+            first_line: true,
             utf8_notices: Utf8Notices::default(),
             #[cfg(target_os = "macos")]
             observe_at: Instant::now() + groups::OBSERVATION_INTERVAL,
@@ -184,6 +190,14 @@ async fn observe_at_deadline(at: Option<Instant>) {
 
 impl Reader {
     pub(crate) async fn receive(&mut self) -> Result<Vec<u8>, ProcessError> {
+        let line = self.receive_line().await?;
+        if std::mem::take(&mut self.first_line) {
+            self.group.refresh_executable();
+        }
+        Ok(line)
+    }
+
+    async fn receive_line(&mut self) -> Result<Vec<u8>, ProcessError> {
         loop {
             if !matches!(self.drain, ExitDrain::Running) {
                 return self.drain_stdout().await;

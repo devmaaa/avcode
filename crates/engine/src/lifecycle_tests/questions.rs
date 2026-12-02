@@ -238,8 +238,12 @@ async fn an_answer_can_race_both_harness_withdrawal_and_turn_end() {
 
 #[tokio::test]
 async fn summary_changes_once_for_request_and_once_for_resolution() {
-    let mut scenario =
-        Scenario::start(EngineConfig::default(), Action::End, PermissionMode::Ask).await;
+    let mut scenario = Scenario::start(
+        EngineConfig::default(),
+        Action::Receive,
+        PermissionMode::Ask,
+    )
+    .await;
     scenario
         .engine
         .send(Command::AnswerQuestion {
@@ -418,4 +422,43 @@ async fn saved(
         }
     })
     .await
+}
+
+#[tokio::test]
+async fn a_saved_question_answer_reports_a_closed_driver_reply() {
+    let (blocked, gate) = gate(|event| {
+        matches!(
+            event,
+            ThreadEvent::QuestionResolved {
+                outcome: QuestionOutcome::Answered { .. },
+                ..
+            }
+        )
+    });
+    let mut scenario = Scenario::start(
+        EngineConfig::default().log_store(Arc::new(gate)),
+        Action::Fail,
+        PermissionMode::Ask,
+    )
+    .await;
+    scenario.answer(FIRST_REQUEST);
+    let release = blocked.entered().await;
+    scenario.release.notify_one();
+    within(async {
+        while !scenario.engine.stops.driver_has_returned(&scenario.thread) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    drop(release);
+    let (outcome, _, _) = scenario.collect(false).await;
+    scenario.verify_log(&outcome).await;
+    let entries = saved(&scenario.engine, &mut scenario.events, &scenario.thread).await;
+    let notice = format!(
+        "Question answer {} was saved but could not reach the harness.",
+        scenario.id.0
+    );
+    assert!(entries.iter().any(|entry| matches!(
+        &entry.event, ThreadEvent::EngineNotice { text } if text == &notice
+    )));
 }

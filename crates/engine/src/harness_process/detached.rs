@@ -114,6 +114,12 @@ pub(crate) fn process_parent_and_start(pid: u32) -> Option<(u32, u64)> {
     Some((info.parent, info.start))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn group_leader_start(pid: u32) -> Option<u64> {
+    let info = read_stat(&Path::new(PROC).join(pid.to_string()))?;
+    (pid > 1 && info.group == pid).then_some(info.start)
+}
+
 fn parse_stat(stat: &[u8]) -> Option<Process> {
     // comm in field 2 can contain spaces, parentheses and non-UTF-8 bytes.
     let close = stat.iter().rposition(|&byte| byte == b')')?;

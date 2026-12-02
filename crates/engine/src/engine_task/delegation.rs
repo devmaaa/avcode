@@ -21,6 +21,7 @@ use crate::delegation::channel::{Invocation, Journal, Notice, Origin};
 use crate::delegation::policy::{error, overview, refused, result_delivery};
 use crate::driver::PermissionRequest;
 use crate::thread_task::ThreadAction;
+use avcode_events::WakeState;
 
 use super::EngineTask;
 
@@ -34,7 +35,25 @@ impl EngineTask {
                 self.delegation_permission(parent, id, answer).await;
             }
             Notice::WakeAccepted(origin, wake) => self.wake_accepted(origin, wake).await,
-            Notice::WakeDispatched(origin, wake) => self.wake_dispatched(origin, wake).await,
+            Notice::WakeUnwritten(origin, wake) => {
+                let _ = self
+                    .record_wake_attempt(origin, wake, WakeState::Claimed)
+                    .await;
+            }
+            Notice::WakeDispatched(origin, wake, saved) => {
+                if !saved.is_closed() {
+                    let _ = saved.send(
+                        self.record_wake_attempt(origin, wake, WakeState::Dispatched)
+                            .await,
+                    );
+                }
+            }
+            Notice::WakeReceiptCandidates(thread, done) => {
+                let _ = done.send(self.wake_receipt_candidates(&thread));
+            }
+            Notice::ConfirmedWakeReceipts(thread, ids) => {
+                self.confirm_wake_receipts(&thread, &ids).await;
+            }
             Notice::Retired(thread, commands) => self.resume_routing(thread, commands).await,
         }
     }

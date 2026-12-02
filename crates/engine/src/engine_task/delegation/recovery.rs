@@ -28,9 +28,15 @@ impl EngineTask {
             }
         };
         self.delegation.ledger_available = true;
+        let mut parents = Vec::new();
         for (parent, ledger) in ledgers {
             match ledger {
                 SavedDelegationLedger::Available(ledger) => {
+                    parents.push((parent.clone(), false));
+                    self.delegation.roots.insert(parent, ledger);
+                }
+                SavedDelegationLedger::Legacy(ledger) => {
+                    parents.push((parent.clone(), true));
                     self.delegation.roots.insert(parent, ledger);
                 }
                 SavedDelegationLedger::NewerVersion(version) => {
@@ -45,15 +51,14 @@ impl EngineTask {
                 }
             }
         }
-        let parents: Vec<_> = self.delegation.roots.keys().cloned().collect();
-        for parent in parents {
-            self.recover_parent(&parent).await;
+        for (parent, legacy) in parents {
+            self.recover_parent(&parent, legacy).await;
         }
     }
 
-    async fn recover_parent(&mut self, parent: &ThreadId) {
+    async fn recover_parent(&mut self, parent: &ThreadId, legacy: bool) {
         let mut ledger = self.ledger(parent);
-        let mut changed = false;
+        let mut changed = legacy;
         let mut events = Vec::new();
         for cohort in &mut ledger.cohorts {
             changed |= !cohort.manual_delivery || cohort.manual_reason.is_none();
@@ -62,8 +67,16 @@ impl EngineTask {
         }
         for wake in &mut ledger.wakes {
             if wake.state.in_flight() {
-                wake.state = WakeState::Deferred;
+                wake.state = if wake.state == WakeState::Dispatched {
+                    WakeState::Unconfirmed
+                } else {
+                    WakeState::Deferred
+                };
                 wake.deferral = Some(WakeDeferral::Restart);
+                events.push(ThreadEvent::DelegationWakeChanged(wake.clone()));
+            } else if legacy && wake.turn.is_some() && wake.state.held() {
+                // Version 1 dropped the dispatch fact when deferring or failing an attempt.
+                wake.state = WakeState::Unconfirmed;
                 events.push(ThreadEvent::DelegationWakeChanged(wake.clone()));
             }
         }

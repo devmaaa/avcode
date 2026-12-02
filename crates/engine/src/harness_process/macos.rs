@@ -215,6 +215,69 @@ fn children(parent: u32) -> Vec<u32> {
 }
 
 fn process(pid: u32) -> Option<Process> {
+    let info = process_info(pid)?;
+    Some(Process {
+        parent: info.pbi_ppid,
+        group: info.pbi_pgid,
+        start: Start(info.pbi_start_tvsec, info.pbi_start_tvusec),
+    })
+}
+
+pub(super) fn leader_start(pid: u32) -> Option<[u64; 2]> {
+    let info = process_info(pid)?;
+    (pid > 1
+        && info.pbi_pgid == pid
+        && info.pbi_status != libc::SZOMB
+        && info.pbi_uid == rustix::process::geteuid().as_raw())
+    .then_some([info.pbi_start_tvsec, info.pbi_start_tvusec])
+}
+
+pub(super) fn executable(pid: u32) -> Option<Vec<u8>> {
+    let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath writes at most the buffer length.
+    let count = unsafe {
+        libc::proc_pidpath(
+            i32::try_from(pid).ok()?,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    if count <= 0 {
+        return None;
+    }
+    Some(
+        std::ffi::CStr::from_bytes_until_nul(&path)
+            .ok()?
+            .to_bytes()
+            .to_vec(),
+    )
+}
+
+pub(super) fn boot_identity() -> Option<String> {
+    let mut value = [0; 64];
+    let mut length = value.len();
+    // SAFETY: the key is nul terminated and length gives the size of value.
+    // A null new value makes this a read-only sysctl call.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            value.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    let id = std::ffi::CStr::from_bytes_until_nul(value.get(..length)?)
+        .ok()?
+        .to_str()
+        .ok()?;
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: the buffer has room for exactly one proc_bsdinfo.
@@ -232,11 +295,7 @@ fn process(pid: u32) -> Option<Process> {
     }
     // SAFETY: proc_pidinfo wrote the complete structure.
     let info = unsafe { info.assume_init() };
-    (info.pbi_pid == pid && info.pbi_start_tvsec != 0).then_some(Process {
-        parent: info.pbi_ppid,
-        group: info.pbi_pgid,
-        start: Start(info.pbi_start_tvsec, info.pbi_start_tvusec),
-    })
+    (info.pbi_pid == pid && info.pbi_start_tvsec != 0).then_some(info)
 }
 
 #[cfg(test)]

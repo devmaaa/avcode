@@ -11,7 +11,7 @@ mod bounds;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use avcode_events::{
     CatalogueKey, DiscoveryResult, DriverSpec, Harness, HarnessCatalogue, VersionState,
@@ -22,13 +22,14 @@ use crate::thread_log::recording::now_ms;
 
 #[cfg(all(test, unix))]
 pub(crate) use bounds::MAX_MODELS;
-pub(crate) use bounds::{level_label, valid_id};
+pub(crate) use bounds::{bound, level_label, valid_id};
 
 /// Every catalogue the engine knows, and the releases discovery last found.
 #[derive(Debug, Default)]
 pub(crate) struct Catalogues {
     entries: HashMap<CatalogueKey, HarnessCatalogue>,
     versions: HashMap<Harness, String>,
+    partial: HashSet<CatalogueKey>,
 }
 
 impl Catalogues {
@@ -36,9 +37,7 @@ impl Catalogues {
     pub(crate) fn new(saved: Vec<HarnessCatalogue>, prepared: Vec<HarnessCatalogue>) -> Self {
         let mut catalogues = Self::default();
         for catalogue in saved.into_iter().chain(prepared) {
-            catalogues
-                .entries
-                .insert(catalogue.key, bounds::bound(catalogue));
+            catalogues.entries.insert(catalogue.key, bound(catalogue));
         }
         catalogues
     }
@@ -57,17 +56,40 @@ impl Catalogues {
     /// Applies a report and returns the catalogue to save and publish when
     /// it changed anything but its time.
     pub(crate) fn apply(&mut self, report: HarnessCatalogue) -> Option<HarnessCatalogue> {
+        self.apply_report(report, true)
+    }
+
+    pub(crate) fn apply_report(
+        &mut self,
+        report: HarnessCatalogue,
+        complete: bool,
+    ) -> Option<HarnessCatalogue> {
         if report.key == CatalogueKey::Unknown {
             return None;
         }
-        let report = bounds::bound(report);
+        let report = bound(report);
+        let key = report.key;
+        if !complete
+            && self.entries.get(&key).is_some_and(|known| {
+                known.harness_version == report.harness_version
+                    && (!self.partial.contains(&key) || known.models.len() > report.models.len())
+            })
+        {
+            return None;
+        }
+        let became_complete = if complete {
+            self.partial.remove(&key)
+        } else {
+            self.partial.insert(key);
+            false
+        };
         let unchanged = self.entries.get(&report.key).is_some_and(|known| {
             HarnessCatalogue {
                 reported_at_ms: report.reported_at_ms,
                 ..known.clone()
             } == report
         });
-        if unchanged {
+        if unchanged && !became_complete {
             return None;
         }
         self.entries.insert(report.key, report.clone());
@@ -103,6 +125,7 @@ impl Catalogues {
                 .is_some_and(|saved| saved.harness_version.as_deref() != Some(version.as_str()));
             if stale {
                 self.entries.remove(&key);
+                self.partial.remove(&key);
                 emptied.push(HarnessCatalogue::empty(key));
             }
             self.versions.insert(found.harness, version);
@@ -119,10 +142,11 @@ impl Catalogues {
     /// release is known and no catalogue from that release is held.
     pub(crate) fn wanted(&self, key: &CatalogueKey, version: Option<&str>) -> bool {
         version.is_some()
-            && self
-                .entries
-                .get(key)
-                .is_none_or(|known| known.harness_version.as_deref() != version)
+            && (self.partial.contains(key)
+                || self
+                    .entries
+                    .get(key)
+                    .is_none_or(|known| known.harness_version.as_deref() != version))
     }
 }
 
@@ -166,7 +190,8 @@ pub(crate) struct Reporter {
     key: CatalogueKey,
     version: Option<String>,
     wanted: bool,
-    sender: mpsc::UnboundedSender<HarnessCatalogue>,
+    sender: mpsc::UnboundedSender<Report>,
+    known: Option<HarnessCatalogue>,
 }
 
 impl Reporter {
@@ -174,13 +199,14 @@ impl Reporter {
         key: CatalogueKey,
         version: Option<String>,
         wanted: bool,
-        sender: mpsc::UnboundedSender<HarnessCatalogue>,
+        sender: mpsc::UnboundedSender<Report>,
     ) -> Self {
         Self {
             key,
             version,
             wanted,
             sender,
+            known: None,
         }
     }
 
@@ -192,11 +218,34 @@ impl Reporter {
 
     /// Sends what the harness reported. The key, release and time are the
     /// engine's, whatever the driver filled in.
-    pub(crate) fn report(&self, mut catalogue: HarnessCatalogue) {
+    pub(crate) fn report(&self, catalogue: HarnessCatalogue) {
+        self.report_scan(catalogue, true);
+    }
+
+    pub(crate) fn with_known(mut self, catalogue: Option<&HarnessCatalogue>) -> Self {
+        self.known = catalogue
+            .filter(|entry| entry.harness_version == self.version)
+            .cloned();
+        self
+    }
+
+    pub(crate) fn known(&self) -> Option<&HarnessCatalogue> {
+        self.known.as_ref()
+    }
+
+    pub(crate) fn report_scan(&self, mut catalogue: HarnessCatalogue, complete: bool) {
         catalogue.key = self.key;
         catalogue.harness_version.clone_from(&self.version);
         catalogue.reported_at_ms = now_ms();
         // A closed engine has nobody left to tell.
-        let _ = self.sender.send(catalogue);
+        let _ = self.sender.send(Report {
+            catalogue,
+            complete,
+        });
     }
+}
+
+pub(crate) struct Report {
+    pub(crate) catalogue: HarnessCatalogue,
+    pub(crate) complete: bool,
 }

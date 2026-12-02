@@ -11,15 +11,17 @@ mod permission;
 mod protocol;
 mod questions;
 mod saved_session;
+mod session;
 mod translate;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use avcode_events::{PermissionMode, StopReason, ThreadEvent};
+use avcode_events::{StopReason, ThreadEvent};
 use serde_json::json;
 
-use crate::driver::{BoxFuture, DriverError, DriverSession, Prompt, Turn};
+use crate::driver::Turn;
 use crate::harness_process::ProcessGroups;
 
 pub use self::config::AcpConfig;
@@ -49,6 +51,10 @@ struct Live {
     choices: choice::Choices,
     subagents: translate::native::Subagents,
     announcements: Vec<ThreadEvent>,
+    translator: translate::Translator,
+    decisions: late::Decisions,
+    deferred: VecDeque<serde_json::Value>,
+    sending: Option<tokio::task::JoinHandle<Result<(), Error>>>,
 }
 
 enum Preparation {
@@ -103,7 +109,7 @@ impl AcpSession {
         self
     }
 
-    async fn open(&self) -> Result<(Live, Inbox, bool), Error> {
+    async fn open(&self, turn: &Turn) -> Result<(Live, Inbox, bool), Error> {
         let mut connection = self.config.launch(&self.directory, &self.groups)?;
         if let Some(registration) = &self.tool_server {
             registration.attach_process(&connection.process);
@@ -117,6 +123,20 @@ impl AcpSession {
             .ok_or(Error::InvalidReply("initialize"))?;
         if version != protocol::VERSION {
             return Err(Error::ProtocolVersion(version));
+        }
+        if init["agentInfo"]["name"]
+            .as_str()
+            .is_some_and(|name| matches!(name, "antigravity" | "antigravity-acp"))
+            && init["agentInfo"]["version"].as_str().and_then(|version| {
+                crate::harness_version::supported(
+                    version
+                        .trim_start_matches("agy_acp_server_")
+                        .trim_start_matches('v'),
+                    crate::harness_version::MIN_ANTIGRAVITY_VERSION,
+                )
+            }) == Some(false)
+        {
+            return Err(Error::UpdateNeeded);
         }
         let cwd = self
             .directory
@@ -132,9 +152,8 @@ impl AcpSession {
                 &mut connection,
                 &mut inbox,
                 &init["agentCapabilities"],
-                cwd,
-                id,
-                &servers,
+                (cwd, id, &servers),
+                turn,
             )
             .await?
         {
@@ -147,16 +166,41 @@ impl AcpSession {
                     choices: restored.choices,
                     subagents: restored.subagents,
                     announcements: restored.announcements,
+                    translator: restored.translator,
+                    decisions: restored.decisions,
+                    deferred: Default::default(),
+                    sending: None,
                 },
                 inbox,
                 false,
             ));
         }
+        self.create(connection, inbox, cwd, &servers).await
+    }
+
+    async fn create(
+        &self,
+        mut connection: connection::Connection,
+        mut inbox: Inbox,
+        cwd: &str,
+        servers: &[serde_json::Value],
+    ) -> Result<(Live, Inbox, bool), Error> {
+        let mut setup_updates = Vec::new();
         let result = inbox
-            .control(
+            .control_observing(
                 &mut connection,
                 "session/new",
                 json!({"cwd": cwd, "mcpServers": servers}),
+                |params| {
+                    if setup_updates.len() <= crate::late_frames::CAPACITY
+                        && matches!(
+                            params["update"]["sessionUpdate"].as_str(),
+                            Some("config_option_update" | "current_mode_update")
+                        )
+                    {
+                        setup_updates.push(params.clone());
+                    }
+                },
             )
             .await?;
         let session = result["sessionId"]
@@ -164,8 +208,23 @@ impl AcpSession {
             .filter(|id| !id.trim().is_empty())
             .ok_or(Error::InvalidReply("session/new"))?
             .to_owned();
-        let modes = mode::Offer::parse(&result);
-        let choices = choice::Choices::parse(&result);
+        let mut modes = mode::Offer::parse(&result);
+        let mut choices = choice::Choices::restored(&result);
+        if setup_updates.len() > crate::late_frames::CAPACITY {
+            return Err(Error::ModeUnverified);
+        }
+        let reported = modes.current.clone();
+        for params in setup_updates {
+            saved_session::observe_mode(&session, &mut modes, &mut choices, &params)?;
+            if reported.is_some() && modes.current != reported {
+                return Err(Error::ModeMismatch);
+            }
+        }
+        if !modes.is_verified() {
+            saved_session::await_mode(&connection, &mut inbox, &session, &mut modes, &mut choices)
+                .await?;
+        }
+        choices.capture_defaults();
         choices.publish(self.reporter.as_ref());
         Ok((
             Live {
@@ -175,6 +234,10 @@ impl AcpSession {
                 choices,
                 subagents: translate::native::Subagents::default(),
                 announcements: Vec::new(),
+                translator: Default::default(),
+                decisions: Default::default(),
+                deferred: Default::default(),
+                sending: None,
             },
             inbox,
             true,
@@ -182,25 +245,24 @@ impl AcpSession {
     }
 
     async fn open_compatible(&mut self, turn: &Turn) -> Result<(Live, Inbox, bool), Error> {
-        let result = self.open().await;
+        let result = self.open(turn).await;
         if self.tool_server.is_some() && matches!(result, Err(Error::ToolServerUnsupported)) {
             self.tool_server = None;
             turn.emit(ThreadEvent::ToolServerUnavailable);
-            return self.open().await;
+            return self.open(turn).await;
         }
         result
     }
 
     async fn run(&mut self, prompt: &str, turn: &Turn) -> Result<StopReason, Error> {
-        if let Some(mut live) = self.live.take() {
-            live.drain_late(turn, self.reporter.as_ref());
-            if !live.connection.is_closed()
-                && let Some((result, keep)) = self.on_cached(&mut live, prompt, turn).await
-            {
-                return self.finish(live, result, keep).await;
-            }
-            live.connection.stop().await;
-            live.drain_late(turn, self.reporter.as_ref());
+        if self.config.update_needed() {
+            return Err(Error::UpdateNeeded);
+        }
+        if !self.config.allows(turn.permission_mode()) {
+            return Err(Error::ReadOnlyUnavailable);
+        }
+        if let Some(result) = self.run_cached(prompt, turn).await {
+            return result;
         }
         let (mut live, mut inbox, created) = tokio::select! {
             biased;
@@ -224,6 +286,33 @@ impl AcpSession {
         self.finish(live, result, keep).await
     }
 
+    async fn run_cached(&mut self, prompt: &str, turn: &Turn) -> Option<Result<StopReason, Error>> {
+        if let Some(mut live) = self.live.take() {
+            let drained = tokio::select! {
+                biased;
+                () = turn.cancelled() => return Some(Ok(StopReason::Cancelled)),
+                result = live.drain_late(turn) => result,
+            };
+            if let Err(error) = drained {
+                live.connection.stop().await;
+                for event in live.disconnected_events() {
+                    turn.emit(event);
+                }
+                return Some(Err(error));
+            }
+            if !live.connection.is_closed()
+                && let Some((result, keep)) = self.on_cached(&mut live, prompt, turn).await
+            {
+                return Some(self.finish(live, result, keep).await);
+            }
+            live.connection.stop().await;
+            for event in live.disconnected_events() {
+                turn.emit(event);
+            }
+        }
+        None
+    }
+
     async fn on_cached(
         &self,
         live: &mut Live,
@@ -235,6 +324,9 @@ impl AcpSession {
             Err(error) if error.disconnected() => return None,
             Err(error) => return Some((Err(error), false)),
         };
+        if let Err(error) = live.drain_late(turn).await {
+            return Some((Err(error), false));
+        }
         let prepared = match self.prepare_or_cancel(live, &mut inbox, turn).await {
             Ok(prepared) => prepared,
             Err(error) if error.disconnected() => return None,
@@ -271,6 +363,7 @@ impl AcpSession {
     }
 
     async fn prepare(&self, live: &mut Live, inbox: &mut Inbox, turn: &Turn) -> Result<(), Error> {
+        live.flush_idle_replies().await?;
         loop {
             if turn.is_cancelled() {
                 return Ok(());
@@ -313,20 +406,23 @@ impl AcpSession {
                 .is_some_and(|selection| selection.mode == actual)
             {
                 live.verify_pre_prompt_updates(inbox, self.config.harness.modes, actual)?;
-                let events = live
-                    .choices
-                    .apply(
-                        &mut live.connection,
-                        inbox,
-                        &live.session,
-                        turn.model_choice(),
-                    )
-                    .await?;
-                for event in events {
-                    turn.emit(event);
+                for kind in [choice::Kind::Model, choice::Kind::Level] {
+                    if let Some(event) = live
+                        .choices
+                        .apply(
+                            &mut live.connection,
+                            inbox,
+                            &live.session,
+                            kind,
+                            turn.model_choice(),
+                        )
+                        .await?
+                    {
+                        turn.emit(event);
+                    }
+                    inbox.ready_updates(&live.connection).await?;
+                    live.verify_pre_prompt_updates(inbox, self.config.harness.modes, actual)?;
                 }
-                inbox.ready_updates(&live.connection).await?;
-                live.verify_pre_prompt_updates(inbox, self.config.harness.modes, actual)?;
                 live.choices.publish(self.reporter.as_ref());
                 for event in live.choices.reports() {
                     turn.emit(event);
@@ -367,19 +463,30 @@ impl AcpSession {
             &mut live.subagents,
             turn,
             self.reporter.as_ref(),
-        );
+        )
+        .with_translator(std::mem::take(&mut live.translator));
         let result = exchange
-            .run(&mut live.connection, inbox, prompt, self.cancel_grace)
+            .run_deferred(
+                &mut live.connection,
+                inbox,
+                prompt,
+                self.cancel_grace,
+                &mut live.deferred,
+            )
             .await;
         let questions_settled = exchange.close_questions(&live.connection).await.is_ok();
         exchange.emit_usage();
+        live.translator = exchange.into_translator(
+            result
+                .as_ref()
+                .is_ok_and(|reason| *reason != StopReason::Cancelled),
+            turn,
+        );
         let keep = questions_settled
             && result.is_ok()
             && inbox
-                .finish_observing(&live.connection, |params| {
-                    for event in live.subagents.update(&live.session, params).events {
-                        turn.emit(event);
-                    }
+                .finish_observing(&live.connection, |message| {
+                    live.deferred.push_back(message.clone());
                 })
                 .await
                 .is_ok();
@@ -409,93 +516,5 @@ impl AcpSession {
             Err(Error::CancelTimeout) => Ok(StopReason::Cancelled),
             result => result,
         }
-    }
-}
-
-impl DriverSession for AcpSession {
-    fn next_native_events(&mut self) -> BoxFuture<'_, Vec<ThreadEvent>> {
-        Box::pin(async move {
-            let Some(live) = self.live.as_mut() else {
-                return std::future::pending().await;
-            };
-            if !live.announcements.is_empty() {
-                return std::mem::take(&mut live.announcements);
-            }
-            let frame = live.connection.late.next().await;
-            let disconnected = matches!(frame, crate::late_frames::Frame::Disconnected);
-            let events = live.apply_late(frame, self.reporter.as_ref());
-            if disconnected {
-                self.live = None;
-            }
-            events
-        })
-    }
-
-    fn supported_permission_mode(&self, requested: PermissionMode) -> Option<PermissionMode> {
-        if let Some(live) = &self.live {
-            live.modes
-                .select(self.config.harness.modes, requested)
-                .map(|mode| mode.mode)
-        } else {
-            Some(requested.max(PermissionMode::ReadOnly))
-        }
-    }
-
-    fn apply_permission_mode(
-        &mut self,
-        mode: PermissionMode,
-    ) -> BoxFuture<'_, Result<Option<PermissionMode>, DriverError>> {
-        Box::pin(async move {
-            let Some(mut live) = self.live.take().filter(|live| !live.connection.is_closed())
-            else {
-                return Ok(None);
-            };
-            let result: Result<Option<PermissionMode>, Error> = async {
-                let target = live
-                    .modes
-                    .select(self.config.harness.modes, mode)
-                    .ok_or(Error::NoPermissionMode)?;
-                if target.mode < mode {
-                    return Ok(Some(target.mode));
-                }
-                let mut inbox = live.connection.attach().await?;
-                let actual = live
-                    .modes
-                    .set(
-                        &mut live.connection,
-                        &mut inbox,
-                        &live.session,
-                        self.config.harness.modes,
-                        target,
-                    )
-                    .await?;
-                live.collect_mode_updates(&mut inbox);
-                inbox
-                    .finish_observing(&live.connection, |params| {
-                        live.announcements
-                            .extend(live.subagents.update(&live.session, params).events);
-                    })
-                    .await?;
-                Ok((actual != target.mode).then_some(actual))
-            }
-            .await;
-            if result.is_ok() {
-                self.live = Some(live);
-            }
-            result.map_err(|error| error.into_driver_error(self.config.harness.name))
-        })
-    }
-
-    fn run_turn(
-        &mut self,
-        prompt: Prompt,
-        turn: Turn,
-    ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
-        Box::pin(async move {
-            match self.run(&prompt.framed_text(), &turn).await {
-                Err(Error::ContextLimit) => Ok(StopReason::ContextWindowExceeded),
-                result => result.map_err(|error| error.into_driver_error(self.config.harness.name)),
-            }
-        })
     }
 }

@@ -28,6 +28,10 @@ struct PendingPermission {
 }
 
 impl PendingPermissions {
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     pub(crate) async fn ask(
         &mut self,
         log: &mut ThreadLogRecorder,
@@ -287,7 +291,18 @@ impl PendingPermission {
         by: PermissionResolver,
     ) -> Result<(), LogError> {
         log.record(self.resolution(&outcome, by)).await?;
-        let _ = self.reply.send(outcome);
+        if matches!(
+            self.reply.send(outcome),
+            Err(PermissionOutcome::Selected { .. })
+        ) {
+            log.record(ThreadEvent::EngineNotice {
+                text: format!(
+                    "Permission answer {} was saved but could not reach the harness.",
+                    self.id.0
+                ),
+            })
+            .await?;
+        }
         Ok(())
     }
 

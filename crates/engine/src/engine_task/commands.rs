@@ -325,6 +325,11 @@ impl EngineTask {
         request: Option<RequestId>,
         answer: StopAnswer,
     ) {
+        if answer == StopAnswer::Idle && self.threads.contains_key(&thread) {
+            self.forward(thread, request, ThreadAction::StopBackground)
+                .await;
+            return;
+        }
         self.report_stop(Some(thread.clone()), request, answer)
             .await;
         if let StopAnswer::Accepted {

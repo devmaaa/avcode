@@ -57,6 +57,10 @@ impl DatabaseOpenError {
         };
         Self::new(path, kind, cause)
     }
+
+    pub(super) fn process_journal(path: &Path, cause: io::Error) -> Self {
+        Self::new(path, DatabaseOpenFailure::LocationUnavailable, cause)
+    }
 }
 
 impl fmt::Display for DatabaseOpenError {

@@ -12,20 +12,20 @@ use super::ProcessError;
 pub(super) const MAX_LINE: usize = 1024 * 1024;
 
 #[derive(Debug)]
-pub(super) struct Lines<R> {
+pub(crate) struct Lines<R> {
     reader: BufReader<R>,
     line: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> Lines<R> {
-    pub(super) fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self {
             reader: BufReader::with_capacity(8192, reader),
             line: Vec::new(),
         }
     }
 
-    pub(super) async fn next(&mut self) -> Result<Option<Vec<u8>>, ProcessError> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Vec<u8>>, ProcessError> {
         loop {
             let buffer = self.reader.fill_buf().await.map_err(ProcessError::Read)?;
             if buffer.is_empty() {

@@ -152,6 +152,10 @@ impl EngineTask {
 
 fn needs_reopening(action: &ThreadAction) -> Result<bool, Rejection> {
     match action {
+        ThreadAction::StopBackground => Err(Rejection(
+            RejectionKind::NoTurnRunning,
+            "no turn is running".into(),
+        )),
         #[cfg(test)]
         ThreadAction::Cancel => Err(Rejection(
             RejectionKind::NoTurnRunning,

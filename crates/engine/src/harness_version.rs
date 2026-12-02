@@ -1,4 +1,4 @@
-//! Version floors for drivers that require a prompt identity echo.
+//! Version floors for the supported harness protocols.
 
 /// T3 Code's Claude background Monitor and queued-wake captures report
 /// Claude Code 2.1.281 and echo the offered prompt UUID as command_uuid.
@@ -8,6 +8,10 @@ pub(crate) const MIN_CLAUDE_VERSION: &str = "2.1.281";
 
 /// Oldest Codex release checked for echoing the supplied rootTurnId.
 pub(crate) const MIN_CODEX_VERSION: &str = "0.171.0";
+
+/// First Antigravity release that offers the account's models to ACP clients
+/// without requiring a special client identity.
+pub(crate) const MIN_ANTIGRAVITY_VERSION: &str = "1.5.1";
 
 pub(crate) fn supported(version: &str, minimum: &str) -> Option<bool> {
     let (release, prerelease) = version_parts(version)?;

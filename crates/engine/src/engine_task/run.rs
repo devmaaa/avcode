@@ -1,8 +1,9 @@
 //! Selects work for the engine task.
 
-use avcode_events::{DiscoveryResult, EngineEvent, HarnessCatalogue};
+use avcode_events::{DiscoveryResult, EngineEvent};
 use tokio::sync::mpsc;
 
+use crate::catalogue::Report;
 use crate::discovery::Discovery;
 use crate::tool_server::Server;
 
@@ -52,12 +53,12 @@ impl EngineTask {
 /// What the engine learns about harnesses: a discovery result or a catalogue.
 enum HarnessNews {
     Discovered(DiscoveryResult),
-    Catalogue(HarnessCatalogue),
+    Catalogue(Report),
 }
 
 async fn news(
     discovery: &mut Discovery,
-    reports: &mut mpsc::UnboundedReceiver<HarnessCatalogue>,
+    reports: &mut mpsc::UnboundedReceiver<Report>,
 ) -> Option<HarnessNews> {
     tokio::select! {
         biased;

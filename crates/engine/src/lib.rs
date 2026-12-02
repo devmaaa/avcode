@@ -64,6 +64,7 @@ pub use crate::claude::ClaudeConfig;
 #[cfg(feature = "snapshots")]
 pub use crate::claude::measure as session_measure;
 pub use crate::codex::CodexConfig;
+pub use crate::codex::diagnostic as codex_diagnostic;
 pub use crate::discovery_environment::DiscoveryEnvironment;
 pub use crate::driver::{
     BoxFuture, DriverError, DriverSession, PermissionDetails, PermissionReply, Prompt,
@@ -91,6 +92,7 @@ struct DriverConfig {
     delegation_routes: delegation::routes::Routes,
     script_delay_factor: f64,
     cancel_grace: Duration,
+    idle_timeout: Duration,
     groups: ProcessGroups,
     antigravity: Option<AcpConfig>,
     claude: Option<ClaudeConfig>,
@@ -115,6 +117,7 @@ impl Default for EngineConfig {
                 delegation_routes: delegation::routes::Routes::default(),
                 script_delay_factor: 1.0,
                 cancel_grace: Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5 * 60),
                 groups: ProcessGroups::default(),
                 antigravity: None,
                 claude: None,
@@ -249,7 +252,7 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
         StorageConfig::Disk(path) => Some(path.clone()),
         StorageConfig::Memory(_) => None,
     };
-    let (store, threads, storage_thread) =
+    let (store, mut threads, storage_thread) =
         match ThreadStore::start(config.storage, event_tx.clone()) {
             Ok(started) => started,
             Err(error) => {
@@ -284,6 +287,9 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
         _ => (None, None),
     };
     let groups = config.drivers.groups.clone();
+    if let Some(journal) = threads.process_journal.take() {
+        groups.set_journal(journal);
+    }
     let stops = TurnStops::default();
     let task = engine_task::EngineTask::new(
         config.drivers,

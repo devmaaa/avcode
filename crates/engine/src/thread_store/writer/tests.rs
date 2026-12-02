@@ -145,3 +145,186 @@ fn disk_append_publishes_the_committed_preview_without_rebuilding_it() {
     );
     assert_eq!(PREVIEW_REBUILDS.with(std::cell::Cell::get), 0);
 }
+
+#[tokio::test]
+async fn unread_tool_events_do_not_block_commits_or_list_replies() {
+    use avcode_events::{RequestId, ToolCall, ToolCallId, ToolKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    let busy = ThreadId::new("busy");
+    let other = ThreadId::new("other");
+    {
+        let mut store = Store::open(&path).unwrap();
+        for id in [&busy, &other] {
+            store.create_thread(&record(id)).unwrap();
+        }
+    }
+    let (events, mut published) = crate::event_delivery::channel();
+    let (store, _, worker) =
+        super::super::ThreadStore::start(StorageConfig::Disk(path), events.clone()).unwrap();
+    for index in 0..crate::event_delivery::CAPACITY {
+        events.publish_from_writer(EngineEvent::Thread {
+            thread: busy.clone(),
+            entry: ThreadLogEntry {
+                seq: Seq(index as u64 + 1),
+                time_ms: 1,
+                event: ThreadEvent::ToolCall(ToolCall::new(
+                    ToolCallId::new(index.to_string()),
+                    "Read",
+                    ToolKind::Read,
+                )),
+            },
+        });
+    }
+    let result = tokio::time::timeout(Duration::from_secs(1), async {
+        store
+            .append_batch(&other, &work(other.clone(), Seq::FIRST).0.entries, true)
+            .await?;
+        store.list(RequestId(4), false).await
+    })
+    .await;
+    let delivered: Vec<_> = std::iter::from_fn(|| published.try_recv()).collect();
+    drop(published);
+    drop(worker);
+
+    result
+        .expect("the writer waited for the event reader")
+        .unwrap();
+    assert!(delivered.contains(&EngineEvent::ThreadStreamLagged));
+    assert!(delivered.iter().any(|event| matches!(
+        event,
+        EngineEvent::ThreadList {
+            request: RequestId(4),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn shutdown_drains_appends_already_submitted_to_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    let id = ThreadId::new("queued");
+    {
+        let mut store = Store::open(&path).unwrap();
+        store.create_thread(&record(&id)).unwrap();
+    }
+    let (events, _published) = crate::event_delivery::channel();
+    let (sender, inbox) = mpsc::channel(1);
+    let (worker, _) = StorageThread::start(
+        StorageConfig::Disk(path.clone()),
+        sender.clone(),
+        inbox,
+        events,
+    )
+    .unwrap();
+    let (entered, reached) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    assert!(
+        sender
+            .try_send(Work::Operation(Box::new(move |_| {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+            })))
+            .is_ok()
+    );
+    reached.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (append, mut persisted) = work(id.clone(), Seq::FIRST);
+    assert!(sender.try_send(Work::Append(append)).is_ok());
+
+    let stopping = worker.stopping.clone();
+    let shutdown = thread::spawn(move || drop(worker));
+    while !stopping.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    release.send(()).unwrap();
+    shutdown.join().unwrap();
+
+    assert_eq!(persisted.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        Store::open(path)
+            .unwrap()
+            .read_after(&id, None)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unreadable_driver_metadata_leaves_both_threads_available() {
+    use crate::{EngineConfig, start};
+    use avcode_events::{Command, RejectionKind, RequestId};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    let damaged = ThreadId::new("damaged");
+    let healthy = ThreadId::new("healthy");
+    {
+        let mut store = Store::open(&path).unwrap();
+        for id in [&damaged, &healthy] {
+            let (append, _) = work(id.clone(), Seq::FIRST);
+            store
+                .create_thread_with_entries(&record(id), &append.entries)
+                .unwrap();
+        }
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+            UPDATE threads SET driver_json = '{broken' WHERE id = 'damaged';",
+        )
+        .unwrap();
+    }
+    let (engine, mut events) = start(EngineConfig::default().database_path(&path)).unwrap();
+    engine
+        .send(Command::ListThreads {
+            request: RequestId(1),
+            include_archived: false,
+        })
+        .unwrap();
+    let listed = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap();
+    let Some(EngineEvent::ThreadList { threads, .. }) = listed else {
+        panic!("expected the thread list: {listed:?}");
+    };
+    assert_eq!(threads.len(), 2);
+    assert!(
+        threads
+            .iter()
+            .any(|row| row.info.id == damaged && row.info.driver == DriverSpec::Unknown)
+    );
+
+    engine
+        .send(Command::SendPrompt {
+            thread: damaged.clone(),
+            request: Some(RequestId(2)),
+            text: "Remain local".into(),
+        })
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Some(EngineEvent::CommandRejected {
+            request: Some(RequestId(2)),
+            kind: RejectionKind::Other,
+            ..
+        })
+    ));
+    drop(engine);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.read_after(&damaged, None).unwrap().len(), 1);
+    assert_eq!(store.read_after(&healthy, None).unwrap().len(), 1);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT driver_json FROM threads WHERE id = 'damaged'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, "{broken");
+}

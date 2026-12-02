@@ -3,6 +3,7 @@
 use avcode_events::{
     PendingPermissionSummary, PendingQuestionSummary, PermissionId, PermissionOutcome,
     PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason, ThreadEvent, ThreadLogEntry,
+    ToolCallId, ToolCallUpdate, ToolStatus,
 };
 
 use crate::tool_settlement::OpenTools;
@@ -47,6 +48,7 @@ pub(crate) fn interrupted_entries(
     permissions: Vec<PendingPermissionSummary>,
     questions: Vec<PendingQuestionSummary>,
     open: &[ThreadLogEntry],
+    background: Vec<ToolCallId>,
     last: Option<Seq>,
     time_ms: u64,
 ) -> Vec<ThreadLogEntry> {
@@ -62,6 +64,11 @@ pub(crate) fn interrupted_entries(
         .collect();
     pending.sort_unstable_by_key(|(seq, _)| seq.0);
     let mut tools = OpenTools::default();
+    for id in background {
+        tools.observe(&ThreadEvent::ToolCallUpdate(
+            ToolCallUpdate::new(id).status(ToolStatus::Background),
+        ));
+    }
     for entry in open {
         tools.observe(&entry.event);
     }

@@ -331,3 +331,57 @@ fn append(store: &mut Store, thread: &ThreadId, event: ThreadEvent) {
         )
         .unwrap();
 }
+
+#[tokio::test]
+async fn restart_after_possible_write_requires_a_resend_with_a_duplicate_warning() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.db");
+    let mut before = App::start(config(&path, solo().hold_after_dispatching_wake()));
+    let root = before.root("parent", PermissionMode::FullAccess).await;
+    let child = before.link(&root).await;
+    let permission = before.permission(&child.child, "log-repair").await;
+    before.answer(&child.child, permission, "allow");
+    let dispatched = before.wake(&root, WakeState::Dispatched).await;
+    before.engine.shutdown();
+
+    // Version 1 discarded that an attempted write preceded a failed wake.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE delegation_ledgers
+         SET ledger_json = json_set(ledger_json, '$.schema_version', 1, '$.wakes[0].state', 'failed')
+         WHERE parent_id = ?1",
+        [root.as_str()],
+    ).unwrap();
+    drop(db);
+
+    let mut after = App::start(config(&path, solo()));
+    let log = after.replay(&root).await;
+    let uncertain = log
+        .iter()
+        .find_map(|entry| match &entry.event {
+            ThreadEvent::DelegationWakeChanged(wake) if wake.state == WakeState::Unconfirmed => {
+                Some(wake)
+            }
+            _ => None,
+        })
+        .expect("dispatch remains uncertain after restart");
+    assert_eq!(uncertain.id, dispatched.id);
+    let summary = after
+        .summaries()
+        .await
+        .into_iter()
+        .find(|summary| summary.info.id == root)
+        .unwrap();
+    assert!(summary.delegations.unwrap().resend_may_repeat);
+    let log = after.replay(&root).await;
+    assert_eq!(
+        log.iter()
+            .filter(|entry| matches!(entry.event, ThreadEvent::EngineMessage { .. }))
+            .count(),
+        1
+    );
+    manual(&mut after, &root).await;
+    let delivered = after.wake(&root, WakeState::Delivered).await;
+    assert_ne!(delivered.id, uncertain.id);
+    assert_eq!(delivered.delegations, uncertain.delegations);
+}

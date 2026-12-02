@@ -5,7 +5,7 @@ use std::time::Duration;
 
 const POLL: Duration = Duration::from_millis(20);
 
-pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
+pub(crate) async fn wait_for_exit(pid: u32) -> io::Result<()> {
     while !has_exited(pid)? {
         tokio::time::sleep(POLL).await;
     }
