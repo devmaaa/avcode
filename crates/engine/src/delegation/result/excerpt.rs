@@ -7,7 +7,7 @@ const MARKER_END: &str = " bytes omitted] ";
 const MAX_MARKER_BYTES: usize = " [".len() + 20 + MARKER_END.len();
 const END_BYTES: usize = (EXCERPT_BYTES - MAX_MARKER_BYTES) / 2;
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(super) struct Excerpt {
     head: String,
     tail: String,

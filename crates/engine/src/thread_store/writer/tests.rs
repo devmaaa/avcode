@@ -43,6 +43,7 @@ fn work(id: ThreadId, seq: Seq) -> (Append, oneshot::Receiver<Result<(), LogErro
             checkpoints: Vec::new(),
             live: true,
             end: None,
+            assignment: None,
             ack,
         },
         reply,

@@ -4,11 +4,11 @@ use avcode_events::{
     DelegationError, DelegationErrorCode as Code, DelegationResult, DelegationState, StopReason,
     ThreadEvent, ThreadId, TurnId, WakeDeferral, WakeState,
 };
-use avcode_storage::{DelegationLedger, SavedDelegationLedger};
+use avcode_storage::{AssignmentResult, DelegationLedger, SavedDelegationLedger};
 
 use crate::delegation::channel::Origin;
 use crate::delegation::policy::{assignments, error, is_running};
-use crate::delegation::result::AnswerExcerpt;
+use crate::delegation::result::{AnswerExcerpt, ReplayExcerpt};
 
 use super::control::settle_assignment;
 use super::launch::reject_receipt;
@@ -174,27 +174,64 @@ impl EngineTask {
         if record.projection.turn_started_seq == Some(turn.0) {
             return Ok(None);
         }
-        let entries = self
+        if let Some(result) = self
             .store
-            .read_after(child, Some(turn.0))
+            .assignment_result(child, turn.0)
             .await
-            .map_err(|_| error(Code::StorageUnavailable))?;
-        let mut answer = AnswerExcerpt::default();
-        for entry in entries {
-            match entry.event {
-                ThreadEvent::TurnEnd { reason, detail, .. } => {
-                    let reason = if reason.is_interrupted(detail.as_deref()) {
-                        StopReason::Interrupted
-                    } else {
-                        reason
-                    };
-                    return Ok(Some(answer.finish(reason, Some(entry.seq))));
+            .map_err(|_| error(Code::StorageUnavailable))?
+        {
+            return Ok(Some(result));
+        }
+        self.replay_assignment(child, turn).await
+    }
+
+    async fn replay_assignment(
+        &self,
+        child: &ThreadId,
+        turn: TurnId,
+    ) -> Result<Option<DelegationResult>, DelegationError> {
+        let mut after = turn.0;
+        let mut answer = ReplayExcerpt::open().map_err(|_| error(Code::StorageUnavailable))?;
+        loop {
+            let page = self
+                .store
+                .control_page(child, after)
+                .await
+                .map_err(|_| error(Code::StorageUnavailable))?;
+            if page.entries.is_empty() {
+                return Ok(None);
+            }
+            for entry in page.entries {
+                after = entry.seq;
+                match entry.event {
+                    ThreadEvent::TurnEnd { reason, detail, .. } => {
+                        let reason = if reason.is_interrupted(detail.as_deref()) {
+                            StopReason::Interrupted
+                        } else {
+                            reason
+                        };
+                        let result = answer
+                            .finish(reason, entry.seq)
+                            .map_err(|_| error(Code::StorageUnavailable))?;
+                        self.store
+                            .remember_assignment_result(
+                                child,
+                                AssignmentResult {
+                                    opening: turn.0,
+                                    result: result.clone(),
+                                },
+                            )
+                            .await
+                            .map_err(|_| error(Code::StorageUnavailable))?;
+                        return Ok(Some(result));
+                    }
+                    event if event.opens_turn() => return Ok(None),
+                    event => answer
+                        .observe(&event)
+                        .map_err(|_| error(Code::StorageUnavailable))?,
                 }
-                event if event.opens_turn() => break,
-                event => answer.observe(&event),
             }
         }
-        Ok(None)
     }
 
     pub(super) async fn delegation_ended(&mut self, origin: Origin, result: DelegationResult) {

@@ -11,9 +11,10 @@ use avcode_storage::TerminalCheckpoint;
 
 use crate::thread_log::retained_output::tool_update;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OpenTools(HashMap<(Option<String>, String), OpenTool>, usize);
 
+#[derive(Clone)]
 struct OpenTool {
     order: usize,
     terminal: Option<Vec<ToolCallContent>>,
@@ -67,8 +68,21 @@ impl OpenTools {
         }
     }
 
-    pub(crate) fn mark_projected_root(&mut self, id: &avcode_events::ToolCallId) {
-        self.mark(None, &id.0, Some(ToolStatus::InProgress));
+    pub(crate) fn mark_projected(&mut self, native: Option<&str>, id: &avcode_events::ToolCallId) {
+        self.mark(native, &id.0, Some(ToolStatus::InProgress));
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn native_keys(&self) -> Vec<(String, avcode_events::ToolCallId)> {
+        self.0
+            .keys()
+            .filter_map(|(native, id)| {
+                Some((native.clone()?, avcode_events::ToolCallId::new(id.clone())))
+            })
+            .collect()
     }
 
     pub(crate) fn restore_native(&mut self, open: Vec<(String, avcode_events::ToolCallId)>) {

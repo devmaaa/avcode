@@ -108,8 +108,10 @@ async fn check_point(
     boundary: Boundary,
     index: usize,
 ) {
-    let (first, visible) = reopen(path, id, matches!(boundary, Boundary::Wake)).await;
-    let (second, _) = reopen(path, id, false).await;
+    let (first, visible, recovery_scan_entries) =
+        reopen(path, id, matches!(boundary, Boundary::Wake)).await;
+    let (second, _, second_reads) = reopen(path, id, false).await;
+    assert_eq!((recovery_scan_entries, second_reads), (0, 0));
     let store = Store::open(path).unwrap();
     let saved = store.read_after(id, None).unwrap();
     assert_eq!(&saved[..prefix.len()], prefix, "point {index}");
@@ -119,9 +121,7 @@ async fn check_point(
         index,
         boundary: format!("{boundary:?}"),
         committed: prefix.len(),
-        // Startup recovery reads strictly after the one turn opening.
-        // The fixture has no gaps and one active turn.
-        recovery_scan_entries: prefix.len() - 1,
+        recovery_scan_entries,
         reopen_ms: first.as_secs_f64() * 1000.,
         second_reopen_ms: second.as_secs_f64() * 1000.,
         repair_entries: repairs.len(),
@@ -228,7 +228,8 @@ fn stage_opening(
     prefix
 }
 
-async fn reopen(path: &Path, id: &ThreadId, check_wake: bool) -> (Duration, usize) {
+async fn reopen(path: &Path, id: &ThreadId, check_wake: bool) -> (Duration, usize, usize) {
+    let read = avcode_storage::read_counts::CountReads::start(path);
     let started = Instant::now();
     let (mut engine, mut events) =
         crate::start(crate::EngineConfig::default().database_path(path)).unwrap();
@@ -252,6 +253,7 @@ async fn reopen(path: &Path, id: &ThreadId, check_wake: bool) -> (Duration, usiz
     );
     assert!(summary_seen.pending_permissions.is_empty());
     let ready = started.elapsed();
+    let scanned = read.take().rows;
     engine
         .send(Command::ReplayThread {
             thread: id.clone(),
@@ -287,7 +289,7 @@ async fn reopen(path: &Path, id: &ThreadId, check_wake: bool) -> (Duration, usiz
         )));
     }
     engine.shutdown();
-    (ready, page.entries.len())
+    (ready, page.entries.len(), scanned)
 }
 
 async fn receive<T>(

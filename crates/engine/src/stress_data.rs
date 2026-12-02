@@ -1,5 +1,7 @@
 //! Generated SQLite stores used by the long-session checks.
 
+#[cfg(test)]
+mod control_checks;
 mod events;
 #[cfg(feature = "snapshots")]
 pub(crate) mod live;

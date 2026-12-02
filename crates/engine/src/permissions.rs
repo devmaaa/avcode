@@ -1,10 +1,12 @@
 //! Permission requests waiting for an answer during one turn.
 
-mod grants;
+#[cfg(test)]
+pub(crate) mod grants;
 
 use avcode_events::{
-    MAX_WAITING_PERMISSIONS, PermissionId, PermissionMode, PermissionOption, PermissionOptionKind,
-    PermissionOutcome, PermissionResolver, RejectionKind, Seq, ThreadEvent, ToolCallId, ToolKind,
+    MAX_WAITING_PERMISSIONS, PermissionDescription, PermissionId, PermissionMode, PermissionOption,
+    PermissionOptionId, PermissionOptionKind, PermissionOutcome, PermissionResolver,
+    PermissionTarget, RejectionKind, Seq, ThreadEvent, ToolCallId, ToolKind,
 };
 use tokio::sync::oneshot;
 
@@ -13,8 +15,6 @@ use crate::permission_policy::{Decision, decide};
 use crate::thread_log::LogError;
 use crate::thread_log::recording::ThreadLogRecorder;
 use crate::thread_mode::{ThreadMode, known};
-
-pub(crate) use grants::ThreadGrants;
 
 #[derive(Default)]
 pub(crate) struct PendingPermissions(Vec<PendingPermission>);
@@ -25,6 +25,7 @@ struct PendingPermission {
     key: Option<String>,
     reply: oneshot::Sender<PermissionOutcome>,
     details: PermissionDetails,
+    fallback_refusal: Option<PermissionOptionId>,
 }
 
 impl PendingPermissions {
@@ -52,6 +53,11 @@ impl PendingPermissions {
             PermissionOptionKind::AllowOnce | PermissionOptionKind::RejectOnce => true,
             _ => false,
         });
+        let fallback_refusal = add_refusal(&mut options);
+        if !description_allows(&details) {
+            details.grant = None;
+            options.retain(|option| option.kind != PermissionOptionKind::AllowAlways);
+        }
         // The sequence number keeps the permission id unique across restarts.
         let id = PermissionId::new(format!("p{}", log.next_seq()));
         let request = ThreadEvent::PermissionRequest {
@@ -68,11 +74,12 @@ impl PendingPermissions {
             reply,
             key,
             details,
+            fallback_refusal,
         };
-        let answer = if cancelling {
+        let answer = if cancelling || pending.options.is_empty() {
             Some((PermissionOutcome::Cancelled, PermissionResolver::Person))
         } else {
-            pending.decision(mode)
+            pending.decision(log, mode).await?
         };
         if answer.is_none() && self.0.len() >= MAX_WAITING_PERMISSIONS {
             return decline_at_limit(log, pending, tool_call).await;
@@ -80,6 +87,7 @@ impl PendingPermissions {
         if let Some((outcome, by)) = answer {
             log.record_batch(vec![request, pending.resolution(&outcome, by)])
                 .await?;
+            let outcome = pending.wire_outcome(outcome);
             let _ = pending.reply.send(outcome);
         } else {
             log.record(request).await?;
@@ -98,10 +106,11 @@ impl PendingPermissions {
         let mut events: Vec<_> = change.into_iter().collect();
         let mut replies = Vec::new();
         for pending in std::mem::take(&mut self.0) {
-            if let Some((outcome, by)) = pending.decision(mode)
+            if let Some((outcome, by)) = pending.decision(log, mode).await?
                 && !(log.permission_edit_changed(&pending.id) && pending.grants(&outcome))
             {
                 events.push(pending.resolution(&outcome, by));
+                let outcome = pending.wire_outcome(outcome);
                 replies.push((pending.reply, outcome));
             } else {
                 waiting.push(pending);
@@ -134,47 +143,45 @@ impl PendingPermissions {
             return Ok(());
         };
         let pending = &self.0[index];
-        let grant = match &outcome {
-            PermissionOutcome::Selected { option } => {
-                let Some(offered) = pending.options.iter().find(|offered| &offered.id == option)
-                else {
-                    log.reject(
-                        RejectionKind::PermissionNotWaiting,
-                        "that option was not offered",
-                    )
-                    .await;
-                    return Ok(());
-                };
-                let refusal = matches!(
-                    offered.kind,
-                    PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
-                );
-                if !refusal && refuses(&pending.details, mode) {
-                    log.reject(
-                        RejectionKind::PermissionNotWaiting,
-                        "the current permission mode does not allow this option",
-                    )
-                    .await;
-                    return Ok(());
-                }
-                let granting = offered.kind == PermissionOptionKind::AllowAlways;
-                if !refusal && !log.permission_review_current(id, reviewed_through, granting) {
-                    log.reject(
-                        RejectionKind::PermissionReviewChanged,
-                        "the permission request changed after it was reviewed",
-                    )
-                    .await;
-                    return Ok(());
-                }
-                pending
-                    .details
-                    .grant
-                    .as_ref()
-                    .filter(|_| offered.kind == PermissionOptionKind::AllowAlways)
-                    .cloned()
+        if let PermissionOutcome::Selected { option } = &outcome {
+            let Some(offered) = pending.options.iter().find(|offered| &offered.id == option) else {
+                log.reject(
+                    RejectionKind::PermissionNotWaiting,
+                    "that option was not offered",
+                )
+                .await;
+                return Ok(());
+            };
+            let refusal = matches!(
+                offered.kind,
+                PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+            );
+            if !refusal && !description_allows(&pending.details) {
+                log.reject(
+                    RejectionKind::PermissionReviewChanged,
+                    "the harness did not describe the permission request",
+                )
+                .await;
+                return Ok(());
             }
-            PermissionOutcome::Cancelled | PermissionOutcome::Unknown => None,
-        };
+            if !refusal && refuses(&pending.details, mode) {
+                log.reject(
+                    RejectionKind::PermissionNotWaiting,
+                    "the current permission mode does not allow this option",
+                )
+                .await;
+                return Ok(());
+            }
+            let granting = offered.kind == PermissionOptionKind::AllowAlways;
+            if !refusal && !log.permission_review_current(id, reviewed_through, granting) {
+                log.reject(
+                    RejectionKind::PermissionReviewChanged,
+                    "the permission request changed after it was reviewed",
+                )
+                .await;
+                return Ok(());
+            }
+        }
         let delivered = self
             .0
             .remove(index)
@@ -188,9 +195,6 @@ impl PendingPermissions {
                 ),
             })
             .await?;
-        }
-        if let Some(grant) = grant {
-            mode.grants.insert(grant);
         }
         Ok(())
     }
@@ -251,9 +255,10 @@ async fn decline_at_limit(
         });
     log.record(ThreadEvent::PermissionDeclinedAtLimit {
         tool_call,
-        subagent: pending.details.subagent,
+        subagent: pending.details.subagent.clone(),
     })
     .await?;
+    let refusal = pending.wire_outcome(refusal);
     let _ = pending.reply.send(refusal);
     Ok(())
 }
@@ -267,13 +272,71 @@ fn refuses(details: &PermissionDetails, mode: &ThreadMode) -> bool {
     ) == Decision::Refuse
 }
 
+fn add_refusal(options: &mut Vec<PermissionOption>) -> Option<PermissionOptionId> {
+    if options.is_empty()
+        || options
+            .iter()
+            .any(|option| option.kind == PermissionOptionKind::RejectOnce)
+    {
+        return None;
+    }
+    let id = (0..=options.len())
+        .map(|suffix| PermissionOptionId::new(format!("avcode:refuse:{suffix}")))
+        .find(|id| !options.iter().any(|option| option.id == *id))?;
+    options.push(PermissionOption {
+        id: id.clone(),
+        label: "Refuse".into(),
+        kind: PermissionOptionKind::RejectOnce,
+    });
+    Some(id)
+}
+
+fn description_allows(details: &PermissionDetails) -> bool {
+    match &details.target {
+        Some(PermissionTarget::Review { description, .. }) => {
+            matches!(
+                description,
+                PermissionDescription::Described { .. } | PermissionDescription::Prepared
+            )
+        }
+        _ => details.kind == ToolKind::Delegate,
+    }
+}
+
 impl PendingPermission {
+    fn wire_outcome(&self, outcome: PermissionOutcome) -> PermissionOutcome {
+        if matches!(&outcome, PermissionOutcome::Selected { option } if self.fallback_refusal.as_ref() == Some(option))
+        {
+            PermissionOutcome::Cancelled
+        } else {
+            outcome
+        }
+    }
+
     fn grants(&self, outcome: &PermissionOutcome) -> bool {
         matches!(outcome, PermissionOutcome::Selected { option } if self.options.iter()
             .any(|offered| offered.id == *option && offered.kind == PermissionOptionKind::AllowOnce))
     }
 
-    fn decision(&self, thread: &ThreadMode) -> Option<(PermissionOutcome, PermissionResolver)> {
+    async fn decision(
+        &self,
+        log: &ThreadLogRecorder,
+        thread: &ThreadMode,
+    ) -> Result<Option<(PermissionOutcome, PermissionResolver)>, LogError> {
+        let grant = match &self.details.grant {
+            Some(grant) if self.decision_without_grant(thread, false).is_none() => {
+                log.has_grant(grant).await?
+            }
+            _ => false,
+        };
+        Ok(self.decision_without_grant(thread, grant))
+    }
+
+    fn decision_without_grant(
+        &self,
+        thread: &ThreadMode,
+        has_grant: bool,
+    ) -> Option<(PermissionOutcome, PermissionResolver)> {
         let mode = known(thread.effective().min(thread.limit()));
         let kind = self.details.kind;
         let engine_decides = self.details.engine_decides;
@@ -284,14 +347,14 @@ impl PendingPermission {
         let (option, by) = match decide(mode, kind, inside, engine_decides) {
             Decision::AllowOnce => (PermissionOptionKind::AllowOnce, PermissionResolver::Mode),
             Decision::Refuse => (PermissionOptionKind::RejectOnce, PermissionResolver::Mode),
-            Decision::Ask
-                if mode != PermissionMode::ReadOnly
-                    && thread.grants.contains(self.details.grant.as_deref()) =>
-            {
+            Decision::Ask if mode != PermissionMode::ReadOnly && has_grant => {
                 (PermissionOptionKind::AllowOnce, PermissionResolver::Grant)
             }
             Decision::Ask => return None,
         };
+        if option == PermissionOptionKind::AllowOnce && !description_allows(&self.details) {
+            return None;
+        }
         let offered = self.options.iter().find(|offered| offered.kind == option)?;
         Some((
             PermissionOutcome::Selected {
@@ -308,6 +371,7 @@ impl PendingPermission {
         by: PermissionResolver,
     ) -> Result<bool, LogError> {
         log.record(self.resolution(&outcome, by)).await?;
+        let outcome = self.wire_outcome(outcome);
         Ok(self.reply.send(outcome).is_ok())
     }
 
@@ -400,6 +464,7 @@ mod tests {
                 key: None,
                 reply: sender,
                 details: PermissionDetails::default(),
+                fallback_refusal: None,
             }]);
             let session = crate::scripted::ScriptedSession::new(crate::Script::new(), 1.);
             let mut mode = ThreadMode::new(
@@ -407,7 +472,7 @@ mod tests {
                 Vec::new(),
                 watch::Sender::new(()),
                 crate::thread_folder::ThreadFolder::Scripted,
-                &[],
+                None,
                 crate::thread_mode::SessionModes::read(&session),
             );
             let refusal = PermissionOutcome::Selected { option: option.id };
@@ -428,7 +493,7 @@ mod tests {
             Vec::new(),
             watch::Sender::new(()),
             crate::thread_folder::ThreadFolder::Scripted,
-            &[],
+            None,
             crate::thread_mode::SessionModes::read(&session),
         );
         let pending = PendingPermission {
@@ -440,6 +505,7 @@ mod tests {
             }],
             key: None,
             reply: oneshot::channel().0,
+            fallback_refusal: None,
             details: PermissionDetails {
                 kind: ToolKind::Edit,
                 paths: vec!["note.txt".into()],
@@ -447,6 +513,6 @@ mod tests {
                 ..Default::default()
             },
         };
-        assert!(pending.decision(&mode).is_none());
+        assert!(pending.decision_without_grant(&mode, false).is_none());
     }
 }

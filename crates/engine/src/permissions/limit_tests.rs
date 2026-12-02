@@ -79,7 +79,7 @@ async fn ask(
         options,
         reply,
         key: None,
-        details: PermissionDetails::default(),
+        details: PermissionDetails::default().prepared(),
     };
     pending.ask(log, request, mode, false).await.unwrap();
     received
@@ -137,7 +137,7 @@ fn ask_mode() -> ThreadMode {
         Vec::new(),
         watch::Sender::new(()),
         crate::thread_folder::ThreadFolder::Scripted,
-        &[],
+        None,
         crate::thread_mode::SessionModes::read(&session),
     )
 }

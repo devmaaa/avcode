@@ -8,6 +8,9 @@ use serde_json::json;
 use crate::driver::WAKE_FRAMING;
 
 mod excerpt;
+mod replay;
+
+pub(crate) use replay::ReplayExcerpt;
 
 use excerpt::{Excerpt, prefix, quote_to_fit};
 
@@ -30,26 +33,42 @@ struct Fragment {
     text: Excerpt,
 }
 
+enum AnswerAction<'a> {
+    Item(&'a str),
+    Chunk(&'a str),
+    Correct(&'a str, &'a str, bool),
+    Retract(&'a [String]),
+    Boundary,
+    Ignore,
+}
+
+fn answer_action(event: &ThreadEvent) -> AnswerAction<'_> {
+    match event {
+        ThreadEvent::MessageItem { id } => AnswerAction::Item(id),
+        ThreadEvent::MessageChunk { text } if !text.is_empty() => AnswerAction::Chunk(text),
+        ThreadEvent::MessageCorrected {
+            id,
+            text,
+            continued,
+        } => AnswerAction::Correct(id, text, *continued),
+        ThreadEvent::ModelRefusalRetried { retracted, .. } => AnswerAction::Retract(retracted),
+        ThreadEvent::AnswerRetracted { id } => AnswerAction::Retract(std::slice::from_ref(id)),
+        ThreadEvent::ToolCall(_) | ThreadEvent::ThoughtChunk { .. } | ThreadEvent::Plan { .. } => {
+            AnswerAction::Boundary
+        }
+        _ => AnswerAction::Ignore,
+    }
+}
+
 impl AnswerExcerpt {
     pub(crate) fn observe(&mut self, event: &ThreadEvent) {
-        match event {
-            ThreadEvent::MessageItem { id } => self.active = Some(id.clone()),
-            ThreadEvent::MessageChunk { text } if !text.is_empty() => self.push(text),
-            ThreadEvent::MessageCorrected {
-                id,
-                text,
-                continued,
-            } => {
-                self.correct(id, text, *continued);
-            }
-            ThreadEvent::ModelRefusalRetried { retracted, .. } => self.retract(retracted),
-            ThreadEvent::AnswerRetracted { id } => self.retract(std::slice::from_ref(id)),
-            ThreadEvent::ToolCall(_)
-            | ThreadEvent::ThoughtChunk { .. }
-            | ThreadEvent::Plan { .. } => {
-                self.starts_answer = true;
-            }
-            _ => {}
+        match answer_action(event) {
+            AnswerAction::Item(id) => self.active = Some(id.to_owned()),
+            AnswerAction::Chunk(text) => self.push(text),
+            AnswerAction::Correct(id, text, continued) => self.correct(id, text, continued),
+            AnswerAction::Retract(ids) => self.retract(ids),
+            AnswerAction::Boundary => self.starts_answer = true,
+            AnswerAction::Ignore => {}
         }
     }
 
@@ -120,18 +139,22 @@ impl AnswerExcerpt {
                 excerpt.append(&fragment.text);
             }
         }
-        let (excerpt, truncated) = excerpt.finish();
-        DelegationResult {
-            outcome: match reason {
-                StopReason::Completed => DelegationOutcome::Completed,
-                StopReason::Cancelled => DelegationOutcome::Cancelled,
-                StopReason::Interrupted => DelegationOutcome::Interrupted,
-                _ => DelegationOutcome::Failed,
-            },
-            excerpt,
-            truncated,
-            child_end: end,
-        }
+        finish_excerpt(excerpt, reason, end)
+    }
+}
+
+fn finish_excerpt(excerpt: Excerpt, reason: StopReason, end: Option<Seq>) -> DelegationResult {
+    let (excerpt, truncated) = excerpt.finish();
+    DelegationResult {
+        outcome: match reason {
+            StopReason::Completed => DelegationOutcome::Completed,
+            StopReason::Cancelled => DelegationOutcome::Cancelled,
+            StopReason::Interrupted => DelegationOutcome::Interrupted,
+            _ => DelegationOutcome::Failed,
+        },
+        excerpt,
+        truncated,
+        child_end: end,
     }
 }
 

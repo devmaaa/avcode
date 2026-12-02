@@ -408,10 +408,11 @@ async fn restart_closes_native_commands_left_open_between_turns() {
 fn rewind_native_work_schema(path: &Path) {
     Connection::open(path)
         .unwrap()
-        .execute_batch(
+        .execute_batch(concat!(
+            include_str!("../../../../storage/tests/rewind_control.sql"),
             "DROP TABLE oversized_native_entries;
              DROP TABLE native_restart_work;
-             PRAGMA user_version = 17;",
-        )
+             PRAGMA user_version = 17;"
+        ))
         .unwrap();
 }

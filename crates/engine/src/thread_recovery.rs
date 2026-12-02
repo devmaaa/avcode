@@ -3,7 +3,7 @@
 use avcode_events::{
     NativeTimelineGapReason, PendingPermissionSummary, PendingQuestionSummary, PermissionId,
     PermissionOutcome, PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason,
-    ThreadEvent, ThreadId, ThreadLogEntry, ToolCallId, ToolCallUpdate, ToolStatus,
+    ThreadEvent, ThreadId, ThreadLogEntry,
 };
 use avcode_storage::{NativeRestartWork, TerminalCheckpoint};
 
@@ -41,6 +41,7 @@ impl RestartWork<'_> {
 }
 
 /// Resolves unanswered requests and closes the open turn, in log order.
+#[cfg(test)]
 pub(crate) fn close_interrupted(entries: &[ThreadLogEntry]) -> Vec<ThreadEvent> {
     let Some(boundary) = entries.iter().rposition(|entry| {
         entry.event.opens_turn() || matches!(entry.event, ThreadEvent::TurnEnd { .. })
@@ -78,8 +79,8 @@ pub(crate) fn close_interrupted(entries: &[ThreadLogEntry]) -> Vec<ThreadEvent> 
 pub(crate) fn interrupted_entries(
     permissions: Vec<PendingPermissionSummary>,
     questions: Vec<PendingQuestionSummary>,
-    open: &[ThreadLogEntry],
-    (background, work): (Vec<ToolCallId>, RestartWork<'_>),
+    tools: OpenTools,
+    work: RestartWork<'_>,
     last: Option<Seq>,
     time_ms: u64,
 ) -> Vec<ThreadLogEntry> {
@@ -94,15 +95,6 @@ pub(crate) fn interrupted_entries(
         )
         .collect();
     pending.sort_unstable_by_key(|(seq, _)| seq.0);
-    let mut tools = OpenTools::default();
-    for id in background {
-        tools.observe(&ThreadEvent::ToolCallUpdate(
-            ToolCallUpdate::new(id).status(ToolStatus::Background),
-        ));
-    }
-    for entry in open {
-        tools.observe(&entry.event);
-    }
     pending
         .into_iter()
         .map(|(_, event)| event)
@@ -120,7 +112,7 @@ pub(crate) fn interrupted_entries(
         .collect()
 }
 
-fn interrupt_permission(id: PermissionId) -> ThreadEvent {
+pub(crate) fn interrupt_permission(id: PermissionId) -> ThreadEvent {
     ThreadEvent::PermissionResolved {
         id,
         outcome: PermissionOutcome::Cancelled,
@@ -128,14 +120,14 @@ fn interrupt_permission(id: PermissionId) -> ThreadEvent {
     }
 }
 
-fn interrupt_question(id: QuestionId) -> ThreadEvent {
+pub(crate) fn interrupt_question(id: QuestionId) -> ThreadEvent {
     ThreadEvent::QuestionResolved {
         id,
         outcome: QuestionOutcome::Interrupted,
     }
 }
 
-fn interrupted_end() -> ThreadEvent {
+pub(crate) fn interrupted_end() -> ThreadEvent {
     ThreadEvent::TurnEnd {
         failure: None,
         stop_origin: None,

@@ -98,7 +98,7 @@ impl EngineTask {
             prepared.ancestors,
             self.modes.changed.clone(),
             prepared.folder,
-            &[],
+            None,
             prepared.supported,
         );
         self.spawn(

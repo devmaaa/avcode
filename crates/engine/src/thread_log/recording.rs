@@ -10,14 +10,16 @@ use avcode_storage::ThreadRecord;
 
 use crate::event_delivery::EventSender;
 use crate::thread_log::LogError;
-use crate::thread_recovery::close_interrupted;
 use crate::thread_store::ThreadStore;
 use crate::turn_stop::TurnEndCommit;
 
 #[path = "chunks.rs"]
 mod chunks;
 #[path = "native.rs"]
-mod native;
+pub(crate) mod native;
+#[path = "reported_model.rs"]
+mod reported_model;
+use reported_model::last_reported_model;
 #[path = "permission_read.rs"]
 mod permission_read;
 #[path = "permission_review.rs"]
@@ -29,6 +31,7 @@ pub(crate) struct ThreadLogRecorder {
     pub(crate) id: ThreadId,
     store: ThreadStore,
     next_seq: Seq,
+    grants_at_open: Option<Seq>,
     pub(crate) request: Option<RequestId>,
     events: EventSender,
     native: native::Ownership,
@@ -50,6 +53,7 @@ impl ThreadLogRecorder {
             id,
             store,
             next_seq: last_seq.map_or(Seq::FIRST, Seq::next),
+            grants_at_open: last_seq,
             request: None,
             events,
             native: native::Ownership::default(),
@@ -71,54 +75,33 @@ impl ThreadLogRecorder {
         self
     }
 
-    /// The last model choice in the log, which the next turn runs with.
-    pub(crate) fn model_choice(&self) -> &ModelChoice {
-        &self.model_choice
-    }
-
-    /// Records a different model choice. The same choice again writes nothing.
-    pub(crate) async fn choose_model(&mut self, choice: ModelChoice) -> Result<(), LogError> {
-        if choice != self.model_choice {
-            self.record(ThreadEvent::ModelChoiceChanged {
-                choice: choice.clone(),
-            })
-            .await?;
-            self.model_choice = choice;
-        }
-        if let Some(request) = self.request {
-            self.publish(EngineEvent::ModelChoiceAccepted {
-                thread: self.id.clone(),
-                request,
-            })
-            .await;
-        }
-        Ok(())
-    }
-
-    /// Opens a saved log on demand and repairs an interrupted turn.
+    /// Opens a saved task using its committed control facts.
     pub(crate) async fn open(
         record: &ThreadRecord,
         store: ThreadStore,
         events: EventSender,
-    ) -> Result<(Self, Vec<ThreadLogEntry>, Vec<ThreadLogEntry>), LogError> {
+    ) -> Result<(Self, avcode_storage::ControlSummary, Vec<ThreadLogEntry>), LogError> {
         let id = &record.info.id;
-        let entries = store.read_after(id, None).await?;
-        let mut log = Self::new(
-            id.clone(),
-            store,
-            entries.last().map(|entry| entry.seq),
-            events,
-        );
-        log.native = native::Ownership::from_log(&entries);
+        let control = store.prepare_control(id).await?;
+        let mut log = Self::new(id.clone(), store, control.last, events);
+        log.native.turn = control.turn;
+        log.native.scope = control.session_scope;
         log.model_choice = record.projection.model_choice.clone();
         log.working_directory.clone_from(&record.working_directory);
-        log.reported_model = last_reported_model(entries.iter().rev()).flatten();
-        let repaired = if log.store.is_durable() {
-            Vec::new()
+        log.reported_model.clone_from(&control.reported_model);
+        let repaired = if !log.store.is_durable() && control.turn.is_some() {
+            let entries = log.store.repair_memory(id).await?;
+            log.append(entries, false).await?
         } else {
-            log.append(close_interrupted(&entries), false).await?
+            Vec::new()
         };
-        Ok((log, entries, repaired))
+        Ok((log, control, repaired))
+    }
+
+    pub(crate) async fn has_grant(&self, grant: &str) -> Result<bool, LogError> {
+        self.store
+            .has_grant(&self.id, grant, self.grants_at_open)
+            .await
     }
 
     pub(crate) fn next_seq(&self) -> Seq {
@@ -378,7 +361,11 @@ impl ThreadLogRecorder {
         let time_ms = now_ms();
         let mut entries = Vec::with_capacity(events.len());
         let mut checkpoints = Vec::new();
+        self.native.load(&self.store, &self.id, &events).await?;
         for mut event in events {
+            if matches!(event, ThreadEvent::HarnessSessionReset) {
+                self.native.reset(seq);
+            }
             self.reviews.observe_deferred_edit(&event);
             let (visible, checkpoint) = super::retained_output::separate(&mut event, seq);
             checkpoints.extend(checkpoint);
@@ -427,13 +414,16 @@ impl ThreadLogRecorder {
         event: ThreadEvent,
         live: bool,
         end: TurnEndCommit,
+        assignment: Option<avcode_storage::AssignmentResult>,
     ) -> Result<ThreadLogEntry, LogError> {
         let entry = ThreadLogEntry {
             seq: self.next_seq,
             time_ms: now_ms(),
             event,
         };
-        self.store.append_end(&self.id, &entry, live, end).await?;
+        self.store
+            .append_end(&self.id, &entry, live, end, assignment)
+            .await?;
         self.native.turn = None;
         self.reviews.observe(&entry);
         self.next_seq = self.next_seq.next();
@@ -460,7 +450,7 @@ impl ThreadLogRecorder {
             .replace_harness_session(self.id.clone(), id, entry.clone())
             .await?;
         self.reviews.observe(&entry);
-        drop(self.native.attribute(entry.event));
+        self.native.reset(entry.seq);
         self.reported_model = None;
         self.next_seq = self.next_seq.next();
         Ok(())
@@ -576,18 +566,6 @@ impl Drop for ThreadLogRecorder {
             );
         }
     }
-}
-
-fn last_reported_model<'a>(
-    mut newest: impl Iterator<Item = &'a ThreadLogEntry>,
-) -> Option<Option<String>> {
-    newest.find_map(|entry| match &entry.event {
-        ThreadEvent::ThreadModelReported { model } => {
-            Some((!model.is_empty()).then(|| model.clone()))
-        }
-        ThreadEvent::HarnessSessionReset | ThreadEvent::ModelChoiceChanged { .. } => Some(None),
-        _ => None,
-    })
 }
 
 pub(crate) fn now_ms() -> u64 {

@@ -2,7 +2,9 @@
 
 mod backend;
 mod catalogues;
+mod control;
 mod delegation;
+mod memory_recovery;
 pub(crate) mod opening;
 #[cfg(test)]
 mod permission_tests;
@@ -14,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use avcode_events::{EngineEvent, ReplayPage, RequestId, Seq, ThreadId, ThreadLogEntry};
-use avcode_storage::{TerminalCheckpoint, ThreadChange, ThreadRecord};
+use avcode_storage::{AssignmentResult, TerminalCheckpoint, ThreadChange, ThreadRecord};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::event_delivery::EventSender;
@@ -60,6 +62,7 @@ struct Append {
     checkpoints: Vec<TerminalCheckpoint>,
     live: bool,
     end: Option<TurnEndCommit>,
+    assignment: Option<AssignmentResult>,
     ack: oneshot::Sender<Result<(), LogError>>,
 }
 
@@ -251,7 +254,8 @@ impl ThreadStore {
         entries: &[ThreadLogEntry],
         live: bool,
     ) -> Result<(), LogError> {
-        self.append(thread, entries, Vec::new(), live, None).await
+        self.append(thread, entries, Vec::new(), live, (None, None))
+            .await
     }
 
     pub(crate) async fn append_with_checkpoints(
@@ -261,7 +265,8 @@ impl ThreadStore {
         checkpoints: Vec<TerminalCheckpoint>,
         live: bool,
     ) -> Result<(), LogError> {
-        self.append(thread, entries, checkpoints, live, None).await
+        self.append(thread, entries, checkpoints, live, (None, None))
+            .await
     }
 
     pub(crate) async fn append_end(
@@ -270,13 +275,14 @@ impl ThreadStore {
         entry: &ThreadLogEntry,
         live: bool,
         end: TurnEndCommit,
+        assignment: Option<AssignmentResult>,
     ) -> Result<(), LogError> {
         self.append(
             thread,
             std::slice::from_ref(entry),
             Vec::new(),
             live,
-            Some(end),
+            (Some(end), assignment),
         )
         .await
     }
@@ -287,7 +293,7 @@ impl ThreadStore {
         entries: &[ThreadLogEntry],
         checkpoints: Vec<TerminalCheckpoint>,
         live: bool,
-        end: Option<TurnEndCommit>,
+        (end, assignment): (Option<TurnEndCommit>, Option<AssignmentResult>),
     ) -> Result<(), LogError> {
         if entries.is_empty() && (checkpoints.is_empty() || !self.durable) {
             return Ok(());
@@ -298,6 +304,9 @@ impl ThreadStore {
                 .ask(move |store| {
                     let before = store.before_append(entries.iter().map(|entry| (&thread, entry)));
                     store.append_memory(&thread, &entries)?;
+                    if let Some(assignment) = assignment {
+                        store.remember_memory_assignment(&thread, assignment)?;
+                    }
                     if let Some(end) = end {
                         end.saved();
                     }
@@ -315,6 +324,7 @@ impl ThreadStore {
                 checkpoints,
                 live,
                 end,
+                assignment,
                 ack,
             }),
             reply,

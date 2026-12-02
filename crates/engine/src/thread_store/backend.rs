@@ -36,6 +36,8 @@ pub(super) struct MemoryThreads {
 
 pub(super) struct MemoryThread {
     pub(super) record: ThreadRecord,
+    pub(super) control: avcode_storage::MemoryControl,
+    pub(super) recovery: super::memory_recovery::MemoryRecovery,
     pub(super) log: Box<dyn ThreadLog>,
 }
 
@@ -59,8 +61,14 @@ impl MemoryThreads {
             return Err(LogError::new("the thread id has already been assigned"));
         }
         let log = self.log_store.open(&record.info.id)?;
-        let mut thread = MemoryThread { record, log };
+        let mut thread = MemoryThread {
+            record,
+            log,
+            control: Default::default(),
+            recovery: Default::default(),
+        };
         thread.append(entries)?;
+        thread.sync_control()?;
         Ok(thread)
     }
 
@@ -74,7 +82,7 @@ impl MemoryThreads {
         summary
     }
 
-    fn get(&self, thread: &ThreadId) -> Result<&MemoryThread, LogError> {
+    pub(super) fn get(&self, thread: &ThreadId) -> Result<&MemoryThread, LogError> {
         self.threads.get(thread).ok_or_else(|| missing(thread))
     }
 
@@ -278,6 +286,29 @@ impl Backend {
 }
 
 impl MemoryThread {
+    pub(super) fn sync_control(&mut self) -> Result<(), LogError> {
+        // Prepared test logs can supply entries as part of their own append.
+        // The ordinary in-memory log already matches the control watermark.
+        while self.control.summary.last < self.log.last_seq() {
+            let page = self.log.read_page(
+                self.control.summary.last,
+                ReplayPage {
+                    before: None,
+                    forward: true,
+                    limit: 128,
+                },
+            )?;
+            if page.entries.is_empty() {
+                return Err(LogError::new("the in-memory thread log is missing entries"));
+            }
+            for entry in &page.entries {
+                self.control.observe(entry);
+                self.recovery.observe(&entry.event);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn append(&mut self, entries: &[ThreadLogEntry]) -> Result<bool, LogError> {
         let titles = self.permission_titles(entries)?;
         let previous = if self.record.info.parent.is_some()
@@ -322,6 +353,9 @@ impl MemoryThread {
                 title,
                 immediately_resolved(&entry.event, next),
             );
+            self.control.observe(entry);
+            let inline = avcode_storage::preview_tool_entry(entry);
+            self.recovery.observe(&inline.event);
             self.record.updated_at_ms = self.record.updated_at_ms.max(entry.time_ms);
         }
         Ok(activity_changed)

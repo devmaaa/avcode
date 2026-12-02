@@ -100,7 +100,7 @@ impl EngineTask {
             ancestors,
             self.modes.changed.clone(),
             folder,
-            &[],
+            None,
             supported,
         );
         let first = initial_prompt.map(|text| ThreadCommand {

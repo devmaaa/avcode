@@ -18,7 +18,7 @@ use crate::permissions::PendingPermissions;
 use crate::questions::{NO_QUESTION, PendingQuestions};
 use crate::thread_log::LogError;
 use crate::thread_log::recording::ThreadLogRecorder;
-use crate::thread_mode::{ThreadMode, unsupported};
+use crate::thread_mode::ThreadMode;
 use crate::thread_task::background::BackgroundWork;
 use crate::thread_task::{ThreadAction, ThreadCommand, record_subtree_stop};
 use crate::tool_settlement::OpenTools;
@@ -28,6 +28,7 @@ use crate::turn_stop::TurnStop;
 
 mod driver_events;
 mod driver_lifetime;
+mod finish;
 mod output_queue;
 
 use output_queue::OutputQueue;
@@ -441,9 +442,7 @@ impl RunningTurn<'_> {
             TurnOutput::AsyncAnswerReceived => {
                 self.async_answer_receipt = AsyncAnswerReceipt::Received;
             }
-            TurnOutput::QuestionWithdrawn(key) => {
-                self.questions.withdraw(self.log, &key).await?;
-            }
+            TurnOutput::QuestionWithdrawn(key) => self.withdraw_question(&key).await?,
             TurnOutput::QuestionsEnded(done) => {
                 self.questions.end(self.log).await?;
                 let _ = done.send(());
@@ -469,6 +468,11 @@ impl RunningTurn<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn withdraw_question(&mut self, key: &str) -> Result<(), LogError> {
+        self.questions.withdraw(self.log, key).await?;
+        self.async_questions.withdraw(self.log, key).await
     }
 
     fn forward_delegation(&self, invoke: Invocation) {
@@ -517,77 +521,5 @@ impl RunningTurn<'_> {
         if let Some(port) = &self.port {
             let _ = port.sender.send(notice(port));
         }
-    }
-
-    async fn finish(mut self, exit: TurnExit, retiring: bool) -> Result<(), LogError> {
-        self.end_pending().await?;
-        if retiring {
-            std::mem::take(self.async_questions).end(self.log).await?;
-        }
-        if matches!(self.origin, Some(EngineMessageSource::AsyncQuestionAnswer))
-            && let Some(text) = self.async_answer_receipt.notice()
-        {
-            self.log
-                .record(ThreadEvent::EngineNotice { text: text.into() })
-                .await?;
-        }
-        let (mut reason, detail, mut failure) = match exit {
-            TurnExit::Returned(Ok(reason)) => (reason, None, None),
-            TurnExit::Returned(Err(error)) => {
-                (StopReason::Failed, Some(error.to_string()), error.failure)
-            }
-            TurnExit::UnsupportedMode => (
-                StopReason::Failed,
-                Some(unsupported(self.mode.effective())),
-                None,
-            ),
-            TurnExit::StopOutputLimit => (
-                StopReason::Cancelled,
-                Some(
-                    "avcode stopped the harness after its remaining output reached the limit. Its output is incomplete."
-                        .into(),
-                ),
-                None,
-            ),
-            TurnExit::ForcedStop => {
-                log::warn!(
-                    "thread {}: the driver did not stop within {:?} of a cancel",
-                    self.log.id,
-                    self.cancel_grace,
-                );
-                (
-                    StopReason::Cancelled,
-                    Some("the driver did not stop in time and was stopped by the engine".into()),
-                    None,
-                )
-            }
-        };
-        if self.stop_noted {
-            reason = StopReason::Cancelled;
-            failure = None;
-        }
-        self.log
-            .record_batch(self.open_tools.settle(reason).collect())
-            .await?;
-        let end = self.log.next_seq();
-        let stop_origin = self.mode.has_parent().then(|| self.stop.origin()).flatten();
-        let event = ThreadEvent::TurnEnd {
-            failure,
-            stop_origin,
-            reason,
-            detail,
-        };
-        let entry = self
-            .log
-            .end(event, !retiring, self.stop.end_commit())
-            .await?;
-        if retiring {
-            self.log.publish_entry(entry).await;
-        }
-        if let Some(port) = self.port {
-            let result = self.excerpt.finish(reason, Some(end));
-            let _ = port.sender.send(Notice::Ended(port.origin, result));
-        }
-        Ok(())
     }
 }

@@ -2,20 +2,19 @@
 
 pub(crate) mod index;
 
-use avcode_events::{
-    PermissionMode, PermissionModeCause, RejectionKind, ThreadEvent, ThreadLogEntry,
-};
+#[cfg(test)]
+use avcode_events::ThreadLogEntry;
+use avcode_events::{PermissionMode, PermissionModeCause, RejectionKind, ThreadEvent};
 use tokio::sync::watch;
 
 use crate::driver::DriverSession;
-use crate::permissions::{PendingPermissions, ThreadGrants};
+use crate::permissions::PendingPermissions;
 use crate::thread_folder::ThreadFolder;
 use crate::thread_log::LogError;
 use crate::thread_log::recording::ThreadLogRecorder;
 
 pub(crate) struct ThreadMode {
     pub(crate) folder: ThreadFolder,
-    pub(crate) grants: ThreadGrants,
     pub(crate) supported: SessionModes,
     own: watch::Sender<PermissionMode>,
     ancestors: Vec<watch::Receiver<PermissionMode>>,
@@ -49,7 +48,7 @@ impl ThreadMode {
         ancestors: Vec<watch::Receiver<PermissionMode>>,
         tree_changed: watch::Sender<()>,
         folder: ThreadFolder,
-        entries: &[ThreadLogEntry],
+        pending: Option<PermissionMode>,
         supported: SessionModes,
     ) -> Self {
         Self {
@@ -57,9 +56,8 @@ impl ThreadMode {
             ancestors,
             tree_changed,
             folder,
-            grants: ThreadGrants::from_log(entries),
             supported,
-            pending: waiting_from_log(entries),
+            pending,
         }
     }
 
@@ -231,6 +229,7 @@ pub(crate) fn parent_limit(ancestors: &[watch::Receiver<PermissionMode>]) -> Per
         .unwrap_or(PermissionMode::FullAccess)
 }
 
+#[cfg(test)]
 pub(crate) fn from_log(entries: &[ThreadLogEntry]) -> PermissionMode {
     entries
         .iter()
@@ -242,7 +241,8 @@ pub(crate) fn from_log(entries: &[ThreadLogEntry]) -> PermissionMode {
         .unwrap_or_default()
 }
 
-fn waiting_from_log(entries: &[ThreadLogEntry]) -> Option<PermissionMode> {
+#[cfg(test)]
+pub(crate) fn waiting_from_log(entries: &[ThreadLogEntry]) -> Option<PermissionMode> {
     entries
         .iter()
         .rev()

@@ -167,7 +167,7 @@ async fn spawn_task(
         ancestors,
         changed,
         crate::thread_folder::ThreadFolder::Scripted,
-        &[],
+        None,
         SessionModes::read(&*session),
     );
     let task = ThreadTask::new(session, inbox, log, mode, Duration::from_millis(50));

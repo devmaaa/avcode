@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 snapshots = ["dep:rusqlite"]
-test-support = []
+test-support = ["avcode-storage/test-support"]
 
 [dependencies]
 avcode-discovery.workspace = true

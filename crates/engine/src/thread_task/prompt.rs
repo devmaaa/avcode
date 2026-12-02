@@ -35,7 +35,8 @@ impl ThreadTask {
                 } else {
                     StopReason::Failed
                 };
-                self.close_opening(turn, reason, &stop).await?;
+                self.close_opening(turn, reason, &stop, prompt.origin.as_ref())
+                    .await?;
             }
             self.log.request = None;
             return Ok(true);
@@ -95,7 +96,8 @@ impl ThreadTask {
         self.log.request = None;
         if !stop.begin(id) {
             stop.finish();
-            self.close_opening(id, StopReason::Cancelled, &stop).await?;
+            self.close_opening(id, StopReason::Cancelled, &stop, prompt.origin.as_ref())
+                .await?;
             return Ok(true);
         }
         if let Err(error) = self.log.record_turn_context(id.0).await {
@@ -133,6 +135,7 @@ impl ThreadTask {
         turn: TurnId,
         reason: StopReason,
         stop: &TurnStop,
+        origin: Option<&EngineMessageSource>,
     ) -> Result<(), LogError> {
         if stop.cancelled() {
             self.log.record(ThreadEvent::TurnStopRequested).await?;
@@ -141,6 +144,14 @@ impl ThreadTask {
         let detail = (reason == StopReason::Failed)
             .then(|| "The initial prompt could not run in the effective permission mode.".into());
         let stop_origin = self.mode.has_parent().then(|| stop.origin()).flatten();
+        let assignment = matches!(
+            origin,
+            Some(EngineMessageSource::DelegatedAssignment { .. })
+        )
+        .then(|| avcode_storage::AssignmentResult {
+            opening: turn.0,
+            result: crate::delegation::result::AnswerExcerpt::default().finish(reason, Some(seq)),
+        });
         self.log
             .end(
                 ThreadEvent::TurnEnd {
@@ -151,6 +162,7 @@ impl ThreadTask {
                 },
                 true,
                 stop.end_commit(),
+                assignment,
             )
             .await?;
         self.notify_end(turn, reason, Some(seq));

@@ -1,6 +1,8 @@
 //! The SQLite connection and its bounded work queue.
 
 mod recovery;
+#[cfg(test)]
+mod recovery_tests;
 use recovery::recover_thread;
 
 use std::path::Path;
@@ -286,9 +288,17 @@ fn append(backend: &mut Backend, batch: &[Append]) -> Result<(), StorageError> {
                 .map(|checkpoint| (&item.thread, checkpoint))
         })
         .collect();
+    let assignments: Vec<_> = batch
+        .iter()
+        .filter_map(|item| {
+            item.assignment
+                .as_ref()
+                .map(|result| (&item.thread, result))
+        })
+        .collect();
     let mut previews = match &mut backend.tables {
         Tables::Disk(store) => {
-            retry_locked(|| store.append_with_checkpoints(&entries, &checkpoints))?
+            retry_locked(|| store.append_with_results(&entries, &checkpoints, &assignments))?
         }
         Tables::Memory(_) => Vec::new(),
     }

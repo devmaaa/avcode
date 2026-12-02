@@ -101,29 +101,16 @@ impl EngineTask {
         let Some(first) = pending.iter().map(|receipt| receipt.turn.0).min() else {
             return Ok(false);
         };
-        let entries = self
-            .store
-            .read_after(parent, Some(first))
-            .await
-            .map_err(|_| error(avcode_events::DelegationErrorCode::StorageUnavailable))?;
-        let refusals: std::collections::HashMap<_, _> = entries
-            .into_iter()
-            .filter_map(|entry| match entry.event {
-                ThreadEvent::DelegationChanged {
-                    delegation,
-                    state: DelegationState::Rejected { error },
-                } => Some((delegation, error)),
-                _ => None,
-            })
-            .collect();
         let mut changed = false;
         for receipt in &mut pending {
-            if let Some(failure) = receipt
-                .assignment
-                .as_ref()
-                .and_then(|item| refusals.get(&item.status.id))
+            if let Some(item) = receipt.assignment.as_ref()
+                && let Some(failure) = self
+                    .store
+                    .delegation_refusal(parent, &item.status.id, first)
+                    .await
+                    .map_err(|_| error(avcode_events::DelegationErrorCode::StorageUnavailable))?
             {
-                changed |= reject_receipt(receipt, failure.clone()).is_some();
+                changed |= reject_receipt(receipt, failure).is_some();
             }
         }
         Ok(changed)
