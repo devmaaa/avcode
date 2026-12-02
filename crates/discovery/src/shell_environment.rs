@@ -9,11 +9,13 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::Environment;
-use crate::process::{Output, Process};
+use crate::ProbeFailure;
+use crate::process::{OUTPUT_LIMIT, Process, check_limit, missing_pipe};
 
 const PROXIES: &[&str] = &[
     "http_proxy",
@@ -101,6 +103,7 @@ pub async fn merge_login_shell(
 ) -> Result<(), ShellEnvironmentUnavailable> {
     use ShellEnvironmentUnavailable::{InvalidOutput, NoPath, Unavailable};
 
+    environment.skipped_shell_profiles.clear();
     if !shell.is_absolute() || !environment.home.is_absolute() {
         return Err(Unavailable);
     }
@@ -108,7 +111,7 @@ pub async fn merge_login_shell(
     let end = format!("avcode-{nonce:032x}-end");
     let names = shell_names().collect::<Vec<_>>().join(" ");
     let capture = format!(
-        "/usr/bin/awk 'BEGIN {{ printf \"%s%c\", \"{begin}\", 0; \
+        "/usr/bin/awk 'BEGIN {{ printf \"%c%s%c\", 0, \"{begin}\", 0; \
          n = split(\"{names}\", names, \" \"); for (i = 1; i <= n; i++) {{ \
          k = names[i]; if (!(k in ENVIRON)) continue; v = ENVIRON[k]; \
          if (tolower(k) ~ /^(http|https|all|ftp)_proxy$/ && v ~ /@/) continue; \
@@ -116,7 +119,8 @@ pub async fn merge_login_shell(
          }} printf \"%s%c\", \"{end}\", 0 }}' >&3"
     );
     // Keep startup chatter off the capture pipe. Only the command above
-    // should write to fd 3, which carries the nonce-delimited records.
+    // should write to fd 3. A fresh nonce makes profile output from another
+    // capture, or output that merely resembles a marker, irrelevant.
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", r#"exec 3>&1; exec "$@" >/dev/null 2>&1"#, "avcode"])
@@ -149,9 +153,13 @@ pub async fn merge_login_shell(
         .current_dir(&environment.home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = capture_environment(&mut command, deadline).await?;
-    let variables = parse(&output.stdout, begin.as_bytes(), end.as_bytes()).ok_or(InvalidOutput)?;
+        .stderr(Stdio::null());
+    let (bytes, status) = capture_environment(&mut command, deadline, async |process| {
+        capture_marked(process, begin.as_bytes(), end.as_bytes()).await
+    })
+    .await?;
+    require_success(status)?;
+    let variables = parse(&bytes, begin.as_bytes(), end.as_bytes()).ok_or(InvalidOutput)?;
     merge(environment, variables).then_some(()).ok_or(NoPath)
 }
 
@@ -174,7 +182,11 @@ pub async fn merge_launchctl_path(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = capture_environment(&mut command, deadline).await?;
+    let output = capture_environment(&mut command, deadline, async |process| {
+        process.capture().await
+    })
+    .await?;
+    require_success(output.code)?;
     let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
     if path.contains(&0) || path.contains(&b'\n') {
         return Err(InvalidOutput);
@@ -183,24 +195,70 @@ pub async fn merge_launchctl_path(
     prepend_path(environment, &path).then_some(()).ok_or(NoPath)
 }
 
-async fn capture_environment(
+async fn capture_environment<T>(
     command: &mut Command,
     deadline: Duration,
-) -> Result<Output, ShellEnvironmentUnavailable> {
+    capture: impl AsyncFnOnce(&mut Process) -> Result<T, ProbeFailure>,
+) -> Result<T, ShellEnvironmentUnavailable> {
     use ShellEnvironmentUnavailable::{InvalidOutput, TimedOut, Unavailable};
 
     let mut process = Process::spawn_in_session(command).map_err(|_| Unavailable)?;
-    let captured = timeout(deadline, process.capture()).await;
-    let result = captured.unwrap_or(Err(crate::ProbeFailure::TimedOut));
-    let output = process.finish(result).await.map_err(|error| match error {
-        crate::ProbeFailure::TimedOut => TimedOut,
-        crate::ProbeFailure::OutputLimit => InvalidOutput,
+    let captured = timeout(deadline, capture(&mut process)).await;
+    let result = captured.unwrap_or(Err(ProbeFailure::TimedOut));
+    process.finish(result).await.map_err(|error| match error {
+        ProbeFailure::TimedOut => TimedOut,
+        ProbeFailure::OutputLimit => InvalidOutput,
         _ => Unavailable,
-    })?;
-    if output.code != Some(0) {
-        return Err(Unavailable);
+    })
+}
+
+fn require_success(status: Option<i32>) -> Result<(), ShellEnvironmentUnavailable> {
+    (status == Some(0))
+        .then_some(())
+        .ok_or(ShellEnvironmentUnavailable::Unavailable)
+}
+
+async fn capture_marked(
+    process: &mut Process,
+    begin: &[u8],
+    end: &[u8],
+) -> Result<(Vec<u8>, Option<i32>), ProbeFailure> {
+    let stdout = process.child.stdout.take().ok_or_else(missing_pipe)?;
+    let mut reader = BufReader::new(stdout);
+    let bytes = read_through_marker(&mut reader, begin, end).await?;
+    // Jobs may still own the descriptor. Discard anything further while
+    // the shell exits and leave signalling and reaping to Process::finish.
+    let mut exit = std::pin::pin!(process.wait_for_exit());
+    let mut sink = tokio::io::sink();
+    let status = tokio::select! {
+        biased;
+        status = &mut exit => status?,
+        _ = tokio::io::copy(&mut reader, &mut sink) => exit.await?,
+    };
+    Ok((bytes, status.code))
+}
+
+async fn read_through_marker(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    begin: &[u8],
+    end: &[u8],
+) -> Result<Vec<u8>, ProbeFailure> {
+    let mut reader = reader.take(OUTPUT_LIMIT + 1);
+    let mut bytes = Vec::new();
+    let mut started = false;
+    loop {
+        let offset = bytes.len();
+        if reader.read_until(0, &mut bytes).await? == 0 {
+            return std::future::pending().await;
+        }
+        check_limit(reader.limit())?;
+        if let Some(record) = bytes[offset..].strip_suffix(b"\0") {
+            if started && record == end {
+                return Ok(bytes);
+            }
+            started |= record == begin;
+        }
     }
-    Ok(output)
 }
 
 fn parse(bytes: &[u8], begin: &[u8], end: &[u8]) -> Option<Vec<(&'static str, OsString)>> {
@@ -229,7 +287,7 @@ fn parse(bytes: &[u8], begin: &[u8], end: &[u8]) -> Option<Vec<(&'static str, Os
             return None;
         }
         let value = OsString::from_vec(record[separator + 1..].to_vec());
-        if !value.is_empty() && safe_value(name, &value) {
+        if !value.is_empty() && (PROFILE_DIRECTORIES.contains(&name) || safe_value(name, &value)) {
             variables.push((name, value));
         }
     }
@@ -254,7 +312,11 @@ fn merge(environment: &mut Environment, variables: Vec<(&'static str, OsString)>
         .any(|(name, _)| LOCALE.iter().any(|key| name == *key));
     let mut has_path = false;
     for (name, value) in variables {
-        if name == "PATH" {
+        if !safe_value(name, &value) {
+            if PROFILE_DIRECTORIES.contains(&name) {
+                environment.skipped_shell_profiles.push(name);
+            }
+        } else if name == "PATH" {
             has_path = prepend_path(environment, &value);
         } else if !(inherited_locale && LOCALE.contains(&name))
             && !environment

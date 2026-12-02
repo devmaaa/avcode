@@ -26,6 +26,7 @@ pub struct Environment {
     pub probe_directory: PathBuf,
     /// Maximum time for each version or login probe, excluding process cleanup.
     pub probe_timeout: Duration,
+    pub(crate) skipped_shell_profiles: Vec<&'static str>,
 }
 
 impl fmt::Debug for Environment {
@@ -47,7 +48,13 @@ impl Environment {
             system_bins: paths::SYSTEM_BINS.iter().map(PathBuf::from).collect(),
             probe_directory,
             probe_timeout: Duration::from_secs(5),
+            skipped_shell_profiles: Vec::new(),
         }
+    }
+
+    /// Names of profile locations ignored because their paths were relative.
+    pub fn skipped_shell_profiles(&self) -> &[&'static str] {
+        &self.skipped_shell_profiles
     }
 
     pub(crate) fn variables_for(

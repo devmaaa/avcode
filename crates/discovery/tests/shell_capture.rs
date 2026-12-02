@@ -35,6 +35,7 @@ async fn shell_capture_bounds_output_and_cleans_up_its_group() {
             r#"/bin/sleep 300 & echo $! > "$HOME/pid"; exec /bin/sleep 30"#,
             Err(Failure::TimedOut),
         ),
+        ("exits-without-a-marker", "exit 0", Err(Failure::TimedOut)),
         (
             "prompts",
             r#"printf 'Update now? '; if read -r answer; then exit 90; fi; exec /bin/sh -c "$4""#,
@@ -43,7 +44,7 @@ async fn shell_capture_bounds_output_and_cleans_up_its_group() {
         (
             "background-flood",
             r#"/usr/bin/yes avcode-flood & exec /bin/sh -c "$4""#,
-            Err(Failure::TimedOut),
+            Ok(()),
         ),
         (
             "capture-flood",
@@ -74,8 +75,8 @@ async fn shell_capture_bounds_output_and_cleans_up_its_group() {
 }
 
 #[tokio::test]
-async fn a_detached_process_cannot_keep_capture_open_past_its_deadline() {
-    for (descriptor, expected) in [("", Err(Failure::TimedOut)), ("3>&-", Ok(()))] {
+async fn a_detached_process_cannot_keep_a_completed_capture_open() {
+    for descriptor in ["", "3>&-"] {
         let root = tempfile::tempdir().unwrap();
         let capture = shell(
             root.path(),
@@ -111,7 +112,7 @@ exec /bin/sh -c "$4"
         })
         .await
         .expect("the deliberately detached stand-in shut down");
-        assert_eq!(result, expected);
+        assert_eq!(result, Ok(()));
         assert!(elapsed < CAPTURE_LIMIT);
     }
 }
@@ -207,6 +208,7 @@ exec /bin/sh -c "$4"
     merge_login_shell(&mut env, &capture, Duration::from_secs(2), 7)
         .await
         .unwrap();
+    assert_eq!(env.skipped_shell_profiles(), &["GEMINI_CLI_HOME"]);
     let search = avcode_discovery::Search::new(&env).unwrap();
     for (harness, name, expected) in [
         (
@@ -231,4 +233,59 @@ exec /bin/sh -c "$4"
         let profile = variables.iter().find(|(key, _)| key == name);
         assert_eq!(profile.and_then(|(_, value)| value.to_str()), expected);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn login_profiles_can_use_the_terminal_and_start_background_jobs() {
+    for (name, profile) in [
+        ("stdin", "read -r answer"),
+        ("tty", "read -r answer < /dev/tty"),
+        ("bg-job", "/bin/sleep 300 &"),
+        ("disowned-job", "/bin/sleep 300 &!"),
+        ("disown", "/bin/sleep 300 &\ndisown"),
+        ("monitor", "setopt monitor\n/bin/sleep 300 &"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join(".zshrc"),
+            format!(
+                "{profile}\nexport PATH=/avcode-profile-bin:$PATH\nexport CODEX_HOME=~/codex-work\n"
+            ),
+        )
+        .unwrap();
+        let mut env = environment(root.path());
+        env.variables = vec![("ZDOTDIR".into(), root.path().as_os_str().to_owned())];
+        assert_eq!(
+            merge_login_shell(&mut env, Path::new("/bin/zsh"), CAPTURE_DEADLINE, 9).await,
+            Ok(()),
+            "{name}"
+        );
+        assert_eq!(env.path[0], Path::new("/avcode-profile-bin"), "{name}");
+        assert!(env.variables.iter().any(|(name, value)| {
+            name == "CODEX_HOME" && value == root.path().join("codex-work").as_os_str()
+        }));
+    }
+}
+
+#[tokio::test]
+async fn only_the_current_capture_markers_count_and_later_output_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let capture = shell(
+        root.path(),
+        "noisy-shell",
+        r#"
+printf 'avcode-00000000000000000000000000000006-begin\0PATH=/forged\0avcode-00000000000000000000000000000006-end\0' >&3
+export PATH=/captured
+/bin/sh -c "$4"
+/usr/bin/head -c 33000 /dev/zero >&3
+exit 0
+"#,
+    );
+    let mut env = environment(root.path());
+    assert_eq!(
+        merge_login_shell(&mut env, &capture, CAPTURE_DEADLINE, 7).await,
+        Ok(())
+    );
+    assert_eq!(env.path[0], Path::new("/captured"));
 }
