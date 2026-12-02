@@ -2,7 +2,7 @@
 
 use std::cell::OnceCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -13,10 +13,24 @@ use crate::preferences::{Grouping, Preferences, Sort};
 use crate::sidebar_status::{Rollup, Status};
 use crate::{discovery, permission_mode};
 
+pub(crate) mod agent;
+mod branch;
+pub(crate) mod counted;
+mod summaries;
+pub(crate) use summaries::Summaries;
+mod families;
+mod patch;
+pub(crate) use families::{Families, Family, order as cohort_order};
+pub(crate) use patch::waiting_change;
+mod pitch;
+pub(crate) use pitch::{Pitch, offsets, pitches, row_at};
 mod text;
-pub(crate) use text::{recency, title};
+pub(crate) mod work;
+pub(crate) mod working;
+pub(crate) use text::{
+    UNTITLED_AGENT, agent_title, count, recency, recency_changes_at, title, untitled,
+};
 
-pub(crate) type Summaries = BTreeMap<ThreadId, Rc<ThreadSummary>>;
 type SortKey<'a> = (
     bool,
     (Reverse<u64>, Reverse<u64>),
@@ -33,6 +47,8 @@ pub(crate) struct ThreadRow {
     parent: Option<Rc<ThreadSummary>>,
     pub(crate) children_expanded: Option<bool>,
     pub(crate) child_needs_attention: bool,
+    /// How many child threads it has, shown at the end of a parent's row.
+    pub(crate) children: usize,
 }
 
 #[derive(Debug)]
@@ -42,6 +58,8 @@ pub(crate) struct RowLabels {
     pub(crate) detail: SharedString,
     pub(crate) description: SharedString,
     pub(crate) parent_label: Option<SharedString>,
+    /// A delegated thread with a blank title: drawn in italics.
+    pub(crate) untitled: bool,
 }
 
 #[derive(Default)]
@@ -52,6 +70,12 @@ pub(crate) struct Projection {
     pub(crate) folder_positions: HashMap<Option<String>, usize>,
     pub(crate) folders: HashMap<ThreadId, Option<String>>,
     pub(crate) hidden_by: HashMap<ThreadId, ThreadId>,
+    /// Each visible row's layout, from its kind ([`pitches`]).
+    pub(crate) pitches: Vec<Pitch>,
+    /// The same as sizes for the virtual list (only the height is read).
+    pub(crate) sizes: Rc<Vec<gpui_kit::Size<gpui_kit::Pixels>>>,
+    /// What a summary change needs to patch one row ([`patch`]).
+    places: patch::Places,
 }
 
 pub(crate) enum Row {
@@ -76,13 +100,25 @@ impl Projection {
         ordered.sort_unstable_by(|left, right| {
             sort_key(left, prefs.sort).cmp(&sort_key(right, prefs.sort))
         });
-        let tree = ordered_tree(&ordered);
-        let mut projection = Self::default();
+        let (tree, roots) = ordered_tree(&ordered);
+        work::rebuilt();
+        let mut projection = Self {
+            places: patch::Places::new(&roots, prefs.sort, archived),
+            ..Self::default()
+        };
         if prefs.grouping == Grouping::Flat {
             projection.add_threads(tree, true, threads, prefs);
         } else {
             projection.add_folders(tree, prefs, threads);
         }
+        projection.pitches = pitches(&projection.kinds());
+        projection.sizes = Rc::new(
+            projection
+                .pitches
+                .iter()
+                .map(|pitch| gpui_kit::size(gpui_kit::px(1.), pitch.height()))
+                .collect(),
+        );
         projection
     }
 
@@ -110,7 +146,15 @@ impl Projection {
                 .as_deref()
                 .filter(|_| names.get(name).copied().unwrap_or(0) > 1);
             let collapsed = prefs.collapsed.contains(&key);
-            let totals = Rollup::from_threads(entries.iter().map(|entry| entry.thread.as_ref()));
+            let mut totals =
+                Rollup::from_threads(entries.iter().map(|entry| entry.thread.as_ref()));
+            // A folder counts its own threads; delegated children are part
+            // of their parent's line, as the design counts them.
+            totals.threads = entries.iter().filter(|entry| entry.depth == 0).count();
+            self.places.statuses.insert(
+                key.clone(),
+                patch::tally(entries.iter().map(|entry| entry.thread.as_ref())),
+            );
             self.folder_positions
                 .insert(key.clone(), self.visible.len());
             self.visible.push(Row::Folder(FolderRow {
@@ -136,8 +180,23 @@ impl Projection {
         prefs: &Preferences,
     ) {
         let mut collapsed: Option<(usize, usize)> = None;
+        let mut rows_of = HashMap::<&ThreadId, usize>::new();
         for entry in entries {
             let id = &entry.thread.info.id;
+            if let Some(&parent) = entry
+                .thread
+                .info
+                .parent
+                .as_ref()
+                .and_then(|p| rows_of.get(p))
+                && let Some(parent) = self.threads.get_mut(parent)
+            {
+                parent.children += 1;
+            }
+            rows_of.insert(id, self.threads.len());
+            if entry.rooted {
+                self.places.rows.insert(id.clone(), self.threads.len());
+            }
             if collapsed.is_some_and(|(depth, _)| entry.depth <= depth) {
                 collapsed = None;
             }
@@ -179,6 +238,7 @@ impl ThreadRow {
             parent: parent.filter(|_| depth > INDENT_DEPTH).cloned(),
             children_expanded: None,
             child_needs_attention: false,
+            children: 0,
         }
     }
 
@@ -220,6 +280,7 @@ impl RowLabels {
             detail: detail.into(),
             description: description.into(),
             parent_label: parent_label.map(Into::into),
+            untitled: untitled(thread),
         }
     }
 }
@@ -249,18 +310,37 @@ struct TreeEntry<'a> {
     depth: usize,
     folder: Option<String>,
     has_children: bool,
+    /// Under a top-level thread, not in a parent cycle.
+    rooted: bool,
 }
 
-fn ordered_tree<'a>(threads: &[&'a Rc<ThreadSummary>]) -> Vec<TreeEntry<'a>> {
+/// The tree in list order, and its top-level threads in that order.
+fn ordered_tree<'a>(
+    threads: &[&'a Rc<ThreadSummary>],
+) -> (Vec<TreeEntry<'a>>, Vec<&'a Rc<ThreadSummary>>) {
     let known: HashSet<_> = threads.iter().map(|thread| &thread.info.id).collect();
     let mut children = HashMap::<_, Vec<_>>::new();
     for &thread in threads {
         let parent = thread.info.parent.as_ref().filter(|id| known.contains(id));
         children.entry(parent).or_default().push(thread);
     }
+    // Top-level threads keep the list's sort; a parent's children follow
+    // the one order of a cohort, as the well and the Agents shelf show it.
+    for (parent, branch) in &mut children {
+        if parent.is_some() {
+            branch.sort_by(|left, right| cohort_order(left, right));
+        }
+    }
     let mut tree = Vec::with_capacity(threads.len());
     let mut visited = HashSet::new();
-    for &root in children.get(&None).into_iter().flatten().chain(threads) {
+    let roots: Vec<_> = children.get(&None).into_iter().flatten().copied().collect();
+    // Threads in a parent cycle have no top-level thread: each cycle comes
+    // in from its member first in the list's sort.
+    for (rooted, &root) in roots
+        .iter()
+        .map(|root| (true, root))
+        .chain(threads.iter().map(|thread| (false, thread)))
+    {
         if visited.contains(&root.info.id) {
             continue;
         }
@@ -280,13 +360,14 @@ fn ordered_tree<'a>(threads: &[&'a Rc<ThreadSummary>]) -> Vec<TreeEntry<'a>> {
                 depth,
                 folder: folder.clone(),
                 has_children: branch.is_some(),
+                rooted,
             });
             if let Some(branch) = branch {
                 stack.extend(branch.iter().rev().map(|&child| (child, depth + 1)));
             }
         }
     }
-    tree
+    (tree, roots)
 }
 
 pub(crate) fn move_cursor(current: Option<usize>, count: usize, step: i32) -> Option<usize> {

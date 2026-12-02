@@ -1,0 +1,284 @@
+//! Builds the review and its permission facts together from the loaded thread.
+
+use std::{borrow::Cow, time::Instant};
+
+use avcode_events::{PermissionId, PermissionTarget, ToolCall, ToolCallContent, ToolKind};
+
+use crate::thread::{Item, Thread};
+
+use super::allow_rule::{Blocked, Call, Facts, Input, Presentation, Presented, Shown, may_allow};
+use super::full_input::{FullInput, Saved};
+use super::review::{ReviewDetails, delegation_details, review_details};
+use super::version::Version;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) struct Review {
+    pub(crate) details: ReviewDetails,
+    pub(crate) kind: Option<ToolKind>,
+    pub(crate) other_waiting: usize,
+    version: Option<Version>,
+    call: Call,
+    input: Input,
+}
+
+impl Review {
+    pub(crate) fn version(&self) -> Option<Version> {
+        self.version
+    }
+
+    pub(crate) fn blocked(&self, shown: Option<Presented>, now: Instant) -> Option<Blocked> {
+        self.blocked_as(Presented::shown(shown, self.version, now))
+    }
+
+    pub(crate) fn blocked_as(&self, shown: Shown) -> Option<Blocked> {
+        may_allow(Facts {
+            call: self.call,
+            input: self.input,
+            shown,
+        })
+        .err()
+    }
+
+    pub(crate) fn present(
+        &self,
+        previous: Option<Presented>,
+        presentation: Presentation,
+        now: Instant,
+    ) -> Option<Presented> {
+        Some(Presented::new(
+            self.version?,
+            previous,
+            presentation,
+            self.call == Call::Loaded && matches!(self.input, Input::Whole | Input::ReadBack),
+            now,
+        ))
+    }
+}
+
+/// Whether replay can still change the thread's account of the request.
+#[derive(Clone, Copy)]
+pub(crate) enum History {
+    Current,
+    Loading,
+    Unavailable,
+}
+
+/// Build the exact material to display and classify the same material. A
+/// read-back replaces only the fields it restored. A delegated launch is
+/// described by its request event, which carries the actual assignment.
+pub(crate) fn review(
+    thread: &Thread,
+    id: &PermissionId,
+    history: History,
+    loaded: Option<&FullInput>,
+) -> Option<Review> {
+    let Item::Permission {
+        grant,
+        target,
+        options,
+        subagent,
+        ..
+    } = thread.pending_permission(id)?
+    else {
+        return None;
+    };
+    let tool = thread.permission_tool_version(id);
+    let preview = tool.map(|(_, call)| call);
+    let (call, input) = full_call(preview, loaded);
+    let call = call.as_deref();
+    let delegation = call
+        .filter(|call| call.kind == ToolKind::Delegate && subagent.is_none())
+        .and_then(|call| thread.delegations.for_tool(&call.id));
+    let mut details = if call.is_some_and(|call| call.kind == ToolKind::Delegate) {
+        delegation
+            .and_then(|card| delegation_details(card, grant.as_deref()))
+            .unwrap_or_else(|| review_details(None, None, None))
+    } else {
+        review_details(call, grant.as_deref(), target.as_ref())
+    };
+    let waiting = grant
+        .as_deref()
+        .map_or(0, |key| thread.other_requests_for_grant(id, key));
+    if let Some(key) = grant {
+        details.scope = Some(super::grant::scope(key).words(waiting));
+    }
+    let requester = subagent.as_deref().map(|id| {
+        thread
+            .native
+            .get(id)
+            .map_or(id, |agent| agent.title.as_str())
+    });
+    details.requester = requester.map(|title| super::visible_label(title).into_owned());
+    let assignment = delegation.and_then(|card| card.request.as_ref());
+    // The source digest includes immutable saved-entry references. Formatting
+    // can make distinct inputs look the same, such as a spelled-out control code.
+    let version = Version::of(&(
+        tool.map(|(position, call)| {
+            (
+                position,
+                &call.id,
+                call.kind,
+                &call.title,
+                &call.raw_input,
+                &call.content,
+                &call.locations,
+                call.payload.raw_input_bytes,
+                call.payload.raw_input_at,
+                call.payload.content_at,
+            )
+        }),
+        assignment,
+        delegation.map(|card| (card.link.as_ref(), card.parent_mode)),
+        grant,
+        waiting,
+        target,
+        options,
+        (subagent, requester),
+    ));
+    let call_fact = match history {
+        History::Loading => Call::Loading,
+        History::Unavailable => Call::Unknown,
+        History::Current if thread.permission_call_gap(id) || version.is_none() => Call::Unknown,
+        History::Current => match call {
+            Some(call) if call.kind == ToolKind::Delegate => {
+                if assignment.is_some_and(complete_assignment) && delegation_preview(call) {
+                    Call::Loaded
+                } else {
+                    Call::Unknown
+                }
+            }
+            Some(call) => call_fact(call, target.as_ref(), input),
+            None => Call::Unknown,
+        },
+    };
+    Some(Review {
+        details: ReviewDetails {
+            withheld: match input {
+                Input::Unavailable => Some(super::WITHHELD_UNAVAILABLE),
+                Input::Loading => Some(super::review::WITHHELD_LOADING),
+                Input::Elsewhere => Some(super::WITHHELD_OPEN_THREAD),
+                Input::Whole | Input::ReadBack => None,
+            },
+            ..details
+        },
+        kind: call.map(|call| call.kind),
+        other_waiting: waiting,
+        version,
+        call: call_fact,
+        input,
+    })
+}
+
+fn full_call<'a>(
+    call: Option<&'a ToolCall>,
+    loaded: Option<&'a FullInput>,
+) -> (Option<Cow<'a, ToolCall>>, Input) {
+    let Some(call) = call else {
+        return (None, Input::Whole);
+    };
+    if !super::input_withheld(call) {
+        return (Some(Cow::Borrowed(call)), Input::Whole);
+    }
+    let Some(saved) = Saved::of(call) else {
+        return (Some(Cow::Borrowed(call)), Input::Unavailable);
+    };
+    let Some(loaded) = loaded.filter(|loaded| loaded.reads(saved)) else {
+        return (Some(Cow::Borrowed(call)), Input::Elsewhere);
+    };
+    if let Some(full) = loaded.completed_call(call) {
+        return (Some(Cow::Owned(full)), Input::ReadBack);
+    }
+    let input = if loaded.loading() {
+        Input::Loading
+    } else {
+        Input::Unavailable
+    };
+    (Some(Cow::Borrowed(call)), input)
+}
+
+fn has_text(value: &str) -> bool {
+    !value.trim().is_empty() && value.trim() != "null"
+}
+
+fn readable(call: &ToolCall) -> bool {
+    call.content.iter().all(|part| match part {
+        ToolCallContent::Unknown | ToolCallContent::BinaryDiff { .. } => false,
+        ToolCallContent::Diff(diff) => {
+            has_text(&diff.path) && diff.operation != Some(avcode_events::DiffOperation::Unknown)
+        }
+        _ => true,
+    })
+}
+
+fn delegation_preview(call: &ToolCall) -> bool {
+    call.raw_input.is_none()
+        && call.content.iter().all(|part| {
+            matches!(
+                part,
+                ToolCallContent::Text { .. } | ToolCallContent::Truncated { .. }
+            )
+        })
+}
+
+fn complete_assignment(request: &avcode_events::DelegationRequest) -> bool {
+    request
+        .assignment
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+        && request.selection.harness != avcode_events::Harness::Unknown
+        && has_text(&request.selection.model)
+        && request.effective_mode.unwrap_or(request.requested_mode)
+            != avcode_events::PermissionMode::Unknown
+}
+
+fn call_fact(call: &ToolCall, target: Option<&PermissionTarget>, input: Input) -> Call {
+    if !readable(call) {
+        return Call::Unknown;
+    }
+    if matches!(
+        input,
+        Input::Loading | Input::Unavailable | Input::Elsewhere
+    ) || call
+        .raw_input
+        .as_deref()
+        .is_some_and(|raw| has_text(raw) && !matches!(raw.trim(), "{}" | "[]"))
+    {
+        return Call::Loaded;
+    }
+    let paths = call
+        .locations
+        .iter()
+        .any(|location| has_text(&location.path));
+    let typed_path = matches!(target, Some(PermissionTarget::Path { path }) if has_text(path));
+    let diff = call
+        .content
+        .iter()
+        .any(|part| matches!(part, ToolCallContent::Diff(_)));
+    let complete = match call.kind {
+        ToolKind::Execute => {
+            matches!(target, Some(PermissionTarget::CommandLine { command }) if has_text(command))
+        }
+        ToolKind::Read | ToolKind::Delete | ToolKind::Search => paths || typed_path,
+        ToolKind::Edit => diff,
+        ToolKind::Move => {
+            diff || call
+                .locations
+                .iter()
+                .filter(|location| has_text(&location.path))
+                .take(2)
+                .count()
+                == 2
+        }
+        ToolKind::Fetch => {
+            matches!(target, Some(PermissionTarget::NetworkHost { host }) if has_text(host))
+        }
+        _ => false,
+    };
+    if complete {
+        Call::Loaded
+    } else {
+        Call::Unknown
+    }
+}

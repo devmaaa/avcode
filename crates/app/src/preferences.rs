@@ -1,8 +1,11 @@
-//! Presentation choices and the local defaults for a new thread.
+//! Presentation choices, the local defaults for a new thread and the
+//! person's pinned models.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use avcode_events::{DriverSpec, ThreadId};
+
+use crate::composer::dock::models::Pins;
 
 mod format;
 
@@ -44,6 +47,8 @@ pub(crate) struct Preferences {
     pub(crate) recent_folders: Vec<String>,
     pub(crate) last_driver: BTreeMap<String, DriverSpec>,
     pub(crate) last_thread: Option<ThreadId>,
+    /// Models pinned on the harness shelf: a tab's key and a model id.
+    pub(crate) pinned_models: Pins,
 }
 
 #[derive(Clone)]
@@ -58,6 +63,8 @@ pub(crate) enum Change {
     Appearance(Appearance),
     Started(String, DriverSpec),
     Selected(Option<ThreadId>),
+    /// Pin or unpin a model: a tab's key and the model's id.
+    TogglePin(String, String),
 }
 
 impl Default for Preferences {
@@ -73,6 +80,7 @@ impl Default for Preferences {
             recent_folders: Vec::new(),
             last_driver: BTreeMap::new(),
             last_thread: None,
+            pinned_models: Pins::new(),
         }
     }
 }
@@ -106,6 +114,13 @@ impl Preferences {
             Change::Appearance(value) => replace(&mut self.appearance, value),
             Change::Selected(value) => replace(&mut self.last_thread, value),
             Change::Started(folder, driver) => self.remember(folder, driver),
+            Change::TogglePin(tab, model) => {
+                let pin = (tab, model);
+                if !self.pinned_models.remove(&pin) {
+                    self.pinned_models.insert(pin);
+                }
+                true
+            }
         }
     }
 
@@ -174,6 +189,20 @@ mod tests {
         assert!(prefs.apply(Change::Selected(Some(thread.clone()))));
         assert_eq!(prefs.last_thread, Some(thread));
         assert!(prefs.apply(Change::Selected(None)));
+    }
+
+    #[test]
+    fn a_pin_toggles() {
+        let mut prefs = Preferences::default();
+        let pin = Change::TogglePin("codex".into(), "gpt".into());
+        assert!(prefs.apply(pin.clone()));
+        assert!(
+            prefs
+                .pinned_models
+                .contains(&("codex".into(), "gpt".into()))
+        );
+        assert!(prefs.apply(pin));
+        assert!(prefs.pinned_models.is_empty());
     }
 
     #[test]

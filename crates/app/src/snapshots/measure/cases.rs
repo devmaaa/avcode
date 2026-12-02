@@ -5,6 +5,7 @@ mod history;
 mod messages;
 mod shell;
 mod tools;
+mod wells;
 
 use avcode_events::{StopReason, ThreadEvent};
 use gpui_kit::component::ThemeMode;
@@ -32,10 +33,11 @@ pub(super) enum Case {
     Sidebar,
     Drafts,
     Typing,
+    Wells,
 }
 
 impl Case {
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::Tail,
         Self::Reading,
         Self::Oversized,
@@ -48,6 +50,7 @@ impl Case {
         Self::Sidebar,
         Self::Drafts,
         Self::Typing,
+        Self::Wells,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -64,6 +67,7 @@ impl Case {
             Self::Sidebar => "thread-list",
             Self::Drafts => "draft-switching",
             Self::Typing => "composer-stream",
+            Self::Wells => "recessed-wells",
         }
     }
 }
@@ -71,6 +75,9 @@ impl Case {
 pub(super) fn play(case: Case, mode: ThemeMode, samples: &mut Samples) -> Result<()> {
     if matches!(case, Case::History) {
         return history::play(mode, samples);
+    }
+    if matches!(case, Case::Wells) {
+        return wells::play(mode, samples);
     }
     let mut fixture = Fixture::new("markdown-tour", 0., size(px(1080.), px(760.)), mode)?;
     fixture.wait("thread list", |view| view.sidebar_idle())?;
@@ -86,7 +93,7 @@ pub(super) fn play(case: Case, mode: ThemeMode, samples: &mut Samples) -> Result
         Case::Charts => messages::charts(&mut fixture, samples),
         Case::Sidebar => shell::sidebar(&mut fixture, samples),
         Case::Drafts => shell::drafts(&mut fixture, samples),
-        Case::History => Ok(()),
+        Case::History | Case::Wells => Ok(()),
     }
 }
 
@@ -110,6 +117,7 @@ fn chunk(text: impl Into<String>) -> ThreadEvent {
 
 fn end() -> ThreadEvent {
     ThreadEvent::TurnEnd {
+        failure: None,
         stop_origin: None,
         reason: StopReason::Completed,
         detail: None,

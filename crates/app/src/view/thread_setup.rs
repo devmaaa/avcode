@@ -11,10 +11,6 @@ use crate::new_thread::{Draft, Edit, StartState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
-    Demo,
-    NewMode,
-    ActiveMode,
-    RecentFolders,
     Sidebar,
     ThreadActions,
 }
@@ -29,20 +25,23 @@ impl DraftInput {
         let entity = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("What would you like to work on?")
-                .auto_grow(2, 4)
+                .auto_grow(1, 4)
                 .submit_on_enter(true)
         });
-        let events = cx.subscribe_in(&entity, window, |this, _, event, window, cx| {
-            if matches!(
-                event,
+        let events = cx.subscribe_in(
+            &entity,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::Change if this.new_thread.draft.is_some() => {
+                    this.changed_first_message(input, window, cx);
+                }
                 InputEvent::PressEnter {
                     secondary: false,
-                    shift: false
-                }
-            ) {
-                this.submit_new_thread(window, cx);
-            }
-        });
+                    shift: false,
+                } => this.submit_new_thread(window, cx),
+                _ => {}
+            },
+        );
         Self {
             entity,
             _events: events,
@@ -51,6 +50,38 @@ impl DraftInput {
 }
 
 impl WorkspaceView {
+    /// Saves the first message as it is edited. An edit past the draft
+    /// limit that reached the editor another way than a paste is undone, so
+    /// what is shown is always what is saved.
+    fn changed_first_message(
+        &mut self,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = input.read(cx).value();
+        if value.len() > crate::composer::drafts::MAX_DRAFT_BYTES {
+            let saved = SharedString::from(self.conversation.drafts.new_thread().to_owned());
+            input.update(cx, |input, cx| input.set_value(saved, window, cx));
+            self.change_draft(
+                Edit::InputNotice(Some(crate::composer::drafts::LIMIT_NOTICE.into())),
+                cx,
+            );
+            return;
+        }
+        if value.as_ref() != self.conversation.drafts.new_thread() {
+            if self
+                .new_thread
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.input_notice.is_some())
+            {
+                self.change_draft(Edit::InputNotice(None), cx);
+            }
+            self.conversation.drafts.set_new_thread(value);
+        }
+    }
+
     pub(crate) fn open_new_thread(
         &mut self,
         parent: Option<ThreadId>,
@@ -119,9 +150,10 @@ impl WorkspaceView {
         self.new_thread
             .apply(Edit::Defaults(folder.map(PathBuf::from), driver));
         self.new_thread_return_focus = window.focused(cx);
+        let saved = SharedString::from(self.conversation.drafts.new_thread().to_owned());
         self.draft_input
             .entity
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_value(saved, window, cx));
         self.focus_draft(window, cx);
         cx.notify();
     }
@@ -235,13 +267,19 @@ impl WorkspaceView {
                         Some(StartState::ChoosingFolder)
                     ) {
                         view.new_thread.apply(event);
-                        view.new_thread_folder_focus.focus(window, cx);
+                        view.dock.folder_trigger.focus(window, cx);
                         cx.notify();
                     }
                 })
             });
         })
         .detach();
+    }
+
+    /// "Check again" on a turn that failed on the harness's sign-in or on
+    /// discovery: the same check the Refresh button in Settings runs.
+    pub(crate) fn check_harnesses_again(&mut self, cx: &mut Context<Self>) {
+        self.refresh_discovery(cx);
     }
 
     pub(super) fn refresh_discovery(&mut self, cx: &mut Context<Self>) {
@@ -366,6 +404,17 @@ impl WorkspaceView {
         parent: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) {
+        self.start_prepared(script, parent, None, cx);
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn start_prepared(
+        &mut self,
+        script: &str,
+        parent: Option<ThreadId>,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if self.new_thread.pending().is_none() {
             let limit = self.parent_limit(parent.as_ref());
             self.new_thread.apply(Edit::Open(parent, limit));
@@ -373,6 +422,9 @@ impl WorkspaceView {
                 .apply(Edit::Driver(avcode_events::DriverSpec::Scripted {
                     script: script.into(),
                 }));
+            if folder.is_some() {
+                self.new_thread.apply(Edit::Folder(folder));
+            }
             self.send_start(None, cx);
         }
     }

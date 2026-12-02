@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use avcode_events::{
     Command, RejectionKind, RequestId, Seq, ThreadEvent, ThreadId, ThreadLogEntry,
 };
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 
 use super::WorkspaceView;
+use crate::surface::press::Press;
+use crate::surface::texture_button::{self, Dress, Scale, Tone};
+use crate::theme::scale::radius;
 
 pub(super) enum Rebind {
     Choosing,
@@ -36,13 +39,13 @@ impl WorkspaceView {
         self.shell.folders.rebind.clear();
     }
 
-    pub(super) fn rebind_button(&self, thread: &ThreadId, cx: &Context<Self>) -> Button {
+    pub(super) fn rebind_button(&self, thread: &ThreadId, cx: &Context<Self>) -> Press<Button> {
         let state = self.shell.folders.rebind.get(thread);
         let id = thread.clone();
-        Button::new("rebind-working-folder")
+        let unavailable = self.conversation.disconnected || state.is_some_and(Rebind::pending);
+        let button = Button::new("rebind-working-folder")
             .small()
-            .secondary()
-            .disabled(self.conversation.disconnected || state.is_some_and(Rebind::pending))
+            .disabled(unavailable)
             .label(match state {
                 Some(Rebind::Choosing) => "Choosing folder…",
                 Some(Rebind::Sending { .. }) => "Changing folder…",
@@ -50,7 +53,9 @@ impl WorkspaceView {
             })
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.choose_rebind(id.clone(), window, cx);
-            }))
+            }));
+        let dress = Dress::new(Tone::Raised, Scale::Small).unavailable(unavailable);
+        texture_button::adopt_dressed("rebind-working-folder", button, dress, radius::SM, cx)
     }
 
     fn choose_rebind(&mut self, thread: ThreadId, window: &mut Window, cx: &mut Context<Self>) {

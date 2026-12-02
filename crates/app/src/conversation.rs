@@ -21,23 +21,45 @@ mod row;
 pub(crate) mod search;
 pub(crate) mod turn;
 
+/// The harness label used when the model for a reply is unknown.
+#[derive(Clone)]
+pub(crate) struct Reply {
+    pub(crate) harness: SharedString,
+}
+
+/// The thread's conversation at full height. `bottom` keeps its last line
+/// clear above the dock that floats over it.
 pub(crate) fn render(
     tab: &ThreadTab,
     working_directory: Option<&str>,
+    reply: Reply,
     view: WeakEntity<WorkspaceView>,
+    bottom: Pixels,
 ) -> impl IntoElement {
-    render_list(tab, working_directory, view, None)
+    padded_list(tab, working_directory, Some(reply), view, (None, bottom))
 }
 
 fn render_list(
     tab: &ThreadTab,
     working_directory: Option<&str>,
+    reply: Option<Reply>,
     view: WeakEntity<WorkspaceView>,
     native: Option<&native::Open>,
+) -> impl IntoElement {
+    padded_list(tab, working_directory, reply, view, (native, px(0.)))
+}
+
+fn padded_list(
+    tab: &ThreadTab,
+    working_directory: Option<&str>,
+    reply: Option<Reply>,
+    view: WeakEntity<WorkspaceView>,
+    (native, bottom): (Option<&native::Open>, Pixels),
 ) -> impl IntoElement {
     let state = native.map_or_else(|| tab.list.clone(), |open| open.list.clone());
     watch_scroll(&state, tab, native.is_some(), &view);
     let copy = tab.copy.clone();
+    let tool_review = tab.tool_review.clone();
     let expanded = native.map_or_else(|| tab.expanded.clone(), |open| open.expanded.clone());
     let focused_item = native.map_or_else(
         || tab.conversation.focused_item.clone(),
@@ -74,7 +96,7 @@ fn render_list(
         .flex_1()
         .min_h_0()
         .when(empty, |area| {
-            area.child(empty_message(tab, native.is_some()))
+            area.child(empty_message(tab, native.is_some()).pb(bottom))
         })
         .when(!empty, |area| {
             area.child(
@@ -102,6 +124,8 @@ fn render_list(
                             focused_item: focused_item.get(),
                             working_directory: root.as_deref(),
                             hit: hit.as_ref(),
+                            reply: reply.as_ref(),
+                            tool_review: &tool_review.borrow(),
                         }
                         .element(
                             &expanded.borrow(),
@@ -113,7 +137,8 @@ fn render_list(
                         let element = crate::snapshots::measure::work::row(element);
                         element
                     })
-                    .size_full(),
+                    .size_full()
+                    .pb(bottom),
                 ),
             )
             .child(

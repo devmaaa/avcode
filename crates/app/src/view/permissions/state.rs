@@ -1,14 +1,13 @@
 //! The time and identity checks shared by pointer and keyboard answers.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use avcode_events::{PermissionId, RequestId, ThreadId};
 
 use crate::thread::questions::DecisionId;
 
-/// How long a newly presented permission request gives the person to see it.
-pub(crate) const SETTLING_TIME: Duration = Duration::from_millis(350);
+use crate::permission::allow_rule::SETTLING_TIME;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::view) struct Key {
@@ -27,7 +26,6 @@ impl Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Availability {
-    Loading,
     Settling,
     Ready,
     Sending,
@@ -97,6 +95,10 @@ enum Presentation {
 }
 
 impl ThreadCard {
+    pub(in crate::view) fn clear(&mut self) {
+        self.0 = None;
+    }
+
     pub(in crate::view) fn invalidate(&mut self, thread: &ThreadId) {
         if matches!(self.0.as_ref(), Some(Presentation::Shown { key, .. }) if &key.thread == thread)
         {
@@ -141,10 +143,20 @@ impl ThreadCard {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn key(id: &str) -> Key {
         Key::new(&ThreadId::new("thread"), &PermissionId::new(id))
+    }
+
+    #[test]
+    fn a_refusal_waits_for_the_full_visible_interval() {
+        let shown = Instant::now();
+        let mut answers = Answers::default();
+        assert!(!answers.start(key("first"), shown, shown, RequestId(1)));
+        assert!(answers.start(key("first"), shown, shown + SETTLING_TIME, RequestId(2),));
     }
 
     #[test]

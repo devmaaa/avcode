@@ -17,7 +17,7 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
     use RejectionKind::*;
 
     Some(match (kind, scope) {
-        (PermissionNotWaiting | QuestionNotWaiting, _) => return None,
+        (PermissionNotWaiting | PermissionReviewChanged | QuestionNotWaiting, _) => return None,
         (InvalidQuestionAnswer, _) => "Choose an offered option or enter a valid answer.",
         (ThreadNotFound, Scope::StartChild) => {
             "The parent thread is unavailable. Go back and choose another thread."
@@ -54,6 +54,9 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
         }
         (Storage, Scope::Thread) => {
             "Couldn’t read or save the thread. Check avcode’s data folder and try again."
+        }
+        (ModelChoiceInvalid, _) => {
+            "This model or reasoning level can’t be passed to the harness. Choose another one."
         }
         (ReplayGap, _) => REPLAY_GAP,
         (Other, _) => "Something went wrong, so try again.",

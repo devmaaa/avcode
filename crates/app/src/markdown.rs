@@ -1,19 +1,89 @@
 use gpui_kit::base::text::{CodeBlock, Link, SelectionFormat, TextView, TextViewStyle};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::conversation::file_target;
+use crate::surface::texture_button::{Tone, adopt};
 use crate::theme::scale::{column, radius, space, typography};
-mod search_mark;
+pub(crate) mod drawn;
+mod long;
+mod parts;
+pub(crate) mod search_mark;
+pub(crate) mod shown;
 mod source;
 pub(crate) mod terminal;
 #[cfg(feature = "snapshots")]
 pub(crate) use search_mark::inspect as snapshot_states;
 
+/// How many parts a message is read in.
+#[cfg(feature = "snapshots")]
+pub(crate) fn snapshot_part_count(text: &str) -> usize {
+    let mut parts = parts::Parts::default();
+    parts.extend(text);
+    parts.count()
+}
+
 pub(crate) fn view(id: impl Into<ElementId>, text: &str, root: Option<&str>, cx: &App) -> TextView {
-    decorate(TextView::markdown(id, text), false, None, root, true, cx)
+    let look = Look {
+        streaming: false,
+        copy_code: true,
+        prose: false,
+    };
+    decorate(TextView::markdown(id, text), look, None, root, cx)
+}
+
+/// A tool's text: drawn whole when short, and one bounded part at a time
+/// when long (as a long message is), so opening a large saved result never
+/// lays all of it out at once.
+pub(crate) fn tool_text(
+    id: impl Into<ElementId>,
+    text: &str,
+    root: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let id = id.into();
+    if !source::needs_parts(text) {
+        return view(id, text, root, cx).into_any_element();
+    }
+    window.with_element_namespace(id, |window| {
+        let shown = long::shown(text, "", None, (0, false), window, cx);
+        let look = Look {
+            streaming: false,
+            copy_code: false,
+            prose: false,
+        };
+        v_flex()
+            .min_w_0()
+            .child(decorate(
+                TextView::markdown("tool-text-part", shown.text.as_ref()),
+                look,
+                None,
+                root,
+                cx,
+            ))
+            .child(shown.footer)
+            .into_any_element()
+    })
+}
+
+/// How a Markdown text is drawn: still streaming, with code actions, and
+/// whether it is a harness's prose (secondary ink) or the person's words.
+#[derive(Clone, Copy)]
+struct Look {
+    streaming: bool,
+    copy_code: bool,
+    prose: bool,
+}
+
+/// The current Find result in a message: the part it is drawn in and its
+/// place among the occurrences of the folded `query` that part draws.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hit<'a> {
+    pub(crate) part: usize,
+    pub(crate) ordinal: usize,
+    pub(crate) query: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -22,8 +92,10 @@ pub(crate) struct Message<'a> {
     pub(crate) opening: &'a str,
     pub(crate) user: bool,
     pub(crate) streaming: bool,
-    pub(crate) hit: Option<(usize, &'a str)>,
+    pub(crate) hit: Option<Hit<'a>>,
     pub(crate) root: Option<&'a str>,
+    /// Changes when the text is replaced rather than extended.
+    pub(crate) revision: usize,
 }
 
 pub(crate) fn message(message: Message<'_>, window: &mut Window, cx: &mut App) -> Div {
@@ -32,17 +104,44 @@ pub(crate) fn message(message: Message<'_>, window: &mut Window, cx: &mut App) -
     } else {
         "answer"
     };
-    let preview = source::preview(message.text);
-    let text = if message.user {
-        source::user(preview.text)
-    } else if !message.opening.is_empty() {
-        std::borrow::Cow::Owned(format!("{}{}", message.opening, preview.text))
-    } else {
-        std::borrow::Cow::Borrowed(preview.text)
+    let long = source::needs_parts(message.text).then(|| {
+        long::shown(
+            message.text,
+            message.opening,
+            message.hit,
+            (message.revision, message.streaming),
+            window,
+            cx,
+        )
+    });
+    let whole_hit = message
+        .hit
+        .filter(|hit| hit.part == 0)
+        .map(|hit| (hit.ordinal, hit.query));
+    let (source, hit, footer) = match long {
+        Some(shown) => (
+            shown.text,
+            shown.hit.zip(message.hit.map(|hit| hit.query)),
+            Some(shown.footer),
+        ),
+        None if message.opening.is_empty() => {
+            (std::borrow::Cow::Borrowed(message.text), whole_hit, None)
+        }
+        None => (
+            std::borrow::Cow::Owned(format!("{}{}", message.opening, message.text)),
+            whole_hit,
+            None,
+        ),
     };
+    let text = if message.user {
+        std::borrow::Cow::Owned(source::user(&source).into_owned())
+    } else {
+        source
+    };
+    let shortened = footer.is_some();
     let document = source::needs_document(&text);
-    let view = if message.hit.is_some() || document {
-        search_mark::view(&text, message.hit, document, window, cx)
+    let view = if hit.is_some() || document {
+        search_mark::view(&text, hit, document, window, cx)
     } else {
         TextView::markdown(id, text.as_ref())
     };
@@ -51,31 +150,37 @@ pub(crate) fn message(message: Message<'_>, window: &mut Window, cx: &mut App) -
         .min_w_0()
         .child(decorate(
             view,
-            message.streaming && !preview.shortened,
+            Look {
+                streaming: message.streaming && !shortened,
+                copy_code: !shortened && message.opening.is_empty(),
+                prose: !message.user,
+            },
             Some(wrap),
             message.root,
-            !preview.shortened && message.opening.is_empty(),
             cx,
         ))
-        .when(preview.shortened, |body| {
-            body.child(
-                div()
-                    .text_size(typography::SMALL.size)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Showing the beginning. Copy message for the full text."),
-            )
-        })
+        .children(footer)
 }
 
 fn decorate(
     view: TextView,
-    streaming: bool,
+    look: Look,
     wrap: Option<Entity<bool>>,
     root: Option<&str>,
-    copy_code: bool,
     cx: &App,
 ) -> TextView {
+    let Look {
+        streaming,
+        copy_code,
+        prose,
+    } = look;
     let colors = cx.theme();
+    let palette = crate::theme::tokens::Palette::of(cx);
+    let foreground: Hsla = if prose {
+        palette.text.secondary.into()
+    } else {
+        colors.foreground
+    };
     let wrapped = wrap.as_ref().is_none_or(|state| *state.read(cx));
     let mut code = StyleRefinement::default()
         .pt(if copy_code {
@@ -94,7 +199,7 @@ fn decorate(
     }
     let style = TextViewStyle::default()
         .with_dark(colors.mode.is_dark())
-        .with_foreground(colors.foreground)
+        .with_foreground(foreground)
         .with_muted_foreground(colors.muted_foreground)
         .with_link(colors.link)
         .with_selection(colors.selection)
@@ -102,10 +207,17 @@ fn decorate(
         .with_border(colors.border)
         .with_inline_code(HighlightStyle {
             color: Some(colors.foreground),
-            background_color: Some(colors.secondary),
+            background_color: Some(palette.surface.sidebar.background.into()),
             ..HighlightStyle::default()
         })
-        .with_inline_code_style(StyleRefinement::default().bg(colors.secondary))
+        .with_inline_code_style(
+            StyleRefinement::default()
+                .bg(palette.surface.sidebar.background)
+                .border_1()
+                .border_color(palette.surface.edge_soft)
+                .rounded(radius::INLINE_CODE)
+                .px(space::INLINE_CODE),
+        )
         .with_code_block(code);
     let root = root.map(str::to_owned);
     let link_root = root.clone();
@@ -164,9 +276,8 @@ fn code_actions(
         )
         .children(wrap.map(|wrap| {
             let wrapped = *wrap.read(cx);
-            Button::new("wrap-code")
+            let button = Button::new("wrap-code")
                 .small()
-                .ghost()
                 .label(if wrapped { "Unwrap" } else { "Wrap" })
                 .accessibility_label(if wrapped {
                     "Unwrap code in this message"
@@ -179,23 +290,27 @@ fn code_actions(
                         cx.notify();
                     });
                     window.refresh();
-                })
+                });
+            adopt("wrap-code", button, Tone::Ghost, radius::SM, cx)
         }))
-        .child(
+        .child(adopt(
+            "copy-code",
             Button::new("copy-code")
                 .label(if did_copy { "Copied" } else { "Copy" })
                 .accessibility_label("Copy code")
                 .small()
-                .ghost()
                 .on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                    crate::clipboard::write(cx, ClipboardItem::new_string(code.to_string()));
                     copied.update(cx, |copied, cx| {
                         *copied = true;
                         cx.notify();
                     });
                     window.refresh();
                 }),
-        )
+            Tone::Ghost,
+            radius::SM,
+            cx,
+        ))
 }
 
 /// A compact selectable block for a command, output or file location.

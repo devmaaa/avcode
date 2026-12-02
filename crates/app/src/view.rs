@@ -16,21 +16,27 @@ mod composer_editors;
 mod conversation_controls;
 mod conversation_events;
 mod delegations;
+mod dock;
 mod events;
 mod keyboard;
 mod layout;
+pub(crate) use layout::reveal::anchor as reveal_anchor;
 mod lifecycle;
 mod loaded_threads;
 mod mode_control;
 mod native_timeline;
 pub(crate) mod permissions;
 pub(crate) mod questions;
+mod retry;
 mod shell;
+#[cfg(feature = "snapshots")]
+pub(crate) use shell::clock::Wakes;
 #[path = "sidebar.rs"]
 mod sidebar;
 #[cfg(feature = "snapshots")]
 mod snapshot_controls;
 mod start_form;
+pub(crate) mod thread_copy;
 mod thread_setup;
 
 pub(crate) struct WorkspaceView {
@@ -48,9 +54,9 @@ pub(crate) struct WorkspaceView {
     new_thread_focus: FocusHandle,
     new_thread_cancel_focus: FocusHandle,
     new_thread_submit_focus: FocusHandle,
-    new_thread_folder_focus: FocusHandle,
     new_thread_return_focus: Option<FocusHandle>,
     discovery: Discovery,
+    catalogues: crate::catalogues::Catalogues,
     menu: Option<thread_setup::Menu>,
     harnesses_enabled: bool,
     input: Entity<TextareaState>,
@@ -58,6 +64,7 @@ pub(crate) struct WorkspaceView {
     permissions: permissions::Permissions,
     questions: questions::Questions,
     cancel_delegation: Option<delegations::Confirmation>,
+    dock: dock::Dock,
     panel: bool,
     paint_queued: bool,
     quit_prompt: Option<Task<()>>,
@@ -76,6 +83,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::theme::caret_policy(window.is_window_active(), cx);
         let input = Self::new_editor(window, cx);
         let input_subscription = Self::watch_editor(&input, window, cx);
 
@@ -107,6 +115,13 @@ impl WorkspaceView {
                     break;
                 }
             }
+            // The engine closed its events: say so now, not on a clock.
+            let _ = this.update(cx, |view, cx| {
+                if !view.conversation.disconnected {
+                    view.engine_stopped();
+                    cx.notify();
+                }
+            });
         });
 
         let mut view = Self {
@@ -116,6 +131,7 @@ impl WorkspaceView {
             permissions: permissions::Permissions::default(),
             questions: questions::Questions::default(),
             cancel_delegation: None,
+            dock: dock::Dock::new(cx),
             tabs: Vec::new(),
             tab_indices: HashMap::new(),
             loaded_threads: loaded_threads::Loaded::default(),
@@ -129,13 +145,13 @@ impl WorkspaceView {
             new_thread_focus: cx.focus_handle(),
             new_thread_cancel_focus: cx.focus_handle(),
             new_thread_submit_focus: cx.focus_handle(),
-            new_thread_folder_focus: cx.focus_handle(),
             new_thread_return_focus: None,
             discovery: if harnesses_enabled {
                 Discovery::Checking
             } else {
                 Discovery::Disabled
             },
+            catalogues: crate::catalogues::Catalogues::default(),
             menu: None,
             harnesses_enabled,
             panel: false,
@@ -147,8 +163,11 @@ impl WorkspaceView {
             _quit: quit,
         };
         view.refresh_threads();
+        let request = view.request_id();
+        view.send_command(Command::ListHarnessCatalogues { request });
         view.start_sidebar_clock(shell::now_ms, cx);
         cx.observe_window_activation(window, |this, window, cx| {
+            crate::theme::caret_policy(window.is_window_active(), cx);
             let was_connected = !this.conversation.disconnected;
             this.mark_active_read(window);
             if was_connected && this.conversation.disconnected {
@@ -204,19 +223,9 @@ impl WorkspaceView {
                 index
             }
             None => {
-                let Some(summary) = self.summary(id) else {
+                let Some(index) = self.load_saved_tab(id) else {
                     return;
                 };
-                let mut tab = ThreadTab::new(summary.info.clone(), false);
-                tab.draft = self.conversation.drafts.get(id).to_owned().into();
-                tab.draft_cursor = self.loaded_threads.draft_cursors.remove(id);
-                tab.submission = self
-                    .loaded_threads
-                    .submissions
-                    .remove(id)
-                    .unwrap_or_default();
-                let index = self.insert_tab(tab);
-                self.request_history(index, crate::thread_tab::PageKind::Newest);
                 index
             }
         };
@@ -273,26 +282,8 @@ impl WorkspaceView {
             .get(index)
             .and_then(crate::thread_markdown::message)
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            crate::clipboard::write(cx, ClipboardItem::new_string(text.to_owned()));
         }
-    }
-
-    fn copy_thread(&self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_index().map(|index| &self.tabs[index]) else {
-            return;
-        };
-        let copy = tab.copy.borrow();
-        if tab.replay != crate::thread_tab::Replay::Ready || copy.items().is_empty() {
-            return;
-        }
-        let title = self
-            .summary(&tab.info.id)
-            .map_or("New thread", |summary| summary.title.as_str());
-        let mut markdown = crate::thread_markdown::thread(title, copy.items());
-        if tab.history.partial() {
-            markdown.insert_str(0, "> This copy includes loaded history only.\n\n");
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
     }
 
     fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -312,6 +303,20 @@ impl WorkspaceView {
 
     fn tab_index(&self, id: &ThreadId) -> Option<usize> {
         self.tab_indices.get(id).copied()
+    }
+
+    fn load_saved_tab(&mut self, id: &ThreadId) -> Option<usize> {
+        let mut tab = ThreadTab::new(self.summary(id)?.info.clone(), false);
+        tab.draft = self.conversation.drafts.get(id).to_owned().into();
+        tab.draft_cursor = self.loaded_threads.draft_cursors.remove(id);
+        tab.submission = self
+            .loaded_threads
+            .submissions
+            .remove(id)
+            .unwrap_or_default();
+        let index = self.insert_tab(tab);
+        self.request_history(index, crate::thread_tab::PageKind::Newest);
+        Some(index)
     }
 
     fn insert_tab(&mut self, tab: ThreadTab) -> usize {
@@ -346,20 +351,24 @@ impl WorkspaceView {
         let Some(index) = self.active_index() else {
             return;
         };
-        if self.new_thread.draft.is_some()
-            || !self.can_use(&self.tabs[index].info.driver)
-            || self
-                .active
-                .as_ref()
-                .and_then(|id| self.summary(id))
-                .is_some_and(|thread| thread.archived)
-        {
+        if !self.can_send(index) {
             return;
         }
         let tab = &self.tabs[index];
         let text = self.input.read(cx).value();
-        if text.trim().is_empty() || !tab.ready() || tab.sending() || tab.running() {
-            return;
+        match crate::composer::return_key::decide(crate::composer::return_key::State {
+            has_text: !text.trim().is_empty(),
+            ready: tab.ready(),
+            sending: tab.sending(),
+            running: tab.running() || tab.stopping(),
+        }) {
+            crate::composer::return_key::Return::Send => {}
+            crate::composer::return_key::Return::Ignore => return,
+            crate::composer::return_key::Return::TurnRunning => {
+                self.tabs[index].return_while_running = true;
+                cx.notify();
+                return;
+            }
         }
         let request = self.request_id();
         if let Some(command) = self.tabs[index].prepare_prompt(text.to_string(), Some(request))
@@ -369,6 +378,17 @@ impl WorkspaceView {
         }
         self.focus_input(window, cx);
         cx.notify();
+    }
+
+    /// Whether the thread at `index` may take a new message at all: not on
+    /// the New Thread screen, on a harness avcode can use, not archived.
+    fn can_send(&self, index: usize) -> bool {
+        let tab = &self.tabs[index];
+        self.new_thread.draft.is_none()
+            && self.can_use(&tab.info.driver)
+            && !self
+                .summary(&tab.info.id)
+                .is_some_and(|thread| thread.archived)
     }
 
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {

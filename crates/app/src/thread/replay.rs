@@ -1,6 +1,6 @@
 //! Reduces saved windows and missing ranges in the same sequence as live entries.
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 use avcode_events::{ReplayGap, Seq, ThreadEvent, ThreadLogEntry, ThreadLogPage};
 
@@ -11,6 +11,7 @@ pub(crate) enum HistoryNotice {
     Continued,
     Unreadable,
     Oversized(u64),
+    Retried,
 }
 
 impl HistoryNotice {
@@ -18,6 +19,7 @@ impl HistoryNotice {
         match self {
             Self::Continued => "This turn began in older history.".into(),
             Self::Unreadable => "Part of this thread’s history couldn’t be read.".into(),
+            Self::Retried => "The harness withdrew its first answer and tried again.".into(),
             Self::Oversized(bytes) => {
                 format!("A saved entry was too large to show ({bytes} bytes).")
             }
@@ -27,29 +29,36 @@ impl HistoryNotice {
 
 #[derive(Default)]
 pub(crate) struct Window {
-    entries: BTreeMap<Seq, Record>,
+    entries: VecDeque<ThreadLogEntry>,
+    gaps: VecDeque<ReplayGap>,
     leading_turn: Option<Seq>,
     pub(crate) trailing_turn: Option<Seq>,
 }
 
-pub(crate) enum Record {
-    Entry(ThreadLogEntry),
+pub(crate) enum Record<'a> {
+    Entry(&'a ThreadLogEntry),
     Gap(ReplayGap),
+}
+
+impl Record<'_> {
+    fn first(&self) -> Seq {
+        match self {
+            Self::Entry(entry) => entry.seq,
+            Self::Gap(gap) => gap.first,
+        }
+    }
 }
 
 impl Window {
     pub(crate) fn prepend(&mut self, page: ThreadLogPage) {
         self.leading_turn = page.turn_started_before;
-        self.entries.extend(
-            page.gaps
-                .into_iter()
-                .map(|gap| (gap.first, Record::Gap(gap))),
-        );
-        self.entries.extend(
-            page.entries
-                .into_iter()
-                .map(|entry| (entry.seq, Record::Entry(entry))),
-        );
+        // The engine returns disjoint backwards pages, ordered within each stream.
+        for entry in page.entries.into_iter().rev() {
+            self.entries.push_front(entry);
+        }
+        for gap in page.gaps.into_iter().rev() {
+            self.gaps.push_front(gap);
+        }
     }
 
     pub(crate) fn push(&mut self, entry: &ThreadLogEntry) {
@@ -58,42 +67,61 @@ impl Window {
             ThreadEvent::TurnEnd { .. } => self.trailing_turn = None,
             _ => {}
         }
-        self.entries.insert(entry.seq, Record::Entry(entry.clone()));
+        self.entries.push_back(entry.clone());
+    }
+
+    /// Whether nothing was read into the window.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.gaps.is_empty()
     }
 
     pub(crate) fn store_gap(&mut self, gap: ReplayGap) {
-        self.entries.insert(gap.first, Record::Gap(gap));
+        self.gaps.push_back(gap);
     }
 
-    pub(crate) fn entries(self) -> impl Iterator<Item = Record> {
-        self.entries.into_values()
+    pub(crate) fn entries(&self) -> impl Iterator<Item = Record<'_>> {
+        let mut entries = self.entries.iter().peekable();
+        let mut gaps = self.gaps.iter().copied().peekable();
+        std::iter::from_fn(move || {
+            if gaps
+                .peek()
+                .is_some_and(|gap| entries.peek().is_none_or(|entry| gap.first < entry.seq))
+            {
+                gaps.next().map(Record::Gap)
+            } else {
+                entries.next().map(Record::Entry)
+            }
+        })
     }
 
     pub(crate) fn replay(&self, thread: &mut Thread) {
-        if let Some(first) = self.entries.keys().next()
-            && *first > Seq::FIRST
+        let mut entries = self.entries().peekable();
+        if let Some(first) = entries.peek().map(Record::first)
+            && first > Seq::FIRST
         {
             thread.last_seq = Some(Seq(first.0 - 1));
         }
         if let Some(start) = self.leading_turn {
             thread.start_partial_turn(start);
         }
-        for record in self.entries.values() {
+        for record in entries {
             match record {
                 Record::Entry(entry) => {
                     thread.apply(entry);
                 }
                 Record::Gap(gap) => {
-                    thread.apply_gap(*gap);
+                    thread.apply_gap(gap);
                 }
             }
         }
+        thread.take_changed_text();
         thread.finish_window(self.trailing_turn);
     }
 }
 
 impl Thread {
     fn start_partial_turn(&mut self, start: Seq) {
+        self.turns.open(None);
         self.turn_start = Some(self.items.len());
         self.timeline.start_partial();
         self.history_notice(start, HistoryNotice::Continued);
@@ -110,6 +138,7 @@ impl Thread {
         } else if self.turn_running() {
             self.apply_timed(
                 &ThreadEvent::TurnEnd {
+                    failure: None,
                     stop_origin: None,
                     reason: avcode_events::StopReason::Completed,
                     detail: None,
@@ -125,6 +154,7 @@ impl Thread {
             return false;
         }
         self.last_seq = Some(gap.last);
+        self.permission_gap = Some(gap.last);
         self.history_notice(expected, HistoryNotice::Unreadable);
         true
     }

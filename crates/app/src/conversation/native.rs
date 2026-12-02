@@ -74,6 +74,13 @@ impl Open {
         }
     }
 
+    /// Rows of this timeline whose text a batch settled.
+    pub(crate) fn note_text(&mut self, changed: &[(String, Vec<usize>)]) {
+        if let Some((_, rows)) = changed.iter().find(|(id, _)| *id == self.id) {
+            self.dirty.extend(rows.iter().copied());
+        }
+    }
+
     pub(crate) fn note_turn_end(&mut self, thread: &Thread) {
         if let Some(agent) = thread.native.get(&self.id) {
             self.dirty.extend(agent.timeline.pending());
@@ -197,6 +204,7 @@ pub(crate) fn render(
         .child(super::render_list(
             tab,
             folder,
+            None,
             cx.weak_entity(),
             Some(open),
         ))
@@ -223,12 +231,15 @@ struct Heading<'a> {
 fn header(open: &Open, heading: Heading<'_>, cx: &Context<WorkspaceView>) -> child_header::Strip {
     let first = child_header::line()
         .child(child_header::back(
+            "native-back",
             Button::new("native-back")
                 .track_focus(&open.back)
                 .label("Back")
                 .accessibility_label("Back to the owning thread")
                 .tooltip("Back to the owning thread · Esc")
                 .on_click(cx.listener(|view, _, window, cx| view.close_native(window, cx))),
+            false,
+            cx,
         ))
         .child(child_header::title(
             child_card::NATIVE_MARK,

@@ -6,13 +6,13 @@ use crate::thread_index::{FolderRow, ThreadRow};
 
 pub(super) fn thread_tooltip(
     row: &ThreadRow,
-    status: Status,
+    word: &str,
     time: &str,
     waiting: Option<&str>,
     folder_missing: bool,
 ) -> String {
-    let mut tooltip = format!("{}\n{} · {time}", row.labels().description, status.label());
-    if row.summary.unread && status != Status::Unread {
+    let mut tooltip = format!("{}\n{} · {time}", row.labels().description, word);
+    if row.summary.unread && word != Status::Unread.label() {
         tooltip.push_str(" · Unread");
     }
     if let Some(mode) = waiting {
@@ -35,13 +35,13 @@ pub(super) fn thread_tooltip(
 
 pub(super) fn thread_label(
     row: &ThreadRow,
-    status: Status,
+    word: &str,
     waiting: Option<&str>,
     folder_missing: bool,
 ) -> String {
     let labels = row.labels();
-    let mut label = format!("{} · {} · {}", labels.title, labels.detail, status.label());
-    if row.summary.unread && status != Status::Unread {
+    let mut label = format!("{} · {} · {}", labels.title, labels.detail, word);
+    if row.summary.unread && word != Status::Unread.label() {
         label.push_str(" · Unread");
     }
     if row.summary.pinned {

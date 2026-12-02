@@ -168,6 +168,9 @@ fn permission() -> Result<()> {
     fixture.click("permission-show-native")?;
     fixture.frame()?;
     assert_native(&mut fixture, "review-build")?;
+    // The main thread's tucked preference is irrelevant to this surface.
+    fixture.update(|view, window, cx| view.tuck_deck(window, cx))?;
+    fixture.frame()?;
     let link = fixture.window(|window, _| window.find_all("permission-decision").len())?;
     if link != 1 {
         return Err("Expected one set of permission choices".into());

@@ -1,9 +1,10 @@
 use avcode_events::Harness;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::*;
 
-use crate::theme::scale::{space, typography};
+use crate::surface::texture_button;
+use crate::theme::scale::{radius, space, typography};
 use crate::theme::tokens::Palette;
 
 pub(crate) fn harness_label(harness: Harness) -> &'static str {
@@ -15,16 +16,25 @@ pub(crate) fn harness_label(harness: Harness) -> &'static str {
     }
 }
 
+const PREVIEW_BYTES: usize = 120;
+
+/// Whether `folded_text` folds part of the text away until it is opened.
+pub(crate) fn folds(text: &str) -> bool {
+    let preview = text.lines().take(2).collect::<Vec<_>>().join("\n");
+    preview.len() < text.len() || preview.floor_char_boundary(PREVIEW_BYTES) < preview.len()
+}
+
 pub(crate) fn folded_text(
     text: &str,
     label: &'static str,
     expanded: bool,
-    disclosure: Button,
+    disclosure: (ElementId, Button),
     cx: &App,
 ) -> Div {
+    let (id, disclosure) = disclosure;
     let preview = text.lines().take(2).collect::<Vec<_>>().join("\n");
-    let end = preview.floor_char_boundary(120);
-    let fold = preview.len() < text.len() || end < preview.len();
+    let end = preview.floor_char_boundary(PREVIEW_BYTES);
+    let fold = folds(text);
     let visible = if expanded || !fold {
         text.to_owned()
     } else {
@@ -43,16 +53,15 @@ pub(crate) fn folded_text(
                 .child(visible),
         )
         .children(fold.then(|| {
-            disclosure
-                .ghost()
+            let button = disclosure
                 .small()
                 .ml(-space::SM)
-                .text_color(Palette::of(cx).text.link)
                 .aria_expanded(expanded)
                 .label(if expanded {
                     format!("Show less {label}")
                 } else {
                     format!("Show more {label}")
-                })
+                });
+            texture_button::link(id, button, radius::SM, cx)
         }))
 }

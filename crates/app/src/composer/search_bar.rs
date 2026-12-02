@@ -1,10 +1,11 @@
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::*;
 
 use crate::conversation::search::Search;
-use crate::theme::scale::{column, space, typography};
+use crate::surface::texture_button::{Tone, adopt};
+use crate::theme::scale::{column, radius, space, typography};
 use crate::view::WorkspaceView;
 
 pub(crate) fn render(
@@ -49,29 +50,38 @@ pub(crate) fn render(
                         search.count()
                     }),
             )
-            .child(
+            .child(adopt(
+                "search-prev",
                 Button::new("search-prev")
-                    .ghost()
                     .small()
                     .label("↑")
                     .accessibility_label("Previous match")
                     .on_click(cx.listener(|view, _, _, cx| view.step_search(true, cx))),
-            )
-            .child(
+                Tone::Ghost,
+                radius::SM,
+                cx,
+            ))
+            .child(adopt(
+                "search-next",
                 Button::new("search-next")
-                    .ghost()
                     .small()
                     .label("↓")
                     .accessibility_label("Next match")
                     .on_click(cx.listener(|view, _, _, cx| view.step_search(false, cx))),
-            )
-            .child(
+                Tone::Ghost,
+                radius::SM,
+                cx,
+            ))
+            .child(adopt(
+                "search-close",
                 Button::new("search-close")
-                    .ghost()
                     .small()
                     .label("×")
                     .accessibility_label("Close thread search")
                     .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
-            ),
+                Tone::Ghost,
+                radius::SM,
+                cx,
+            )),
     )
 }

@@ -45,6 +45,25 @@ impl WorkspaceView {
         self.draft_input.entity.read(cx).value()
     }
 
+    pub(crate) fn snapshot_composer_notice(&self) -> Option<gpui_kit::SharedString> {
+        self.active_tab().and_then(|tab| self.composer_notice(tab))
+    }
+
+    /// Sets the open thread's own composer notice; empty clears it.
+    pub(crate) fn snapshot_set_notice(&mut self, notice: &'static str) {
+        if let Some(index) = self.active_index() {
+            self.tabs[index].notice = (!notice.is_empty()).then(|| notice.into());
+        }
+    }
+
+    pub(crate) fn snapshot_new_thread_saved(&self) -> &str {
+        self.conversation.drafts.new_thread()
+    }
+
+    pub(crate) fn snapshot_new_thread_notice(&self) -> Option<&str> {
+        self.new_thread.draft.as_ref()?.input_notice.as_deref()
+    }
+
     pub(crate) fn snapshot_draft_focused(
         &self,
         window: &gpui_kit::Window,
@@ -170,5 +189,145 @@ impl WorkspaceView {
 
     pub(crate) fn snapshot_thread_tab(&self, id: &ThreadId) -> Option<&ThreadTab> {
         self.tab_index(id).map(|index| &self.tabs[index])
+    }
+
+    /// Present the open thread as another harness's, for pictures that
+    /// match a design whose thread is not a demo. Nothing is sent.
+    pub(crate) fn set_snapshot_driver(
+        &mut self,
+        driver: avcode_events::DriverSpec,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let placeholder = crate::composer::placeholder(&driver);
+        if let Some(index) = self.active_index() {
+            self.tabs[index].info.driver = driver;
+        }
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
+    }
+}
+
+impl WorkspaceView {
+    /// How many rows the open shelf lists and the highlighted row's id.
+    pub(crate) fn snapshot_shelf_highlight(&self) -> (usize, Option<gpui_kit::SharedString>) {
+        let Some(open) = self.shown_shelf() else {
+            return (0, None);
+        };
+        let rows = self.shelf_rows(open);
+        let id = self
+            .dock
+            .row
+            .and_then(|row| rows.get(row))
+            .map(|row| row.id.clone());
+        (rows.len(), id)
+    }
+
+    /// Gives the open shelf keyboard focus, as a person's Tab into it does.
+    pub(crate) fn snapshot_focus_shelf(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        self.dock.focus.focus(window, cx);
+    }
+
+    /// Gives the harness pill keyboard focus, as a person's Tab to it does.
+    pub(crate) fn snapshot_focus_harness_pill(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        self.dock.harness_trigger.focus(window, cx);
+    }
+}
+
+impl WorkspaceView {
+    /// The open shelf's row ids, in order.
+    pub(crate) fn snapshot_shelf_row_ids(&self) -> Vec<gpui_kit::SharedString> {
+        if self.shown_shelf() == Some(crate::composer::dock::shelf::Shelf::Agents) {
+            return (0..self.agent_shelf_count())
+                .filter_map(|index| self.agent_at(index))
+                .map(|id| format!("agent-{}", id.0).into())
+                .collect();
+        }
+        self.shown_shelf()
+            .map(|open| {
+                self.shelf_rows(open)
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl WorkspaceView {
+    /// The open thread's recorded model choice.
+    pub(crate) fn snapshot_choice(&self) -> Option<avcode_events::ModelChoice> {
+        self.active_tab()
+            .and_then(|tab| tab.copy.borrow().models().choice.clone())
+    }
+
+    /// The dock's note on the model choice, and whether it tells of a refusal.
+    pub(crate) fn snapshot_model_note(&self) -> Option<(String, bool)> {
+        self.dock_models().and_then(|place| self.model_note(&place))
+    }
+
+    /// The model and level the open thread's control reads.
+    pub(crate) fn snapshot_model_control(
+        &self,
+    ) -> (
+        Option<gpui_kit::SharedString>,
+        Option<gpui_kit::SharedString>,
+    ) {
+        self.active_tab().map_or((None, None), |tab| {
+            (self.thread_model(tab), self.thread_reasoning(tab))
+        })
+    }
+
+    /// Send the open thread a choice, as a pick on the shelf does.
+    pub(crate) fn snapshot_set_choice(&mut self, choice: avcode_events::ModelChoice) -> bool {
+        let Some(thread) = self.active.clone() else {
+            return false;
+        };
+        let request = self.request_id();
+        self.send_command(Command::SetModelChoice {
+            thread,
+            choice,
+            request: Some(request),
+        })
+    }
+
+    /// Apply engine-wide news as if the engine had sent it, such as a
+    /// catalogue a harness reported.
+    pub(crate) fn snapshot_engine_event(
+        &mut self,
+        event: avcode_events::EngineEvent,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.apply_batch(vec![event], window, cx);
+    }
+
+    /// Whether any catalogue is known yet.
+    pub(crate) fn snapshot_has_catalogue(&self, key: &avcode_events::CatalogueKey) -> bool {
+        self.catalogues.get(key).is_some()
+    }
+
+    /// The meter's level ids, lowest first.
+    pub(crate) fn snapshot_levels(&self) -> Vec<String> {
+        let rows = self.harness_rows();
+        match self.harness_meter(&rows).meter {
+            crate::composer::dock::meter::Meter::Levels(levels) => {
+                levels.into_iter().map(|level| level.id).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn snapshot_pins(&self) -> crate::composer::dock::models::Pins {
+        self.shell.preferences.value.pinned_models.clone()
     }
 }

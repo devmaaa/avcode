@@ -171,7 +171,7 @@ impl WorkspaceView {
         };
         let timeline = &agent.timeline;
         if let Some(text) = timeline.answers.text(item, timeline.items()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.into_owned()));
+            crate::clipboard::write(cx, ClipboardItem::new_string(text.into_owned()));
         }
     }
 

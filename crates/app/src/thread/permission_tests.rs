@@ -306,6 +306,7 @@ fn permission_log() -> (Vec<ThreadLogEntry>, PermissionOption) {
             by: PermissionResolver::Mode,
         },
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,

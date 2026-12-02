@@ -107,16 +107,17 @@ fn gallery(window: &Window, cx: &App) -> Div {
                 .child(foundation::surfaces(window, cx))
                 .child(foundation::type_scale(cx))
                 .child(foundation::states(cx))
-                .child(foundation::buttons(cx)),
+                .child(foundation::buttons(cx))
+                .child(foundation::pip_meters(cx)),
         )
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .gap(space::LG)
-                .child(mocks::texture_card(window, cx))
-                .child(mocks::tool_card(window, cx))
-                .child(mocks::permission_card(window, cx))
+                .child(mocks::texture_card(cx))
+                .child(mocks::tool_card(cx))
+                .child(mocks::permission_card(cx))
                 .child(mocks::sidebar_rows(window, cx)),
         )
 }

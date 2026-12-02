@@ -15,9 +15,18 @@ struct Host(Change);
 
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let thread = avcode_events::ThreadId::new("thread");
+        let tool = avcode_events::ToolCallId::new("edit");
+        let at = diff_view::Source {
+            thread: &thread,
+            native: None,
+            tool: &tool,
+            index: 0,
+            revision: 0,
+        };
         div()
             .w(px(360.))
-            .child(diff_view::render(0, &self.0, Some("/project"), window, cx))
+            .child(diff_view::render(at, &self.0, Some("/project"), window, cx))
     }
 }
 

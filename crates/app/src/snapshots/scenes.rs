@@ -4,7 +4,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{ListOffset, Pixels, Size, px};
 
 use super::{
-    Fixture, Result, charts, conversation_controls, diffs, shell, storage, syntax, thread_setup,
+    Fixture, Result, charts, conversation_controls, diffs, prototype, shell, storage, syntax,
+    thread_setup,
 };
 use crate::thread::Item;
 use crate::view::WorkspaceView;
@@ -44,6 +45,8 @@ enum Stage {
     Interrupted,
     ThreadSetup(thread_setup::Scene),
     Shell(shell::Scene),
+    Dock(super::dock::Scene),
+    Prototype(prototype::Scene),
     Chart(charts::Stage),
 }
 
@@ -74,6 +77,31 @@ const SCENES: &[Scene] = &[
         Stage::AllowThread,
     ),
     Scene::new("permission-rejected", "permission", Stage::Reject),
+    Scene::new(
+        "permission-deck",
+        "permission",
+        Stage::Dock(super::dock::Scene::Deck),
+    ),
+    Scene::new(
+        "permission-deck-tucked",
+        "permission",
+        Stage::Dock(super::dock::Scene::DeckTucked),
+    ),
+    Scene::new(
+        "permission-deck-shelf",
+        "permission",
+        Stage::Dock(super::dock::Scene::DeckShelf),
+    ),
+    Scene::new(
+        "harness-shelf",
+        "markdown-tour",
+        Stage::Dock(super::dock::Scene::HarnessShelf),
+    ),
+    Scene::new(
+        "harness-shelf-demos",
+        "markdown-tour",
+        Stage::Dock(super::dock::Scene::NewThreadDemos),
+    ),
     Scene::new("failed-turn", "failed-turn", Stage::Done),
     Scene::new("cancelled-turn", "cancelled-turn", Stage::Stop),
     Scene::new("burst", "burst", Stage::Done),
@@ -126,11 +154,23 @@ pub(super) fn named(name: &str) -> Result<Vec<Scene>> {
             .chain(syntax)
             .collect());
     }
-    let scenes = SCENES.iter().copied().chain(setup).chain(shell).chain(
-        syntax::SCENES
-            .iter()
-            .map(|&(scene, _)| Scene::new(scene, scene, Stage::Syntax)),
-    );
+    let prototype = prototype::SCENES
+        .iter()
+        .map(|&(name, stage)| Scene::new(name, "", Stage::Prototype(stage)));
+    if name == "prototype" {
+        return Ok(prototype.collect());
+    }
+    let scenes = SCENES
+        .iter()
+        .copied()
+        .chain(setup)
+        .chain(shell)
+        .chain(prototype)
+        .chain(
+            syntax::SCENES
+                .iter()
+                .map(|&(scene, _)| Scene::new(scene, scene, Stage::Syntax)),
+        );
     let diff_scenes = diffs::SCENES
         .iter()
         .map(|&scene| Scene::new(scene, scene, Stage::Diff(1)));
@@ -192,6 +232,7 @@ impl Scene {
         }
         match self.stage {
             Stage::ThreadSetup(stage) => stage.fixture(dimensions, mode),
+            Stage::Prototype(stage) => stage.fixture(dimensions, mode),
             Stage::Chart(stage) => charts::fixture(self.script, stage, dimensions, mode),
             Stage::Empty | Stage::SavedTree => {
                 Fixture::with_config(storage::scripts(config), dimensions, mode)
@@ -224,6 +265,8 @@ impl Scene {
         match self.stage {
             Stage::ThreadSetup(stage) => return stage.play(fixture),
             Stage::Shell(stage) => return stage.play(fixture),
+            Stage::Prototype(stage) => return stage.play(fixture),
+            Stage::Dock(stage) => return super::dock::play(stage, fixture),
             Stage::Chart(stage) => return charts::play(self.script, stage, fixture),
             Stage::Empty => {
                 return fixture.wait("empty thread list", |view| {

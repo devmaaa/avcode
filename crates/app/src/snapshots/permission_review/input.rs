@@ -18,12 +18,16 @@ const SCRIPT: &str = "permission-full-input";
 const HOST: &str = "reports.example.test";
 const PATH: &str = "reports/monthly.csv";
 const COMMAND: &str = "printf 'checking replay'";
+pub(super) const SCENES: &[&str] = &[
+    "network",
+    "sandbox",
+    "write",
+    "arguments",
+    "network-expanded",
+    "network-attention",
+];
 const ENTRIES: &[(&str, &str, &[&str])] = &[
-    (
-        "network",
-        HOST,
-        &["report-start", "report-end", "characters hidden"],
-    ),
+    ("network", HOST, &["report-start", "report-end"]),
     (
         "sandbox",
         COMMAND,
@@ -40,10 +44,10 @@ const ENTRIES: &[(&str, &str, &[&str])] = &[
 
 fn configured(scene: &str) -> EngineConfig {
     let (kind, target, raw) = match scene {
-        "network" => (
+        "network" | "network-expanded" => (
             ToolKind::Execute,
             PermissionTarget::NetworkHost { host: HOST.into() },
-            json!({ "command": network_command() }),
+            json!({ "command": if scene == "network-expanded" { network_command().repeat(6) } else { network_command() } }),
         ),
         "sandbox" => (
             ToolKind::Execute,
@@ -107,7 +111,7 @@ fn configured(scene: &str) -> EngineConfig {
 fn network_command() -> String {
     format!(
         "printf 'report-start' && {} && printf 'report-end'",
-        (1..14)
+        (1..18)
             .map(|row| format!("printf 'checking report entry {row:02}'"))
             .collect::<Vec<_>>()
             .join(" && ")
@@ -165,7 +169,14 @@ fn check_entry(
         }
         Ok(())
     })??;
-    if scene == "network" {
+    // The long command fits the card whole in a tall window; in a short one
+    // it shows one line and opens in full.
+    let folded = fixture.window(|window, _| {
+        window
+            .try_find("permission-expand-target")
+            .is_some_and(|button| button.visible())
+    })?;
+    if scene == "network" && folded {
         fixture.click("permission-expand-target")?;
         fixture.frame()?;
         assert_input(&mut fixture, target, &[&network_command()])?;
@@ -180,16 +191,27 @@ fn check_entry(
 fn scroll_full_input(fixture: &mut Fixture) -> Result<()> {
     let input = "permission-full-input";
     let start = fixture.window(|window, _| window.find(input).bounds().top())?;
-    for key in ["cmd-shift-a", "tab", "pagedown"] {
-        fixture.window(|window, cx| window.press(key, cx))?;
+    fixture.window(|window, cx| window.press("cmd-shift-a", cx))?;
+    let mut scrolled = start;
+    for _ in 0..12 {
+        fixture.window(|window, cx| window.press("tab", cx))?;
         fixture.frame()?;
+        fixture.window(|window, cx| window.press("pagedown", cx))?;
+        fixture.frame()?;
+        scrolled = fixture.window(|window, _| window.find(input).bounds().top())?;
+        if scrolled < start {
+            break;
+        }
     }
-    let scrolled = fixture.window(|window, _| window.find(input).bounds().top())?;
     if scrolled >= start {
         return Err("the keyboard did not reach or scroll the expanded permission input".into());
     }
     fixture.window(|window, cx| {
-        window.scroll(input, ScrollDelta::Pixels(point(px(0.), px(100.))), cx);
+        window.scroll(
+            "permission-review-scrollbox",
+            ScrollDelta::Pixels(point(px(0.), px(100.))),
+            cx,
+        );
     })?;
     fixture.frame()?;
     if fixture.window(|window, _| window.find(input).bounds().top())? <= scrolled {
@@ -224,14 +246,6 @@ pub(super) fn captures(
     output: &Path,
     suffix: &str,
 ) -> Result<bool> {
-    const SCENES: &[&str] = &[
-        "network",
-        "sandbox",
-        "write",
-        "arguments",
-        "network-expanded",
-        "network-attention",
-    ];
     let requested = requested
         .strip_prefix(SCRIPT)
         .and_then(|scene| scene.strip_prefix('-'));
@@ -243,17 +257,33 @@ pub(super) fn captures(
         .filter(|&&scene| requested == Some("all") || requested == Some(scene))
     {
         for &(label, mode) in modes {
-            let fixture_scene = scene.split('-').next().unwrap_or(scene);
-            let mut fixture = opened(fixture_scene, dimensions, mode)?;
-            match scene {
-                "network-expanded" => fixture.click("permission-expand-target")?,
-                "network-attention" => attention(&mut fixture)?,
-                _ => {}
-            }
+            let mut fixture = prepared_scene(scene, dimensions, mode)?;
             let path = output.join(format!("{SCRIPT}-{scene}-{label}-{suffix}.png"));
             fixture.save(&path)?;
             log::info!("saved {}", path.display());
         }
     }
     Ok(true)
+}
+
+pub(super) fn prepared_scene(
+    scene: &str,
+    dimensions: Size<Pixels>,
+    mode: ThemeMode,
+) -> Result<Fixture> {
+    let mut fixture = opened(
+        if scene == "network-attention" {
+            "network"
+        } else {
+            scene
+        },
+        dimensions,
+        mode,
+    )?;
+    match scene {
+        "network-expanded" => fixture.click("permission-expand-target")?,
+        "network-attention" => attention(&mut fixture)?,
+        _ => {}
+    }
+    Ok(fixture)
 }

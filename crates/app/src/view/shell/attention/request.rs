@@ -1,20 +1,25 @@
 //! The permission review and choices on the Needs you page.
 
 use avcode_events::{Command, PermissionOptionKind, PermissionOutcome};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Entry, WorkspaceView};
+use crate::composer::deck::fit::{self, Fit};
 use crate::composer::permission_card::target;
+use crate::permission::allow_rule::{Blocked, Presentation, Presented};
+use crate::permission::subject::Review;
 use crate::sidebar_status::Status;
+use crate::surface::press::Press;
+use crate::surface::texture_button::{self, Dress, Scale, Tone};
 use crate::surface::{TextureCard, settling};
-use crate::theme::scale::{control, icon, space, typography};
+use crate::theme::scale::{control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
 use crate::thread::questions::DecisionId;
 use crate::thread_index::title;
-use crate::view::permissions::{Availability, SETTLING_TIME};
+use crate::view::permissions::{Availability, SETTLING_TIME, placement};
 use crate::view::sidebar::marks;
 use crate::{discovery, permission};
 
@@ -24,13 +29,18 @@ pub(super) fn request_card(
     view: &WorkspaceView,
     cx: &Context<WorkspaceView>,
 ) -> impl IntoElement {
-    let availability = match (entry.resolved, entry.shown) {
+    // Refusing works while the details load or after they failed; the
+    // permission rule keeps the allowing choices off until then.
+    let availability = match (entry.resolved, entry.shown.get()) {
         (true, _) => Availability::Resolved,
-        (false, Some(since)) if entry.review.details().is_some() => {
-            view.permission_availability(&entry.key, since, cx)
-        }
+        (false, Some(since)) => view.permission_availability(&entry.key, since, cx),
         _ => Availability::Settling,
     };
+    let facts = view.attention_review(&entry.key);
+    let (review, presented, scroll_pending) = review(entry, facts.as_ref(), width, view, cx);
+    let blocked = facts.as_ref().map_or(Some(Blocked::CallUnknown), |review| {
+        review.blocked(presented, cx.background_executor().now())
+    });
     let request = &entry.request;
     let card_id = format!("{}-{}", entry.key.thread, request.id.0);
     div()
@@ -48,32 +58,52 @@ pub(super) fn request_card(
                     // The review's well carries the harness's title when its
                     // details name one; otherwise it stands on its own.
                     .when(
-                        entry
-                            .review
-                            .details()
-                            .is_none_or(|details| details.title.is_none()),
+                        facts
+                            .as_ref()
+                            .is_none_or(|review| review.details.title.is_none()),
                         |card| {
                             card.child(div().pl(icon::XS + space::SM).child(target::harness_title(
-                                &permission::visible_controls(&request.title),
+                                &permission::visible_label(&request.title),
                                 cx,
                             )))
                         },
                     )
-                    .child(review(entry, width, cx))
+                    .child(review)
+                    .child(
+                        v_flex()
+                            .h(typography::SMALL.line_height * 2.)
+                            .overflow_hidden()
+                            .children(target::changed_line(presented, cx))
+                            .children(
+                                blocked
+                                    .filter(|why| facts.is_some() && why.display_inline())
+                                    .map(|blocked| {
+                                        target::blocked_line(
+                                            target::reason(blocked, scroll_pending),
+                                            cx,
+                                        )
+                                    }),
+                            ),
+                    )
                     .child(settling(
                         SharedString::from(format!("attention-settle-{card_id}")),
-                        h_flex()
-                            .pl(icon::XS + space::SM)
-                            .pt(space::XS)
-                            .flex_wrap()
-                            .gap(space::XS)
-                            .children(answer_buttons(
-                                entry,
-                                availability != Availability::Ready,
-                                view.attention_answer_focus(&entry.key),
-                                cx,
-                            )),
-                        availability == Availability::Settling && entry.review.details().is_some(),
+                        div().on_children_prepainted(choice_placement(entry)).child(
+                            h_flex()
+                                .pl(icon::XS + space::SM)
+                                .pt(space::XS)
+                                .flex_wrap()
+                                .gap(space::XS)
+                                .children(answer_buttons(
+                                    entry,
+                                    (availability, blocked.is_some(), presented),
+                                    facts
+                                        .as_ref()
+                                        .is_some_and(|review| review.details.scope.is_some()),
+                                    view.attention_answer_focus(&entry.key),
+                                    cx,
+                                )),
+                        ),
+                        availability == Availability::Settling,
                         SETTLING_TIME,
                         cx,
                     )),
@@ -119,7 +149,7 @@ fn card_header(
                 .line_height(typography::LABEL.line_height)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text.primary)
-                .child(permission::visible_controls(&title(thread)).into_owned()),
+                .child(permission::visible_label(&title(thread)).into_owned()),
         )
         .child(
             div()
@@ -135,9 +165,9 @@ fn card_header(
                     _ => context,
                 }),
         )
-        .child(
+        .child(texture_button::adopt(
+            "open-request-thread",
             Button::new("open-request-thread")
-                .ghost()
                 .small()
                 .flex_none()
                 .label("Open thread")
@@ -149,15 +179,23 @@ fn card_header(
                         cx,
                     );
                 })),
-        )
+            Tone::Ghost,
+            radius::SM,
+            cx,
+        ))
 }
 
 fn answer_buttons(
     entry: &Entry,
-    disabled: bool,
+    (availability, blocked, presented): (Availability, bool, Option<Presented>),
+    has_grant: bool,
     focus: Option<&FocusHandle>,
     cx: &Context<WorkspaceView>,
-) -> Vec<Button> {
+) -> Vec<Press<Button>> {
+    let unavailable = matches!(availability, Availability::Sending | Availability::Resolved);
+    // A settling choice keeps its own colours (the row's strength says
+    // "not yet"), as on the thread's card; one that cannot act dims.
+    let dim = unavailable;
     let request_id = &entry.request.id;
     let primary = entry
         .request
@@ -166,39 +204,46 @@ fn answer_buttons(
         .find(|option| option.kind == PermissionOptionKind::AllowOnce)
         .map(|option| &option.id);
     permission::offered_choices(&entry.request.options)
-        .filter(|(option, _)| {
-            option.kind != PermissionOptionKind::AllowAlways
-                || entry
-                    .review
-                    .details()
-                    .is_none_or(|details| details.scope.is_some())
-        })
+        .filter(|(option, _)| option.kind != PermissionOptionKind::AllowAlways || has_grant)
         .enumerate()
         .map(|(index, (option, label))| {
+            // A choice the permission rule blocks takes no input.
+            let allowing = matches!(
+                option.kind,
+                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+            );
+            let disabled = availability != Availability::Ready || (allowing && blocked);
+            let dim = dim || (disabled && availability != Availability::Settling);
             let thread = entry.key.thread.clone();
             let id = request_id.clone();
             let option_id = option.id.clone();
-            let button = Button::new(SharedString::from(format!(
-                "answer-{}-{}-{}",
-                thread, id.0, option.id.0
-            )))
-            .label(label)
-            .small()
-            .disabled(disabled)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.answer_attention_permission(
-                    Command::AnswerPermission {
-                        thread: thread.clone(),
-                        id: id.clone(),
-                        outcome: PermissionOutcome::Selected {
-                            option: option_id.clone(),
+            let element = SharedString::from(format!("answer-{}-{}-{}", thread, id.0, option.id.0));
+            let button = Button::new(element.clone())
+                .label(label)
+                .when(option.kind == PermissionOptionKind::AllowAlways, |button| {
+                    button.tooltip(permission::GRANT_REVIEW_HINT)
+                })
+                .small()
+                .disabled(disabled)
+                .on_click(cx.listener(move |this, event, window, cx| {
+                    if !crate::composer::accept_answer_click(event) {
+                        return;
+                    }
+                    this.answer_attention_permission(
+                        Command::AnswerPermission {
+                            thread: thread.clone(),
+                            id: id.clone(),
+                            outcome: PermissionOutcome::Selected {
+                                option: option_id.clone(),
+                            },
+                            request: None,
+                            reviewed_through: None,
                         },
-                        request: None,
-                    },
-                    window,
-                    cx,
-                );
-            }));
+                        presented,
+                        window,
+                        cx,
+                    );
+                }));
             let button = match focus {
                 Some(focus) if primary.map_or(index == 0, |id| id == &option.id) => {
                     button.track_focus(focus)
@@ -206,44 +251,129 @@ fn answer_buttons(
                 _ => button,
             };
             // The same choice looks the same here as on the thread's card.
-            match option.kind {
-                PermissionOptionKind::AllowOnce => button.primary(),
+            let tone = match option.kind {
+                PermissionOptionKind::AllowOnce => Tone::Primary,
                 PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => {
-                    button.ghost()
+                    Tone::Danger
                 }
-                _ => button.outline(),
-            }
+                _ => Tone::Raised,
+            };
+            let dress = Dress::new(tone, Scale::Small).unavailable(dim);
+            texture_button::adopt_dressed(element, button, dress, radius::SM, cx).disabled(disabled)
         })
         .collect()
 }
 
-fn review(entry: &Entry, width: Pixels, cx: &Context<WorkspaceView>) -> Div {
-    let content = match entry.review.details() {
-        Some(details) => target::review(
-            details,
-            &entry.key.thread,
-            &entry.key.permission,
-            target::Layout {
-                expanded: entry.expanded,
-                width,
-            },
-            cx,
-        ),
-        None => div()
-            .text_size(typography::SMALL.size)
-            .child(if entry.review.unavailable() {
-                "Couldn’t load the details. Open the thread to review this request."
-            } else {
-                "Loading permission details…"
-            }),
+/// Draws material from the shared review and records the version shown.
+fn review(
+    entry: &Entry,
+    review: Option<&Review>,
+    width: Pixels,
+    view: &WorkspaceView,
+    cx: &Context<WorkspaceView>,
+) -> (Div, Option<Presented>, bool) {
+    let (content, presented, scroll_pending) = match review {
+        Some(review) => {
+            let paint = permission::scroll::ReviewPaint::default();
+            let scroll = entry.review_scroll.open(review.version());
+            let scroll_pending = !scroll.exposure().shown;
+            let target::Drawn { body, form, toggle } = target::review(
+                &review.details,
+                &entry.key.thread,
+                &entry.key.permission,
+                target::Layout {
+                    expanded: entry.expanded,
+                    scroll: Some(scroll.clone()),
+                    width,
+                    deck: false,
+                    paint: paint.clone(),
+                },
+                cx,
+            );
+            let whole = form != Fit::Line;
+            let fits = whole && !scroll_pending;
+            let presentation = Presentation::new(whole, fits && entry.review_visible.get());
+            let presented = review.present(
+                entry.presented.get(),
+                presentation,
+                cx.background_executor().now(),
+            );
+            entry.presented.set(presented);
+            (
+                div()
+                    .on_children_prepainted(track_review(entry, scroll, paint))
+                    .child(body.children(toggle)),
+                presented,
+                scroll_pending,
+            )
+        }
+        None => {
+            entry.presented.set(None);
+            entry.review_visible.set(false);
+            (
+                div().text_size(typography::SMALL.size).child(
+                    if view.attention_review_loading(&entry.key) {
+                        "Loading permission details…"
+                    } else {
+                        "Open the thread to review this request."
+                    },
+                ),
+                None,
+                false,
+            )
+        }
     };
-    v_flex()
+    let review = v_flex()
         .pl(icon::XS + space::SM)
         .gap(space::XS)
-        .children(entry.review.owner().map(|owner| {
-            div()
-                .text_size(typography::SMALL.size)
-                .child(format!("Requested by {owner}"))
-        }))
-        .child(content)
+        .child(content);
+    (review, presented, scroll_pending)
+}
+
+fn track_review(
+    entry: &Entry,
+    scroll: permission::scroll::OpenReview,
+    paint: permission::scroll::ReviewPaint,
+) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    let drawn = entry.presented.clone();
+    let visible = entry.review_visible.clone();
+    move |children, window, cx| {
+        let exposure = scroll.exposure();
+        let shortened = paint.shortened() || exposure.shortened;
+        let all_visible = !shortened
+            && exposure.shown
+            && paint.ready()
+            && children
+                .first()
+                .is_some_and(|bounds| fit::inside(*bounds, window.content_mask().bounds));
+        let shown = drawn.get();
+        let updated = shown.map(|drawn| {
+            let next = drawn.with_review(!shortened, all_visible, cx.background_executor().now());
+            if let Some(since) = exposure.since
+                && next.ready_at().is_some_and(|at| at < since + SETTLING_TIME)
+            {
+                next.moved(since)
+            } else {
+                next
+            }
+        });
+        if visible.replace(all_visible) != all_visible || updated != shown {
+            drawn.set(updated);
+            window.request_animation_frame();
+        }
+    }
+}
+
+fn choice_placement(
+    entry: &Entry,
+) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    let shown = entry.presented.clone();
+    let since = entry.shown.clone();
+    placement::track(entry.answer_bounds.clone(), move |now| {
+        let started = since.get().is_some_and(|time| time != now);
+        if started {
+            since.set(Some(now));
+        }
+        placement::restart(shown.get(), now, |moved| shown.set(Some(moved))) || started
+    })
 }

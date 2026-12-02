@@ -1,10 +1,11 @@
 //! The two shell-wide messages: list failure and the dismissible notice.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
 use gpui_kit::*;
 
 use super::super::WorkspaceView;
+use crate::surface::texture_button::{self, Dress, Scale, Tone};
 use crate::surface::{IconButton, TextureCard, banner};
 use crate::theme;
 use crate::theme::scale::{border, control, icon, radius, space, typography};
@@ -69,13 +70,14 @@ impl WorkspaceView {
         let retrying = self.pending_list.is_some();
         let retry = Button::new("retry-list")
             .small()
-            .secondary()
             .label(if retrying { "Retrying…" } else { "Retry" })
             .disabled(retrying)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.refresh_threads();
                 cx.notify();
             }));
+        let dress = Dress::new(Tone::Raised, Scale::Small).unavailable(retrying);
+        let retry = texture_button::adopt_dressed("retry-list", retry, dress, radius::SM, cx);
         Some(
             banner(
                 message(

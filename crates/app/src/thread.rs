@@ -18,11 +18,16 @@ use crate::permission_mode::ModeChange;
 pub(crate) mod activity;
 pub(crate) mod answer;
 pub(crate) mod delegation;
+pub(crate) mod model_choice;
 pub(crate) mod native;
 mod permissions;
 pub(crate) mod questions;
 pub(crate) mod replay;
+pub(crate) mod retry;
+mod text_items;
+pub(crate) mod tool_review;
 mod tools;
+pub(crate) mod turn_metadata;
 
 /// One thing shown in the conversation, in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +78,8 @@ pub(crate) enum Item {
     HistoryNotice(replay::HistoryNotice),
     TurnEnd {
         reason: StopReason,
+        /// The cause of a failure, when the engine identified it.
+        failure: Option<avcode_events::TurnFailure>,
         detail: Option<String>,
         stop_origin: Option<avcode_events::StopOrigin>,
     },
@@ -96,13 +103,27 @@ pub(crate) enum Applied {
 pub(crate) struct Thread {
     id: ThreadId,
     last_seq: Option<Seq>,
+    permission_gap: Option<Seq>,
     items: Vec<Item>,
     item_sequences: Vec<Seq>,
     model: Option<String>,
+    models: model_choice::ModelState,
     has_saved_mode: bool,
     pub(crate) timeline: activity::Timeline,
     pub(crate) answers: answer::Answers,
+    message_items: text_items::TextItems,
+    thought_items: text_items::TextItems,
+    changed_text: Vec<usize>,
+    /// The first answer row a correction changed, reflowed when the changed
+    /// rows are taken.
+    reflow_from: Option<usize>,
+    /// How many times each row's text was replaced rather than extended.
+    revisions: HashMap<usize, usize>,
     pending: BTreeSet<usize>,
+    decisions: std::cell::OnceCell<questions::Decisions>,
+    permission_revision: Option<Seq>,
+    #[cfg(feature = "snapshots")]
+    decision_records_inspected: std::cell::Cell<usize>,
     tool_calls: HashMap<ToolCallId, usize>,
     early_updates: HashMap<ToolCallId, ToolCallUpdate>,
     permissions: HashMap<PermissionId, usize>,
@@ -113,7 +134,12 @@ pub(crate) struct Thread {
     pub(crate) native: native::NativeTimelines,
     plan: Option<usize>,
     turn_start: Option<usize>,
+    turns: turn_metadata::Turns,
     usage: Option<Usage>,
+    /// The open turn has had no word from the harness for a while.
+    stalled: bool,
+    /// The account's usage windows as last reported in this thread's log.
+    usage_limits: Option<avcode_events::UsageLimits>,
     mode: ModeChange,
     waiting_mode: Option<PermissionMode>,
 }
@@ -123,13 +149,24 @@ impl Thread {
         Self {
             id,
             last_seq: None,
+            permission_gap: None,
             items: Vec::new(),
             item_sequences: Vec::new(),
             model: None,
+            models: model_choice::ModelState::default(),
             has_saved_mode: false,
             timeline: activity::Timeline::default(),
             answers: answer::Answers::default(),
+            message_items: text_items::TextItems::default(),
+            thought_items: text_items::TextItems::default(),
+            changed_text: Vec::new(),
+            reflow_from: None,
+            revisions: HashMap::new(),
             pending: BTreeSet::new(),
+            decisions: Default::default(),
+            permission_revision: None,
+            #[cfg(feature = "snapshots")]
+            decision_records_inspected: Default::default(),
             tool_calls: HashMap::new(),
             early_updates: HashMap::new(),
             permissions: HashMap::new(),
@@ -140,7 +177,10 @@ impl Thread {
             wake_items: HashMap::new(),
             plan: None,
             turn_start: None,
+            turns: turn_metadata::Turns::default(),
             usage: None,
+            stalled: false,
+            usage_limits: None,
             mode: ModeChange::default(),
             waiting_mode: None,
         }
@@ -156,6 +196,17 @@ impl Thread {
 
     pub(crate) fn turn_running(&self) -> bool {
         self.turn_start.is_some()
+    }
+
+    /// The usage windows last reported in this thread, saved or live; the
+    /// reader judges by their reset times whether they still hold.
+    pub(crate) fn usage_limits(&self) -> Option<&avcode_events::UsageLimits> {
+        self.usage_limits.as_ref()
+    }
+
+    /// Whether the open turn has had no word from the harness for a while.
+    pub(crate) fn stalled(&self) -> bool {
+        self.stalled && self.turn_running()
     }
 
     pub(crate) fn in_running_turn(&self, index: usize) -> bool {
@@ -204,6 +255,11 @@ impl Thread {
         self.model.as_deref().filter(|model| !model.is_empty())
     }
 
+    /// The model choice, the reported level and the latest refusal.
+    pub(crate) fn models(&self) -> &model_choice::ModelState {
+        &self.models
+    }
+
     pub(crate) fn has_saved_mode(&self) -> bool {
         self.has_saved_mode
     }
@@ -229,6 +285,18 @@ impl Thread {
             };
         }
         self.last_seq = Some(entry.seq);
+        if matches!(
+            entry.event,
+            ThreadEvent::Unknown
+                | ThreadEvent::LogEntryUnreadable
+                | ThreadEvent::LogEntryTooLarge { .. }
+                | ThreadEvent::HarnessSessionReset
+        ) || matches!(&entry.event,
+            ThreadEvent::NativeSubagentEntry { id, item: avcode_events::NativeSubagentItem::Unknown, .. }
+                | ThreadEvent::NativeTimelineGap { id, .. } if id.is_empty()
+        ) {
+            self.permission_gap = Some(entry.seq);
+        }
         let changed = self.apply_timed(&entry.event, entry.time_ms);
         self.item_sequences.resize(self.items.len(), entry.seq);
         self.update_native_placement(&entry.event);
@@ -237,15 +305,26 @@ impl Thread {
 
     fn apply_timed(&mut self, event: &ThreadEvent, time: u64) -> Applied {
         if event.opens_turn() {
+            self.turns.open(Some(time));
             if matches!(event, ThreadEvent::UserMessage { .. }) {
                 self.timeline.start(self.items.len(), time);
             } else {
                 self.timeline.start_engine(time);
             }
             self.answers.settle();
+            self.message_items = text_items::TextItems::default();
+            self.thought_items = text_items::TextItems::default();
+            self.models.turn_opened();
+        }
+        if matches!(event, ThreadEvent::ModelChoiceChanged { .. }) {
+            self.turns.forget_model_choice();
+        }
+        if self.models.apply(event).is_some() {
+            return Applied::Other;
         }
         let applied = self
-            .apply_native(event, time)
+            .apply_text(event)
+            .or_else(|| self.apply_native(event, time))
             .or_else(|| self.apply_question(event))
             .or_else(|| self.apply_delegation(event, time))
             .unwrap_or_else(|| self.apply_event(event));
@@ -259,6 +338,7 @@ impl Thread {
     }
 
     pub(crate) fn settle_turn(&mut self, reason: StopReason, detail: Option<&str>, time: u64) {
+        self.turns.close(time);
         self.turn_start = None;
         self.settle_native_permissions();
         self.settle_permissions();
@@ -266,30 +346,16 @@ impl Thread {
         self.timeline.settle(time, &self.items, &self.native);
         self.early_updates.clear();
         self.answers.settle();
+        self.message_items = text_items::TextItems::default();
+        self.thought_items = text_items::TextItems::default();
     }
 
     fn apply_event(&mut self, event: &ThreadEvent) -> Applied {
         match event {
             ThreadEvent::UserMessage { text } => self.open_turn(Item::User { text: text.clone() }),
-            ThreadEvent::MessageChunk { text } => match self.items.last_mut() {
-                Some(Item::Message { text: message }) => {
-                    message.push_str(text);
-                    Applied::Changed(self.items.len() - 1)
-                }
-                _ => {
-                    self.answers.record(self.items.len(), &self.items);
-                    self.push(Item::Message { text: text.clone() })
-                }
-            },
-            ThreadEvent::ThoughtChunk { text } => match self.items.last_mut() {
-                Some(Item::Thought { text: thought }) => {
-                    thought.push_str(text);
-                    Applied::Changed(self.items.len() - 1)
-                }
-                _ => self.push(Item::Thought { text: text.clone() }),
-            },
             ThreadEvent::ToolCall(call) => self.announce_tool(call),
             ThreadEvent::ToolCallUpdate(update) => self.update_tool(update),
+            ThreadEvent::ProposedPlanChunk { id, text } => self.append_proposed_plan(id, text),
             ThreadEvent::PermissionRequest {
                 id,
                 tool_call,
@@ -323,14 +389,22 @@ impl Thread {
                     self.push(Item::Plan(entries.clone()))
                 }
             }
-            ThreadEvent::Usage(usage) => {
-                self.usage = Some(usage.clone());
-                Applied::Other
-            }
+            ThreadEvent::Usage(_)
+            | ThreadEvent::UsageLimits(_)
+            | ThreadEvent::TurnProgress { .. } => self.apply_report(event),
             ThreadEvent::ThreadModelReported { model } => {
                 self.model = Some(model.clone());
-                Applied::Other
+                self.turns
+                    .report_model(Some(model))
+                    .map_or(Applied::Other, Applied::Changed)
             }
+            ThreadEvent::TurnContext {
+                working_directory,
+                model,
+            } => self
+                .turns
+                .context(working_directory.as_deref(), model.as_deref())
+                .map_or(Applied::Other, Applied::Changed),
             ThreadEvent::LogEntryUnreadable => {
                 self.answers.settle();
                 self.push(Item::HistoryNotice(replay::HistoryNotice::Unreadable))
@@ -341,31 +415,64 @@ impl Thread {
                     *original_bytes,
                 )))
             }
-            ThreadEvent::HarnessSessionReset => self.push(Item::HarnessSessionReset),
+            ThreadEvent::HarnessSessionReset => {
+                self.turns.report_model(None);
+                self.push(Item::HarnessSessionReset)
+            }
             ThreadEvent::ToolServerUnavailable => self.push(Item::ToolServerUnavailable),
             ThreadEvent::ToolServerPermissionAllowed { tool } => {
                 self.push(Item::ToolServerPermissionAllowed(tool.clone()))
             }
             ThreadEvent::WorkingFolderRebound { working_directory } => {
+                self.turns.rebind(working_directory);
                 self.push(Item::WorkingFolderRebound(working_directory.clone()))
             }
             ThreadEvent::TurnEnd {
                 reason,
+                failure,
                 detail,
                 stop_origin,
             } => {
                 self.turn_start = None;
-                if *reason == StopReason::Completed && detail.is_none() {
+                self.stalled = false;
+                // A quiet completed end adds no row, unless the turn said
+                // nothing at all after the person's message.
+                if *reason == StopReason::Completed
+                    && detail.is_none()
+                    && !matches!(self.items.last(), Some(Item::User { .. }))
+                {
                     return Applied::Other;
                 }
                 self.push(Item::TurnEnd {
                     reason: *reason,
+                    failure: *failure,
                     detail: detail.clone(),
                     stop_origin: *stop_origin,
                 })
             }
             _ => Applied::Skipped,
         }
+    }
+
+    /// Reports that change no row: usage, usage limits, a quiet turn.
+    fn apply_report(&mut self, event: &ThreadEvent) -> Applied {
+        match event {
+            ThreadEvent::Usage(usage) => self.usage = Some(usage.clone()),
+            ThreadEvent::UsageLimits(limits) => self.usage_limits = Some(limits.clone()),
+            ThreadEvent::TurnProgress { stalled } => {
+                self.stalled = *stalled && self.turn_running();
+            }
+            _ => {}
+        }
+        Applied::Other
+    }
+
+    pub(crate) fn reply_metadata(&self, item: usize) -> Option<&turn_metadata::ReplyMetadata> {
+        self.turns.get(item)
+    }
+
+    pub(crate) fn first_reply_of_active_turn(&self) -> Option<usize> {
+        self.turns.first_reply()
     }
 
     fn open_turn(&mut self, item: Item) -> Applied {
@@ -379,6 +486,7 @@ impl Thread {
         self.turn_start = Some(self.items.len());
         self.plan = None;
         self.usage = None;
+        self.stalled = false;
         self.push(item)
     }
 
@@ -392,5 +500,7 @@ impl Thread {
 mod order_tests;
 #[cfg(test)]
 mod permission_tests;
+#[cfg(test)]
+mod retained_output_tests;
 #[cfg(test)]
 mod tests;

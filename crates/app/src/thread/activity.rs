@@ -51,6 +51,16 @@ impl Timeline {
         self.starts.get(&item).copied()
     }
 
+    /// The time to draw above prompt `item`: only where the day changed or
+    /// more than an hour passed since the turn before (never above the
+    /// first), with that previous time.
+    pub(crate) fn rule(&self, item: usize) -> Option<(u64, u64)> {
+        let at = self.time(item)?;
+        let position = self.prompts.iter().position(|&prompt| prompt == item)?;
+        let before = self.time(*self.prompts.get(position.checked_sub(1)?)?)?;
+        crate::conversation::turn::needs_rule(before, at).then_some((before, at))
+    }
+
     pub(crate) fn prompts(&self) -> &[usize] {
         &self.prompts
     }

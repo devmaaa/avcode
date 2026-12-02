@@ -16,9 +16,11 @@ use crate::composer::{
     submission::{Stop, Submission},
 };
 use crate::conversation::position::Position;
-use crate::thread::{Applied, Thread};
+use crate::thread::{Applied, Item, Thread};
 use crate::{rejection, theme};
 
+pub(crate) mod copy_notice;
+mod permissions;
 mod replay;
 pub(crate) use replay::PageKind;
 mod submission;
@@ -34,13 +36,24 @@ pub(crate) struct ThreadTab {
     pub(crate) draft: SharedString,
     pub(crate) draft_cursor: Option<crate::composer::editors::Cursor>,
     pub(crate) draft_limit_notice: bool,
+    /// Return was pressed while a turn ran; the composer says why nothing
+    /// was sent for as long as that turn runs.
+    pub(crate) return_while_running: bool,
     pub(crate) native: Option<crate::conversation::native::Open>,
     pub(crate) submission: Submission,
     pub(crate) stop: Stop,
     pub(crate) opening: bool,
     pub(crate) notice: Option<SharedString>,
+    /// What Copy thread is doing or did, apart from the composer's notices.
+    pub(crate) copy_status: Option<copy_notice::CopyNotice>,
     pub(crate) replay: Replay,
     pub(crate) history: replay::History,
+    pub(crate) tool_review: Rc<RefCell<crate::thread::tool_review::ToolReview>>,
+    /// The withheld input of waiting requests, read back for review.
+    pub(crate) permission_inputs: std::collections::HashMap<
+        avcode_events::PermissionId,
+        crate::permission::full_input::FullInput,
+    >,
     dirty: BTreeSet<usize>,
     save_failed: bool,
     engine_gone: bool,
@@ -72,14 +85,18 @@ impl ThreadTab {
             draft: SharedString::default(),
             draft_cursor: None,
             draft_limit_notice: false,
+            return_while_running: false,
             native: None,
             submission: Submission::default(),
             stop: Stop::default(),
             opening: false,
             notice: None,
+            copy_status: None,
             dirty: BTreeSet::new(),
             replay: Replay::Ready,
             history: replay::History::default(),
+            tool_review: Rc::default(),
+            permission_inputs: std::collections::HashMap::new(),
             save_failed: false,
             engine_gone: false,
             seed_turns: 1..=seed_turns,
@@ -127,44 +144,31 @@ impl ThreadTab {
         {
             return false;
         }
-        let settled = matches!(entry.event, ThreadEvent::TurnEnd { .. }).then(|| {
-            let copy = self.copy.borrow();
-            if let Some(open) = &mut self.native {
-                open.note_turn_end(&copy);
-            }
-            let pending = copy.pending();
-            let native = copy
-                .pending()
-                .filter_map(|index| match &copy.items()[index] {
-                    crate::thread::Item::Permission {
-                        subagent: Some(owner),
-                        ..
-                    } => copy.native.slot(owner),
-                    _ => None,
-                });
-            copy.timeline
-                .active_group()
-                .into_iter()
-                .chain(pending)
-                .chain(native)
-                .collect::<Vec<_>>()
-        });
-        let applied = self.copy.borrow_mut().apply(entry);
+        let settled =
+            matches!(entry.event, ThreadEvent::TurnEnd { .. }).then(|| self.settling_items());
+        let applied = self.apply_to_copy(entry);
         let recovered = !matches!(applied, Applied::Gap { .. }) && self.clear_save_failure();
         match applied {
             Applied::Changed(index) => {
                 self.dirty.insert(index);
                 self.dirty
                     .extend(self.copy.borrow().permissions_changed_by(index));
+                // Text that grows or is replaced is counted again once
+                // per batch, when the text settles.
                 if matches!(
                     entry.event,
-                    ThreadEvent::MessageChunk { .. } | ThreadEvent::ThoughtChunk { .. }
+                    ThreadEvent::MessageChunk { .. }
+                        | ThreadEvent::ThoughtChunk { .. }
+                        | ThreadEvent::ProposedPlanChunk { .. }
+                        | ThreadEvent::MessageCorrected { .. }
+                        | ThreadEvent::ThoughtCorrected { .. }
+                        | ThreadEvent::ModelRefusalRetried { .. }
                 ) {
                     self.conversation.search.defer_streamed(index);
                 } else {
                     self.conversation
                         .search
-                        .update_item(index, &self.copy.borrow().items()[index]);
+                        .update_item(index, &self.copy.borrow());
                 }
                 if matches!(entry.event, ThreadEvent::MessageChunk { .. })
                     && !self.list.is_following_tail()
@@ -197,6 +201,9 @@ impl ThreadTab {
             ThreadEvent::UserMessage { .. } => {
                 self.submission.finish_seed();
                 self.notice = None;
+                self.copy_status = self
+                    .copy_status
+                    .and_then(copy_notice::CopyNotice::after_prompt);
                 self.save_failed = false;
                 self.recall = Recall::default();
             }
@@ -204,18 +211,48 @@ impl ThreadTab {
                 reason: StopReason::Completed,
                 ..
             } => {
+                // The turn the person was told about is over.
+                self.return_while_running = false;
                 self.opening = false;
                 if let Some(command) = self.prepare_seed() {
                     send(command);
                 }
             }
             ThreadEvent::TurnEnd { .. } => {
+                self.return_while_running = false;
                 self.opening = false;
                 self.stop_seeding();
             }
             _ => {}
         }
         true
+    }
+
+    fn apply_to_copy(&mut self, entry: &ThreadLogEntry) -> Applied {
+        self.copy.borrow_mut().apply(entry)
+    }
+
+    fn settling_items(&mut self) -> Vec<usize> {
+        let copy = self.copy.borrow();
+        if let Some(open) = &mut self.native {
+            open.note_turn_end(&copy);
+        }
+        let native = copy
+            .pending()
+            .filter_map(|index| match &copy.items()[index] {
+                Item::Permission {
+                    subagent: Some(owner),
+                    ..
+                } => copy.native.slot(owner),
+                _ => None,
+            });
+        copy.timeline
+            .active_group()
+            .into_iter()
+            .chain(copy.pending())
+            .chain(native)
+            .chain(copy.first_reply_of_active_turn())
+            .collect()
     }
 
     pub(crate) fn stop_seeding(&mut self) {
@@ -255,7 +292,7 @@ impl ThreadTab {
         self.dirty
             .extend(copy.items().iter().enumerate().filter_map(|(index, item)| {
                 (copy.in_running_turn(index)
-                    && matches!(item, crate::thread::Item::Permission { outcome: None, .. }))
+                    && matches!(item, Item::Permission { outcome: None, .. }))
                 .then_some(index)
             }));
         drop(copy);
@@ -282,10 +319,47 @@ impl ThreadTab {
         !self.dirty.is_empty() || self.list.item_count() != self.copy.borrow().timeline.rows().len()
     }
 
+    /// Settles the text a batch changed, once: reflows the answers a
+    /// correction changed, marks every changed row for drawing, and counts
+    /// each for Find once.
     pub(crate) fn flush_streamed_search(&mut self) {
-        self.conversation
-            .search
-            .flush_streamed(self.copy.borrow().items());
+        let changed = self.copy.borrow_mut().take_changed_text();
+        for index in changed.root {
+            self.dirty.insert(index);
+            self.conversation.search.defer_streamed(index);
+        }
+        {
+            let copy = self.copy.borrow();
+            self.dirty.extend(
+                changed
+                    .native
+                    .iter()
+                    .filter_map(|(id, _)| copy.native.slot(id)),
+            );
+        }
+        if let Some(open) = &mut self.native {
+            open.note_text(&changed.native);
+        }
+        self.conversation.search.flush_streamed(&self.copy.borrow());
+    }
+
+    /// Remeasures the row of the tool whose saved content at `seq` was
+    /// loaded or let go, in the thread's list and in an open native
+    /// subagent's list: one row each, found by the saved entry.
+    pub(crate) fn remeasure_tool_review(&self, seq: avcode_events::Seq) {
+        let copy = self.copy.borrow();
+        if let Some(row) = copy
+            .saved_content_item(seq)
+            .and_then(|index| copy.timeline.row(index))
+        {
+            self.list.remeasure_items(row..row + 1);
+        }
+        if let Some(open) = &self.native
+            && let Some(agent) = copy.native.get(&open.id)
+            && let Some(index) = agent.timeline.saved_content_item(seq)
+        {
+            open.remeasure(&agent.timeline, index);
+        }
     }
 
     pub(crate) fn sync_list(&mut self) {
@@ -313,3 +387,9 @@ impl ThreadTab {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod permission_tests;
+
+#[cfg(test)]
+mod correction_tests;

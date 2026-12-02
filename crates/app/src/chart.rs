@@ -79,6 +79,7 @@ mod table;
 mod view;
 
 use gpui_kit::base::text::MarkdownExtensions;
+pub(crate) use view::drawn_text;
 
 /// Register chart parsing and rendering onto a `TextView`'s `MarkdownExtensions`.
 ///

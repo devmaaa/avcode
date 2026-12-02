@@ -55,7 +55,15 @@ impl WorkspaceView {
                     .permission_focus
                     .contains_focused(window, cx) =>
             {
-                self.focus_input(window, cx);
+                // From the deck's front card, Esc tucks the deck and gives
+                // the keyboard to the composer, where the draft waits.
+                if self.tabs[index].native.is_none()
+                    && super::super::permissions::selected_decision(&self.tabs[index]).is_some()
+                {
+                    self.tuck_deck(window, cx);
+                } else {
+                    self.focus_input(window, cx);
+                }
                 true
             }
             "escape" if base::TextSelection::has_selection(window, cx) => {

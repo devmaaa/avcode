@@ -68,7 +68,13 @@ pub(in crate::conversation) fn engine_message(
                             .child("· avcode"),
                     ),
             )
-            .child(folded_text(&body, label, expanded, row.disclosure(), cx))
+            .child(folded_text(
+                &body,
+                label,
+                expanded,
+                (("disclose", row.index).into(), row.disclosure()),
+                cx,
+            ))
             .children(wake_state(row, source).map(|state| note::body(cx).child(state))),
     )
 }
@@ -96,7 +102,7 @@ fn result_section(result: &serde_json::Value) -> Option<String> {
         "completed" => "Done",
         "failed" => "Failed",
         "cancelled" => "Cancelled",
-        "interrupted" => "Stopped",
+        "interrupted" => "Interrupted",
         _ => "Ended",
     };
     let mut section = format!("{title} · {status}");

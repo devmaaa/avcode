@@ -203,22 +203,27 @@ pub(crate) fn card_footer() -> Div {
         .gap(space::SM)
 }
 
-/// Two-tone etched hairline separator between sections of a [`TextureCard`].
+/// Two-tone etched separator between sections of a surface.
 ///
-/// Draws a 1-device-pixel dark seam directly over a 1-device-pixel highlight,
-/// giving a quiet physical groove in both light and dark themes.
+/// Draws a one-point dark seam directly over a one-point highlight, as Cult
+/// UI's separator does: a pair of device-pixel lines is too faint to read as
+/// a groove.
 #[must_use]
-pub(crate) fn etched_separator(window: &Window, cx: &App) -> Div {
+pub(crate) fn etched_separator(cx: &App) -> Div {
     let palette = Palette::of(cx);
-    let hairline = border::hairline(window.scale_factor());
     v_flex()
         .w_full()
         .flex_none()
-        .child(div().w_full().h(hairline).bg(palette.surface.separator_top))
         .child(
             div()
                 .w_full()
-                .h(hairline)
+                .h(border::ETCHED_LINE)
+                .bg(palette.surface.separator_top),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(border::ETCHED_LINE)
                 .bg(palette.surface.separator_bottom),
         )
 }
@@ -229,7 +234,42 @@ pub(crate) fn etched_separator(window: &Window, cx: &App) -> Div {
 pub(crate) struct EtchedSeparator;
 
 impl RenderOnce for EtchedSeparator {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        etched_separator(window, cx)
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        etched_separator(cx)
+    }
+}
+
+/// Vertical two-tone etched separator between side-by-side panes (sidebar rail,
+/// Constructor Shelf columns, Settings modal navigation).
+#[must_use]
+pub(crate) fn etched_separator_vertical(cx: &App) -> Div {
+    let palette = Palette::of(cx);
+    // The rail is cut into the window's canvas, not into the sidebar's
+    // chassis, so its groove reads the same along the whole window.
+    h_flex()
+        .h_full()
+        .flex_none()
+        .bg(palette.surface.window.background)
+        .child(
+            div()
+                .h_full()
+                .w(border::ETCHED_LINE)
+                .bg(palette.surface.separator_top),
+        )
+        .child(
+            div()
+                .h_full()
+                .w(border::ETCHED_LINE)
+                .bg(palette.surface.separator_bottom),
+        )
+}
+
+/// [`etched_separator_vertical`] as an element.
+#[derive(IntoElement)]
+pub(crate) struct EtchedSeparatorVertical;
+
+impl RenderOnce for EtchedSeparatorVertical {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        etched_separator_vertical(cx)
     }
 }

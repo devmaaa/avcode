@@ -74,7 +74,6 @@ impl WorkspaceView {
         let form = self.questions.get(&tab.info.id, id)?;
         let copy = tab.copy.borrow();
         let request = copy.pending_question(id)?;
-        let queue = copy.pending_decisions();
         let owner = request.subagent.as_ref().map(|owner| {
             copy.native
                 .get(owner)
@@ -95,8 +94,8 @@ impl WorkspaceView {
                     ),
                 request,
                 owner,
-                count: queue.len(),
-                page: queue.iter().position(|pending| pending == &key.id)?,
+                count: copy.decision_order(true).len(),
+                page: copy.decision_position(true, &key.id)?,
                 step: form.page,
                 fields: &form.fields,
                 actions: &form.actions,
@@ -105,18 +104,22 @@ impl WorkspaceView {
                 ready: self.can_send_question(since, cx),
                 complete: form.complete(request, cx),
                 notice: form.delivery.notice(),
-                height: window.viewport_size().height,
+                field_room: tab.conversation.deck_frame.borrow().room,
                 focused: window.focused(cx),
+                deck: tab.conversation.deck_frame.borrow().deck,
+                key_caps: tab.conversation.deck_frame.borrow().key_caps,
             },
             cx,
         ))
     }
 
     fn can_send_question(&self, since: Instant, cx: &App) -> bool {
+        let now = cx.background_executor().now();
         !self.conversation.disconnected
             && self.menu.is_none()
             && !self.shell_captures_text()
-            && cx.background_executor().now().duration_since(since) >= SETTLING_TIME
+            && !self.dock.measured.settling(now)
+            && now.saturating_duration_since(since) >= SETTLING_TIME
     }
 
     pub(crate) fn submit_question(
@@ -132,10 +135,7 @@ impl WorkspaceView {
         if &shown.thread != thread
             || !matches!(&shown.id, DecisionId::Question(current) if current == id)
             || !self.can_send_question(since, cx)
-            || self
-                .active_index()
-                .and_then(|index| super::permissions::selected_decision(&self.tabs[index]))
-                != Some(DecisionId::Question(id.clone()))
+            || !self.decision_is_front(shown)
         {
             return;
         }
@@ -230,6 +230,7 @@ impl WorkspaceView {
         if resolved
             || &shown.thread != thread
             || !matches!(&shown.id, DecisionId::Question(current) if current == id)
+            || !self.decision_is_front(shown)
         {
             return None;
         }

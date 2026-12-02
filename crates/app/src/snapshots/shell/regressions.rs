@@ -175,11 +175,16 @@ fn active_turn_controls() -> Result<()> {
         })
     };
     fixture.wait("a permission request", running)?;
-    if !fixture.update(|view, window, cx| view.snapshot_composer_focused(window, cx))?
-        || fixture.read(crate::view::WorkspaceView::allow_quit)
-    {
+    fixture.frame()?;
+    // The request takes the composer's place, and the keyboard with it.
+    let card_focused = fixture.window(|window, _| {
+        window
+            .try_find("permission-decision")
+            .is_some_and(|card| card.focused() == Some(true))
+    })?;
+    if !card_focused || fixture.read(crate::view::WorkspaceView::allow_quit) {
         return Err(
-            "sending did not focus the composer or protect the running turn from quit".into(),
+            "the front card did not take focus or protect the running turn from quit".into(),
         );
     }
     let child = fixture.start("permission", Some(parent.clone()))?;
@@ -294,6 +299,7 @@ fn unopened_events(fixture: &mut Fixture, selected: &ThreadId, id: &ThreadId) ->
                         seq: Seq(2),
                         time_ms: BASE_TIME,
                         event: ThreadEvent::TurnEnd {
+                            failure: None,
                             stop_origin: None,
                             reason: avcode_events::StopReason::Completed,
                             detail: None,

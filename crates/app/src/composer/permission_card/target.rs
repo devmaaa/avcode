@@ -1,122 +1,187 @@
 //! The exact command, path or host a permission request is about, composed
-//! as one block: a sunken well nested in the card with the input (its head
-//! and tail when it is long, the hidden count between them), a footer inside
-//! the well with the harness's own title and the way to the full input, and
-//! the grant's scope and folder under it.
+//! as one block: a sunken well nested in the card with the input, a footer
+//! inside the well with the harness's own title and the way to the full
+//! input, and the grant's scope and folder under it.
+//!
+//! The well takes one of three forms (`composer::deck::fit`): all of the
+//! input at its natural height, when its wrapped lines fit the card's room;
+//! one line of it cut with an ellipsis, when they do not; or the full
+//! review the person opened, which may scroll. An expanded review counts
+//! as showing all of it once the scroll box exposes its end.
 
 use avcode_events::{PermissionId, ThreadId};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::base::TestTextExt as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::preview::{Preview, preview};
+use crate::composer::deck::fit::{self, Fit};
 use crate::markdown;
-use crate::permission::ReviewDetails;
-use crate::surface::{EtchedSeparator, TextureCard};
-use crate::theme::scale::{column, control, space, typography};
-use crate::theme::tokens::Palette;
+use crate::permission::allow_rule::{Blocked, Presented};
+use crate::permission::scroll::{OpenReview, ReviewPaint};
+use crate::permission::{LaunchContext, ReviewDetails};
+use crate::surface::texture_button::{self, Tone};
+use crate::surface::{Edge, EdgeOf as _};
+use crate::theme::scale::{column, radius, request_card, space, typography};
+use crate::theme::tokens::{Palette, shadow};
 use crate::tool_card::contained_scroll;
 use crate::view::WorkspaceView;
 
-#[derive(Clone, Copy)]
 pub(crate) struct Layout {
     pub(crate) expanded: bool,
+    pub(crate) scroll: Option<OpenReview>,
+    pub(crate) deck: bool,
+    pub(crate) paint: ReviewPaint,
     /// The well's width after the surrounding card and column insets.
     pub(crate) width: Pixels,
 }
 
+impl Layout {
+    pub(super) fn line_height(&self) -> Pixels {
+        if self.deck {
+            typography::BODY.line_height
+        } else {
+            typography::CODE_SMALL.line_height
+        }
+    }
+}
+
+pub(crate) struct Drawn {
+    pub(crate) body: Div,
+    pub(crate) form: Fit,
+    pub(crate) toggle: Option<AnyElement>,
+}
+
+impl Drawn {
+    pub(super) fn new(
+        body: Div,
+        form: Fit,
+        toggle: Option<AnyElement>,
+        layout: Layout,
+        room: Pixels,
+    ) -> Self {
+        let body = v_flex().w_full().child(WellBody {
+            body,
+            scroll: layout.scroll.filter(|_| !layout.deck),
+            room,
+            paint: layout.paint,
+        });
+        Self { body, form, toggle }
+    }
+}
+
+/// The review's room where the surface does not measure its own: six
+/// lines and a half again.
+pub(crate) fn default_room() -> Pixels {
+    column::target_max() * 1.5
+}
+
+/// The review, and whether all of it is on screen: drawn whole at its
+/// natural height, or opened in full by the person.
 pub(crate) fn review(
     details: &ReviewDetails,
     thread: &ThreadId,
     id: &PermissionId,
     layout: Layout,
     cx: &Context<WorkspaceView>,
-) -> Div {
-    let theme = base::Theme::global(cx);
-    let font_tokens = &theme.tokens.typography;
-    let mut wrapper = cx
-        .text_system()
-        .line_wrapper(font(font_tokens.mono.clone()), font_tokens.mono_md.size);
-    let width = (layout.width - space::SM * 2.).max(typography::CODE.size);
-    let mut shorten = |text| {
-        preview(text, |line, starts| {
-            starts.extend(
-                wrapper
-                    .wrap_line(
-                        &[LineFragment::Text { text: line }],
-                        width,
-                        IndentAdjustment::NoIndent,
-                    )
-                    .map(|boundary| boundary.ix),
-            );
-        })
-    };
-    let target = [details.target.as_str()];
-    let (target, target_short) = block(
-        "permission-details",
-        &target,
-        layout.expanded,
-        &mut shorten,
-        cx,
-    );
-    let input: Vec<_> = details.input.iter().map(String::as_str).collect();
-    let (input, input_short) = block(
-        "permission-full-input",
-        &input,
-        layout.expanded,
-        &mut shorten,
-        cx,
-    );
-    let has_input = !details.input.is_empty();
-    let body = v_flex()
-        .px(space::SM)
-        .py(space::XS)
-        .child(target)
-        .when(has_input, |body| {
-            body.child(
-                div()
-                    .pt(space::XS)
-                    .text_size(typography::SMALL.size)
-                    .line_height(typography::SMALL.line_height)
-                    .text_color(Palette::of(cx).text.muted)
-                    .child("Full input from the harness"),
-            )
-            .child(input)
-        });
-    let footer = footer(
-        details,
-        target_short || input_short,
-        thread,
-        id,
-        layout.expanded,
-        cx,
-    );
-    let well = v_flex()
-        .w_full()
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "permission-well-{thread}-{}",
-                    id.0
-                )))
-                .child(WellBody {
-                    body,
-                    has_input,
-                    expanded: layout.expanded,
-                }),
+) -> Drawn {
+    review_in(details, (thread, id), layout, default_room(), cx)
+}
+
+/// The review in `room`, and the form it was drawn in.
+pub(crate) fn review_in(
+    details: &ReviewDetails,
+    (thread, id): (&ThreadId, &PermissionId),
+    layout: Layout,
+    room: Pixels,
+    cx: &Context<WorkspaceView>,
+) -> Drawn {
+    let width = (layout.width - request_card::WELL_X * 2.).max(typography::CODE_SMALL.size);
+    let line_height = layout.line_height();
+    let form = if layout.expanded {
+        Fit::Full
+    } else {
+        fit::fit(
+            content_height(details, width, line_height, room, cx),
+            room,
+            false,
         )
-        .when_some(footer, |well, footer| {
-            well.child(EtchedSeparator).child(footer)
-        });
-    v_flex()
+    };
+    let has_input = !details.input.is_empty();
+    let body = match form {
+        Fit::Line => v_flex()
+            .px(request_card::WELL_X)
+            .py(request_card::WELL_Y)
+            .child(one_line(
+                "permission-details",
+                &[details.target.as_str()],
+                &layout.paint,
+                cx,
+            ))
+            .when(has_input, |body| {
+                let input: Vec<_> = details.input.iter().map(String::as_str).collect();
+                body.child(input_label(cx)).child(one_line(
+                    "permission-full-input",
+                    &input,
+                    &layout.paint,
+                    cx,
+                ))
+            }),
+        Fit::Whole | Fit::Full => v_flex()
+            .px(request_card::WELL_X)
+            .py(request_card::WELL_Y)
+            .child(block(
+                "permission-details",
+                &[details.target.as_str()],
+                line_height,
+                &layout.paint,
+                cx,
+            ))
+            .when(has_input, |body| {
+                let input: Vec<_> = details.input.iter().map(String::as_str).collect();
+                body.child(input_label(cx)).child(block(
+                    "permission-full-input",
+                    &input,
+                    line_height,
+                    &layout.paint,
+                    cx,
+                ))
+            }),
+    };
+    let toggle = (form != Fit::Whole).then(|| toggle((thread, id), layout.expanded, cx));
+    let well = v_flex().w_full().child(
+        div()
+            .id(SharedString::from(format!(
+                "permission-well-{thread}-{}",
+                id.0
+            )))
+            .child(body),
+    );
+    let palette = Palette::of(cx);
+    let review = v_flex()
         .w_full()
         .gap(space::XS)
+        .children(
+            details
+                .requester
+                .as_ref()
+                .map(|requester| detail_line(format!("Requested by {requester}"), cx)),
+        )
+        .children(details.title.as_ref().map(|title| harness_title(title, cx)))
+        .children(
+            details
+                .launch
+                .as_ref()
+                .map(|context| launch_context(context, cx)),
+        )
         .child(
-            TextureCard::sunken()
-                .rounded(column::WELL_RADIUS)
-                .flat()
+            div()
+                .w_full()
+                .rounded(request_card::WELL_RADIUS)
+                .bg(palette.surface.sunken.background)
+                .shadow(shadow::sunken(palette.dark))
+                .overflow_hidden()
                 .child(well),
         )
         .children(
@@ -125,108 +190,211 @@ pub(crate) fn review(
                 .as_ref()
                 .map(|folder| detail_line(folder.clone(), cx)),
         )
-        .children(details.scope.map(|scope| detail_line(scope, cx)))
+        .children(details.scope.as_ref().map(|scope| grant_scope(scope, cx)));
+    Drawn::new(review, form, toggle, layout, room)
 }
 
-fn block<'a>(
-    id: &'static str,
-    parts: &[&'a str],
-    expanded: bool,
-    mut shorten: impl FnMut(&'a str) -> Option<Preview<'a>>,
+/// The height the input takes drawn whole: its wrapped lines at the well's
+/// width, the label over the harness's input, and the well's padding.
+fn content_height(
+    details: &ReviewDetails,
+    width: Pixels,
+    line_height: Pixels,
+    room: Pixels,
     cx: &App,
-) -> (AnyElement, bool) {
-    let mut body = div().id(id);
-    let mut label = Vec::new();
-    let mut plain = Vec::new();
-    let mut can_expand = false;
-    for (index, &part) in parts.iter().enumerate() {
-        let preview = shorten(part);
-        can_expand |= preview.is_some();
-        if let Some(preview) = preview.filter(|_| !expanded) {
-            body = append_plain(body, index, &mut plain, cx);
-            label.push(format!(
-                "{}\n… {} characters hidden …\n{}",
-                preview.head, preview.hidden, preview.tail
-            ));
-            body = body.child(
-                div()
-                    .id(("shortened-input", index))
-                    .child(shortened(&preview, cx)),
-            );
-        } else {
-            label.push(part.to_owned());
-            plain.push(part);
+) -> Pixels {
+    let target = wrapped_height(&details.target, width, line_height, room, cx);
+    if target > room {
+        return target;
+    }
+    let input = if details.input.is_empty() {
+        Pixels::ZERO
+    } else {
+        wrapped_height(&details.input.join("\n"), width, line_height, room, cx)
+            + space::XS
+            + typography::SMALL.line_height
+    };
+    request_card::WELL_Y * 2. + target + input
+}
+
+/// For a folded input only the first line beyond the room matters.
+pub(super) fn wrapped_height(
+    text: &str,
+    width: Pixels,
+    line_height: Pixels,
+    room: Pixels,
+    cx: &App,
+) -> Pixels {
+    let theme = base::Theme::global(cx);
+    let mut wrapper = cx.text_system().line_wrapper(
+        font(theme.tokens.typography.mono),
+        typography::CODE_SMALL.size,
+    );
+    let limit = (f32::from(room) / f32::from(line_height)) as usize + 1;
+    let mut lines = 0;
+    for line in text.split('\n') {
+        let fragments = [LineFragment::Text { text: line }];
+        lines += 1 + wrapper
+            .wrap_line(&fragments, width, IndentAdjustment::NoIndent)
+            .take(limit - lines - 1)
+            .count();
+        if lines == limit {
+            break;
         }
     }
-    let body = append_plain(body, parts.len(), &mut plain, cx);
-    (
-        body.test_support()
-            .role(Role::Group)
-            .aria_label(label.join("\n"))
-            .into_any_element(),
-        can_expand,
-    )
+    line_height * lines as f32
 }
 
-fn append_plain(
-    body: Stateful<Div>,
-    index: usize,
-    plain: &mut Vec<&str>,
+/// A part's first line, cut with an ellipsis: the card shows what the
+/// request is about, and the line under the well says the rest is not
+/// shown. Assistive technology hears all of it.
+pub(super) fn one_line(
+    id: &'static str,
+    parts: &[&str],
+    paint: &ReviewPaint,
     cx: &App,
-) -> Stateful<Div> {
-    if plain.is_empty() {
-        return body;
-    }
-    let text = plain.join("\n");
-    plain.clear();
-    body.child(code(("permission-input", index), &text, cx))
+) -> impl IntoElement {
+    paint.cut_text();
+    let text = parts.join("\n");
+    // Only a prefix can reach the preview. Keep a very long input line out
+    // of the text shaper until the person opens its full review.
+    const PREVIEW_BYTES: usize = 4096;
+    let line = text.lines().next().unwrap_or_default();
+    let first = line[..line.floor_char_boundary(PREVIEW_BYTES)].to_owned();
+    let hidden = text.chars().count() - first.chars().count();
+    let label = if hidden == 0 {
+        text
+    } else {
+        format!("{text}\n({hidden} characters hidden here; open the full input to see them)")
+    };
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Group)
+        .aria_label(label)
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(typography::CODE_SMALL.size)
+        .line_height(typography::CODE_SMALL.line_height)
+        .text_color(Palette::of(cx).text.primary)
+        .child(first)
 }
 
+fn input_label(cx: &App) -> Div {
+    div()
+        .pt(space::XS)
+        .text_size(typography::SMALL.size)
+        .line_height(typography::SMALL.line_height)
+        .text_color(Palette::of(cx).text.muted)
+        .child("Full input from the harness")
+}
+
+/// Why Allow takes no input (`allow_rule::Blocked::words`), under the
+/// review.
+pub(crate) fn blocked_line(words: &'static str, cx: &App) -> impl IntoElement {
+    detail_line(words, cx)
+        .id("permission-withheld")
+        .test_support()
+        .role(Role::Note)
+        .aria_label(words)
+}
+
+pub(crate) fn changed_line(presented: Option<Presented>, cx: &App) -> Option<impl IntoElement> {
+    presented.filter(|review| review.changed()).map(|_| {
+        detail_line(Blocked::Changed.words(), cx)
+            .id("permission-changed")
+            .test_support()
+            .role(Role::Note)
+            .aria_label(Blocked::Changed.words())
+    })
+}
+
+/// Every part in the code face, whole and wrapped.
+pub(super) fn block(
+    id: &'static str,
+    parts: &[&str],
+    line_height: Pixels,
+    paint: &ReviewPaint,
+    cx: &App,
+) -> AnyElement {
+    let text = parts.join("\n");
+    div()
+        .id(id)
+        .child(code(id, &text, line_height, paint.clone(), cx))
+        .test_support()
+        .role(Role::Group)
+        .aria_label(text)
+        .into_any_element()
+}
+
+/// The well's body: whole at its natural height, or, opened in full, in a
+/// box that scrolls inside the card.
 #[derive(IntoElement)]
-struct WellBody {
-    body: Div,
-    has_input: bool,
-    expanded: bool,
+pub(super) struct WellBody {
+    pub(super) body: Div,
+    pub(super) scroll: Option<OpenReview>,
+    pub(super) room: Pixels,
+    pub(super) paint: ReviewPaint,
 }
 
 impl RenderOnce for WellBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let area = div().id(("permission-review-body", usize::from(self.expanded)));
-        if !self.has_input && !self.expanded {
-            return div().child(area.child(self.body));
-        }
-        let handle = window
-            .use_keyed_state(
-                ("permission-review-scroll", usize::from(self.expanded)),
-                cx,
-                |_, _| ScrollHandle::new(),
-            )
-            .read(cx)
-            .clone();
+        let area = div().id("permission-review-body");
+        let Some(scroll) = self.scroll else {
+            return area.child(self.body).into_any_element();
+        };
+        let handle = scroll.handle.clone();
         let keyboard = handle.clone();
         let focus = Palette::of(cx).control.selected;
-        let cap = (column::target_max() * 1.5).min(window.viewport_size().height * 0.34);
+        let cap = self
+            .room
+            .min(default_room())
+            .min(window.viewport_size().height * 0.34);
         let area = area
             .max_h(cap)
+            .pr(space::SM)
             .overflow_y_scroll()
             .tab_index(0)
             .role(Role::Group)
             .aria_label("Permission input. Use arrow keys or Page Up and Page Down to scroll.")
+            // Its focus fill meets the well's rounded top.
+            .edge_of(Edge::Top, request_card::WELL_RADIUS)
             .focus_visible(move |area| area.bg(focus))
             .on_key_down(move |event, window, cx| {
                 scroll_input(event, &keyboard, window, cx);
             });
-        let scrollbar = Scrollbar::vertical(&handle)
-            .viewport_from_layout()
-            .mode(ScrollbarMode::Always);
+        let scrollbar = crate::surface::vertical_scrollbar(&handle, cx);
         div()
             .relative()
+            .on_children_prepainted(move |children, window, cx| {
+                if let Some(bounds) = children.first() {
+                    scroll.measure(*bounds, &self.paint, window, cx);
+                }
+            })
+            .id("permission-review-scrollbox")
+            .test_support()
             .child(contained_scroll::with_handle(area, handle, self.body))
             .child(div().absolute().inset_0().child(scrollbar))
+            .into_any_element()
     }
 }
 
-fn scroll_input(event: &KeyDownEvent, handle: &ScrollHandle, window: &mut Window, cx: &mut App) {
+pub(crate) fn reason(why: Blocked, scroll_pending: bool) -> &'static str {
+    if why == Blocked::Offscreen && scroll_pending {
+        "Scroll to the end of the full input before allowing."
+    } else {
+        why.words()
+    }
+}
+
+pub(super) fn scroll_input(
+    event: &KeyDownEvent,
+    handle: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if event.keystroke.modifiers.modified() {
         return;
     }
@@ -247,82 +415,49 @@ fn scroll_input(event: &KeyDownEvent, handle: &ScrollHandle, window: &mut Window
 }
 
 /// The input in the code face, on the well's colour.
-fn code(id: impl Into<ElementId>, text: &str, cx: &App) -> Div {
+fn code(id: &'static str, text: &str, line_height: Pixels, paint: ReviewPaint, cx: &App) -> Div {
     let well = Palette::of(cx).surface.sunken.background;
     div()
         .w_full()
         .font_family(cx.theme().mono_font_family.clone())
-        .text_size(typography::CODE.size)
-        .line_height(typography::CODE.line_height)
-        .child(markdown::literal(id, text, well.into(), cx))
+        .text_size(typography::CODE_SMALL.size)
+        .line_height(line_height)
+        .text_color(Palette::of(cx).text.primary)
+        .child(super::literal::Literal {
+            id,
+            html: markdown::preformatted(text).into(),
+            well: well.into(),
+            paint,
+        })
 }
 
-/// A long input as its head and tail with the hidden count between them, the
-/// count in the quiet face so it never reads as part of the command.
-fn shortened(Preview { head, hidden, tail }: &Preview<'_>, cx: &App) -> Div {
-    v_flex()
-        .w_full()
-        .child(code("permission-target-head", head, cx))
-        .child(
-            div()
-                .text_size(typography::SMALL.size)
-                .line_height(typography::CODE.line_height)
-                .text_color(Palette::of(cx).text.muted)
-                .child(format!("··· {hidden} characters hidden ···")),
-        )
-        .child(code("permission-target-tail", tail, cx))
-}
-
-/// The well's footer: the harness's own title on the left, the way to the
-/// whole input on the right; absent when there is neither.
-fn footer(
-    details: &ReviewDetails,
-    shortened: bool,
-    thread: &ThreadId,
-    id: &PermissionId,
+/// Pinned outside the scroll viewport, so the review can be folded from anywhere.
+fn toggle(
+    (thread, id): (&ThreadId, &PermissionId),
     expanded: bool,
     cx: &Context<WorkspaceView>,
-) -> Option<Div> {
-    if details.title.is_none() && !shortened {
-        return None;
-    }
-    let thread = thread.clone();
-    let id = id.clone();
-    let toggle = shortened.then(|| {
-        Button::new("permission-expand-target")
-            .ghost()
-            .xsmall()
-            .flex_none()
-            .aria_expanded(expanded)
-            .label(if expanded {
-                "Show less"
-            } else {
-                "Show full input"
-            })
-            .tooltip(if expanded {
-                "Show the head and tail only"
-            } else {
-                "Show the whole input; it scrolls when long"
-            })
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.toggle_permission_target(&thread, &id, cx);
-            }))
-    });
-    Some(
-        h_flex()
-            .w_full()
-            .min_h(control::BUTTON_SM)
-            .pl(space::SM)
-            .pr(space::XS)
-            .gap(space::SM)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .children(details.title.as_ref().map(|title| harness_title(title, cx))),
-            )
-            .children(toggle),
+) -> AnyElement {
+    let (thread, id) = (thread.clone(), id.clone());
+    let button = Button::new("permission-expand-target")
+        .xsmall()
+        .flex_none()
+        .aria_expanded(expanded)
+        .label(if expanded {
+            "Show less"
+        } else {
+            "Show full input"
+        })
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.toggle_permission_target(&thread, &id, cx);
+        }));
+    texture_button::adopt(
+        "permission-expand-target",
+        button,
+        Tone::Ghost,
+        radius::SM,
+        cx,
     )
+    .into_any_element()
 }
 
 pub(crate) fn harness_title(title: &str, cx: &App) -> impl IntoElement {
@@ -330,24 +465,58 @@ pub(crate) fn harness_title(title: &str, cx: &App) -> impl IntoElement {
     let palette = Palette::of(cx);
     div()
         .min_w_0()
-        .truncate()
-        .text_size(typography::SMALL.size)
-        .line_height(typography::SMALL.line_height)
+        .w_full()
+        .text_size(typography::STAMP.size)
+        .line_height(typography::STAMP.line_height)
         .text_color(palette.text.muted)
-        .child(label.clone())
+        .child(label.clone().test_text(label.clone()))
         .id("permission-harness-title")
         .test_support()
         .role(Role::Group)
         .aria_label(label)
 }
 
-fn detail_line(text: impl Into<SharedString>, cx: &App) -> Div {
+pub(super) fn detail_line(text: impl Into<SharedString>, cx: &App) -> Div {
+    caption_line(text, cx).px(request_card::WELL_FOOT_LEFT)
+}
+
+pub(super) fn caption_line(text: impl Into<SharedString>, cx: &App) -> Div {
+    let text = text.into();
     div()
-        .px(space::XS)
         .min_w_0()
-        .line_clamp(2)
-        .text_size(typography::SMALL.size)
-        .line_height(typography::SMALL.line_height)
+        .text_size(typography::CAPTION.size)
+        .line_height(typography::CAPTION.line_height)
         .text_color(Palette::of(cx).text.muted)
-        .child(text.into())
+        .child(text.clone().test_text(text))
+}
+
+pub(super) fn grant_scope(scope: &str, cx: &App) -> impl IntoElement {
+    caption_line(scope.to_owned(), cx)
+        .id("permission-grant-scope")
+        .test_support()
+        .role(Role::Note)
+        .aria_label(scope.to_owned())
+}
+
+pub(super) fn launch_context(context: &LaunchContext, cx: &App) -> Div {
+    let lines = [
+        ("permission-review-context", Some(context.summary.as_str())),
+        ("permission-review-narrowing", context.narrowing.as_deref()),
+        ("permission-review-folder", context.folder.as_deref()),
+    ];
+    v_flex().children(lines.into_iter().filter_map(|(id, text)| {
+        let text = text?.to_owned();
+        Some(
+            div()
+                .min_w_0()
+                .id(id)
+                .test_support()
+                .role(Role::Group)
+                .aria_label(text.clone())
+                .text_size(typography::SMALL.size)
+                .line_height(typography::SMALL.line_height)
+                .text_color(Palette::of(cx).text.muted)
+                .child(text.clone().test_text(text)),
+        )
+    }))
 }

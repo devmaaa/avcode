@@ -1,14 +1,12 @@
 //! Confirm stopping a parent and its descendants in the workspace overlay.
 
 use avcode_events::ThreadId;
-use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    h_flex,
-};
+use gpui_kit::component::{button::Button, h_flex};
 use gpui_kit::*;
 
 use super::{ThreadActions, WorkspaceView};
 use crate::conversation::delegation::command::Operation;
+use crate::surface::texture_button::{Tone, adopt};
 use crate::surface::{
     TextureCard, card_description, card_footer, card_header, card_title, etched_separator,
 };
@@ -60,11 +58,7 @@ impl WorkspaceView {
         }
     }
 
-    pub(in crate::view) fn stop_overlay(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(in crate::view) fn stop_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let ThreadActions::Stop {
             id,
             count,
@@ -90,18 +84,21 @@ impl WorkspaceView {
             .w_full()
             .justify_end()
             .gap(space::XS)
-            .child(
+            .child(adopt(
+                "keep-subtree",
                 Button::new("keep-subtree")
-                    .secondary()
                     .label("Keep working")
                     .track_focus(focus)
                     .on_click(
                         cx.listener(|view, _, window, cx| view.close_thread_actions(window, cx)),
                     ),
-            )
-            .child(
+                Tone::Raised,
+                radius::SM,
+                cx,
+            ))
+            .child(adopt(
+                "confirm-subtree-stop",
                 Button::new("confirm-subtree-stop")
-                    .outline()
                     .label(if *count == 1 {
                         "Stop thread"
                     } else {
@@ -111,7 +108,10 @@ impl WorkspaceView {
                     .on_click(
                         cx.listener(|view, _, window, cx| view.confirm_subtree_stop(window, cx)),
                     ),
-            );
+                Tone::Danger,
+                radius::SM,
+                cx,
+            ));
         let dialog = div()
             .id("stop-subtree-confirmation")
             .test_support()
@@ -129,7 +129,7 @@ impl WorkspaceView {
                             .child(card_title(title, cx))
                             .child(card_description(description, cx)),
                     )
-                    .child(etched_separator(window, cx))
+                    .child(etched_separator(cx))
                     .child(card_footer().child(controls)),
             );
         Some(

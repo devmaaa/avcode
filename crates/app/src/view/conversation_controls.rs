@@ -1,14 +1,11 @@
 //! Routes composition and reading controls to the active thread.
 
-use std::time::Duration;
-
 use avcode_events::ThreadId;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 
 use super::WorkspaceView;
 use crate::composer::{drafts::DraftFile, editors::Recent};
-use crate::thread::Item;
 
 mod keyboard;
 
@@ -19,8 +16,9 @@ pub(super) struct ConversationControls {
     pub(super) editor_owner: Option<ThreadId>,
     pub(super) editors: Recent<Entity<TextareaState>>,
     pub(super) disconnected: bool,
+    /// A whole-thread copy waiting for older pages.
+    pub(super) copy_load: Option<super::thread_copy::CopyLoad>,
     _search_events: Subscription,
-    _clock: Task<()>,
 }
 
 impl ConversationControls {
@@ -31,25 +29,6 @@ impl ConversationControls {
                 view.read_search(cx);
             }
         });
-        let clock = cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if view
-                    .update(cx, |view, cx| {
-                        if view.check_engine_connection()
-                            || view.active_index().is_some_and(|index| {
-                                view.tabs[index].running() || view.waiting_on_delegations(index)
-                            })
-                        {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
         Self {
             search,
             permission_focus: cx.focus_handle(),
@@ -57,13 +36,37 @@ impl ConversationControls {
             editor_owner: None,
             editors: Recent::default(),
             disconnected: false,
+            copy_load: None,
             _search_events: search_events,
-            _clock: clock,
         }
     }
 }
 
 impl WorkspaceView {
+    /// What the active thread draws that moves with the clock, said at the
+    /// start of each frame: a running turn's elapsed seconds under the
+    /// composer, and the instant a usage window resets and its notice
+    /// goes. Rows that move by the second say so themselves when drawn.
+    pub(crate) fn clock_frame(&self) {
+        self.shell.clock.frame();
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        if tab.running() {
+            self.shows_seconds();
+        }
+        let now = self.seconds_now();
+        if let Some(reset) = tab
+            .copy
+            .borrow()
+            .usage_limits()
+            .and_then(|limits| crate::usage_limit::next_reset(limits, now))
+        {
+            self.label_changes_at(reset);
+        }
+    }
+
     pub(crate) fn copy_answer(&self, thread: &ThreadId, index: usize, cx: &mut App) -> bool {
         let Some(tab) = self.tab_index(thread).map(|index| &self.tabs[index]) else {
             return false;
@@ -72,7 +75,7 @@ impl WorkspaceView {
         let Some(text) = copy.answers.text(index, copy.items()) else {
             return false;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(text.into_owned()));
+        crate::clipboard::write(cx, ClipboardItem::new_string(text.into_owned()));
         true
     }
 
@@ -97,6 +100,8 @@ impl WorkspaceView {
         let value = self.input.read(cx).value();
         if value != tab.draft {
             tab.draft_limit_notice = false;
+            // A changed draft is not the one Return was refused for.
+            tab.return_while_running = false;
             tab.draft = value;
             self.save_draft(index);
             cx.notify();
@@ -140,26 +145,52 @@ impl WorkspaceView {
         expand: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab_index(id).map(|index| &self.tabs[index]) else {
+        let Some(index) = self.tab_index(id) else {
             return;
         };
+        let tab = &mut self.tabs[index];
         let copy = tab.copy.borrow();
         let Some(row) = copy.timeline.row(item) else {
             return;
         };
         let top = copy.timeline.rows()[row];
-        if copy.timeline.group(top).is_some() {
+        let grouped = copy.timeline.group(top).is_some();
+        if grouped {
             tab.conversation.expanded_activity.borrow_mut().remove(&top);
-            tab.conversation.focused_item.set(Some(item));
         }
+        tab.conversation.focused_item.set(Some(item));
         if expand {
-            tab.expanded.borrow_mut().insert(item);
+            if matches!(
+                copy.items().get(item),
+                Some(crate::thread::Item::Delegation(_))
+            ) {
+                tab.expanded.borrow_mut().remove(&item);
+            } else {
+                tab.expanded.borrow_mut().insert(item);
+            }
+        }
+        let prefix = if grouped { px(88.) } else { px(48.) };
+        if self.active.as_ref() == Some(id)
+            && self
+                .dock
+                .measured
+                .uncovered()
+                .is_some_and(|room| room < prefix)
+        {
+            tab.conversation.deck_tucked = true;
         }
         tab.list.remeasure_items(row..row + 1);
         tab.list.scroll_to(ListOffset {
             item_ix: row,
             offset_in_item: px(0.),
         });
+        let find_line = tab.conversation.search.current_item() == Some(item)
+            && matches!(
+                copy.items().get(item),
+                Some(crate::thread::Item::Message { .. } | crate::thread::Item::User { .. })
+            );
+        self.dock.reveal =
+            (!find_line).then(|| super::layout::reveal::Request::new(id.clone(), item, row));
         cx.notify();
     }
 
@@ -187,14 +218,7 @@ impl WorkspaceView {
             return;
         };
         let copy = tab.copy.borrow();
-        let prompts = copy.timeline.prompts();
-        let Some(index) = prompts
-            .partition_point(|&prompt| prompt < item)
-            .checked_sub(1)
-        else {
-            return;
-        };
-        let Item::User { text } = &copy.items()[prompts[index]] else {
+        let Some(text) = copy.turn_prompt(item) else {
             return;
         };
         let current = self.input.read(cx).value();
@@ -224,7 +248,7 @@ impl WorkspaceView {
             ("f", false) => self.open_search(window, cx),
             ("g", back) if self.search_is_open() => self.step_search(back, cx),
             ("end", false) => self.latest_reply(cx),
-            ("a", true) if self.waiting_permissions() > 0 => self.focus_permission(window, cx),
+            ("a", true) if self.waiting_permissions() > 0 => self.bring_decisions_front(window, cx),
             _ => return false,
         }
         true
@@ -296,17 +320,22 @@ impl WorkspaceView {
             return;
         };
         let tab = &mut self.tabs[index];
-        let mut queue = tab.copy.borrow().pending_decisions();
-        if back {
-            queue.reverse();
-        }
         let Some(selected) = tab.conversation.decision_shown.as_ref() else {
             return;
         };
-        let Some(current) = queue.iter().position(|id| id == selected) else {
+        let copy = tab.copy.borrow();
+        let current = tab.history.is_current(copy.last_seq());
+        let Some(position) = copy.decision_position(current, selected) else {
             return;
         };
-        tab.conversation.decision_shown = queue.get(current + 1).or(queue.first()).cloned();
+        let queue = copy.decision_order(current);
+        let next = if back {
+            position.checked_sub(1).unwrap_or(queue.len() - 1)
+        } else {
+            (position + 1) % queue.len()
+        };
+        tab.conversation.decision_shown = queue.get(next).cloned();
+        drop(copy);
         self.load_decision_history(index);
         cx.notify();
     }
@@ -361,7 +390,7 @@ impl WorkspaceView {
         let tab = &mut self.tabs[index];
         let search = &mut tab.conversation.search;
         let query = self.conversation.search.read(cx).value().to_string();
-        if search.open && search.set_query(query, tab.copy.borrow().items()) {
+        if search.open && search.set_query(query, &tab.copy.borrow()) {
             self.reveal_search(cx);
         }
     }

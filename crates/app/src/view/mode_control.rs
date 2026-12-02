@@ -1,140 +1,176 @@
-//! Permission mode choices shared by thread setup and the composer.
+//! The Constructor Dock's triggers in the composer's bar: the permission
+//! mode and the harness with its model, plus the quiet line that says why
+//! the mode in force differs from the one chosen.
 
-use avcode_events::{PermissionMode, ThreadId};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, v_flex};
+use avcode_events::PermissionMode;
 use gpui_kit::*;
 
 use super::WorkspaceView;
-use super::thread_setup::Menu;
+use crate::composer::bar_view::{Pill, pill};
+use crate::composer::dock::bar::Fold;
+use crate::composer::dock::choice;
+use crate::composer::dock::shelf::Shelf;
 use crate::thread_tab::ThreadTab;
-use crate::{discovery, permission_mode, theme};
+use crate::{discovery, permission_mode};
 
 impl WorkspaceView {
-    pub(super) fn active_mode_control(
-        &self,
-        tab: &ThreadTab,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let copy = tab.copy.borrow();
-        let mode = copy.mode();
-        let effective = if copy.has_saved_mode() {
-            mode.effective
+    /// The permission mode trigger, for the open thread or the new one.
+    pub(super) fn mode_pill(&self, enabled: bool, fold: Fold, cx: &Context<Self>) -> AnyElement {
+        let mode = self
+            .dock_mode()
+            .map(|(mode, _, _)| permission_mode::displayed(mode));
+        let label = mode.map_or("Permission mode", permission_mode::label);
+        let open = self.shown_shelf() == Some(Shelf::Mode);
+        let caution = mode == Some(PermissionMode::FullAccess);
+        let id = if self.new_thread.draft.is_some() {
+            "new-permission-mode"
         } else {
-            self.summary(&tab.info.id)
-                .map_or(mode.effective, |summary| summary.permission_mode)
+            "thread-permission-mode"
         };
-        let limit = self.parent_limit(tab.info.parent.as_ref());
-        let can_run = self.can_use(&tab.info.driver);
-        let can_change = tab.ready() && can_run && !self.conversation.disconnected;
-        let label = if tab.ready() {
-            permission_mode::label(effective)
-        } else {
-            "Permission mode"
-        };
-        v_flex()
-            .items_start()
-            .gap(theme::INSET)
-            .child(mode_menu(
-                Button::new("thread-permission-mode")
-                    .small()
-                    .icon(Icon::default().path("icons/shield.svg"))
-                    .label(label)
-                    .disabled(!can_change),
-                effective,
-                limit,
-                Some(tab.info.id.clone()),
-                cx,
-            ))
-            .children(
-                copy.waiting_mode()
-                    .map(|mode| {
-                        format!(
-                            "{} was requested for the next turn.",
-                            permission_mode::label(mode)
-                        )
-                    })
-                    .or_else(|| mode.explanation())
-                    .or_else(|| (!can_run).then(|| discovery::REAL_HARNESSES_OFF.into()))
-                    .map(|line| {
-                        div()
-                            .min_w_0()
-                            .text_size(theme::SMALL)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(line)
-                    }),
+        pill(
+            Pill {
+                id,
+                icon: "icons/shield.svg",
+                tint: None,
+                label: label.into(),
+                detail: None,
+                show_label: fold.mode,
+                open,
+                enabled,
+                accessible: format!("Permission mode, {label}"),
+                tooltip: if caution {
+                    format!("Permission mode: {label}. Runs without asking")
+                } else {
+                    format!("Permission mode: {label}")
+                },
+                focus: self.dock.mode_trigger.clone(),
+                attention: false,
+            },
+            cx,
+        )
+        .map(|pill| {
+            pill.on_click(
+                cx.listener(|this, _, window, cx| this.toggle_shelf(Shelf::Mode, window, cx)),
             )
+        })
+        .into_any_element()
     }
-}
 
-pub(super) fn mode_menu(
-    trigger: Button,
-    selected: PermissionMode,
-    limit: PermissionMode,
-    thread: Option<ThreadId>,
-    cx: &Context<WorkspaceView>,
-) -> impl IntoElement {
-    let selected = permission_mode::displayed(selected);
-    let view = cx.weak_entity();
-    let menu_kind = if thread.is_some() {
-        Menu::ActiveMode
-    } else {
-        Menu::NewMode
-    };
-    let text_color = if selected == PermissionMode::FullAccess {
-        cx.theme().warning
-    } else {
-        cx.theme().foreground
-    };
-    let mode = permission_mode::label(selected);
-    trigger
-        .secondary()
-        .text_color(text_color)
-        .accessibility_label(format!("Permission mode, {mode}"))
-        .dropdown_caret(true)
-        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, _| {
-            let width = theme::MODE_MENU.min(window.viewport_size().width - theme::EDGE * 2.);
-            permission_mode::choices(limit).fold(menu.min_w(width).max_w(width), |menu, mode| {
-                let view = view.clone();
-                let thread = thread.clone();
-                menu.item(
-                    PopupMenuItem::element(move |_, cx| {
-                        mode_option(mode, width - theme::EDGE * 3., cx)
-                    })
-                    .checked(mode == selected)
-                    .on_click(move |_, _, cx| {
-                        let _ =
-                            view.update(cx, |this, cx| this.select_mode(mode, thread.as_ref(), cx));
-                    }),
+    /// The harness and model trigger, led by the harness's mark.
+    pub(super) fn harness_pill(
+        &self,
+        model: Option<SharedString>,
+        reasoning: Option<SharedString>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let driver = self.dock_driver();
+        let harness = driver.as_ref().map_or("Choose a harness", discovery::label);
+        let mark = self.dock_harness_mark(driver.as_ref(), cx);
+        let label = model.unwrap_or_else(|| harness.into());
+        let (accessible, tooltip) = match reasoning.as_deref() {
+            Some(level) => (
+                format!("Harness and model, {harness}, {label}, {level}"),
+                format!("{harness} · {label} · {level}"),
+            ),
+            None => (
+                format!("Harness and model, {harness}, {label}"),
+                format!("{harness} · {label}"),
+            ),
+        };
+        let id = if self.new_thread.draft.is_some() {
+            "new-thread-harness"
+        } else {
+            "thread-model"
+        };
+        pill(
+            Pill {
+                id,
+                icon: mark.0,
+                tint: Some(mark.1),
+                label,
+                detail: reasoning,
+                show_label: true,
+                open: self.shown_shelf() == Some(Shelf::Harness),
+                enabled: true,
+                accessible,
+                tooltip,
+                focus: self.dock.harness_trigger.clone(),
+                attention: false,
+            },
+            cx,
+        )
+        .map(|pill| {
+            pill.on_click(
+                cx.listener(|this, _, window, cx| this.toggle_shelf(Shelf::Harness, window, cx)),
+            )
+        })
+        .into_any_element()
+    }
+
+    /// The mark of the harness the dock speaks to: a delegated thread's own
+    /// harness, else its driver's; the neutral mark when there is none.
+    fn dock_harness_mark(
+        &self,
+        driver: Option<&avcode_events::DriverSpec>,
+        cx: &App,
+    ) -> (&'static str, Rgba) {
+        let palette = crate::theme::tokens::Palette::of(cx);
+        let harness = match (self.new_thread.draft.as_ref(), self.active.as_ref()) {
+            (None, Some(active)) => self
+                .summary(active)
+                .map(crate::surface::harness_mark::harness_of),
+            _ => None,
+        }
+        .unwrap_or(match driver {
+            Some(avcode_events::DriverSpec::Claude) => avcode_events::Harness::ClaudeCode,
+            Some(avcode_events::DriverSpec::Codex) => avcode_events::Harness::Codex,
+            Some(avcode_events::DriverSpec::Antigravity) => avcode_events::Harness::Antigravity,
+            _ => avcode_events::Harness::Unknown,
+        });
+        crate::surface::harness_mark::of(harness, palette)
+    }
+
+    /// The New Thread screen's harness trigger: the chosen model and level
+    /// by their catalogue names, or the harness while it chooses.
+    pub(super) fn draft_harness_pill(
+        &self,
+        draft: &crate::new_thread::Draft,
+        fold: Fold,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let place = self.dock_models();
+        let catalogue = place
+            .as_ref()
+            .and_then(|place| self.tab_catalogue(place.own, Some(place)));
+        let model = draft
+            .choice
+            .model
+            .as_deref()
+            .map(|id| choice::model_name(catalogue, id).into());
+        let level = draft
+            .choice
+            .reasoning_level
+            .as_deref()
+            .and_then(|id| choice::level_name(catalogue, id))
+            .map(SharedString::from)
+            .filter(|_| fold.reasoning);
+        self.harness_pill(model, level, cx)
+    }
+
+    /// Why the mode in force is not the one shown in the bar, if it is not.
+    pub(super) fn mode_note(&self, tab: &ThreadTab) -> Option<SharedString> {
+        let copy = tab.copy.borrow();
+        copy.waiting_mode()
+            .map(|mode| {
+                format!(
+                    "{} was requested for the next turn.",
+                    permission_mode::label(mode)
                 )
             })
-        })
-        .on_open_change(cx.listener(move |this, open, _, _| this.menu_changed(menu_kind, *open)))
-}
-
-fn mode_option(mode: PermissionMode, width: Pixels, cx: &App) -> Div {
-    let colors = cx.theme();
-    let label_color = if mode == PermissionMode::FullAccess {
-        colors.warning
-    } else {
-        colors.foreground
-    };
-    v_flex()
-        .w(width)
-        .whitespace_normal()
-        .line_height(theme::MENU_LINE)
-        .py(theme::INSET)
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(label_color)
-                .child(permission_mode::label(mode)),
-        )
-        .child(
-            div()
-                .text_size(theme::SMALL)
-                .text_color(colors.muted_foreground)
-                .child(permission_mode::meaning(mode)),
-        )
+            .or_else(|| copy.mode().explanation())
+            .or_else(|| {
+                (!self.can_use(&tab.info.driver)).then(|| discovery::REAL_HARNESSES_OFF.into())
+            })
+            .map(SharedString::from)
+    }
 }

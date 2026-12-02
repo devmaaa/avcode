@@ -1,10 +1,13 @@
 //! Loads permission details and orders navigation through waiting threads.
 
-use avcode_events::{Command, ReplayPage, RequestId, ThreadId, ThreadLogPage};
-use gpui_kit::{Context, Window};
+use avcode_events::ThreadId;
+use gpui_kit::{App, Context, Window};
 
 use super::{Page, WorkspaceView};
+use crate::permission::subject::Review;
 use crate::thread_index::activity_key;
+use crate::thread_tab::{Replay, ThreadTab};
+use crate::view::permissions::Key;
 
 impl WorkspaceView {
     pub(in crate::view::shell) fn open_next_attention(
@@ -42,84 +45,61 @@ impl WorkspaceView {
             .attention
             .cards
             .iter()
-            .all(|entry| entry.resolved || entry.review.details().is_some())
+            .all(|entry| entry.resolved || self.attention_review(&entry.key).is_some())
     }
 
-    pub(in crate::view) fn load_attention_reviews(&mut self) {
+    pub(in crate::view) fn attention_follows(&self, thread: &ThreadId) -> bool {
+        self.shell.page == Page::Attention && self.shell.attention.follows(thread)
+    }
+
+    pub(super) fn attention_tab(&self, key: &Key) -> Option<&ThreadTab> {
+        self.tab_index(&key.thread).map(|index| &self.tabs[index])
+    }
+
+    pub(super) fn attention_review(&self, key: &Key) -> Option<Review> {
+        self.attention_tab(key)?.permission_review(&key.permission)
+    }
+
+    pub(in crate::view) fn load_attention_reviews(&mut self, cx: &App) {
         if self.shell.page != Page::Attention || self.conversation.disconnected {
             return;
         }
         self.load_question_previews();
-        let next = self
+        let mut seen = std::collections::HashSet::new();
+        let threads = self
             .shell
             .attention
-            .cards
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                (!entry.resolved
-                    && !entry.review.unavailable()
-                    && entry.review.details().is_none()
-                    && entry.review.pending.is_none())
-                .then_some(index)
-            })
+            .visible_keys()
+            .filter(|key| seen.insert(key.thread.clone()))
+            .map(|key| key.thread.clone())
             .collect::<Vec<_>>();
-        for index in next {
-            let request = self.request_id();
-            let entry = &mut self.shell.attention.cards[index];
-            entry.review.pending = Some(request);
-            let command = Command::ReplayThread {
-                thread: entry.key.thread.clone(),
-                after: None,
-                page: Some(ReplayPage {
-                    before: entry.review.before,
-                    limit: 256,
-                }),
-                request: Some(request),
+        for thread in threads {
+            let index = match self.tab_index(&thread) {
+                Some(index) => index,
+                None if self.thread_cache_has_room() => {
+                    let Some(index) = self.load_saved_tab(&thread) else {
+                        continue;
+                    };
+                    self.trim_loaded_threads(&thread, cx);
+                    index
+                }
+                None => continue,
             };
-            if !self.send_command(command) {
-                break;
-            }
+            self.recover_thread(index);
+            self.load_decision_history(index);
         }
     }
 
-    pub(in crate::view) fn attention_review_index(
-        &self,
-        thread: Option<&ThreadId>,
-        request: Option<RequestId>,
-    ) -> Option<usize> {
-        let request = request?;
-        self.shell.attention.cards.iter().position(|entry| {
-            entry.review.pending == Some(request)
-                && thread.is_none_or(|thread| thread == &entry.key.thread)
-        })
+    pub(super) fn attention_review_loading(&self, key: &Key) -> bool {
+        self.attention_tab(key)
+            .is_some_and(|tab| tab.replay == Replay::Waiting || tab.history.waiting())
     }
 
-    pub(in crate::view) fn receive_attention_review(&mut self, index: usize, page: ThreadLogPage) {
-        let entry = &mut self.shell.attention.cards[index];
-        if entry.resolved {
-            return;
-        }
-        entry.review.receive(page, &entry.request);
-        if entry.review.details().is_some() || entry.review.unavailable() {
-            self.shell.attention.reflow_at(index);
-        }
-        self.load_attention_reviews();
-    }
-
-    pub(in crate::view) fn reject_attention_review(
-        &mut self,
-        thread: Option<&ThreadId>,
-        request: RequestId,
-    ) -> bool {
-        let Some(index) = self.attention_review_index(thread, Some(request)) else {
-            return false;
-        };
-        let entry = &mut self.shell.attention.cards[index];
-        if !entry.resolved {
-            entry.review.failed();
-            self.shell.attention.reflow_at(index);
-        }
-        true
+    pub(in crate::view) fn attention_needs_older_page(&self, index: usize) -> bool {
+        let tab = &self.tabs[index];
+        self.attention_follows(&tab.info.id)
+            && self.shell.attention.visible_keys().any(|key| {
+                key.thread == tab.info.id && tab.permission_needs_history(&key.permission)
+            })
     }
 }

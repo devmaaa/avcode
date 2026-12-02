@@ -162,6 +162,21 @@ pub(super) fn selection() -> Result<()> {
     past_viewport(&mut fixture)
 }
 
+/// Copy thread, waiting for the Markdown its background task writes.
+fn copy_thread(fixture: &mut Fixture) -> Result<String> {
+    fixture.window(|window, cx| window.press("cmd-shift-c", cx))?;
+    for _ in 0..400 {
+        fixture.frame()?;
+        let copied =
+            fixture.window(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        if let Some(copied) = copied.filter(|copied| copied.starts_with("# ")) {
+            return Ok(copied);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Err("Copy thread wrote no Markdown".into())
+}
+
 fn message_and_thread_copy(fixture: &mut Fixture) -> Result<()> {
     fixture.click(("copy-message", 20_usize))?;
     let message = fixture.window(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
@@ -170,10 +185,7 @@ fn message_and_thread_copy(fixture: &mut Fixture) -> Result<()> {
             format!("Copy message did not preserve the original Markdown: {message:?}").into(),
         );
     }
-    fixture.window(|window, cx| window.press("cmd-shift-c", cx))?;
-    let thread = fixture
-        .window(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))?
-        .ok_or("Copy thread wrote no Markdown")?;
+    let thread = copy_thread(fixture)?;
     if thread.matches("\n## You\n\n").count() != 500
         || thread.matches("\n## Harness\n\n").count() != 500
         || !thread.contains("**125**")
@@ -217,12 +229,7 @@ fn past_viewport(fixture: &mut Fixture) -> Result<()> {
             "cross-viewport selection behaviour changed; update its visible scope label".into(),
         );
     }
-    fixture.window(|window, cx| window.press("cmd-shift-c", cx))?;
-    let full_thread = fixture.window(|_, cx| {
-        cx.read_from_clipboard()
-            .and_then(|item| item.text())
-            .unwrap_or_default()
-    })?;
+    let full_thread = copy_thread(fixture)?;
     let earlier = full_thread.find("**011**");
     let middle = full_thread.find("**125**");
     let later = full_thread.find("**500**");

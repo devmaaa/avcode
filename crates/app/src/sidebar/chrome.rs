@@ -1,81 +1,61 @@
-//! The sidebar's always-visible actions and local preferences menu.
+//! The sidebar's footer (Settings) and the list's view and appearance menu.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{Selectable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::{Page, WorkspaceView, tool};
+use super::{WorkspaceView, tool, tool_face};
 use crate::preferences::{Appearance, Change, Grouping, Sort};
-use crate::surface::StatusPill;
+use crate::surface::press;
+use crate::surface::texture_button::{self, glyph, label};
+use crate::surface::{EtchedSeparator, KeyCap};
 use crate::theme;
-use crate::theme::scale::{border, control, space};
-use crate::theme::tokens::{Palette, StateKind};
+use crate::theme::scale::{control, sidebar_top, space, typography};
 
 impl WorkspaceView {
-    pub(super) fn sidebar_footer(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let palette = Palette::of(cx);
-        let attention = self.shell.attention_count;
-        let on_attention = self.shell.page == Page::Attention;
-        let needs_you = Button::new("needs-you")
-            .ghost()
-            .small()
-            .selected(on_attention)
-            .tooltip("Requests from every thread · ⌘⇧J opens the next")
-            .accessibility_label(if attention > 0 {
-                format!("Needs you, {attention} waiting")
-            } else {
-                "Needs you, nothing waiting".into()
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_page(Page::Attention, window, cx);
-            }));
-        // The pill carries the mark, the word and the count together, and
-        // only while something waits; otherwise the page link stays quiet.
-        let needs_you = if attention > 0 {
-            needs_you.p_0().child(
-                StatusPill::new(StateKind::Attention, format!("Needs you {attention}"))
-                    .icon("icons/circle-alert.svg"),
-            )
-        } else {
-            needs_you.label("Needs you")
-        };
-        h_flex()
-            .h(control::SIDEBAR_FOOTER)
-            .flex_none()
+    /// The footer holds one thing: Settings, with its shortcut.
+    pub(super) fn sidebar_footer(&self, _window: &Window, cx: &Context<Self>) -> Div {
+        let palette = theme::tokens::Palette::of(cx);
+        let settings = texture_button::clear(Button::new("open-settings"), cx)
+            .w_full()
+            .h(control::BUTTON_SM)
             .px(space::SM)
-            .gap(space::XS)
-            .border_t(border::hairline(window.scale_factor()))
-            .border_color(palette.surface.divider)
-            .child(needs_you)
+            .rounded(sidebar_top::FOOTER_RADIUS)
+            .accessibility_label("Settings")
+            .tooltip("Settings and harnesses · ⌘,")
+            .selected(self.shell.settings_open())
             .child(
-                Button::new("archived-threads")
-                    .ghost()
-                    .small()
-                    .label(if self.shell.page == Page::Archived {
-                        "All threads"
-                    } else {
-                        "Archive"
-                    })
-                    .tooltip(if self.shell.page == Page::Archived {
-                        "Back to all threads"
-                    } else {
-                        "Archived threads · ⌘⇧E archives the open thread"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let page = if this.shell.page == Page::Archived {
-                            Page::Threads
-                        } else {
-                            Page::Archived
-                        };
-                        this.open_page(page, window, cx);
-                    })),
+                h_flex()
+                    .w_full()
+                    .gap(sidebar_top::CONTENT_GAP)
+                    .text_size(typography::CONTROL.size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(press::inked(glyph(
+                        "icons/sliders-horizontal.svg",
+                        palette.text.muted,
+                    )))
+                    .child(label("Settings").flex_1())
+                    .child(KeyCap::new("⌘,")),
             )
-            .child(div().flex_1())
-            .child(self.sidebar_settings(cx))
+            .on_click(cx.listener(|this, _, _, cx| this.open_settings_modal(cx)));
+        let settings = texture_button::quiet_button(
+            "open-settings",
+            settings,
+            sidebar_top::FOOTER_RADIUS,
+            self.shell.settings_open(),
+            cx,
+        );
+        v_flex().w_full().flex_none().child(EtchedSeparator).child(
+            h_flex()
+                .h(control::SIDEBAR_FOOTER)
+                .flex_none()
+                .px(sidebar_top::FOOTER_PAD)
+                .child(settings),
+        )
     }
 
-    fn sidebar_settings(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar_settings(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let prefs = &self.shell.preferences.value;
         let (grouping, sort, appearance, width) = (
@@ -84,10 +64,11 @@ impl WorkspaceView {
             prefs.appearance,
             prefs.sidebar_width,
         );
-        tool(
+        let menu = tool(
             "sidebar-settings",
-            "Sidebar settings",
-            "icons/settings-2.svg",
+            "List view and appearance",
+            "icons/list-filter.svg",
+            cx,
         )
         .dropdown_menu(move |menu, _, _| {
             menu.label("Group threads")
@@ -154,7 +135,8 @@ impl WorkspaceView {
         })
         .on_open_change(cx.listener(|this, open, _, _| {
             this.menu_changed(crate::view::thread_setup::Menu::Sidebar, *open);
-        }))
+        }));
+        tool_face("sidebar-settings", menu, false, cx)
     }
 }
 

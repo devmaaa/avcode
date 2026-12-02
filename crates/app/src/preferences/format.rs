@@ -6,6 +6,7 @@ use std::path::Path;
 use avcode_events::{DriverSpec, ThreadId};
 
 use super::{Appearance, Change, Grouping, Preferences, Sort};
+use crate::composer::dock::harness_tab::HarnessTab;
 
 const VERSION: &str = "avcode preferences 1";
 
@@ -67,6 +68,9 @@ pub(super) fn encode(prefs: &Preferences) -> String {
             escape(folder),
             escape(script)
         );
+    }
+    for (tab, model) in &prefs.pinned_models {
+        let _ = writeln!(text, "pin\t{tab}\t{}", escape(model));
     }
     if let Some(thread) = &prefs.last_thread {
         let _ = writeln!(text, "thread\t{}", escape(thread.as_str()));
@@ -147,6 +151,11 @@ pub(super) fn decode(text: &str) -> Option<Preferences> {
                     prefs.recent_folders.push(folder);
                 }
             }
+            ("pin", value) => {
+                if let Some(pin) = pin(value) {
+                    prefs.pinned_models.insert(pin);
+                }
+            }
             ("harness", value) => {
                 if let Some((folder, driver)) = folder_driver(value) {
                     prefs.last_driver.insert(folder, driver);
@@ -172,6 +181,14 @@ fn folder_driver(value: &str) -> Option<(String, DriverSpec)> {
         _ => return None,
     };
     Some((folder, driver))
+}
+
+/// A pinned model: a tab's key and a model id that is not empty.
+fn pin(value: &str) -> Option<(String, String)> {
+    let (tab, model) = value.split_once('\t')?;
+    HarnessTab::from_key(tab)?;
+    let model = unescape(model).filter(|model| !model.trim().is_empty())?;
+    Some((tab.to_owned(), model))
 }
 
 fn absolute_path(value: &str) -> Option<String> {
@@ -225,6 +242,8 @@ mod tests {
         prefs.apply(Change::Grouping(Grouping::Flat));
         prefs.apply(Change::Sort(Sort::Created));
         prefs.apply(Change::ToggleSidebar);
+        prefs.apply(Change::TogglePin("codex".into(), "gpt-5\t%x".into()));
+        prefs.apply(Change::TogglePin("demos".into(), "prepared-quick".into()));
         assert_eq!(decode(&encode(&prefs)), Some(prefs));
     }
 
@@ -239,5 +258,13 @@ mod tests {
         assert!(!prefs.sidebar_visible);
         assert!(prefs.sidebar_width.is_none());
         assert!(prefs.collapsed.is_empty());
+        let pins = decode(&format!(
+            "{VERSION}\nvisible\ttrue\ngrouping\tfolder\nsort\tactivity\nappearance\tsystem\npin\tcodex\tgpt\npin\tpinned\tx\npin\tclaude\t\npin\tdemos\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            pins.pinned_models.into_iter().collect::<Vec<_>>(),
+            [("codex".to_owned(), "gpt".to_owned())]
+        );
     }
 }

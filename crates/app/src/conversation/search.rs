@@ -1,17 +1,52 @@
 //! Searches loaded thread text and keeps a stable current match.
+//!
+//! A message counts what it draws, read once per part while a query is set
+//! (`markdown::drawn`); the result is known by its item, its part and its
+//! place among that part's occurrences, so moving to the next result reads
+//! no text: the view finds it within one drawn part.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use crate::thread::Item;
+use crate::markdown::drawn::{self, Drawn};
+use crate::thread::{Item, Thread};
 use avcode_events::ToolCallContent;
 
 #[derive(Default)]
 pub(crate) struct Search {
     pub(crate) open: bool,
     query: String,
-    matches: Vec<(usize, usize)>,
+    /// The items with matches, in order: one entry per item, however many
+    /// times it matches.
+    rows: Vec<Row>,
+    /// How many matches come before each row.
+    firsts: Vec<usize>,
+    total: usize,
+    /// The current match among all of them.
     at: usize,
     streamed: BTreeSet<usize>,
+    /// What each message draws, kept while a query is set.
+    drawn: HashMap<usize, Drawn>,
+    /// How many times one item was counted again, for the tests that keep
+    /// a batch to one count per changed row.
+    #[cfg(test)]
+    pub(crate) updates: usize,
+}
+
+struct Row {
+    item: usize,
+    count: usize,
+    /// The matches in each part a long message is drawn in.
+    parts: Vec<usize>,
+}
+
+/// The current result: the item, the part of it that is drawn, and the
+/// result's place among the occurrences of the folded query there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Occurrence {
+    pub(crate) item: usize,
+    pub(crate) part: usize,
+    pub(crate) ordinal: usize,
+    pub(crate) query: String,
 }
 
 impl Search {
@@ -19,45 +54,127 @@ impl Search {
         &self.query
     }
 
-    pub(crate) fn set_query(&mut self, query: String, items: &[Item]) -> bool {
+    fn folded(&self) -> String {
+        self.query.trim().to_lowercase()
+    }
+
+    pub(crate) fn set_query(&mut self, query: String, thread: &Thread) -> bool {
         if self.query == query {
             return false;
         }
         self.query = query;
-        self.reindex(items, |_| None);
+        if self.folded().is_empty() {
+            self.drawn.clear();
+        }
+        // The items stayed where they were: what they draw is kept.
+        self.recount(thread, None);
         true
     }
 
-    pub(crate) fn reindex(&mut self, items: &[Item], map: impl FnOnce(usize) -> Option<usize>) {
+    /// Counts every item again. `map` takes an item's old index to its new
+    /// one when items moved (older history arrived); what an item draws is
+    /// kept under its new index.
+    pub(crate) fn reindex(&mut self, thread: &Thread, map: impl Fn(usize) -> Option<usize>) {
         let current = self
-            .matches
-            .get(self.at)
-            .and_then(|&(item, ordinal)| Some((map(item)?, ordinal)));
-        self.matches.clear();
-        self.streamed.clear();
-        let query = self.query.trim().to_lowercase();
-        for (index, item) in items.iter().enumerate() {
-            self.matches.extend(matches(index, item, &query));
-        }
-        self.at = current
-            .and_then(|key| self.matches.binary_search(&key).ok())
-            .unwrap_or_else(|| self.matches.len().saturating_sub(1));
+            .key(self.at)
+            .and_then(|(item, ordinal)| Some((map(item)?, ordinal)));
+        let moved = std::mem::take(&mut self.drawn);
+        self.drawn = moved
+            .into_iter()
+            .filter_map(|(item, drawn)| Some((map(item)?, drawn)))
+            .collect();
+        self.recount(thread, current);
     }
 
-    pub(crate) fn update_item(&mut self, index: usize, item: &Item) {
-        if self.query.trim().is_empty() {
+    /// Counts every item, keeping the result `current` (item, ordinal) when
+    /// it still exists, else moving to the last one.
+    fn recount(&mut self, thread: &Thread, current: Option<(usize, usize)>) {
+        self.streamed.clear();
+        let query = self.folded();
+        self.rows = (0..thread.items().len())
+            .filter_map(|index| self.row_for(thread, index, &query))
+            .collect();
+        self.count_rows();
+        self.at = current
+            .and_then(|key| self.position(key))
+            .unwrap_or_else(|| self.total.saturating_sub(1));
+    }
+
+    pub(crate) fn update_item(&mut self, index: usize, thread: &Thread) {
+        let query = self.folded();
+        if query.is_empty() {
             return;
         }
-        let current = self.matches.get(self.at).copied();
-        let from = self.matches.partition_point(|&(item, _)| item < index);
-        let through = self.matches.partition_point(|&(item, _)| item <= index);
-        self.matches.splice(
-            from..through,
-            matches(index, item, &self.query.trim().to_lowercase()),
-        );
+        #[cfg(test)]
+        {
+            self.updates += 1;
+        }
+        let current = self.key(self.at);
+        let row = self.row_for(thread, index, &query);
+        match (self.rows.binary_search_by_key(&index, |row| row.item), row) {
+            (Ok(at), None) => {
+                self.rows.remove(at);
+            }
+            (Ok(at), Some(row)) => self.rows[at] = row,
+            (Err(_), None) => {}
+            (Err(at), Some(row)) => self.rows.insert(at, row),
+        }
+        self.count_rows();
         self.at = current
-            .and_then(|key| self.matches.binary_search(&key).ok())
-            .unwrap_or_else(|| self.at.min(self.matches.len().saturating_sub(1)));
+            .and_then(|key| self.position(key))
+            .unwrap_or_else(|| self.at.min(self.total.saturating_sub(1)));
+    }
+
+    /// Item `index`'s row, when it matches.
+    fn row_for(&mut self, thread: &Thread, index: usize, query: &str) -> Option<Row> {
+        if query.is_empty() {
+            return None;
+        }
+        let parts = match drawn_source(thread, index) {
+            Some(source) => {
+                let drawn = self.drawn.entry(index).or_default();
+                drawn.update(source);
+                drawn.counts(query).to_vec()
+            }
+            None => vec![plain_matches(&thread.items()[index], query)],
+        };
+        let count = parts.iter().sum();
+        (count > 0).then_some(Row {
+            item: index,
+            count,
+            parts,
+        })
+    }
+
+    fn count_rows(&mut self) {
+        self.firsts.clear();
+        self.total = 0;
+        for row in &self.rows {
+            self.firsts.push(self.total);
+            self.total += row.count;
+        }
+    }
+
+    /// Match `at` as (item, ordinal within the item).
+    fn key(&self, at: usize) -> Option<(usize, usize)> {
+        let (row, ordinal) = self.row_of(at)?;
+        Some((self.rows[row].item, ordinal))
+    }
+
+    fn row_of(&self, at: usize) -> Option<(usize, usize)> {
+        if at >= self.total {
+            return None;
+        }
+        let row = self
+            .firsts
+            .partition_point(|&first| first <= at)
+            .checked_sub(1)?;
+        Some((row, at - self.firsts[row]))
+    }
+
+    fn position(&self, (item, ordinal): (usize, usize)) -> Option<usize> {
+        let row = self.rows.binary_search_by_key(&item, |row| row.item).ok()?;
+        (ordinal < self.rows[row].count).then(|| self.firsts[row] + ordinal)
     }
 
     pub(crate) fn defer_streamed(&mut self, index: usize) {
@@ -66,16 +183,16 @@ impl Search {
         }
     }
 
-    pub(crate) fn flush_streamed(&mut self, items: &[Item]) {
+    pub(crate) fn flush_streamed(&mut self, thread: &Thread) {
         for index in std::mem::take(&mut self.streamed) {
-            if let Some(item) = items.get(index) {
-                self.update_item(index, item);
+            if index < thread.items().len() {
+                self.update_item(index, thread);
             }
         }
     }
 
     pub(crate) fn step(&mut self, back: bool) {
-        let count = self.matches.len();
+        let count = self.total;
         if count != 0 {
             self.at = if back {
                 (self.at + count - 1) % count
@@ -87,34 +204,71 @@ impl Search {
 
     pub(crate) fn current_item(&self) -> Option<usize> {
         self.open
-            .then(|| self.matches.get(self.at).map(|hit| hit.0))
+            .then(|| self.key(self.at).map(|(item, _)| item))
             .flatten()
     }
 
-    pub(crate) fn current_occurrence(&self) -> Option<(usize, usize, String)> {
-        let item = self.current_item()?;
-        let &(_, occurrence) = self.matches.get(self.at)?;
-        Some((item, occurrence, self.query.trim().to_lowercase()))
+    /// The current result, found from the counts kept per part.
+    pub(crate) fn current_occurrence(&self) -> Option<Occurrence> {
+        if !self.open {
+            return None;
+        }
+        let (row, mut ordinal) = self.row_of(self.at)?;
+        let row = &self.rows[row];
+        let mut part = 0;
+        for &count in &row.parts {
+            if ordinal < count {
+                break;
+            }
+            ordinal -= count;
+            part += 1;
+        }
+        Some(Occurrence {
+            item: row.item,
+            part,
+            ordinal,
+            query: self.folded(),
+        })
     }
 
     pub(crate) fn count(&self) -> String {
-        match self.matches.len() {
+        match self.total {
             _ if self.query.trim().is_empty() => String::new(),
             0 => "No matches".into(),
             count => format!("{} of {count}", self.at + 1),
         }
     }
+
+    /// Bytes of drawn text read for counting, for the tests.
+    #[cfg(test)]
+    fn read(&self) -> usize {
+        self.drawn.values().map(|drawn| drawn.read).sum()
+    }
 }
 
-fn matches(index: usize, item: &Item, query: &str) -> Vec<(usize, usize)> {
-    if query.is_empty() {
-        return Vec::new();
-    }
+/// How item `index` is drawn as Markdown, as its row draws it.
+fn drawn_source(thread: &Thread, index: usize) -> Option<drawn::Source<'_>> {
+    let revision = thread.text_revision(index);
+    let (text, opening, user) = match thread.items().get(index)? {
+        Item::User { text } => (text.as_str(), "", true),
+        Item::Message { text } => {
+            let (opening, text) = thread.answers.display_parts(index, text);
+            (text, opening, false)
+        }
+        Item::Engine { text, .. } | Item::Thought { text } => (text.as_str(), "", false),
+        _ => return None,
+    };
+    Some(drawn::Source {
+        text,
+        opening,
+        user,
+        revision,
+    })
+}
+
+/// How many times an item not drawn as Markdown matches.
+fn plain_matches(item: &Item, query: &str) -> usize {
     let text: Vec<&str> = match item {
-        Item::User { text }
-        | Item::Engine { text, .. }
-        | Item::Thought { text }
-        | Item::Message { text } => vec![text],
         Item::Tool(tool) => {
             let mut parts = vec![tool.title.as_str()];
             parts.extend(tool.locations.iter().map(|location| location.path.as_str()));
@@ -131,90 +285,12 @@ fn matches(index: usize, item: &Item, query: &str) -> Vec<(usize, usize)> {
         Item::TurnEnd {
             detail: Some(text), ..
         } => vec![text],
-        _ => return Vec::new(),
+        _ => return 0,
     };
-    let total: usize = text
-        .iter()
-        .map(|text| text.to_lowercase().match_indices(query).count())
-        .sum();
-    (0..total).map(|ordinal| (index, ordinal)).collect()
-}
-
-/// Match a case-folded occurrence and return boundaries in the original UTF-8.
-pub(crate) fn occurrence(
-    text: &str,
-    query: &str,
-    ordinal: usize,
-) -> Option<std::ops::Range<usize>> {
-    let folded = text.to_lowercase();
-    let (start, matching) = folded.match_indices(query).nth(ordinal)?;
-    let end = start + matching.len();
-    if text.is_ascii() {
-        return Some(start..end);
-    }
-    let mut folded_offset = 0;
-    let mut source_start = None;
-    for (index, character) in text.char_indices() {
-        folded_offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
-        if folded_offset > start && source_start.is_none() {
-            source_start = Some(index);
-        }
-        if folded_offset >= end {
-            return Some(source_start?..index + character.len_utf8());
-        }
-    }
-    None
+    text.iter()
+        .map(|text| text.to_lowercase().matches(query).count())
+        .sum()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn search_batches_streamed_chunks_and_finds_a_match_across_chunk_boundaries() {
-        let mut search = Search::default();
-        search.set_query("replayed".into(), &[Item::Message { text: "Log".into() }]);
-        for _ in 0..20 {
-            search.defer_streamed(0);
-        }
-        assert_eq!(search.streamed.len(), 1);
-        assert_eq!(search.count(), "No matches");
-        search.flush_streamed(&[Item::Message {
-            text: "Log replayed".into(),
-        }]);
-        assert_eq!(search.count(), "1 of 1");
-        assert!(search.streamed.is_empty());
-    }
-
-    #[test]
-    fn stepping_wraps_and_updates_only_the_changed_message() {
-        let user = Item::User {
-            text: "Replay replay".into(),
-        };
-        let reply = Item::Message {
-            text: "Replayer".into(),
-        };
-        let mut find = Search {
-            open: true,
-            ..Search::default()
-        };
-        find.set_query(" replay ".into(), &[user, reply]);
-        assert_eq!(find.count(), "3 of 3");
-        assert_eq!(find.current_item(), Some(1));
-        find.step(false);
-        assert_eq!(find.current_item(), Some(0));
-        find.step(true);
-        find.update_item(
-            1,
-            &Item::Message {
-                text: "none".into(),
-            },
-        );
-        assert_eq!(find.count(), "2 of 2");
-    }
-    #[test]
-    fn case_folding_returns_source_boundaries() {
-        assert_eq!(occurrence("a İ next", "next", 0), Some(5..9));
-        assert_eq!(occurrence("RePlay replay", "replay", 1), Some(7..13));
-    }
-}
+mod tests;

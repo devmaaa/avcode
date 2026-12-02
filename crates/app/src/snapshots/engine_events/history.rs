@@ -64,11 +64,54 @@ pub(super) fn paging(mode: ThemeMode) -> Result<()> {
     catch_up(&mut fixture)
 }
 
+/// Copying the thread reads the history not yet loaded and leaves the thread
+/// on screen as it was.
 fn check_copy_scope(fixture: &mut Fixture) -> Result<()> {
-    fixture.window(|window, cx| window.press("cmd-shift-c", cx))?;
-    let copy = fixture.window(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
-    if copy.is_none_or(|copy| !copy.contains("loaded history only")) {
-        return Err("a partial export did not say it covered loaded history".into());
+    let loaded = |view: &crate::view::WorkspaceView| {
+        view.active_tab()
+            .map_or(0, |tab| tab.copy.borrow().items().len())
+    };
+    let before = fixture.read(loaded);
+    check_copy_yields(fixture)?;
+    fixture.window(|window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+        window.press("cmd-shift-c", cx);
+    })?;
+    let mut copy = None;
+    for _ in 0..200 {
+        fixture.frame()?;
+        copy = fixture.window(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))?;
+        if copy.as_ref().is_some_and(|copy| !copy.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let copy = copy.unwrap_or_default();
+    if copy.contains("loaded history only")
+        || !copy.contains("Check log entry **001**.")
+        || !copy.contains("Check log entry **500**.")
+    {
+        return Err("copying the thread did not include its whole history".into());
+    }
+    if fixture.read(loaded) != before {
+        return Err("copying the thread changed the loaded conversation".into());
+    }
+    let (_, on_window) = crate::view::thread_copy::worker::written();
+    if on_window != 0 {
+        return Err("Copy thread wrote its Markdown on the window thread".into());
+    }
+    let notice = fixture.read(|view| view.snapshot_composer_notice());
+    if notice.as_deref() != Some(crate::view::thread_copy::COPIED) {
+        return Err(format!("a finished copy did not say so: {notice:?}").into());
+    }
+    // Copying anything else makes "Thread copied." untrue.
+    fixture.window(|_, cx| {
+        crate::clipboard::write(cx, gpui_kit::ClipboardItem::new_string("later".into()));
+    })?;
+    fixture.frame()?;
+    let notice = fixture.read(|view| view.snapshot_composer_notice());
+    if notice.is_some_and(|notice| notice.contains(crate::view::thread_copy::COPIED)) {
+        return Err("the copy notice stayed after another copy".into());
     }
     fixture.window(|window, cx| window.press("cmd-f", cx))?;
     fixture.frame()?;
@@ -76,6 +119,75 @@ fn check_copy_scope(fixture: &mut Fixture) -> Result<()> {
         return Err("search was unavailable while older history remained".into());
     }
     fixture.window(|window, cx| window.press("escape", cx))
+}
+
+/// A copy that reads pages says so, even beside another notice, and never
+/// overwrites what was copied while it read: other text, an image over an
+/// empty clipboard, or the same text copied again in avcode.
+fn check_copy_yields(fixture: &mut Fixture) -> Result<()> {
+    use gpui_kit::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    const OWN: &str = "Copied by the person meanwhile";
+    let image = || ClipboardItem {
+        entries: vec![ClipboardEntry::Image(Image::from_bytes(
+            ImageFormat::Png,
+            vec![1, 2, 3],
+        ))],
+    };
+    type Meanwhile = fn(&mut gpui_kit::App);
+    let cases: [(Option<ClipboardItem>, Meanwhile); 3] = [
+        (Some(ClipboardItem::new_string(String::new())), |cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(OWN.into()));
+        }),
+        (None, |cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::Png,
+                    vec![1, 2, 3],
+                ))],
+            });
+        }),
+        (Some(ClipboardItem::new_string(OWN.into())), |cx| {
+            crate::clipboard::write(cx, ClipboardItem::new_string(OWN.into()));
+        }),
+    ];
+    for (index, (before, meanwhile)) in cases.into_iter().enumerate() {
+        let expected = if index == 1 {
+            Some(image())
+        } else {
+            Some(ClipboardItem::new_string(OWN.into()))
+        };
+        fixture.update(|view, _, _| view.snapshot_set_notice("An earlier notice."))?;
+        fixture.window(|window, cx| {
+            match before {
+                Some(item) => cx.write_to_clipboard(item),
+                None => cx.write_to_clipboard(ClipboardItem {
+                    entries: Vec::new(),
+                }),
+            }
+            window.press("cmd-shift-c", cx);
+        })?;
+        let notice = fixture.read(|view| view.snapshot_composer_notice());
+        if !notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with(crate::view::thread_copy::COPYING))
+        {
+            return Err(format!("a copy reading history said nothing: {notice:?}").into());
+        }
+        fixture.window(|_, cx| meanwhile(cx))?;
+        fixture.wait("the superseded copy to finish", |view| {
+            view.snapshot_composer_notice()
+                .is_some_and(|notice| notice.starts_with(crate::view::thread_copy::SUPERSEDED))
+        })?;
+        let clipboard = fixture.window(|_, cx| cx.read_from_clipboard())?;
+        if clipboard != expected {
+            return Err(format!(
+                "a late thread copy overwrote what was copied meanwhile (case {index})"
+            )
+            .into());
+        }
+        fixture.update(|view, _, _| view.snapshot_set_notice(""))?;
+    }
+    Ok(())
 }
 
 fn catch_up(fixture: &mut Fixture) -> Result<()> {
@@ -186,7 +298,22 @@ pub(super) fn history_markers(mode: ThemeMode) -> Result<()> {
         return Err("the model report did not update the label".into());
     }
     super::capture(&mut fixture, "history-markers", mode)?;
+    exported_markers(&mut fixture)
+}
+
+/// Copy thread keeps the unreadable-history and shortened-content notes.
+fn exported_markers(fixture: &mut Fixture) -> Result<()> {
+    let (written, _) = crate::view::thread_copy::worker::written();
+    let loaded = fixture.read(|view| view.active_tab().is_some_and(|tab| !tab.history.partial()));
     fixture.window(|window, cx| window.press("cmd-shift-c", cx))?;
+    // A thread loaded whole is read from its log too: its loaded
+    // conversation is never copied on the window thread for the worker.
+    if !loaded || !fixture.read(|view| view.snapshot_copy_reading()) {
+        return Err("Copy thread of a loaded thread did not read its log".into());
+    }
+    fixture.wait("the export to be written", |view| {
+        view.snapshot_composer_notice().as_deref() == Some(crate::view::thread_copy::COPIED)
+    })?;
     if !fixture.window(|_, cx| {
         cx.read_from_clipboard()
             .and_then(|item| item.text())
@@ -196,7 +323,10 @@ pub(super) fn history_markers(mode: ThemeMode) -> Result<()> {
     })? {
         return Err("the history export omitted the unreadable or shortened-content note".into());
     }
-    Ok(())
+    match crate::view::thread_copy::worker::written() {
+        (worker, 0) if worker > written => Ok(()),
+        counts => Err(format!("Copy thread wrote off its worker: {counts:?}").into()),
+    }
 }
 
 pub(super) fn children(mode: ThemeMode) -> Result<()> {
@@ -227,7 +357,10 @@ fn child_disclosure(path: &std::path::Path, mode: ThemeMode) -> Result<()> {
     fixture.wait("child needs permission", |view| {
         view.snapshot_attention_count() == 1
     })?;
-    fixture.click(format!("children-{parent}"))?;
+    // From the child, the parent's row goes up to it; on the parent it folds.
+    fixture.click(format!("sidebar-{parent}"))?;
+    fixture.frame()?;
+    fixture.click(format!("sidebar-{parent}"))?;
     fixture.frame()?;
     let prefs = PreferenceFile::open(path.to_owned());
     if !prefs.value.collapsed_parents.contains(&parent)
@@ -245,7 +378,7 @@ fn child_disclosure(path: &std::path::Path, mode: ThemeMode) -> Result<()> {
         return Err("collapsing a parent did not persist or retain child attention".into());
     }
     super::capture(&mut fixture, "collapsed-children", mode)?;
-    fixture.click(format!("children-{parent}"))?;
+    fixture.click(format!("sidebar-{parent}"))?;
     fixture.frame()?;
     if !fixture.window(|window, _| window.try_find(format!("sidebar-{child}")).is_some())? {
         return Err("expanding a parent did not restore its child".into());

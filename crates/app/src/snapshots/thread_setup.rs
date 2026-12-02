@@ -16,9 +16,11 @@ use gpui_kit::{Pixels, Size};
 use super::{Fixture, Result};
 use crate::new_thread::{Edit, StartState};
 
+mod first_draft;
 mod keyboard;
 pub(super) mod timeline;
 
+pub(super) use first_draft::first_draft;
 pub(super) use keyboard::keyboard;
 use keyboard::keys;
 
@@ -143,6 +145,9 @@ impl Scene {
         };
         send_discovery(fixture, harnesses)?;
         fixture.frame()?;
+        // Harnesses are chosen on the harness shelf behind the composer.
+        fixture.click("new-thread-harness")?;
+        fixture.click("harness-tab-Claude")?;
         if self != Self::Unavailable {
             fixture.click("Claude Code")?;
             let folder = if self == Self::Installed {

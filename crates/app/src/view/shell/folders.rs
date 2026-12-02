@@ -5,14 +5,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use avcode_events::ThreadId;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::WorkspaceView;
 mod rebind;
 use crate::surface::banner;
-use crate::theme::scale::{icon, space, typography};
+use crate::surface::texture_button::{Tone, adopt};
+use crate::theme::scale::{icon, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind};
 
 /// Answers whether a saved working folder still exists. The window asks the
@@ -71,9 +72,12 @@ impl Folders {
         self.missing.insert(path);
     }
 
-    fn checked(&mut self, missing: HashSet<String>) {
+    /// Takes a probe's answer; whether a folder came or went.
+    fn checked(&mut self, missing: HashSet<String>) -> bool {
         self.check = None;
+        let changed = self.missing != missing;
         self.missing = missing;
+        changed
     }
 }
 
@@ -95,8 +99,10 @@ impl WorkspaceView {
         folders.check = Some(cx.spawn(async move |this, cx| {
             let missing = check.await;
             let _ = this.update(cx, |view, cx| {
-                view.shell.folders.checked(missing);
-                cx.notify();
+                if view.shell.folders.checked(missing) {
+                    view.shell.clock.folder_redrew();
+                    cx.notify();
+                }
             });
         }));
     }
@@ -165,9 +171,15 @@ impl WorkspaceView {
             );
         let recheck = Button::new("recheck-working-folder")
             .small()
-            .secondary()
             .label("Check again")
             .on_click(cx.listener(|this, _, _, cx| this.check_working_folders(true, cx)));
+        let recheck = adopt(
+            "recheck-working-folder",
+            recheck,
+            Tone::Raised,
+            radius::SM,
+            cx,
+        );
         Some(
             v_flex()
                 .id("working-folder-missing")

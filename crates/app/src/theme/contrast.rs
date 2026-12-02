@@ -134,7 +134,34 @@ pub(crate) fn audit_palette(palette: &Palette) -> Vec<ContrastViolation> {
         MIN_MARK_CONTRAST,
     );
     check_states(palette, mode, &mut violations);
+    check_brands(palette, mode, &mut violations);
     violations
+}
+
+/// A harness mark sits on the chassis (the sidebar's child rows, the
+/// Recessed Well) and on the canvas (the title row): a mark needs 3:1 on both.
+fn check_brands(palette: &Palette, mode: &str, violations: &mut Vec<ContrastViolation>) {
+    let brands = [
+        ("claude", palette.brand.claude),
+        ("codex", palette.brand.codex),
+        ("antigravity", palette.brand.antigravity),
+    ];
+    let grounds = [
+        ("window", palette.surface.window.background),
+        ("sidebar", palette.surface.sidebar.background),
+        ("raised", palette.surface.raised.background),
+    ];
+    for (brand, mark) in brands {
+        for (ground, background) in grounds {
+            check(
+                violations,
+                format!("{mode} brand.{brand} on {ground}"),
+                mark,
+                background,
+                MIN_MARK_CONTRAST,
+            );
+        }
+    }
 }
 
 fn check_states(palette: &Palette, mode: &str, violations: &mut Vec<ContrastViolation>) {

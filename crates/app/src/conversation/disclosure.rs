@@ -5,7 +5,10 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 
-use crate::theme::scale::{control, icon, space, typography};
+use crate::surface::press::{Press, looks};
+use crate::surface::texture_button;
+use crate::theme::motion;
+use crate::theme::scale::{control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
 
 /// The chevron that says whether a disclosure is open.
@@ -52,6 +55,22 @@ pub(crate) fn line(
                 .text_color(palette.text.secondary)
                 .child(label.into()),
         )
+}
+
+/// Draw a disclosure line (or a "Show more" under folded text) on the
+/// shared press as a row: no fill at rest, the hover fill fading in under
+/// the pointer, a row's sink when pressed, the focus ring for keyboard
+/// focus only.
+pub(crate) fn pressed(id: impl Into<ElementId>, button: Button, cx: &App) -> Press<Button> {
+    let palette = Palette::of(cx);
+    texture_button::adopt_look(
+        id,
+        button,
+        looks::row(palette, palette.text.secondary),
+        motion::ROW,
+        radius::SM,
+        cx,
+    )
 }
 
 /// A small icon that sits on the first line of a label.

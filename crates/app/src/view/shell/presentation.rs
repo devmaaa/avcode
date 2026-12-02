@@ -2,40 +2,18 @@
 
 use gpui_kit::*;
 
-use super::{Change, WorkspaceView};
+use super::WorkspaceView;
 use crate::preferences::{self, Appearance};
 use crate::theme;
 
 impl WorkspaceView {
+    /// Starts the window's clocks ([`super::clock`]) on `now_ms`.
     pub(in crate::view) fn start_sidebar_clock(
         &mut self,
         now_ms: impl Fn() -> u64 + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.update_sidebar_time(now_ms(), cx);
-        self.shell.clock = Some(cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(60))
-                    .await;
-                if view
-                    .update(cx, |view, cx| {
-                        view.update_sidebar_time(now_ms(), cx);
-                        view.check_working_folders(true, cx);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-    }
-
-    pub(in crate::view) fn update_sidebar_time(&mut self, now: u64, cx: &mut Context<Self>) {
-        self.shell.apply(Change::Clock(now));
-        if self.shell.preferences.value.sidebar_visible && !self.shell.summaries.is_empty() {
-            cx.notify();
-        }
+        self.start_clocks(now_ms, cx);
     }
 
     pub(crate) fn observe_appearance(view: &Entity<Self>, window: &mut Window) {

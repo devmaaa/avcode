@@ -1,4 +1,5 @@
 mod cases;
+mod real_session;
 mod report;
 pub(crate) mod work;
 
@@ -17,7 +18,13 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         Some("worker") => report::worker(args),
         Some("checks") => checks(),
         Some("check-work") => cases::check_work(),
-        Some(_) => Err("usage: measure [case NAME|checks|check-work]".into()),
+        Some("real-convert") => real_session::convert(args),
+        Some("real-session") => real_session::run(args),
+        Some("real-worker") => real_session::worker(args),
+        Some(_) => Err(
+            "usage: measure [case NAME|checks|check-work|real-convert SOURCE DATA_NAME|real-session DATA_FOLDER [CASE]]"
+                .into(),
+        ),
     }
 }
 

@@ -89,6 +89,10 @@ fn optional_answer() -> Result<()> {
 fn composer_cannot_answer(fixture: &mut Fixture) -> Result<()> {
     let composer = fixture.read(|view| view.snapshot_composer());
     for text in ["", "Keep writing this draft"] {
+        // The question is the deck's front card; the person tucks the deck
+        // and writes in the composer under it.
+        fixture.update(|view, window, cx| view.tuck_deck(window, cx))?;
+        fixture.frame()?;
         fixture.window(|window, cx| {
             composer.update(cx, |input, cx| {
                 input.set_value(text, window, cx);
@@ -97,6 +101,10 @@ fn composer_cannot_answer(fixture: &mut Fixture) -> Result<()> {
         })?;
         fixture.frame()?;
         press(fixture, "cmd-enter")?;
+        // ⌘⇧A brings the question back to the front, still unanswered;
+        // it settles there before it takes an answer.
+        press(fixture, "cmd-shift-a")?;
+        fixture.permission_ready()?;
         if !fixture.window(|window, _| {
             window
                 .try_find("question-send")
@@ -119,7 +127,8 @@ fn digits_after_resize() -> Result<()> {
     fixture
         .cx
         .simulate_window_scale_factor_change(fixture.window.into(), 1.);
-    fixture.frame()?;
+    // The resize moved the card's choices: it settles again where it is.
+    fixture.permission_ready()?;
     let viewport = fixture.window(|window, _| window.viewport_size())?;
     let first = visible(&mut fixture, "question-option-0-0")?;
     let stepper = visible(&mut fixture, "question-step-next")?;

@@ -70,6 +70,7 @@ fn append(fixture: &mut Fixture, chunks: &[String], prompt: &str) -> Result<Vec<
     timeline::apply(
         fixture,
         vec![ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,

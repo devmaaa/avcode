@@ -16,6 +16,8 @@ fn option_label(kind: PermissionOptionKind) -> Option<&'static str> {
     }
 }
 
+pub(crate) const GRANT_REVIEW_HINT: &str = "Covers the rule shown in the review";
+
 pub(crate) fn offered_choices(
     options: &[PermissionOption],
 ) -> impl Iterator<Item = (&PermissionOption, &'static str)> {
@@ -139,7 +141,8 @@ impl AutomaticPermission {
     }
 }
 
-fn allowed(outcome: &PermissionOutcome, options: &[PermissionOption]) -> Option<bool> {
+/// Whether a known answer allows or refuses the request.
+pub(crate) fn allowed(outcome: &PermissionOutcome, options: &[PermissionOption]) -> Option<bool> {
     match outcome {
         PermissionOutcome::Selected { option } => match option_kind(option, options) {
             Some(PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways) => Some(true),
@@ -161,8 +164,20 @@ pub(crate) fn tool_title(items: &[crate::thread::Item], index: Option<usize>) ->
     (!title.is_empty()).then_some(title)
 }
 
+pub(crate) mod allow_rule;
+pub(crate) mod full_input;
+mod grant;
 mod review;
-pub(crate) use review::{ReviewDetails, review_details, visible_controls};
+pub(crate) mod scroll;
+pub(crate) mod subject;
+mod version;
+pub(crate) use review::{
+    LaunchContext, ReviewDetails, WITHHELD_OPEN_THREAD, WITHHELD_UNAVAILABLE, input_withheld,
+    visible_controls, visible_label,
+};
+
+#[cfg(test)]
+use review::review_details;
 
 #[cfg(test)]
 mod tests {
@@ -201,8 +216,10 @@ mod tests {
         assert_eq!(review.target, "printf test\nexit");
         assert_eq!(review.folder.as_deref(), Some("/workspace with spaces"));
         assert_eq!(
-            review.scope,
-            Some("For this thread, allow this exact command in this folder.")
+            review.scope.as_deref(),
+            Some(
+                "Allow exact command “printf test\nexit” in this thread in folder “/workspace with spaces”"
+            )
         );
     }
 

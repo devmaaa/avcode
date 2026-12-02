@@ -54,5 +54,5 @@ pub(super) fn remap(
         .focused_item
         .set(position.focused_item.get().and_then(map));
     position.delegation_preview = position.delegation_preview.and_then(map);
-    position.search.reindex(copy.items(), map);
+    position.search.reindex(copy, map);
 }

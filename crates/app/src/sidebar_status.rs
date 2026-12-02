@@ -10,6 +10,8 @@ pub(crate) enum Status {
     Idle,
     Unread,
     Working,
+    /// Running, with no word from the harness for a while.
+    Stalled,
     Interrupted,
     Failed,
     Waiting,
@@ -27,6 +29,7 @@ impl Status {
             ThreadActivity::Failed => Self::Failed,
             ThreadActivity::Interrupted => Self::Interrupted,
             ThreadActivity::Running => Self::Working,
+            ThreadActivity::Stalled => Self::Stalled,
             _ if thread.unread => Self::Unread,
             _ => Self::Idle,
         }
@@ -37,6 +40,7 @@ impl Status {
             Self::Idle => "Idle",
             Self::Unread => "Unread",
             Self::Working => "Working",
+            Self::Stalled => "Stalled",
             Self::Interrupted => "Interrupted",
             Self::Failed => "Failed",
             Self::Waiting => "Needs you",
@@ -49,6 +53,7 @@ impl Status {
         match self {
             Self::Idle | Self::Unread => None,
             Self::Working => Some("icons/loader-circle.svg"),
+            Self::Stalled => Some("icons/circle-alert.svg"),
             Self::Interrupted => Some("icons/circle-pause.svg"),
             Self::Failed => Some("icons/circle-x.svg"),
             Self::Waiting => Some("icons/circle-alert.svg"),
@@ -59,7 +64,7 @@ impl Status {
     pub(crate) fn state(self) -> StateKind {
         match self {
             Self::Working => StateKind::Working,
-            Self::Waiting | Self::Interrupted => StateKind::Attention,
+            Self::Waiting | Self::Interrupted | Self::Stalled => StateKind::Attention,
             Self::Failed => StateKind::Failure,
             Self::Idle | Self::Unread => StateKind::Neutral,
         }
@@ -78,6 +83,7 @@ pub(crate) struct Rollup {
     pub(crate) waiting: usize,
     pub(crate) unread: usize,
     pub(crate) working: usize,
+    pub(crate) stalled: usize,
     pub(crate) failed: usize,
     pub(crate) interrupted: usize,
 }
@@ -92,6 +98,7 @@ impl Rollup {
             totals.waiting += waiting_count(thread);
             totals.unread += usize::from(thread.unread);
             totals.working += usize::from(status == Status::Working);
+            totals.stalled += usize::from(status == Status::Stalled);
             totals.failed += usize::from(status == Status::Failed);
             totals.interrupted += usize::from(status == Status::Interrupted);
         }
@@ -104,16 +111,20 @@ impl Rollup {
         } else {
             "threads"
         };
-        let mut parts = vec![format!("{} {threads}", self.threads)];
+        let mut parts = vec![format!(
+            "{} {threads}",
+            crate::thread_index::count(self.threads)
+        )];
         for (count, label) in [
             (self.waiting, "waiting"),
             (self.failed, "failed"),
             (self.interrupted, "interrupted"),
+            (self.stalled, "stalled"),
             (self.working, "working"),
             (self.unread, "unread"),
         ] {
             if count > 0 {
-                parts.push(format!("{count} {label}"));
+                parts.push(format!("{} {label}", crate::thread_index::count(count)));
             }
         }
         parts.join(" · ")
@@ -147,25 +158,30 @@ mod tests {
             make_thread(ThreadActivity::Interrupted, false),
             make_thread(ThreadActivity::Failed, true),
             make_thread(ThreadActivity::WaitingForPermission, false),
+            make_thread(ThreadActivity::Stalled, false),
         ];
         assert_eq!(
             Rollup::from_threads(threads.iter()),
             Rollup {
                 urgent: Status::Waiting,
-                threads: 4,
+                threads: 5,
                 waiting: 1,
                 unread: 2,
                 working: 1,
+                stalled: 1,
                 failed: 1,
                 interrupted: 1,
             }
         );
+        assert_eq!(Status::of(&threads[4]), Status::Stalled);
+        assert_eq!(Status::Stalled.label(), "Stalled");
     }
 
     #[test]
     fn every_status_but_idle_has_a_mark_and_a_tone_beyond_neutral_when_urgent() {
         for status in [
             Status::Working,
+            Status::Stalled,
             Status::Interrupted,
             Status::Failed,
             Status::Waiting,

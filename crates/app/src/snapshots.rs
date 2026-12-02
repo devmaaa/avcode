@@ -3,15 +3,19 @@
 mod charts;
 mod contract;
 mod conversation_controls;
+mod corners;
 mod delegations;
 mod design;
 mod diffs;
+mod dock;
 mod engine_events;
 mod exercise;
 mod large_messages;
 pub(crate) mod measure;
+mod motion;
 mod native_timelines;
 mod permission_review;
+mod prototype;
 mod questions;
 mod scenes;
 mod shell;
@@ -19,6 +23,8 @@ mod startup;
 mod storage;
 mod syntax;
 mod thread_setup;
+mod well;
+mod worst;
 
 use std::error::Error;
 use std::fs;
@@ -50,6 +56,7 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
         return conversation_controls::run();
     }
     if command == "check-thread-controls" {
+        thread_setup::first_draft()?;
         return thread_setup::keyboard();
     }
     if command == "check-shell" {
@@ -58,29 +65,21 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
         }
         startup::verify()?;
         shell::verify_edges()?;
+        shell::sidebar_controls()?;
         return shell::keyboard();
     }
     if command == "check-charts" {
         return charts::check_scroll_cache();
     }
     let scene = args.next().unwrap_or_else(|| "all".into());
-    if scene == "engine-event-checks" {
-        return engine_events::check();
+    if scene == "dock-layout-checks" {
+        return dock::matrix::check(args);
     }
-    if scene == "native-checks" {
-        return native_timelines::check();
+    if scene == "dock-review-checks" {
+        return dock::third_pass::check();
     }
-    if scene == "delegation-checks" {
-        return delegations::check();
-    }
-    if scene == "contract-checks" {
-        return contract::check();
-    }
-    if scene == "question-checks" {
-        return questions::check();
-    }
-    if scene == "permission-review-checks" {
-        return permission_review::check();
+    if let Some(check) = scene_check(&scene) {
+        return check();
     }
     let appearance = args.next().unwrap_or_else(|| "both".into());
     let modes: &[(&str, ThemeMode)] = match appearance.as_str() {
@@ -138,6 +137,23 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
     Ok(())
 }
 
+/// The off-screen checks run as `snapshot NAME`.
+fn scene_check(scene: &str) -> Option<fn() -> Result<()>> {
+    Some(match scene {
+        "engine-event-checks" => engine_events::check,
+        "native-checks" => native_timelines::check,
+        "delegation-checks" => delegations::check,
+        "contract-checks" => contract::check,
+        "question-checks" => questions::check,
+        "dock-checks" => dock::check,
+        "corner-checks" => corners::check,
+        "permission-review-checks" => permission_review::check,
+        "motion-checks" => motion::check,
+        "tree-checks" => well::check,
+        _ => return None,
+    })
+}
+
 fn capture_galleries(
     scene: &str,
     modes: &[(&str, ThemeMode)],
@@ -148,6 +164,10 @@ fn capture_galleries(
     if questions::captures(scene, modes, dimensions, output, dimensions_label)?
         || contract::captures(scene, modes, dimensions, output, dimensions_label)?
         || permission_review::captures(scene, modes, dimensions, output, dimensions_label)?
+        || dock::matrix::limits::captures(scene, modes, dimensions, output, dimensions_label)?
+        || motion::captures(scene, modes, dimensions, output, dimensions_label)?
+        || well::captures(scene, modes, dimensions, output, dimensions_label)?
+        || worst::captures(scene, modes, dimensions, output, dimensions_label)?
     {
         return Ok(true);
     }

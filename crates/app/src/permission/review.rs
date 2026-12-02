@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, fmt::Write as _};
 
-use avcode_events::{PermissionTarget, ToolCall, ToolCallContent, ToolKind};
+use avcode_events::{PermissionTarget, ToolCall, ToolCallContent};
 
 mod input;
 
@@ -12,9 +12,45 @@ pub(crate) const MISSING_TARGET: &str = "The harness did not say exactly what wi
 pub(crate) struct ReviewDetails {
     pub(crate) target: String,
     pub(crate) input: Vec<String>,
+    pub(crate) launch: Option<LaunchContext>,
     pub(crate) title: Option<String>,
+    pub(crate) requester: Option<String>,
     pub(crate) folder: Option<String>,
-    pub(crate) scope: Option<&'static str>,
+    pub(crate) scope: Option<String>,
+    /// Part of the call's input or proposed change was left out of its log
+    /// entry for size, so the review cannot show all of it: the words for
+    /// why Allow is off.
+    pub(crate) withheld: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchContext {
+    pub(crate) summary: String,
+    pub(crate) narrowing: Option<String>,
+    pub(crate) folder: Option<String>,
+}
+
+/// While the saved rest of the input is read back.
+pub(crate) const WITHHELD_LOADING: &str = "Loading the rest of this request. Allow waits \
+     until all of it is shown; you can deny it now.";
+/// A withheld part that was never saved, or could not be read back.
+pub(crate) const WITHHELD_UNAVAILABLE: &str = "Part of this request was too large to keep, \
+     so not all of it can be shown. It can't be allowed; you can deny it, or Stop ends the turn.";
+/// On Needs you, which shows only what the log entry kept.
+pub(crate) const WITHHELD_OPEN_THREAD: &str = "Part of this request is too large to show \
+     here. Open the thread to see all of it before allowing; you can deny it here.";
+
+/// Whether the log left out part of what the call will do: raw input or
+/// structured content over the inline budget. Allowing such a request
+/// would allow something the person cannot see.
+pub(crate) fn input_withheld(call: &ToolCall) -> bool {
+    call.payload.raw_input_bytes.is_some()
+        || call.payload.raw_input_at.is_some()
+        || call.payload.content_at.is_some()
+        || call
+            .content
+            .iter()
+            .any(|content| matches!(content, ToolCallContent::Truncated { .. }))
 }
 
 pub(crate) fn review_details(
@@ -22,48 +58,115 @@ pub(crate) fn review_details(
     grant: Option<&str>,
     typed: Option<&PermissionTarget>,
 ) -> ReviewDetails {
-    let kind = call.map(|call| call.kind);
-    let grant_details = grant.and_then(|value| grant_target(kind, value));
+    let grant_details = grant.map(super::grant::scope);
     let folder = grant_details
         .as_ref()
-        .and_then(|(_, folder)| folder.as_deref());
-    let scope = grant.map(|_| match kind {
-        Some(ToolKind::Execute) if folder.is_some() => {
-            "For this thread, allow this exact command in this folder."
-        }
-        Some(ToolKind::Execute) => "For this thread, allow this exact command.",
-        Some(ToolKind::Fetch) => "For this thread, allow requests to this host.",
-        _ => "For this thread, allow this named tool.",
-    });
+        .and_then(|scope| scope.folder.as_deref());
+    let scope = grant_details.as_ref().map(|scope| scope.words(0));
     let typed = typed_target(typed, call);
-    let input = typed
-        .as_deref()
-        .zip(call)
-        .map_or_else(Vec::new, |(typed, call)| full_input(call, typed));
+    let input = call.map_or_else(Vec::new, |call| full_input(call, typed.as_deref()));
     let target = typed
         .or_else(|| call.and_then(call_target))
-        .or_else(|| grant_details.as_ref().map(|(target, _)| target.clone()));
+        .or_else(|| grant_details.as_ref().map(|scope| scope.subject.clone()));
     ReviewDetails {
         target: visible_controls(target.as_deref().unwrap_or(MISSING_TARGET)).into_owned(),
         input: input
             .into_iter()
             .map(|part| visible_controls(&part).into_owned())
             .collect(),
-        title: call.map(|call| visible_controls(&call.title).into_owned()),
+        launch: None,
+        title: call.map(|call| visible_label(&call.title).into_owned()),
+        requester: None,
         folder: folder.map(|folder| visible_controls(folder).into_owned()),
         scope,
+        withheld: None,
     }
 }
 
-fn full_input(call: &ToolCall, typed: &str) -> Vec<String> {
-    let mut parts = call
-        .raw_input
-        .as_deref()
-        .map_or_else(Vec::new, |raw| input::additional(raw, typed));
-    if let Some(diff) = diff_target(call).filter(|diff| diff.trim() != typed.trim()) {
-        parts.push(diff);
+fn full_input(call: &ToolCall, typed: Option<&str>) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(typed) = typed {
+        if let Some(raw) = &call.raw_input {
+            parts.extend(input::additional(raw, typed));
+        }
+        if let Some(diff) = diff_target(call).filter(|diff| diff.trim() != typed.trim()) {
+            parts.push(diff);
+        }
     }
+    if (typed.is_some() || call.raw_input.is_some() || diff_target_present(call))
+        && !call.locations.is_empty()
+    {
+        parts.extend(locations(call).filter(|location| Some(location.as_str()) != typed));
+    }
+    parts.extend(call.content.iter().filter_map(|content| match content {
+        ToolCallContent::Text { text } => Some(text.clone()),
+        _ => None,
+    }));
     parts
+}
+
+fn diff_target_present(call: &ToolCall) -> bool {
+    call.content.iter().any(|part| {
+        matches!(
+            part,
+            ToolCallContent::Diff(_) | ToolCallContent::BinaryDiff { .. }
+        )
+    })
+}
+
+fn locations(call: &ToolCall) -> impl Iterator<Item = String> + '_ {
+    call.locations.iter().map(|location| {
+        location.line.map_or_else(
+            || location.path.clone(),
+            |line| format!("{}:{line}", location.path),
+        )
+    })
+}
+
+pub(super) fn delegation_details(
+    card: &crate::thread::delegation::Delegation,
+    grant: Option<&str>,
+) -> Option<ReviewDetails> {
+    let request = card.request.as_ref()?;
+    let mode = card
+        .link
+        .as_ref()
+        .map(|link| link.effective_mode)
+        .or(request.effective_mode)
+        .unwrap_or(request.requested_mode);
+    let harness = crate::conversation::delegation::harness_label(request.selection.harness);
+    let mode_label = crate::permission_mode::label(mode);
+    let requested = crate::permission_mode::label(request.requested_mode);
+    let parent = crate::permission_mode::label(card.parent_mode);
+    let narrowing = match request.mode_narrowing {
+        Some(avcode_events::PermissionModeCause::Parent) => Some(format!(
+            "Narrowed from {requested} because the parent runs in {parent}."
+        )),
+        Some(avcode_events::PermissionModeCause::Harness) => {
+            Some(format!("Narrowed from {requested} for this harness."))
+        }
+        _ => None,
+    };
+    let model = visible_controls(&request.selection.model);
+    let launch = LaunchContext {
+        summary: format!("{harness} · {model} · {mode_label}"),
+        narrowing,
+        folder: request
+            .working_directory
+            .as_ref()
+            .map(|folder| format!("Folder: {}", visible_controls(folder))),
+    };
+    Some(ReviewDetails {
+        target: visible_controls(request.assignment.as_deref().unwrap_or(MISSING_TARGET))
+            .into_owned(),
+        input: Vec::new(),
+        launch: Some(launch),
+        title: Some(visible_label(&request.title).into_owned()),
+        requester: None,
+        folder: None,
+        scope: grant.map(|key| super::grant::scope(key).words(0)),
+        withheld: None,
+    })
 }
 
 fn typed_target(typed: Option<&PermissionTarget>, call: Option<&ToolCall>) -> Option<String> {
@@ -89,26 +192,8 @@ fn call_target(call: &ToolCall) -> Option<String> {
         return Some(raw.map_or_else(|| diff.clone(), |raw| format!("{raw}\n\n{diff}")));
     }
     raw.or_else(|| {
-        let paths: Vec<_> = call
-            .locations
-            .iter()
-            .map(|location| {
-                location.line.map_or_else(
-                    || location.path.clone(),
-                    |line| format!("{}:{line}", location.path),
-                )
-            })
-            .collect();
+        let paths: Vec<_> = locations(call).collect();
         (!paths.is_empty()).then(|| paths.join("\n"))
-    })
-    .or_else(|| {
-        if call.kind != ToolKind::Delegate {
-            return None;
-        }
-        call.content.iter().find_map(|content| match content {
-            ToolCallContent::Text { text } => Some(text.clone()),
-            _ => None,
-        })
     })
 }
 
@@ -117,6 +202,22 @@ fn diff_target(call: &ToolCall) -> Option<String> {
     for content in &call.content {
         match content {
             ToolCallContent::Diff(diff) => {
+                use avcode_events::DiffOperation as Operation;
+                match &diff.operation {
+                    Some(Operation::Renamed { from_path }) => {
+                        let _ = writeln!(target, "Rename {from_path} to {}", diff.path);
+                    }
+                    Some(Operation::Copied { from_path }) => {
+                        let _ = writeln!(target, "Copy {from_path} to {}", diff.path);
+                    }
+                    Some(Operation::Deleted) => {
+                        let _ = writeln!(target, "Delete {}", diff.path);
+                    }
+                    Some(Operation::Created) => {
+                        let _ = writeln!(target, "Create {}", diff.path);
+                    }
+                    _ => {}
+                }
                 if let Some(patch) = &diff.unified_patch {
                     let _ = writeln!(target, "{}\n{patch}", diff.path);
                 } else {
@@ -137,56 +238,97 @@ fn diff_target(call: &ToolCall) -> Option<String> {
     (!target.is_empty()).then_some(target)
 }
 
-fn grant_target(kind: Option<ToolKind>, value: &str) -> Option<(String, Option<String>)> {
-    match kind? {
-        ToolKind::Execute => {
-            // Older logs persist a command-and-folder grant as a tagged tuple.
-            if let Ok([kind, folder, command]) = serde_json::from_str::<[String; 3]>(value)
-                && kind == "codex-command"
-            {
-                return Some((command, Some(folder)));
-            }
-            Some((value.into(), None))
-        }
-        ToolKind::Fetch => Some((
-            value.strip_prefix("WebFetch host:").unwrap_or(value).into(),
-            None,
-        )),
-        ToolKind::Other => Some((value.into(), None)),
-        _ => None,
-    }
-}
-
 pub(crate) fn visible_controls(text: &str) -> Cow<'_, str> {
     if !text.chars().any(hidden_control) {
         return Cow::Borrowed(text);
     }
     let mut visible = String::with_capacity(text.len());
     for character in text.chars() {
-        if hidden_control(character) {
-            let _ = write!(visible, "⟨U+{:04X}⟩", u32::from(character));
-        } else {
-            visible.push(character);
+        match character {
+            '\t' => visible.push_str("⟨TAB⟩"),
+            character if hidden_control(character) => {
+                let _ = write!(visible, "⟨U+{:04X}⟩", u32::from(character));
+            }
+            character => visible.push(character),
         }
     }
     Cow::Owned(visible)
 }
 
+/// Keep a joined emoji whole in the labels a person reads. The exact input
+/// uses `visible_controls` and always exposes the joiner and selectors.
+pub(crate) fn visible_label(text: &str) -> Cow<'_, str> {
+    use icu_properties::{CodePointSetData, props::ExtendedPictographic};
+    use unicode_segmentation::UnicodeSegmentation as _;
+
+    const JOINER: char = '\u{200d}';
+    if !text.contains(JOINER) {
+        return visible_controls(text);
+    }
+    let pictographic = CodePointSetData::new::<ExtendedPictographic>();
+    let mut label = String::with_capacity(text.len());
+    for grapheme in text.graphemes(true) {
+        let joined = grapheme.contains(JOINER)
+            && grapheme
+                .chars()
+                .filter(|&c| pictographic.contains(c))
+                .take(2)
+                .count()
+                == 2;
+        for character in grapheme.chars() {
+            if hidden_control(character)
+                && !(joined && matches!(character, JOINER | '\u{fe0e}' | '\u{fe0f}'))
+            {
+                if character == '\t' {
+                    label.push_str("⟨TAB⟩");
+                } else {
+                    let _ = write!(label, "⟨U+{:04X}⟩", u32::from(character));
+                }
+            } else {
+                label.push(character);
+            }
+        }
+    }
+    Cow::Owned(label)
+}
+
 fn hidden_control(character: char) -> bool {
-    // Unicode format characters and characters that affect shaping invisibly.
-    (character.is_control() && !matches!(character, '\n' | '\t'))
-        || matches!(u32::from(character),
-            0x00AD | 0x034F | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891
-            | 0x08E2 | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F
-            | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164
-            | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x110BD | 0x110CD
-            | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
-            | 0xE0001 | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+    use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory, LineBreak};
+    use icu_properties::{CodePointMapData, CodePointSetData};
+
+    const BRAILLE_PATTERN_BLANK: char = '\u{2800}';
+    const MUSICAL_SYMBOL_NULL_NOTEHEAD: char = '\u{1d159}';
+    if character.is_ascii() {
+        return character != '\n' && character.is_ascii_control();
+    }
+    CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(character)
+        || matches!(
+            CodePointMapData::<GeneralCategory>::new().get(character),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::SpaceSeparator
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        )
+        // The object replacement character marks a contingent break.
+        || CodePointMapData::<LineBreak>::new().get(character) == LineBreak::ContingentBreak
+        // Unicode classifies these blank glyphs as ordinary symbols.
+        || matches!(character, BRAILLE_PATTERN_BLANK | MUSICAL_SYMBOL_NULL_NOTEHEAD)
 }
 
 #[cfg(test)]
 mod tests {
+    use avcode_events::ToolKind;
+
     use super::*;
+
+    #[test]
+    fn joined_emoji_stay_whole_in_labels_and_exact_input_marks_the_joiner() {
+        let label = "Ask 👩🏽‍💻 and 🏳️‍🌈 x\u{200d}y\u{202e}";
+        assert_eq!(visible_label(label), "Ask 👩🏽‍💻 and 🏳️‍🌈 x⟨U+200D⟩y⟨U+202E⟩");
+        assert!(visible_controls(label).contains("👩🏽⟨U+200D⟩💻"));
+        assert_eq!(visible_label("👩‍x"), "👩⟨U+200D⟩x");
+    }
 
     #[test]
     fn an_override_and_an_isolate_remain_visible_in_the_exact_target() {
@@ -275,4 +417,13 @@ mod tests {
         assert_eq!(review.target, MISSING_TARGET);
         assert_eq!(review.title.as_deref(), Some("Read README"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn blank_symbols_and_tabs_stay_visible_in_permission_input() {
+    assert_eq!(
+        visible_controls("a\u{2800}\u{1d159}\u{3000}\u{205f}\u{fffc}\u{3164}\u{034f}\t b\n"),
+        "a⟨U+2800⟩⟨U+1D159⟩⟨U+3000⟩⟨U+205F⟩⟨U+FFFC⟩⟨U+3164⟩⟨U+034F⟩⟨TAB⟩ b\n"
+    );
 }

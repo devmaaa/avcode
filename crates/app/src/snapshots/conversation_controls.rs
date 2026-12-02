@@ -7,15 +7,27 @@ use gpui_kit::{EntityInputHandler as _, px, size};
 
 use super::{Fixture, Result, scenes};
 
+mod busy;
 mod edge;
+mod find_parity;
+mod long;
+mod paste;
+mod retry;
 
 pub(super) fn run() -> Result<()> {
     recall_and_search()?;
     permission_and_stop()?;
+    busy::return_while_running()?;
+    busy::stalled()?;
+    busy::usage_reset_redraws()?;
+    paste::image_and_files()?;
+    long::parts()?;
     edge::composition_and_limit()?;
     edge::paste_grow_and_undo()?;
     edge::markdown_parity()?;
+    find_parity::shown_text_is_drawn_text()?;
     edge::distinct_code_copy()?;
+    retry::keeps_an_identical_draft()?;
     disclosure_anchor()?;
     log::info!(
         "conversation checks passed: recall, search, permission, Stop, and disclosure anchor"
@@ -79,6 +91,7 @@ fn inactive_stream(fixture: &mut Fixture, thread: &ThreadId, seq: Seq) -> Result
             text: "Only this thread receives the answer.".into(),
         },
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,

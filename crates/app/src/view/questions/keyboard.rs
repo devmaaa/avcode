@@ -48,7 +48,8 @@ impl WorkspaceView {
         if !in_card || editor.is_some() || key.modifiers.modified() {
             return;
         }
-        if (key.key == "enter" || (event.is_held && key.key == "space"))
+        if event.is_held
+            && key.key == "space"
             && form.actions.iter().any(|focus| focus.is_focused(window))
         {
             cx.stop_propagation();
@@ -57,7 +58,10 @@ impl WorkspaceView {
         let Some(request) = self.active_tab_question(&thread, &id) else {
             return;
         };
-        let (steps, _) = question_card::field_layout(&request, window.viewport_size().height);
+        let room = self.visible_thread_index().map_or(px(162.), |index| {
+            self.tabs[index].conversation.deck_frame.borrow().room
+        });
+        let (steps, _) = question_card::field_layout(&request, room);
         let fallback = scope.is_focused(window) || key.key.parse::<usize>().is_ok();
         let Some((field, options, current)) = choice_field(form, steps, fallback, window) else {
             return;

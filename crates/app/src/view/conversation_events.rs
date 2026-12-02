@@ -15,7 +15,36 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         match event {
+            EngineEvent::ToolContent {
+                thread,
+                seq,
+                request,
+                content,
+                raw_input,
+            } => {
+                let answer = crate::permission::full_input::Answer {
+                    seq,
+                    request,
+                    content,
+                    raw_input,
+                };
+                match self.finish_permission_input(&thread, answer) {
+                    Ok(()) => true,
+                    Err(answer) => {
+                        self.finish_tool_content(&thread, request, Some(seq), answer.content)
+                    }
+                }
+            }
             EngineEvent::Thread { thread, entry } => {
+                if let ThreadEvent::TurnEnd {
+                    reason, failure, ..
+                } = &entry.event
+                    && crate::conversation::turn::refreshes_discovery(*reason, *failure)
+                {
+                    // Nothing reached the harness: discovery checks it again
+                    // so the next send can use what it finds.
+                    self.refresh_discovery(cx);
+                }
                 self.live_entries(&thread, &[entry], window, cx)
             }
             EngineEvent::ThreadReplay { thread, entries } => {
@@ -26,9 +55,9 @@ impl WorkspaceView {
                 request,
                 page,
             } => {
-                if let Some(index) = self.attention_review_index(Some(&thread), request) {
-                    self.receive_attention_review(index, page);
-                    return true;
+                if self.awaits_copy_page(&thread, request) {
+                    self.receive_copy_page(page, cx);
+                    return false;
                 }
                 if self.receive_question_preview(&thread, request, &page) {
                     return true;
@@ -50,15 +79,20 @@ impl WorkspaceView {
                 self.thread_entries_applied(index, &thread, commands);
                 self.restore_reading_position(index);
                 self.focus_delegated_permission(&thread, window, cx);
-                rebound || self.active_index() == Some(index)
+                rebound || self.active_index() == Some(index) || self.attention_follows(&thread)
             }
             EngineEvent::ThreadStreamLagged => {
                 for tab in &mut self.tabs {
                     tab.history.lagged();
+                    tab.tool_review.borrow_mut().interrupted();
+                    for input in tab.permission_inputs.values_mut() {
+                        input.interrupted();
+                    }
                 }
                 if let Some(index) = self.visible_thread_index() {
                     self.recover_thread(index);
                 }
+                self.load_attention_reviews(cx);
                 true
             }
             EngineEvent::PromptAccepted {
@@ -69,6 +103,51 @@ impl WorkspaceView {
             }
             event => self.acknowledge_delegation(&event),
         }
+    }
+
+    pub(crate) fn request_tool_content(
+        &mut self,
+        thread: &ThreadId,
+        seq: avcode_events::Seq,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tab_index(thread) else {
+            return;
+        };
+        let request = self.request_id();
+        let previous = self.tabs[index]
+            .tool_review
+            .borrow_mut()
+            .begin(seq, request);
+        if let Some(previous) = previous {
+            self.tabs[index].remeasure_tool_review(previous);
+        }
+        if !self.send_command(avcode_events::Command::ReadToolContent {
+            thread: thread.clone(),
+            seq,
+            request,
+        }) {
+            self.finish_tool_content(thread, request, Some(seq), None);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_tool_content(
+        &mut self,
+        thread: &ThreadId,
+        request: RequestId,
+        seq: Option<avcode_events::Seq>,
+        content: Option<Vec<avcode_events::ToolCallContent>>,
+    ) -> bool {
+        let Some(index) = self.tab_index(thread) else {
+            return false;
+        };
+        let tab = &self.tabs[index];
+        let changed = tab.tool_review.borrow_mut().complete(request, seq, content);
+        if changed && let Some(seq) = seq {
+            tab.remeasure_tool_review(seq);
+        }
+        changed
     }
 
     fn live_entries(
@@ -94,12 +173,21 @@ impl WorkspaceView {
         for entry in entries {
             changed |= tab.apply_live(entry, |command| commands.push(command));
         }
-        let attention_changed = self.refresh_permission_input(index, entries);
+        let permission_stale = {
+            let tab = &self.tabs[index];
+            let copy = tab.copy.borrow();
+            (copy.pending().next().is_some() && !tab.history.is_current(copy.last_seq()))
+                || entries
+                    .first()
+                    .is_some_and(|entry| copy.permission_history_changed(entry.seq))
+        };
         self.thread_entries_applied(index, thread, commands);
         self.focus_delegated_permission(thread, window, cx);
         rebound
-            || attention_changed
-            || (changed && self.visible_thread_index() == Some(index) && !offscreen_reply)
+            || self.attention_follows(thread)
+            || ((changed || permission_stale)
+                && self.visible_thread_index() == Some(index)
+                && !offscreen_reply)
     }
 
     fn thread_entries_applied(
@@ -130,10 +218,10 @@ impl WorkspaceView {
     }
 
     pub(super) fn recover_thread(&mut self, index: usize) {
-        if self.visible_thread_index() != Some(index) {
+        let tab = &self.tabs[index];
+        if self.visible_thread_index() != Some(index) && !self.attention_follows(&tab.info.id) {
             return;
         }
-        let tab = &self.tabs[index];
         if tab.replay == Replay::Ready && tab.history.recover(tab.copy.borrow().last_seq()) {
             self.request_history(index, PageKind::CatchUp);
         }

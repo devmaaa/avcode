@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use avcode_events::{Command, DriverSpec, PermissionMode, RequestId, ThreadId};
+use avcode_events::{Command, DriverSpec, ModelChoice, PermissionMode, RequestId, ThreadId};
 
 use crate::composer::submission::Stop;
 use crate::discovery::Discovery;
@@ -16,9 +16,15 @@ pub(crate) struct NewThread {
 pub(crate) struct Draft {
     pub(crate) parent: Option<ThreadId>,
     pub(crate) driver: Option<DriverSpec>,
+    /// The model and level for the harness in `driver`; left to the harness
+    /// until the person picks one, and reset when the harness changes.
+    pub(crate) choice: ModelChoice,
     pub(crate) mode: PermissionMode,
     pub(crate) state: StartState,
     pub(crate) stop_notice: Option<String>,
+    /// Information about the first message's last edit, such as an edit
+    /// skipped at the draft limit. Not an error: drawn in the quiet ink.
+    pub(crate) input_notice: Option<String>,
 }
 
 #[derive(Default)]
@@ -41,6 +47,8 @@ pub(crate) enum Edit {
     Retarget(Option<PathBuf>, DriverSpec),
     Close,
     Driver(DriverSpec),
+    /// A model or level picked on the harness shelf, with its harness.
+    Model(DriverSpec, ModelChoice),
     Mode(PermissionMode),
     ChooseFolder,
     Folder(Option<PathBuf>),
@@ -49,6 +57,8 @@ pub(crate) enum Edit {
     StartStopRejected(String),
     FolderFailed(String),
     Rejected(String),
+    /// Says something about the first message's last edit, or clears it.
+    InputNotice(Option<String>),
 }
 
 impl NewThread {
@@ -58,9 +68,11 @@ impl NewThread {
                 self.draft = Some(Draft {
                     parent,
                     driver: None,
+                    choice: ModelChoice::default(),
                     mode: PermissionMode::Ask.min(limit),
                     state: StartState::Editing,
                     stop_notice: None,
+                    input_notice: None,
                 });
             }
             Edit::Close => self.draft = None,
@@ -70,23 +82,33 @@ impl NewThread {
 
     fn apply_to_draft(&mut self, event: Edit) {
         let Some(draft) = &mut self.draft else { return };
+        if let Edit::InputNotice(notice) = event {
+            draft.input_notice = notice;
+            return;
+        }
+        draft.input_notice = None;
         if !matches!(event, Edit::StartStopRejected(_)) {
             draft.stop_notice = None;
         }
         draft.state = match event {
             Edit::Driver(driver) => {
+                draft.set_driver(driver);
+                StartState::Editing
+            }
+            Edit::Model(driver, choice) => {
                 draft.driver = Some(driver);
+                draft.choice = choice;
                 StartState::Editing
             }
             Edit::Defaults(folder, driver) => {
                 self.folder = folder;
-                draft.driver = Some(driver);
+                draft.set_driver(driver);
                 StartState::Editing
             }
             Edit::Retarget(folder, driver) => {
                 draft.parent = None;
                 draft.mode = PermissionMode::Ask;
-                draft.driver = Some(driver);
+                draft.set_driver(driver);
                 self.folder = folder;
                 StartState::Editing
             }
@@ -178,6 +200,7 @@ impl NewThread {
     ) -> Option<Command> {
         let (draft, driver, working_directory) = self.selection(discovery)?;
         Some(Command::StartThread {
+            choice: draft.choice.clone(),
             request,
             driver: driver.clone(),
             parent: draft.parent.clone(),
@@ -204,6 +227,16 @@ impl NewThread {
 }
 
 impl Draft {
+    /// A choice belongs to one harness's catalogue: another harness starts
+    /// from its own default. Demos share the scripted catalogue.
+    fn set_driver(&mut self, driver: DriverSpec) {
+        let tab = |driver: &DriverSpec| crate::composer::dock::harness_tab::HarnessTab::of(driver);
+        if self.driver.as_ref().map(tab) != Some(tab(&driver)) {
+            self.choice = ModelChoice::default();
+        }
+        self.driver = Some(driver);
+    }
+
     pub(crate) fn busy(&self) -> bool {
         matches!(
             self.state,
@@ -258,6 +291,36 @@ mod tests {
             state.end();
             assert!(!state.active());
         }
+    }
+
+    #[test]
+    fn the_choice_travels_with_the_start_and_resets_with_another_harness() {
+        let demo = |script: &str| DriverSpec::Scripted {
+            script: script.into(),
+        };
+        let chosen = ModelChoice {
+            model: Some("prepared-quick".into()),
+            reasoning_level: Some("low".into()),
+        };
+        let mut setup = NewThread::default();
+        setup.apply(Edit::Open(None, PermissionMode::FullAccess));
+        setup.apply(Edit::Model(demo("permission"), chosen.clone()));
+        // Another script keeps the demo catalogue's choice.
+        setup.apply(Edit::Driver(demo("tool-calls")));
+        let start = setup.start(
+            RequestId(1),
+            PermissionMode::FullAccess,
+            &Discovery::Disabled,
+            None,
+        );
+        assert!(matches!(start, Some(Command::StartThread { choice, .. }) if choice == chosen));
+        setup.apply(Edit::Driver(DriverSpec::Codex));
+        assert!(
+            setup
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.choice.is_harness_default())
+        );
     }
 
     #[test]

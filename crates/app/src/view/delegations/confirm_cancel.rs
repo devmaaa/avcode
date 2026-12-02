@@ -106,7 +106,7 @@ impl WorkspaceView {
             .link
             .as_ref()
             .and_then(|link| self.summary(&link.child));
-        delegation.card_state(child).can_cancel()
+        delegation.cancellable(child)
     }
 
     fn remeasure_cancel(&self, parent: &ThreadId, item: usize) {

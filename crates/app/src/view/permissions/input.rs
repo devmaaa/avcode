@@ -1,20 +1,22 @@
 //! Refresh a permission card when its named tool input becomes available or changes.
 
-use avcode_events::{
-    NativeSubagentItem, PermissionId, ThreadEvent, ThreadId, ThreadLogEntry, ToolCallId,
-    ToolCallUpdate,
-};
+use avcode_events::{Command, ThreadId};
 
-use crate::thread::Item;
-use crate::thread_tab::{PageKind, ThreadTab};
+use crate::permission::full_input::{Answer, FullInput, Saved};
+use crate::thread_tab::PageKind;
 
 use super::{WorkspaceView, selected};
 
 impl WorkspaceView {
     pub(in crate::view) fn load_decision_history(&mut self, index: usize) {
         if self.visible_thread_index() != Some(index) {
+            if self.attention_needs_older_page(index) && self.tabs[index].history.retry().is_none()
+            {
+                self.request_history(index, PageKind::Older);
+            }
             return;
         }
+        self.load_permission_input(index);
         let tab = &self.tabs[index];
         if !tab.history.has_older() || tab.history.retry().is_some() {
             return;
@@ -26,81 +28,92 @@ impl WorkspaceView {
                     && !copy.question_resolved(&question.id)
             })
         });
-        if older_question || selected(tab).is_some_and(|id| needs_history(tab, &id)) {
+        let older_permission = self.summary(&tab.info.id).is_some_and(|summary| {
+            summary
+                .pending_permissions
+                .iter()
+                .any(|request| tab.permission_needs_history(&request.id))
+        });
+        if older_permission
+            || older_question
+            || selected(tab).is_some_and(|id| tab.permission_needs_history(&id))
+        {
             self.request_history(index, PageKind::Older);
         }
+    }
+
+    /// Reads back the withheld input of the shown request, once for the
+    /// call as it is now, so the card can show all of it before Allow.
+    fn load_permission_input(&mut self, index: usize) {
+        let tab = &self.tabs[index];
+        let Some(id) = selected(tab) else {
+            return;
+        };
+        let saved = tab.copy.borrow().permission_tool(&id).and_then(Saved::of);
+        let Some(saved) = saved.filter(|saved| {
+            !tab.permission_inputs
+                .get(&id)
+                .is_some_and(|input| input.reads(*saved))
+        }) else {
+            return;
+        };
+        let thread = tab.info.id.clone();
+        let requests: Vec<_> = saved
+            .entries()
+            .into_iter()
+            .map(|seq| (self.request_id(), seq))
+            .collect();
+        self.tabs[index]
+            .permission_inputs
+            .insert(id.clone(), FullInput::new(saved, requests.clone()));
+        for (request, seq) in requests {
+            let command = Command::ReadToolContent {
+                thread: thread.clone(),
+                seq,
+                request,
+            };
+            if !self.send_command(command) {
+                if let Some(input) = self.tabs[index].permission_inputs.get_mut(&id) {
+                    input.interrupted();
+                }
+                return;
+            }
+        }
+    }
+
+    /// Takes an answer for a withheld permission input, or gives it back
+    /// when it was for something else.
+    pub(in crate::view) fn finish_permission_input(
+        &mut self,
+        thread: &ThreadId,
+        answer: Answer,
+    ) -> Result<(), Answer> {
+        let Some(index) = self.tab_index(thread) else {
+            return Err(answer);
+        };
+        let tab = &mut self.tabs[index];
+        let Some(id) = tab
+            .permission_inputs
+            .iter()
+            .find_map(|(id, input)| input.awaits(answer.request).then(|| id.clone()))
+        else {
+            return Err(answer);
+        };
+        let copy = tab.copy.borrow();
+        let call = copy
+            .pending_permission(&id)
+            .and_then(|_| copy.permission_tool(&id));
+        match (call, tab.permission_inputs.get_mut(&id)) {
+            (Some(call), Some(input)) => input.receive(answer, call),
+            _ => {
+                drop(copy);
+                tab.permission_inputs.remove(&id);
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::view) fn permission_history_applied(&mut self, thread: &ThreadId) {
         self.permissions.thread.invalidate(thread);
     }
-
-    pub(in crate::view) fn refresh_permission_input(
-        &mut self,
-        index: usize,
-        entries: &[ThreadLogEntry],
-    ) -> bool {
-        let tab = &self.tabs[index];
-        let newest = tab.copy.borrow().last_seq();
-        let mut attention_changed = false;
-        for (owner, tool_call) in entries
-            .iter()
-            .filter(|entry| Some(entry.seq) <= newest)
-            .filter_map(|entry| revised_tool(&entry.event))
-        {
-            if selected(tab).is_some_and(|id| names_tool(tab, &id, owner, tool_call)) {
-                self.permissions.thread.invalidate(&tab.info.id);
-            }
-            attention_changed |= self
-                .shell
-                .attention
-                .refresh_tool(&tab.info.id, owner, tool_call);
-        }
-        if attention_changed {
-            self.load_attention_reviews();
-        }
-        attention_changed && self.shell.page == super::Page::Attention
-    }
-}
-
-pub(super) fn needs_history(tab: &ThreadTab, id: &PermissionId) -> bool {
-    tab.history.has_older() && tab.copy.borrow().permission_input_precedes_history(id)
-}
-
-fn names_tool(
-    tab: &ThreadTab,
-    id: &PermissionId,
-    owner: Option<&str>,
-    tool_call: &ToolCallId,
-) -> bool {
-    let copy = tab.copy.borrow();
-    let request = copy.pending_permission(id);
-    let same_owner =
-        matches!(request, Some(Item::Permission { subagent, .. }) if subagent.as_deref() == owner);
-    same_owner
-        && copy
-            .permission_tool(id)
-            .is_some_and(|call| &call.id == tool_call)
-}
-
-fn revised_tool(event: &ThreadEvent) -> Option<(Option<&str>, &ToolCallId)> {
-    match event {
-        ThreadEvent::ToolCall(call) => Some((None, &call.id)),
-        ThreadEvent::ToolCallUpdate(update) if changes_review(update) => Some((None, &update.id)),
-        ThreadEvent::NativeSubagentEntry { id, item, .. } => match item {
-            NativeSubagentItem::ToolCall(call) => Some((Some(id), &call.id)),
-            NativeSubagentItem::ToolCallUpdate(update) if changes_review(update) => {
-                Some((Some(id), &update.id))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn changes_review(update: &ToolCallUpdate) -> bool {
-    update.kind.is_some()
-        || update.raw_input.is_some()
-        || update.locations.is_some()
-        || update.content.is_some()
 }

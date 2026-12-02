@@ -49,7 +49,7 @@ impl Row<'_> {
             cx,
         );
         v_flex()
-            .child(heading)
+            .child(disclosure::pressed(("disclose", self.index), heading, cx))
             .children(expanded.then(|| {
                 v_flex()
                     .pl(column::NOTE_INDENT)

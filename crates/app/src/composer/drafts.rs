@@ -14,7 +14,12 @@ use writer::Writer;
 
 const VERSION: &str = "avcode drafts 1";
 pub(crate) const MAX_DRAFT_BYTES: usize = 1024 * 1024;
+/// What the person is told when an edit would take a draft past the limit.
+pub(crate) const LIMIT_NOTICE: &str = "Drafts can contain up to 1 MiB. This edit was skipped.";
 const MAX_ROW_BYTES: usize = MAX_DRAFT_BYTES * 2 + 8192;
+/// The row of the unsent first message on the New Thread screen. Thread ids
+/// come from the engine and never contain a NUL, so this key cannot collide.
+const NEW_THREAD: &str = "\0new thread";
 
 type Drafts = BTreeMap<String, SharedString>;
 
@@ -52,20 +57,34 @@ impl DraftFile {
     }
 
     pub(crate) fn get(&self, thread: &ThreadId) -> &str {
-        self.drafts
-            .get(&thread.0)
-            .map_or("", |draft| draft.as_ref())
+        self.read(&thread.0)
     }
 
     pub(crate) fn set(&mut self, thread: &ThreadId, draft: impl Into<SharedString>) {
-        let draft = draft.into();
-        if draft.len() > MAX_DRAFT_BYTES || self.get(thread) == draft.as_ref() {
+        self.write(&thread.0, draft.into());
+    }
+
+    /// The first message typed on the New Thread screen and not yet started.
+    pub(crate) fn new_thread(&self) -> &str {
+        self.read(NEW_THREAD)
+    }
+
+    pub(crate) fn set_new_thread(&mut self, draft: impl Into<SharedString>) {
+        self.write(NEW_THREAD, draft.into());
+    }
+
+    fn read(&self, key: &str) -> &str {
+        self.drafts.get(key).map_or("", |draft| draft.as_ref())
+    }
+
+    fn write(&mut self, key: &str, draft: SharedString) {
+        if draft.len() > MAX_DRAFT_BYTES || self.read(key) == draft.as_ref() {
             return;
         }
         if draft.is_empty() {
-            self.drafts.remove(&thread.0);
+            self.drafts.remove(key);
         } else {
-            self.drafts.insert(thread.0.clone(), draft);
+            self.drafts.insert(key.to_owned(), draft);
         }
         if let Some(writer) = &self.writer {
             self.revision += 1;
@@ -241,6 +260,29 @@ mod tests {
         file.set(&ThreadId::new("a"), "updated");
         file.flush();
         assert_eq!(DraftFile::open(path).get(&ThreadId::new("a")), "updated");
+        Ok(())
+    }
+
+    #[test]
+    fn the_new_thread_draft_survives_reopening_apart_from_thread_drafts() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("drafts");
+        let thread = ThreadId::new("new thread");
+        let mut file = DraftFile::open(path.clone());
+        file.set_new_thread("First message\nfor a thread that does not exist yet");
+        file.set(&thread, "A thread's own draft");
+        file.flush();
+        let mut file = DraftFile::open(path.clone());
+        assert_eq!(
+            file.new_thread(),
+            "First message\nfor a thread that does not exist yet"
+        );
+        assert_eq!(file.get(&thread), "A thread's own draft");
+        file.set_new_thread("");
+        file.flush();
+        let file = DraftFile::open(path);
+        assert_eq!(file.new_thread(), "");
+        assert_eq!(file.get(&thread), "A thread's own draft");
         Ok(())
     }
 

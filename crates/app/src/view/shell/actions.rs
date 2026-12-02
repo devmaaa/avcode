@@ -8,7 +8,8 @@ use gpui_kit::*;
 
 use super::{Change, Page, RowKey, WorkspaceView};
 use crate::preferences;
-use crate::theme::scale::typography;
+use crate::surface::texture_button;
+use crate::theme::scale::{radius, typography};
 use crate::theme::tokens::Palette;
 use crate::thread_index::title;
 use crate::view::sidebar::tool;
@@ -49,10 +50,12 @@ impl WorkspaceView {
     pub(in crate::view) fn row_menu(&self, id: &ThreadId, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let id = id.clone();
-        tool(
+        let face = SharedString::from(format!("thread-menu-face-{id}"));
+        let menu = tool(
             SharedString::from(format!("thread-menu-{id}")),
             "Thread actions",
             "icons/ellipsis.svg",
+            cx,
         )
         .tab_stop(false)
         .dropdown_menu(move |menu, _, cx| {
@@ -106,7 +109,10 @@ impl WorkspaceView {
         })
         .on_open_change(cx.listener(|this, open, _, _| {
             this.menu_changed(crate::view::thread_setup::Menu::ThreadActions, *open);
-        }))
+        }));
+        // The quiet face the list header's tools have: the hover fill and
+        // the press.
+        texture_button::quiet(face, menu, radius::SM, false, cx)
     }
 
     pub(super) fn run_thread_action(

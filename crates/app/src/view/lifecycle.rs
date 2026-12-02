@@ -30,6 +30,7 @@ impl WorkspaceView {
                     || matches!(
                         thread.activity,
                         avcode_events::ThreadActivity::Running
+                            | avcode_events::ThreadActivity::Stalled
                             | avcode_events::ThreadActivity::WaitingForPermission
                             | avcode_events::ThreadActivity::WaitingForQuestion
                     )

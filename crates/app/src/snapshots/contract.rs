@@ -13,6 +13,9 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Pixels, Size, px, size};
 
 use super::{Fixture, Result, diffs, thread_setup::timeline};
+
+mod saved_text;
+mod terminal;
 use crate::thread::Item;
 
 pub(super) const GALLERY: &str = "contract";
@@ -132,6 +135,7 @@ fn opening() -> ThreadEvent {
 
 fn stop(origin: Option<StopOrigin>) -> ThreadEvent {
     ThreadEvent::TurnEnd {
+        failure: None,
         reason: origin.map_or(StopReason::Completed, |_| StopReason::Cancelled),
         detail: None,
         stop_origin: origin,
@@ -287,6 +291,9 @@ pub(super) fn check() -> Result<()> {
         return Err("the binary row hid the file name or its exact size".into());
     }
     check_rebind(new()?)?;
+    terminal::copy_output_names_the_omission()?;
+    saved_text::opens_in_parts()?;
+    diffs::check_handover()?;
     log::info!(
         "Contract checks passed for {} refusal causes, supplied diff, binary row and working folder rebind.",
         REFUSALS.len()

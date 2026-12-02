@@ -4,15 +4,16 @@ mod question;
 mod request;
 mod reviews;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Page, WorkspaceView, attention_order::Entry};
 use crate::surface::EmptyState;
+use crate::surface::texture_button::{self, Tone};
 use crate::theme;
-use crate::theme::scale::{border, control, icon, space, typography};
+use crate::theme::scale::{border, control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
 
 use self::{question::question_card, request::request_card};
@@ -74,16 +75,19 @@ impl WorkspaceView {
                                     1 => "1 request waiting".to_owned(),
                                     count => format!("{count} requests waiting"),
                                 }))
-                                .child(
+                                .child(texture_button::adopt(
+                                    "back-to-threads",
                                     Button::new("back-to-threads")
-                                        .ghost()
                                         .small()
                                         .label("Back to threads")
                                         .track_focus(&self.shell.attention_focus)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_page(Page::Threads, window, cx);
                                         })),
-                                ),
+                                    Tone::Ghost,
+                                    radius::SM,
+                                    cx,
+                                )),
                         )
                         .when(count == 0, |page| {
                             page.child(

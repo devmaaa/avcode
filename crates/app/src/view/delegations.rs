@@ -1,9 +1,7 @@
 //! Thread navigation and command routing for delegations.
 
 use crate::thread::questions::DecisionId;
-use avcode_events::{
-    EngineEvent, RejectionKind, RequestId, ThreadActivity, ThreadId, ThreadSummary,
-};
+use avcode_events::{EngineEvent, RejectionKind, RequestId, ThreadId, ThreadSummary};
 use gpui_kit::*;
 
 use crate::conversation::delegation::command::Operation;
@@ -256,47 +254,30 @@ impl WorkspaceView {
         })
     }
 
-    pub(super) fn waiting_on_delegations(&self, index: usize) -> bool {
-        self.summary(&self.tabs[index].info.id)
-            .and_then(|summary| summary.delegations)
-            .is_some_and(|overview| overview.unfinished > 0)
+    /// A delegated thread's state in the sidebar and the Agents shelf: from
+    /// its own summary alone, so it reads the same whether or not another
+    /// thread (its parent) happens to be loaded.
+    pub(crate) fn agent_state(
+        &self,
+        child: &ThreadSummary,
+    ) -> crate::thread::delegation::CardState {
+        crate::thread::delegation::CardState::of_summary(child)
     }
 
+    /// Entries the parent index and the summaries handed out, and parent
+    /// steps the working counts walked, since start: for the checks.
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn snapshot_index_work(&self) -> (usize, usize, usize) {
+        (
+            self.shell.families.reads(),
+            self.shell.summaries.reads(),
+            self.shell.working.steps(),
+        )
+    }
+
+    /// Threads at work under `parent`, itself included, as the shell keeps
+    /// them: "Stop N threads" reads one number.
     pub(crate) fn delegated_stop_count(&self, parent: &ThreadId) -> usize {
-        self.shell
-            .summaries
-            .values()
-            .filter(|thread| {
-                let working = matches!(
-                    thread.activity,
-                    ThreadActivity::Running
-                        | ThreadActivity::WaitingForPermission
-                        | ThreadActivity::WaitingForQuestion
-                );
-                working && belongs_to(thread, parent, |id| self.summary(id))
-            })
-            .count()
+        self.shell.working.under(parent)
     }
-}
-
-fn belongs_to<'a>(
-    thread: &ThreadSummary,
-    root: &ThreadId,
-    lookup: impl Fn(&ThreadId) -> Option<&'a ThreadSummary>,
-) -> bool {
-    if &thread.info.id == root {
-        return true;
-    }
-    let mut ancestors = std::collections::HashSet::new();
-    let mut current = thread.info.parent.as_ref();
-    while let Some(parent) = current {
-        if parent == root {
-            return true;
-        }
-        if !ancestors.insert(parent.clone()) {
-            break;
-        }
-        current = lookup(parent).and_then(|row| row.info.parent.as_ref());
-    }
-    false
 }

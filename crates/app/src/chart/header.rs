@@ -2,7 +2,7 @@
 //! subtitle, the unit and (for several series) the legend, and the copy actions that
 //! appear on hover or focus in the manner of a code block's Copy.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -15,7 +15,8 @@ use super::layout;
 use super::number::{truncate_label, unit_name};
 use super::palette;
 use super::spec::{ChartKind, ChartSpec};
-use crate::theme::scale::{space, typography};
+use crate::surface::texture_button::{Tone, adopt};
+use crate::theme::scale::{radius, space, typography};
 
 /// The muted text before the legend: subtitle and what the values measure.
 pub(crate) fn meta_text(spec: &ChartSpec) -> Option<String> {
@@ -159,10 +160,9 @@ pub(crate) fn actions(actions: Actions<'_>, window: &mut Window, cx: &mut App) -
         Button::new((id, key))
             .label(if done == Some(id) { done_label } else { label })
             .small()
-            .ghost()
             .track_focus(focus)
             .on_click(move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                crate::clipboard::write(cx, ClipboardItem::new_string(text.clone()));
                 copied.update(cx, |copied, cx| {
                     *copied = Some(id);
                     cx.notify();
@@ -189,11 +189,16 @@ pub(crate) fn actions(actions: Actions<'_>, window: &mut Window, cx: &mut App) -
                 .pr(space::SM)
                 .child(text)
         }))
-        .child(
+        .child(adopt(
+            ("chart-copy-table", key),
             button("chart-copy-table", "Copy table", "Copied", table, focus[0])
                 .accessibility_label("Copy the chart's data as a Markdown table"),
-        )
-        .child(
+            Tone::Ghost,
+            radius::SM,
+            cx,
+        ))
+        .child(adopt(
+            ("chart-copy-json", key),
             button(
                 "chart-copy-json",
                 "Copy JSON",
@@ -202,7 +207,10 @@ pub(crate) fn actions(actions: Actions<'_>, window: &mut Window, cx: &mut App) -
                 focus[1],
             )
             .accessibility_label("Copy the chart's description"),
-        )
+            Tone::Ghost,
+            radius::SM,
+            cx,
+        ))
 }
 
 #[cfg(test)]

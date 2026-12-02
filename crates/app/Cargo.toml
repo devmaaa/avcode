@@ -29,7 +29,7 @@ highlighting = [
     "gpui-kit/tree-sitter-yaml",
 ]
 installed = []
-snapshots = ["gpui-kit/test-support"]
+snapshots = ["gpui-kit/test-support", "gpui-kit/profiler", "avcode-engine/snapshots"]
 
 [dependencies]
 avcode-engine.workspace = true
@@ -38,9 +38,13 @@ avcode-mcp-bridge.workspace = true
 env_logger.workspace = true
 gpui-kit.workspace = true
 log.workspace = true
+markdown.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tree-sitter = { workspace = true, optional = true }
 unicode-segmentation.workspace = true
+icu_properties.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

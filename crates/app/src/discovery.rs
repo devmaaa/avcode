@@ -121,6 +121,9 @@ pub(crate) fn instructions(driver: &DriverSpec) -> Option<&'static str> {
 pub(crate) struct HarnessChoice {
     pub(crate) driver: DriverSpec,
     pub(crate) status: Availability,
+    /// Where the installation avcode would launch lives, as discovery
+    /// found it.
+    pub(crate) path: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -186,7 +189,14 @@ fn choice(found: &HarnessDiscovery) -> HarnessChoice {
             _ => Availability::Unchecked("Couldn’t check this installation."),
         },
     };
-    HarnessChoice { driver, status }
+    let path = found
+        .preferred()
+        .map(|installation| installation.executable.display().to_string());
+    HarnessChoice {
+        driver,
+        status,
+        path,
+    }
 }
 
 fn probe_status(reason: ProbeFailure) -> Availability {

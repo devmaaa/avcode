@@ -239,7 +239,7 @@ impl ThreadTab {
             match record {
                 Record::Entry(entry) => {
                     last = Some(entry.seq);
-                    self.apply_live(&entry, &mut *send);
+                    self.apply_live(entry, &mut *send);
                 }
                 Record::Gap(gap) => {
                     last = Some(gap.last);

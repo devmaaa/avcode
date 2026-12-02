@@ -10,6 +10,10 @@ pub(crate) struct Answers {
     latest: Option<usize>,
     contexts: HashMap<usize, Context>,
     continuations: HashMap<usize, Vec<usize>>,
+    /// How many times the answers were reflowed, for the tests that keep
+    /// a correction to one reflow per batch.
+    #[cfg(test)]
+    pub(crate) reflows: usize,
 }
 
 #[derive(Debug)]
@@ -52,6 +56,28 @@ impl Answers {
         self.latest = None;
     }
 
+    pub(super) fn reflow(&mut self, items: &[Item], start: usize, changed: &mut Vec<usize>) {
+        #[cfg(test)]
+        {
+            self.reflows += 1;
+        }
+        self.settle();
+        for (index, item) in items.iter().enumerate().skip(start) {
+            if matches!(item, Item::Message { .. }) {
+                self.contexts.remove(&index);
+                self.continuations.remove(&index);
+            }
+        }
+        for (index, item) in items.iter().enumerate().skip(start) {
+            if let Item::Message { text } = item {
+                if !text.is_empty() {
+                    self.record(index, items);
+                }
+                changed.push(index);
+            }
+        }
+    }
+
     pub(crate) fn from_items(items: &[Item]) -> Self {
         let mut answers = Self::default();
         for (index, item) in items.iter().enumerate() {
@@ -65,6 +91,13 @@ impl Answers {
             }
         }
         answers
+    }
+
+    /// The first row of the answer `index` continues, or `index` itself.
+    pub(super) fn head_of(&self, index: usize) -> usize {
+        self.contexts
+            .get(&index)
+            .map_or(index, |context| context.head)
     }
 
     pub(crate) fn is_continuation(&self, index: usize) -> bool {

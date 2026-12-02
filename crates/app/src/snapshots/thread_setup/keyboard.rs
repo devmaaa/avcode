@@ -23,7 +23,8 @@ pub(in crate::snapshots) fn keyboard() -> Result<()> {
     })?;
     keys(
         &mut fixture,
-        &["shift-tab", "enter", "down", "down", "down", "enter"],
+        // The bar after the editor: folder, then permission mode.
+        &["tab", "tab", "enter", "down", "down", "down", "enter"],
     )?;
     fixture.wait("Accept edits in the draft", |view| {
         view.new_thread_draft()
@@ -48,10 +49,10 @@ pub(in crate::snapshots) fn keyboard() -> Result<()> {
     keys(&mut fixture, &["enter", "tab"])?;
     if fixture.window(|window, _| {
         window
-            .try_find("popup-menu")
-            .is_some_and(|menu| menu.visible())
+            .try_find("mode-shelf")
+            .is_some_and(|shelf| shelf.visible())
     })? {
-        return Err("Tab left the permission mode menu open".into());
+        return Err("Tab left the permission mode shelf open".into());
     }
     fixture.click("thread-permission-mode")?;
     keys(&mut fixture, &["shift-tab"])?;

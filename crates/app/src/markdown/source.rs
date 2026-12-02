@@ -2,59 +2,31 @@
 
 use std::borrow::Cow;
 
-const DISPLAY_BYTES: usize = 24 * 1024;
-const DISPLAY_LINES: usize = 160;
-const TOKEN_BYTES: usize = 1536;
+pub(super) const DISPLAY_BYTES: usize = 24 * 1024;
+pub(super) const DISPLAY_LINES: usize = 160;
 
-#[derive(Clone, Copy)]
-pub(super) struct Preview<'a> {
-    pub(super) text: &'a str,
-    pub(super) shortened: bool,
-}
-
-pub(super) fn preview(text: &str) -> Preview<'_> {
-    let end = text.floor_char_boundary(DISPLAY_BYTES.min(text.len()));
+/// Whether a message is longer than one display part. A long word or line
+/// wraps instead of hiding what comes after it; only the part's budget
+/// matters.
+pub(super) fn needs_parts(text: &str) -> bool {
+    if text.len() > DISPLAY_BYTES {
+        return true;
+    }
     let mut lines = 0;
     let mut fence: Option<Fence> = None;
-    for (offset, line) in line_offsets(&text[..end]) {
+    for (_, line) in line_offsets(text) {
         let chart_body = fence.is_some_and(|fence| fence.chart);
         fence = fence_after(line, fence);
         if chart_body {
             // Chart descriptions have their own bound and can be compact JSON.
             continue;
         }
-        let limit = if lines == DISPLAY_LINES {
-            Some(0)
-        } else {
-            token_limit(line)
-        };
-        if let Some(limit) = limit {
-            return Preview {
-                text: &text[..offset + limit],
-                shortened: true,
-            };
+        if lines == DISPLAY_LINES {
+            return true;
         }
         lines += 1;
     }
-    Preview {
-        text: &text[..end],
-        shortened: end < text.len(),
-    }
-}
-
-fn token_limit(line: &str) -> Option<usize> {
-    let mut token = 0;
-    for (offset, character) in line.char_indices() {
-        token = if character.is_whitespace() {
-            0
-        } else {
-            token + character.len_utf8()
-        };
-        if token > TOKEN_BYTES {
-            return Some(offset);
-        }
-    }
-    None
+    false
 }
 
 /// Reference definitions and raw HTML can change the meaning of earlier blocks.
@@ -117,14 +89,14 @@ fn is_code_indent(indentation: &str) -> bool {
     indentation.len() >= 4 || indentation.contains('\t')
 }
 
-#[derive(Clone, Copy)]
-struct Fence {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fence {
     mark: char,
     length: usize,
-    chart: bool,
+    pub(super) chart: bool,
 }
 
-fn fence_after(line: &str, open: Option<Fence>) -> Option<Fence> {
+pub(super) fn fence_after(line: &str, open: Option<Fence>) -> Option<Fence> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return open;
@@ -156,18 +128,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_megabyte_fence_and_a_long_unicode_token_have_small_stable_previews() {
-        let text = format!("```text\n{}```\n", "some output\n".repeat(100_000));
-        let short = preview(&text);
-        assert!(short.shortened);
-        assert!(short.text.len() <= DISPLAY_BYTES);
-        assert!(short.text.lines().count() <= DISPLAY_LINES);
-        let token = "界".repeat(100_000);
-        let short = preview(&token);
-        assert!(short.shortened);
-        assert_eq!(short.text.len(), TOKEN_BYTES);
-        assert_eq!(preview(&token[..TOKEN_BYTES * 2]).text, short.text);
-        assert_eq!(preview("Another message").text, "Another message");
+    fn only_a_message_past_one_part_needs_parts_and_a_long_word_does_not() {
+        let fence = format!("```text\n{}```\n", "some output\n".repeat(100_000));
+        assert!(needs_parts(&fence));
+        assert!(needs_parts(&"line\n".repeat(DISPLAY_LINES + 1)));
+        assert!(!needs_parts(&"line\n".repeat(DISPLAY_LINES)));
+        let long = format!("{} and the conclusion.", "界".repeat(2_000));
+        assert!(!needs_parts(&long));
+        assert!(needs_parts(&"界".repeat(100_000)));
+        assert!(!needs_parts("Another message"));
     }
 
     #[test]
@@ -185,8 +154,6 @@ mod tests {
     fn compact_chart_json_reaches_the_chart_parser_without_token_clipping() {
         let values = "0.12345,".repeat(200);
         let chart = format!("```chart\n{{\"series\":[{values}1]}}\n```\n");
-        assert!(chart.len() > TOKEN_BYTES);
-        assert_eq!(preview(&chart).text, chart);
-        assert!(!preview(&chart).shortened);
+        assert!(!needs_parts(&chart));
     }
 }

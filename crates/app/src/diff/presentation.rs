@@ -4,17 +4,34 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
-use avcode_events::Diff as Change;
+use avcode_events::{Diff as Change, ThreadId, ToolCallId};
 use gpui_kit::component::diff::{DiffFile, DiffState};
 #[cfg(feature = "highlighting")]
 use gpui_kit::component::{ActiveTheme as _, highlighter::HighlightTheme};
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, SharedString, Task, Window};
 
 use super::context::Gap;
+use super::handover::Handover;
 use super::preview::{self, Contents, Preview};
 
 const CACHE_ENTRIES: usize = 12;
 const CACHE_BYTES: usize = 48 * 1024 * 1024;
+
+/// What a prepared diff is known by: one tool content at one revision,
+/// drawn against one patch path. Equal keys hold equal text, so finding a
+/// preparation never reads the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub(crate) thread: ThreadId,
+    /// The native subagent whose timeline holds the call, if any.
+    pub(crate) native: Option<Arc<str>>,
+    pub(crate) tool: ToolCallId,
+    /// The diff's place in the tool's content.
+    pub(crate) content: usize,
+    /// Changes whenever the tool's content is replaced.
+    pub(crate) revision: usize,
+    pub(crate) patch_path: Arc<str>,
+}
 
 #[derive(Default)]
 struct Cache {
@@ -25,18 +42,15 @@ struct Cache {
 impl Global for Cache {}
 
 impl Cache {
-    fn get(&mut self, source: &Change, patch_path: &str) -> Option<Arc<Prepared>> {
-        let index = self.entries.iter().position(|entry| {
-            entry.patch_path.as_ref() == patch_path && *entry.source == *source
-        })?;
+    fn get(&mut self, key: &Key) -> Option<Arc<Prepared>> {
+        let index = self.entries.iter().position(|entry| entry.key == *key)?;
         let entry = self.entries.remove(index)?;
         self.entries.push_back(entry.clone());
         Some(entry)
     }
 
     fn insert(&mut self, prepared: Arc<Prepared>) {
-        if prepared.cost > CACHE_BYTES || self.get(&prepared.source, &prepared.patch_path).is_some()
-        {
+        if prepared.cost > CACHE_BYTES || self.get(&prepared.key).is_some() {
             return;
         }
         self.bytes += prepared.cost;
@@ -50,10 +64,17 @@ impl Cache {
 }
 
 pub(crate) struct Card {
-    pub(crate) source: Arc<Change>,
-    pub(crate) patch_path: Arc<str>,
+    pub(crate) key: Key,
+    stage: Stage,
     pub(crate) ready: Option<Ready>,
-    _task: Option<Task<()>>,
+}
+
+enum Stage {
+    /// The source is being copied for the worker, a step per frame.
+    Copying(Handover),
+    /// The worker prepares it; dropping the task stops it.
+    Preparing(#[allow(dead_code)] Task<()>),
+    Done,
 }
 
 pub(crate) struct Ready {
@@ -73,8 +94,8 @@ pub(crate) struct ContextPage {
 }
 
 pub(crate) struct Prepared {
+    key: Key,
     pub(crate) source: Arc<Change>,
-    patch_path: Arc<str>,
     files: Vec<DiffFile>,
     cost: usize,
     pub(crate) display_rows: usize,
@@ -87,46 +108,56 @@ pub(crate) struct Prepared {
 }
 
 impl Card {
-    pub(crate) fn new(
-        source: &Change,
-        patch_path: &str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        if let Some(prepared) = cx.default_global::<Cache>().get(source, patch_path) {
+    /// A card for the diff `key` names, ready at once when it was prepared
+    /// before. Otherwise nothing of `source` is copied here: [`Self::advance`]
+    /// hands it to the worker a bounded step per frame.
+    pub(crate) fn new(key: Key, source: &Change, cx: &mut App) -> Self {
+        if let Some(prepared) = cx.default_global::<Cache>().get(&key) {
             return Self {
-                source: prepared.source.clone(),
-                patch_path: prepared.patch_path.clone(),
+                key,
                 ready: Some(Ready::new(prepared, cx)),
-                _task: None,
+                stage: Stage::Done,
             };
         }
+        Self {
+            key,
+            stage: Stage::Copying(Handover::new(source)),
+            ready: None,
+        }
+    }
 
-        // Tool call updates can replace the event's strings in place. The
-        // worker owns a snapshot, and a later render can compare exact bytes.
-        let source = Arc::new(source.clone());
-        let work_source = source.clone();
-        let patch_path = Arc::<str>::from(patch_path);
-        let work_path = patch_path.clone();
-        let worker = cx.background_spawn(async move { Prepared::new(work_source, work_path) });
+    /// Copies the next step of `source`, the text the card's key names, and
+    /// starts the worker once all of it is copied. Returns whether the card
+    /// still needs another frame to finish copying.
+    pub(crate) fn advance(
+        &mut self,
+        source: &Change,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Stage::Copying(handover) = &mut self.stage else {
+            return false;
+        };
+        let Some(copy) = handover.step(source) else {
+            return true;
+        };
+        let key = self.key.clone();
+        let worker = cx.background_spawn(async move { Prepared::new(key, Arc::new(copy)) });
         let task = cx.spawn_in(window, async move |card, cx| {
             let prepared = Arc::new(worker.await);
             let _ = cx.update(|_, cx| {
                 cx.default_global::<Cache>().insert(prepared.clone());
                 let _ = card.update(cx, |card, cx| {
-                    if Arc::ptr_eq(&card.source, &prepared.source) {
+                    if card.key == prepared.key {
                         card.ready = Some(Ready::new(prepared, cx));
+                        card.stage = Stage::Done;
                         cx.notify();
                     }
                 });
             });
         });
-        Self {
-            source,
-            patch_path,
-            ready: None,
-            _task: Some(task),
-        }
+        self.stage = Stage::Preparing(task);
+        false
     }
 }
 
@@ -193,7 +224,8 @@ impl Ready {
 }
 
 impl Prepared {
-    fn new(source: Arc<Change>, patch_path: Arc<str>) -> Self {
+    fn new(key: Key, source: Arc<Change>) -> Self {
+        let patch_path = key.patch_path.clone();
         let preview = match &source.unified_patch {
             Some(patch) => preview::supplied(&patch_path, patch),
             None => preview::prepare(&patch_path, source.old_text.as_deref(), &source.new_text),
@@ -224,8 +256,8 @@ impl Prepared {
                 ending_rows(&source, &preview)
             };
         Self {
+            key,
             source,
-            patch_path,
             files,
             cost,
             display_rows,
@@ -290,8 +322,21 @@ fn notes(preview: &Preview) -> Vec<SharedString> {
 mod tests {
     use super::*;
 
+    fn key(revision: usize, patch_path: &str) -> Key {
+        Key {
+            thread: ThreadId::new("thread"),
+            native: None,
+            tool: ToolCallId::new("edit"),
+            content: 0,
+            revision,
+            patch_path: patch_path.into(),
+        }
+    }
+
+    /// The cache answers by key alone: a lookup never reads the diff's text,
+    /// so one given other text under the same key still finds the entry.
     #[test]
-    fn cache_reuses_the_preparation_for_the_same_bytes_and_patch_path() {
+    fn the_cache_finds_a_preparation_by_its_key_without_reading_the_text() {
         let source = Change {
             operation: None,
             unified_patch: None,
@@ -299,16 +344,17 @@ mod tests {
             old_text: Some("old\n".into()),
             new_text: "new\n".into(),
         };
-        let first = Arc::new(Prepared::new(Arc::new(source.clone()), "sample.txt".into()));
+        let first = Arc::new(Prepared::new(key(3, "sample.txt"), Arc::new(source)));
         let mut cache = Cache::default();
         cache.insert(first.clone());
-        let reopened = cache.get(&source, "sample.txt").unwrap();
+        let reopened = cache.get(&key(3, "sample.txt")).expect("cached");
         assert!(Arc::ptr_eq(&first, &reopened));
-        assert!(cache.get(&source, "workspace/sample.txt").is_none());
-        let changed = Change {
-            new_text: "now\n".into(),
-            ..source
+        assert!(cache.get(&key(3, "workspace/sample.txt")).is_none());
+        assert!(cache.get(&key(4, "sample.txt")).is_none());
+        let other_tool = Key {
+            tool: ToolCallId::new("other"),
+            ..key(3, "sample.txt")
         };
-        assert!(cache.get(&changed, "sample.txt").is_none());
+        assert!(cache.get(&other_tool).is_none());
     }
 }

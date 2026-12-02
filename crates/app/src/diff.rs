@@ -3,6 +3,9 @@
 mod align;
 mod context;
 pub(super) mod context_view;
+mod handover;
+#[cfg(feature = "snapshots")]
+pub(crate) use handover::{STEP_BYTES, snapshot_steps};
 mod patch;
 pub(super) mod presentation;
 mod preview;

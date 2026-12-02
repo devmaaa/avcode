@@ -1,12 +1,14 @@
 //! Audit lines and links to the owning thread's permission choices.
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::conversation::note;
 use crate::permission;
+use crate::surface::texture_button;
+use crate::theme::scale::radius;
 use crate::theme::tokens::StateKind;
 use crate::thread::Item;
 
@@ -57,18 +59,17 @@ impl Row<'_> {
             audit_line(line, false, cx)
         };
         line.when(self.native.is_some() && outcome.is_none(), |line| {
-            line.child(
-                Button::new(SharedString::from(format!("native-answer-{}", id.0)))
-                    .ghost()
-                    .small()
-                    .flex_none()
-                    .label("Go to permission choices")
-                    .on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            view.focus_native_permission(&id, window, cx);
-                        });
-                    }),
-            )
+            let element = SharedString::from(format!("native-answer-{}", id.0));
+            let button = Button::new(element.clone())
+                .small()
+                .flex_none()
+                .label("Go to permission choices")
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        view.focus_native_permission(&id, window, cx);
+                    });
+                });
+            line.child(texture_button::link(element, button, radius::SM, cx))
         })
     }
 }

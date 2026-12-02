@@ -294,6 +294,7 @@ fn end(seq: u64) -> ThreadLogEntry {
     entry(
         seq,
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,

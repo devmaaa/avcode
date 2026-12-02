@@ -28,6 +28,7 @@ pub(crate) fn thread(title: &str, items: &[Item]) -> String {
             Item::WorkingFolderRebound(path) => {
                 section(&mut markdown, "Working folder changed", path);
             }
+            Item::Message { text } if text.is_empty() => {}
             Item::Message { .. } => {
                 if !answers.is_continuation(index)
                     && let Some(text) = answers.text(index, items)
@@ -89,16 +90,20 @@ pub(crate) fn thread(title: &str, items: &[Item]) -> String {
                 );
             }
             Item::HistoryNotice(notice) => section(&mut markdown, "Thread history", &notice.text()),
-            Item::HarnessSessionReset => section(
-                &mut markdown,
-                "Harness session",
-                thread_status::SESSION_RESET,
-            ),
+            Item::HarnessSessionReset => {
+                let notice = thread_status::session_reset(false);
+                section(
+                    &mut markdown,
+                    "Harness session",
+                    &format!("{}. {}", notice.title, notice.detail),
+                );
+            }
             Item::ToolServerUnavailable | Item::ToolServerPermissionAllowed(_) => {}
             Item::TurnEnd {
                 reason,
                 detail,
                 stop_origin,
+                ..
             } => section(
                 &mut markdown,
                 crate::conversation::turn::ending(*reason, detail.as_deref()).title,
@@ -172,6 +177,9 @@ fn tool(markdown: &mut String, call: &ToolCall) {
                     shortened(*original_bytes, *omitted_bytes, &call.content[..index])
                 );
             }
+            ToolCallContent::TerminalOmitted { omitted_bytes } => {
+                let _ = writeln!(markdown, "{}\n", terminal_omission(*omitted_bytes));
+            }
             ToolCallContent::BinaryDiff {
                 path,
                 operation,
@@ -187,6 +195,38 @@ fn tool(markdown: &mut String, call: &ToolCall) {
             ToolCallContent::Unknown => {}
         }
     }
+    for (label, text, omitted) in raw_fields(call) {
+        if let Some(text) = text {
+            let _ = writeln!(markdown, "{label}\n");
+            fence(markdown, "json", text);
+        } else if let Some(bytes) = omitted {
+            let _ = writeln!(markdown, "{label}: {}\n", raw_omission(bytes));
+        }
+    }
+}
+
+/// A raw field too large to keep with the log entry, in plain words.
+pub(crate) fn raw_omission(bytes: u64) -> String {
+    format!("Too large to keep with the log ({bytes} bytes); not shown.")
+}
+
+pub(crate) fn raw_fields(call: &ToolCall) -> [(&'static str, Option<&str>, Option<u64>); 2] {
+    [
+        (
+            "Raw input",
+            call.raw_input.as_deref(),
+            call.payload.raw_input_bytes,
+        ),
+        (
+            "Raw output",
+            call.raw_output.as_deref(),
+            call.payload.raw_output_bytes,
+        ),
+    ]
+}
+
+pub(crate) fn terminal_omission(bytes: u64) -> String {
+    format!("{bytes} earlier terminal output bytes omitted.")
 }
 
 pub(crate) fn shortened(bytes: u64, reported: Option<u64>, kept: &[ToolCallContent]) -> String {
@@ -220,7 +260,7 @@ fn backticks(text: &str) -> String {
     "`".repeat(longest + 1)
 }
 
-fn fence(markdown: &mut String, language: &str, text: &str) {
+pub(crate) fn fence(markdown: &mut String, language: &str, text: &str) {
     let delimiter = backticks(text);
     let fence = if delimiter.len() < 3 {
         "```"

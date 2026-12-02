@@ -19,6 +19,9 @@ mod lifecycle;
 mod loaded;
 mod regressions;
 mod scroll;
+mod sidebar_controls;
+
+pub(super) use sidebar_controls::check as sidebar_controls;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scene {

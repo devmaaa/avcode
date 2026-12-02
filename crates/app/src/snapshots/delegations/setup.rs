@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use avcode_engine::{EngineConfig, Script, ScriptDelegation, ScriptDelegationMatch, ScriptTool};
+use avcode_engine::{
+    EngineConfig, PermissionDetails, Script, ScriptDelegation, ScriptDelegationMatch, ScriptTool,
+};
 use avcode_events::{
     Delegate, DelegationCall, Harness, PermissionMode, PermissionOption, PermissionOptionId,
     PermissionOptionKind, ThreadEvent, ToolCall, ToolCallId, ToolKind,
@@ -165,9 +167,20 @@ fn child() -> Script {
     Script::new()
         .emit(Duration::ZERO, message("I’ll compare the saved sequences with the replay order."))
         .emit(Duration::ZERO, ThreadEvent::ToolCall(ToolCall::new(
-            tool.clone(), "Read the recovery log", ToolKind::Read
+            tool.clone(), "Read the recovery log", ToolKind::Read,
         )))
-        .ask_permission(Duration::ZERO, tool, options.into())
+        .ask_permission_with_details(
+            Duration::ZERO,
+            tool,
+            options.into(),
+            PermissionDetails {
+                kind: ToolKind::Read,
+                target: Some(avcode_events::PermissionTarget::Path {
+                    path: "crates/storage/src/thread_log.rs".into(),
+                }),
+                ..Default::default()
+            },
+        )
         .emit(Duration::ZERO, message("The log remains readable after an interrupted append. A replay regression test should stop after recording the first entry, reopen the thread, and confirm the sequence is still contiguous."))
 }
 

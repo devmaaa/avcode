@@ -6,13 +6,14 @@
 //! default on mouse down, so pressing them never moves the window.
 
 use gpui_kit::base::InteractiveElementExt as _;
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::TitleRow;
 use super::clusters::{self, Left, Right};
 use super::layout::{self, LayoutInput, folder_display_name};
+use crate::surface::{EtchedSeparator, EtchedSeparatorVertical};
 use crate::theme::scale::{border, control, space};
 use crate::theme::tokens::Palette;
 
@@ -56,8 +57,16 @@ impl RenderOnce for TitleRow {
             },
             cx,
         );
-        let breadcrumb =
-            clusters::breadcrumb(folder, self.working_directory, self.title, metrics, cx);
+        let breadcrumb = match self.parent {
+            Some(parent) => super::crumb::crumbs(parent, self.title, cx),
+            None => clusters::breadcrumb(
+                folder,
+                self.working_directory.as_deref(),
+                self.title,
+                metrics,
+                cx,
+            ),
+        };
         let right = clusters::right(
             Right {
                 meta: self.meta.filter(|_| width >= META_MIN_WINDOW),
@@ -75,39 +84,62 @@ impl RenderOnce for TitleRow {
             .h_full()
             .items_center()
             .gap(space::SM)
-            .pr(space::SM)
+            .pr(layout::content_inset(width))
             .window_control_area(WindowControlArea::Drag)
             .map(|content| match sidebar {
-                Some(_) => content.pl(space::MD),
+                Some(_) => content.pl(layout::content_inset(width)),
                 None => content.child(clusters::vertical_rule(hairline, palette)),
             })
             .child(breadcrumb)
             .child(right);
-        let row = draggable(window, cx)
-            .w_full()
-            .h(control::TITLE_ROW)
-            .flex_none()
-            .bg(palette.surface.window.background)
-            .border_b(hairline)
-            .border_color(palette.surface.divider);
-        match sidebar {
-            Some(sidebar) => row
-                .child(
-                    h_flex()
-                        .id("title-row-sidebar")
-                        .w(sidebar)
-                        .h_full()
-                        .flex_none()
-                        .items_center()
-                        .bg(palette.surface.sidebar.background)
-                        .border_r(hairline)
-                        .border_color(palette.surface.divider)
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(left),
-                )
-                .child(content),
-            None => row.child(left).child(content),
-        }
+        let row = draggable(window, cx);
+        frame(row, sidebar, left, content, palette)
+    }
+}
+
+/// The row and the seam under it. The vertical rail runs through the seam
+/// row, so the sidebar's seam (on the chassis) and the main pane's seam (on
+/// the canvas) both end at it and the two meet in a clean cross.
+fn frame(
+    row: Stateful<Div>,
+    sidebar: Option<Pixels>,
+    left: Div,
+    content: Div,
+    palette: &Palette,
+) -> Stateful<Div> {
+    let row = row
+        .w_full()
+        .h(control::TITLE_ROW + border::ETCHED_LINE * 2.)
+        .flex_none()
+        .bg(palette.surface.window.background);
+    // Each half's bar carries an id, so a check can hold the two to one
+    // height and one seam.
+    let line = |id: &'static str, row: Div| {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(row.id(id).test_support().h(control::TITLE_ROW).flex_none())
+            .child(EtchedSeparator)
+    };
+    match sidebar {
+        Some(sidebar) => row
+            .child(
+                h_flex()
+                    .id("title-row-sidebar")
+                    .w(sidebar)
+                    .h_full()
+                    .flex_none()
+                    .bg(palette.surface.sidebar.background)
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(line(
+                        "title-bar-sidebar",
+                        h_flex().items_center().child(left),
+                    ))
+                    .child(EtchedSeparatorVertical),
+            )
+            .child(line("title-bar-main", content)),
+        None => row.child(line("title-bar-main", h_flex().child(left).child(content))),
     }
 }
 

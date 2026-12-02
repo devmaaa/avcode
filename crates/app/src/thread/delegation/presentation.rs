@@ -2,7 +2,7 @@
 
 use avcode_events::{
     DelegationError, DelegationErrorCode as Code, DelegationOutcome as Outcome, DelegationRefusal,
-    DelegationState as State, ThreadActivity, ThreadSummary, WakeState,
+    DelegationState as State, ThreadActivity, ThreadSummary,
 };
 
 use super::{Delegation, Delegations};
@@ -16,9 +16,19 @@ pub(crate) enum CardState {
     Stopping,
     Done,
     Failed,
+    /// Its turn was interrupted when avcode quit or crashed.
     Stopped,
+    /// Cancelled by the person, by its parent's stop or by a cancelled
+    /// delegation.
     Cancelled,
     Refused,
+    /// Its turn stopped at a length, context, usage or request limit.
+    Limited,
+    /// The harness declined to continue.
+    Declined,
+    /// Its turn ended, and the app does not know how: what a delegated
+    /// thread's own summary can say ([`CardState::of_summary`]).
+    Ended,
 }
 
 impl CardState {
@@ -31,14 +41,40 @@ impl CardState {
             Self::Stopping => "Stopping",
             Self::Done => "Done",
             Self::Failed => "Failed",
-            Self::Stopped => "Stopped",
+            Self::Stopped => "Interrupted",
             Self::Cancelled => "Cancelled",
             Self::Refused => "Refused",
+            Self::Limited => "Limit reached",
+            Self::Declined => "Declined",
+            Self::Ended => "Ended",
         }
     }
 
     pub(crate) fn stays_visible(self) -> bool {
-        !matches!(self, Self::Done | Self::Cancelled | Self::Stopped)
+        !matches!(
+            self,
+            Self::Done
+                | Self::Cancelled
+                | Self::Stopped
+                | Self::Ended
+                | Self::Limited
+                | Self::Declined
+        )
+    }
+
+    /// Whether the thread's turn is over: nothing is left to cancel.
+    pub(crate) fn ended(self) -> bool {
+        matches!(
+            self,
+            Self::Done
+                | Self::Failed
+                | Self::Stopped
+                | Self::Cancelled
+                | Self::Refused
+                | Self::Limited
+                | Self::Declined
+                | Self::Ended
+        )
     }
 
     pub(crate) fn can_cancel(self) -> bool {
@@ -50,13 +86,43 @@ impl CardState {
 }
 
 impl Delegation {
+    /// What the well shows of this delegation: once it has a thread whose
+    /// summary the app holds, that summary's state through the one mapping
+    /// the sidebar and the Agents shelf use ([`CardState::of_summary`]), so
+    /// the three never disagree; the parent's record only before that.
     pub(crate) fn card_state(&self, child: Option<&ThreadSummary>) -> CardState {
+        match child.filter(|_| self.link.is_some()) {
+            Some(child) if !matches!(self.state, Some(State::Rejected { .. })) => {
+                let state = CardState::of_summary(child);
+                // The parent recorded a stop the child's summary cannot know:
+                // while the child still runs, it is stopping.
+                if self.state == Some(State::Stopping) && !state.ended() {
+                    CardState::Stopping
+                } else {
+                    state
+                }
+            }
+            _ => self.recorded_state(child),
+        }
+    }
+
+    /// Whether the delegation can still be cancelled: the parent's record
+    /// allows it, and the thread's turn is not over (a row never offers
+    /// Cancel beside a word that says it ended).
+    pub(crate) fn cancellable(&self, child: Option<&ThreadSummary>) -> bool {
+        self.recorded_state(child).can_cancel() && !self.card_state(child).ended()
+    }
+
+    /// The state the parent's record gives: what decides whether the
+    /// delegation can still be cancelled, and what the well shows before
+    /// the app holds the thread's summary.
+    pub(crate) fn recorded_state(&self, child: Option<&ThreadSummary>) -> CardState {
         match &self.state {
             Some(State::Rejected { .. }) => CardState::Refused,
             Some(State::Settled { result }) => match result.outcome {
                 Outcome::Completed => CardState::Done,
-                Outcome::Cancelled if !self.stopped_by_parent => CardState::Cancelled,
-                Outcome::Cancelled | Outcome::Interrupted => CardState::Stopped,
+                Outcome::Cancelled => CardState::Cancelled,
+                Outcome::Interrupted => CardState::Stopped,
                 Outcome::Failed | Outcome::Unknown => CardState::Failed,
             },
             Some(State::Stopping) => CardState::Stopping,
@@ -98,40 +164,22 @@ impl Delegations {
             || matches!(
                 owner.activity,
                 ThreadActivity::Running
+                    | ThreadActivity::Stalled
                     | ThreadActivity::WaitingForPermission
                     | ThreadActivity::WaitingForQuestion
             )
             || overview.results_waiting == 0
-            || self.wakes.values().any(|wake| wake.state.in_flight())
+            || self.index.in_flight > 0
         {
             return false;
         }
-        if overview.unfinished == 0 {
-            return true;
-        }
-        self.ordered().any(|(id, card)| self.ready_result(id, card))
+        overview.unfinished == 0 || !self.index.ready.is_empty()
     }
 
-    fn ready_result(&self, id: &avcode_events::DelegationId, card: &Delegation) -> bool {
-        let Some(request) = &card.request else {
-            return false;
-        };
-        matches!(card.state, Some(State::Settled { .. }))
-            && !self
-                .wakes
-                .values()
-                .any(|wake| wake.state == WakeState::Delivered && wake.delegations.contains(id))
-            && self.ordered().all(|(_, other)| {
-                other
-                    .request
-                    .as_ref()
-                    .is_none_or(|other| other.cohort != request.cohort)
-                    || other.settled()
-            })
-    }
-
+    /// The titles of the delegations still running, in request order.
     pub(crate) fn waiting_titles(&self) -> impl Iterator<Item = &str> {
-        self.ordered().filter_map(|(_, card)| {
+        self.index.live.values().filter_map(|id| {
+            let card = self.get(id)?;
             if !matches!(card.state, Some(State::Running | State::Stopping)) {
                 return None;
             }
@@ -140,10 +188,7 @@ impl Delegations {
     }
 
     pub(crate) fn has_recovered_results(&self) -> bool {
-        self.ordered().any(|(id, card)| {
-            matches!(&card.state, Some(State::Settled { result }) if result.outcome == Outcome::Interrupted)
-                && !self.was_delivered(id)
-        })
+        !self.index.recovered.is_empty()
     }
 
     #[cfg(test)]
@@ -152,20 +197,17 @@ impl Delegations {
     }
 
     pub(crate) fn held_wake_label(&self) -> Option<&'static str> {
-        self.wakes
-            .values()
-            .filter(|wake| {
-                matches!(wake.state, WakeState::Deferred | WakeState::Failed)
-                    && wake.delegations.iter().any(|id| !self.was_delivered(id))
-            })
+        self.index
+            .held
+            .iter()
+            .filter_map(|id| self.wakes.get(id))
+            .filter(|wake| wake.delegations.iter().any(|id| !self.was_delivered(id)))
             .max_by_key(|wake| (wake.cohort.0, wake.turn.map(|turn| turn.0), &wake.id.0))
             .and_then(super::wake::label)
     }
 
     fn was_delivered(&self, id: &avcode_events::DelegationId) -> bool {
-        self.wakes
-            .values()
-            .any(|wake| wake.state == WakeState::Delivered && wake.delegations.contains(id))
+        self.index.delivered.contains(id)
     }
 }
 

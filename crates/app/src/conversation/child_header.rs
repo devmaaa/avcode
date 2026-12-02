@@ -2,11 +2,13 @@
 //! subagent timeline and a delegated thread: the way back, where the child
 //! comes from, and its state.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::theme::scale::{border, column, control, icon, space, typography};
+use crate::surface::press::Press;
+use crate::surface::texture_button::{self, Dress, Scale, Tone};
+use crate::theme::scale::{border, column, control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
 
 /// The strip: full width with a hairline under it, its lines in the
@@ -54,14 +56,21 @@ pub(crate) fn line() -> Div {
         .gap(space::SM)
 }
 
-/// The way back to the owner, as a quiet button with an arrow.
-pub(crate) fn back(button: Button) -> Button {
-    button
-        .ghost()
+/// The way back to the owner, as a quiet button with an arrow, dimmed
+/// while there is nowhere to go back to.
+pub(crate) fn back(
+    id: impl Into<ElementId>,
+    button: Button,
+    unavailable: bool,
+    cx: &App,
+) -> Press<Button> {
+    let button = button
         .small()
         .flex_none()
         .min_h(control::MIN_HIT_AREA)
-        .icon(Icon::default().path("icons/arrow-left.svg"))
+        .icon(Icon::default().path("icons/arrow-left.svg"));
+    let dress = Dress::new(Tone::Ghost, Scale::Small).unavailable(unavailable);
+    texture_button::adopt_dressed(id, button, dress, radius::SM, cx)
 }
 
 /// "Native subagent of …" or "Delegated by …": the kind in muted type, the

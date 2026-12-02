@@ -15,14 +15,22 @@ use crate::theme::tokens::{Palette, StateKind};
 use crate::{diff_view, markdown};
 
 pub(crate) mod contained_scroll;
+mod raw_payload;
 pub(crate) mod terminal;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Call<'a> {
     pub(crate) call: &'a ToolCall,
+    pub(crate) full_content: Option<&'a [ToolCallContent]>,
     pub(crate) expanded: bool,
     pub(crate) running: bool,
     pub(crate) working_directory: Option<&'a str>,
+    /// Changes whenever the call's content is replaced; views prepared from
+    /// the content (a diff) are kept by it rather than compared each paint.
+    pub(crate) revision: usize,
+    /// The thread the call belongs to, and the native subagent when it is
+    /// one's: with the call's id and the revision, they name its content.
+    pub(crate) owner: (&'a avcode_events::ThreadId, Option<&'a str>),
 }
 
 /// How a tool call's state is shown: a pill for the states that matter while
@@ -42,13 +50,20 @@ pub(crate) fn render(
 ) -> impl IntoElement {
     let Call {
         call,
+        full_content,
         expanded,
         running,
         working_directory,
+        revision,
+        owner,
     } = row;
     let status = status(call.status, running);
     let failed = call.status == ToolStatus::Failed;
-    let line = header(call, expanded, &status, disclosure, cx);
+    let line = disclosure::pressed(
+        SharedString::from(format!("tool-line-{}", call.id.0)),
+        header(call, expanded, &status, disclosure, cx),
+        cx,
+    );
     if !expanded {
         return div().w_full().child(line).into_any_element();
     }
@@ -59,9 +74,17 @@ pub(crate) fn render(
         .child(fade_in(
             SharedString::from(format!("tool-details-{}", call.id.0)),
             motion::DISCLOSURE,
-            div()
-                .w_full()
-                .child(details(call, working_directory, window, cx)),
+            div().w_full().child(details(
+                call,
+                full_content.unwrap_or(&call.content),
+                (
+                    working_directory,
+                    revision * 2 + usize::from(full_content.is_some()),
+                    owner,
+                ),
+                window,
+                cx,
+            )),
         ))
         .into_any_element()
 }
@@ -102,13 +125,20 @@ fn header(call: &ToolCall, expanded: bool, status: &Status, button: Button, cx: 
         })
 }
 
+/// A tool still open when its turn has ended was settled by nobody: say
+/// what is known (no result came), never that someone stopped it.
+const NOT_REPORTED: &str = "Result not reported";
+
 fn status(status: ToolStatus, running: bool) -> Status {
     match status {
-        ToolStatus::Pending | ToolStatus::InProgress if !running => Status::Quiet("Stopped"),
+        ToolStatus::Pending | ToolStatus::InProgress if !running => Status::Quiet(NOT_REPORTED),
         ToolStatus::Pending => Status::Pill(StateKind::Attention, "Waiting"),
         ToolStatus::InProgress => Status::Pill(StateKind::Working, "Running"),
         ToolStatus::Completed => Status::None,
         ToolStatus::Failed => Status::Pill(StateKind::Failure, "Failed"),
+        ToolStatus::Stopped => Status::Quiet("Stopped"),
+        ToolStatus::Declined => Status::Quiet("Declined"),
+        ToolStatus::Unresolved => Status::Quiet(NOT_REPORTED),
         ToolStatus::Unknown => Status::Quiet("Unknown"),
     }
 }
@@ -129,15 +159,25 @@ pub(crate) const fn kind_icon(kind: ToolKind) -> &'static str {
     }
 }
 
+/// Where the details are drawn from: the working folder, the content's
+/// revision and the call's owner (see [`Call`]).
+type Details<'a> = (
+    Option<&'a str>,
+    usize,
+    (&'a avcode_events::ThreadId, Option<&'a str>),
+);
+
 fn details(
     call: &ToolCall,
-    working_directory: Option<&str>,
+    content: &[ToolCallContent],
+    (working_directory, revision, (thread, native)): Details<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
     let palette = Palette::of(cx);
-    let exit = terminal::reported_exit(&call.content);
-    let empty = call.locations.is_empty() && call.content.is_empty();
+    let exit = terminal::reported_exit(content);
+    let raw = raw_payload::details(call, cx);
+    let empty = call.locations.is_empty() && content.is_empty() && raw.is_empty();
     let quiet = |text: SharedString| {
         div()
             .text_size(typography::SMALL.size)
@@ -150,79 +190,120 @@ fn details(
         .px(column::CARD_INSET)
         .pb(column::CARD_INSET)
         .children(locations(call, working_directory, cx))
-        .children(
-            call.content
-                .iter()
-                .enumerate()
-                .filter_map(|(index, detail)| {
-                    let code = exit
-                        .filter(|(position, _)| *position == index)
-                        .map(|(_, code)| code);
-                    Some(match detail {
-                        ToolCallContent::Text { text } => {
-                            if exit.is_some_and(|(_, code)| terminal::legacy_exit(text, code)) {
-                                return None;
-                            }
-                            div()
-                                .px(space::XS)
-                                .child(markdown::view(
-                                    ("tool-text", index),
-                                    text,
-                                    working_directory,
-                                    cx,
-                                ))
-                                .into_any_element()
-                        }
-                        ToolCallContent::Diff(diff) => {
-                            diff_view::render(index, diff, working_directory, window, cx)
-                                .into_any_element()
-                        }
-                        ToolCallContent::Terminal { output, exit_code } => {
-                            if output.is_empty() && exit_code.is_some() {
-                                return code.map(|code| {
-                                    quiet(terminal::exit_label(code).into())
-                                        .px(space::XS)
-                                        .into_any_element()
-                                });
-                            }
-                            terminal::render(index, output, code, window, cx).into_any_element()
-                        }
-                        ToolCallContent::Truncated {
-                            original_bytes,
-                            omitted_bytes,
-                        } => quiet(
-                            crate::thread_markdown::shortened(
-                                *original_bytes,
-                                *omitted_bytes,
-                                &call.content[..index],
-                            )
-                            .into(),
-                        )
+        .children(content.iter().enumerate().filter_map(|(index, detail)| {
+            let code = exit
+                .filter(|(position, _)| *position == index)
+                .map(|(_, code)| code);
+            Some(match detail {
+                ToolCallContent::Text { text } => {
+                    if exit.is_some_and(|(_, code)| terminal::legacy_exit(text, code)) {
+                        return None;
+                    }
+                    div()
                         .px(space::XS)
-                        .into_any_element(),
-                        ToolCallContent::BinaryDiff {
-                            path,
-                            operation,
-                            old_size_bytes,
-                            new_size_bytes,
-                        } => diff_view::binary(
+                        .child(text_detail(
                             index,
-                            path,
-                            operation.as_ref(),
-                            (*old_size_bytes, *new_size_bytes),
+                            text,
+                            call.kind,
                             working_directory,
+                            window,
                             cx,
-                        )
-                        .into_any_element(),
-                        ToolCallContent::Unknown => quiet("Unsupported tool output".into())
-                            .px(space::XS)
-                            .into_any_element(),
-                    })
-                }),
-        )
+                        ))
+                        .into_any_element()
+                }
+                ToolCallContent::Diff(diff) => {
+                    let at = diff_view::Source {
+                        thread,
+                        native,
+                        tool: &call.id,
+                        index,
+                        revision,
+                    };
+                    diff_view::render(at, diff, working_directory, window, cx).into_any_element()
+                }
+                ToolCallContent::Terminal { output, exit_code } => {
+                    if output.is_empty() && exit_code.is_some() {
+                        return code.map(|code| {
+                            quiet(terminal::exit_label(code).into())
+                                .px(space::XS)
+                                .into_any_element()
+                        });
+                    }
+                    let omitted = terminal::omitted_before(&content[..index]);
+                    terminal::render(index, output, (code, omitted), window, cx).into_any_element()
+                }
+                ToolCallContent::Truncated {
+                    original_bytes,
+                    omitted_bytes,
+                } => quiet(
+                    crate::thread_markdown::shortened(
+                        *original_bytes,
+                        *omitted_bytes,
+                        &content[..index],
+                    )
+                    .into(),
+                )
+                .px(space::XS)
+                .into_any_element(),
+                ToolCallContent::TerminalOmitted { omitted_bytes } => {
+                    quiet(crate::thread_markdown::terminal_omission(*omitted_bytes).into())
+                        .px(space::XS)
+                        .into_any_element()
+                }
+                ToolCallContent::BinaryDiff {
+                    path,
+                    operation,
+                    old_size_bytes,
+                    new_size_bytes,
+                } => diff_view::binary(
+                    index,
+                    path,
+                    operation.as_ref(),
+                    (*old_size_bytes, *new_size_bytes),
+                    working_directory,
+                    cx,
+                )
+                .into_any_element(),
+                ToolCallContent::Unknown => quiet("Unsupported tool output".into())
+                    .px(space::XS)
+                    .into_any_element(),
+            })
+        }))
+        .children(raw)
         .when(empty, |details| {
             details.child(quiet("No output yet".into()).px(space::XS))
         })
+}
+
+fn text_detail(
+    index: usize,
+    text: &str,
+    kind: ToolKind,
+    folder: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if kind != ToolKind::Think {
+        // A long result (a saved one, say) is laid out one bounded part at
+        // a time, never all at once on the window thread.
+        return markdown::tool_text(("tool-text", index), text, folder, window, cx);
+    }
+    window.with_element_namespace(("tool-text", index), |window| {
+        markdown::message(
+            markdown::Message {
+                text,
+                opening: "",
+                user: false,
+                streaming: false,
+                hit: None,
+                root: folder,
+                revision: 0,
+            },
+            window,
+            cx,
+        )
+        .into_any_element()
+    })
 }
 
 fn locations(call: &ToolCall, working_directory: Option<&str>, cx: &App) -> Vec<Div> {
@@ -262,7 +343,7 @@ fn locations(call: &ToolCall, working_directory: Option<&str>, cx: &App) -> Vec<
                         )),
                 )
                 .children(working_directory.map(|root| {
-                    file_target::open_button(("open-location", index), root, &location.path)
+                    file_target::open_button(("open-location", index), root, &location.path, cx)
                 }))
         })
         .collect()
@@ -273,15 +354,17 @@ mod tests {
     use super::{StateKind, Status, ToolStatus, status};
 
     #[test]
-    fn an_unfinished_tool_is_shown_as_stopped_after_turn_end() {
+    fn an_unfinished_tool_after_turn_end_says_no_result_came() {
         assert_eq!(
             status(ToolStatus::InProgress, true),
             Status::Pill(StateKind::Working, "Running")
         );
+        // Nobody may have stopped it: only a reported stop says Stopped.
         assert_eq!(
             status(ToolStatus::InProgress, false),
-            Status::Quiet("Stopped")
+            Status::Quiet("Result not reported")
         );
+        assert_eq!(status(ToolStatus::Stopped, false), Status::Quiet("Stopped"));
         assert_eq!(
             status(ToolStatus::Failed, false),
             Status::Pill(StateKind::Failure, "Failed")

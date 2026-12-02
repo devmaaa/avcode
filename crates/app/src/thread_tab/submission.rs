@@ -22,6 +22,7 @@ impl ThreadTab {
             return None;
         }
         self.notice = None;
+        self.return_while_running = false;
         Some(Command::SendPrompt {
             thread: self.info.id.clone(),
             text,
@@ -71,6 +72,10 @@ impl ThreadTab {
         self.stop.end();
         self.stop_seeding();
         self.history.disconnect();
+        self.tool_review.borrow_mut().interrupted();
+        for input in self.permission_inputs.values_mut() {
+            input.interrupted();
+        }
         if self.replay == Replay::Waiting {
             self.replay = Replay::Failed;
         }

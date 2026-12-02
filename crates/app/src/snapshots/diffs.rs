@@ -122,6 +122,7 @@ pub(super) fn apply_large(fixture: &mut Fixture) -> Result<()> {
                 text: "The fixture is ready for review.".into(),
             },
             ThreadEvent::TurnEnd {
+                failure: None,
                 reason: StopReason::Completed,
                 detail: None,
                 stop_origin: None,
@@ -166,4 +167,34 @@ pub(super) fn measure() -> Result<()> {
         fixture.read(scenes::answer_len)
     );
     fixture.wait("other thread to finish streaming", scenes::ended)
+}
+
+/// A large diff reaches its worker a bounded step a frame: drawing it never
+/// copies the whole source in one frame on the window thread.
+pub(super) fn check_handover() -> Result<()> {
+    let mut fixture = Fixture::new(
+        "markdown-tour",
+        0.,
+        size(px(1080.), px(760.)),
+        ThemeMode::Light,
+    )?;
+    let id = fixture
+        .read(|view| view.active_tab().map(|tab| tab.info.id.clone()))
+        .ok_or("no thread for the large diff")?;
+    let (before, _) = crate::diff::snapshot_steps();
+    apply_large(&mut fixture)?;
+    fixture.update(|view, _, cx| view.reveal_conversation_item(&id, 1, true, cx))?;
+    wait_ready(&mut fixture)?;
+    let (after, largest) = crate::diff::snapshot_steps();
+    let source = regions(55_000);
+    let bytes = source.new_text.len() + source.old_text.as_ref().map_or(0, String::len);
+    let least = bytes / crate::diff::STEP_BYTES;
+    if after - before < least || largest > crate::diff::STEP_BYTES {
+        return Err(format!(
+            "a {bytes}-byte diff reached its worker in {} steps of at most {largest} bytes",
+            after - before
+        )
+        .into());
+    }
+    Ok(())
 }

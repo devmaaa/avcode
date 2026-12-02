@@ -3,12 +3,13 @@
 use std::collections::{HashMap, HashSet};
 
 use avcode_events::{Command, ThreadId};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, h_flex};
 use gpui_kit::*;
 
 use super::{ThreadActions, WorkspaceView};
 use crate::sidebar_status::Status;
+use crate::surface::texture_button::{self, Dress, Scale, Tone};
 use crate::surface::{
     TextureCard, card_content, card_description, card_footer, card_header, card_title,
     etched_separator,
@@ -39,9 +40,12 @@ pub(super) fn deletion(summaries: &Summaries, id: &ThreadId) -> Deletion {
         if !seen.insert(next) {
             continue;
         }
-        busy |= summaries
-            .get(next)
-            .is_some_and(|thread| matches!(Status::of(thread), Status::Waiting | Status::Working));
+        busy |= summaries.get(next).is_some_and(|thread| {
+            matches!(
+                Status::of(thread),
+                Status::Waiting | Status::Working | Status::Stalled
+            )
+        });
         stack.extend(children.get(next).into_iter().flatten().copied());
     }
     Deletion {
@@ -92,11 +96,7 @@ impl WorkspaceView {
         }
     }
 
-    pub(in crate::view) fn delete_overlay(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(in crate::view) fn delete_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let ThreadActions::Delete { id, focus, confirm } = self.shell.actions.as_ref()? else {
             return None;
         };
@@ -142,7 +142,7 @@ impl WorkspaceView {
                                     .child(card_description(description, cx)),
                             )
                             .children(details.busy.then(|| busy_warning(cx)))
-                            .child(etched_separator(window, cx))
+                            .child(etched_separator(cx))
                             .child(delete_actions(focus, confirm, details.busy, cx)),
                     ),
             )
@@ -186,31 +186,36 @@ fn delete_actions(
     busy: bool,
     cx: &Context<WorkspaceView>,
 ) -> Div {
-    let failure = Palette::of(cx).state.tone(StateKind::Failure);
+    let keep = Button::new("keep-thread")
+        .label("Cancel")
+        .track_focus(focus)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_thread_actions(window, cx);
+        }));
+    let delete = Button::new("confirm-delete")
+        .label("Delete thread")
+        .disabled(busy)
+        .track_focus(confirm)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.confirm_delete(window, cx);
+        }));
+    let danger = Dress::new(Tone::Danger, Scale::Regular).unavailable(busy);
     card_footer()
         .justify_end()
-        .child(
-            Button::new("keep-thread")
-                .label("Cancel")
-                .secondary()
-                .track_focus(focus)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.close_thread_actions(window, cx);
-                })),
-        )
-        .child(
-            Button::new("confirm-delete")
-                .label("Delete thread")
-                .outline()
-                .bg(failure.background)
-                .border_color(failure.border)
-                .text_color(failure.foreground)
-                .disabled(busy)
-                .track_focus(confirm)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.confirm_delete(window, cx);
-                })),
-        )
+        .child(texture_button::adopt(
+            "keep-thread",
+            keep,
+            Tone::Raised,
+            radius::SM,
+            cx,
+        ))
+        .child(texture_button::adopt_dressed(
+            "confirm-delete",
+            delete,
+            danger,
+            radius::SM,
+            cx,
+        ))
 }
 
 #[cfg(test)]

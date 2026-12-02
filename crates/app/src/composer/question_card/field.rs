@@ -6,7 +6,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::{Card, Field, WorkspaceView};
-use crate::permission::visible_controls;
+use crate::permission::visible_label;
 use crate::theme::scale::{border, column, control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
 
@@ -36,7 +36,7 @@ pub(super) fn render(
     cx: &Context<WorkspaceView>,
 ) -> impl IntoElement {
     let palette = Palette::of(cx);
-    let text = visible_controls(&question.text).into_owned();
+    let text = visible_label(&question.text).into_owned();
     v_flex()
         .id(("question-field", index))
         .role(Role::Group)
@@ -65,7 +65,7 @@ pub(super) fn render(
                                 .line_height(typography::SMALL.line_height)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text.secondary)
-                                .child(visible_controls(title).into_owned())
+                                .child(visible_label(title).into_owned())
                         }))
                         .child(
                             div()
@@ -137,11 +137,11 @@ fn option_row(
     let palette = Palette::of(cx);
     let (thread, id) = (card.key.0.clone(), card.key.1.clone());
     let element = SharedString::from(format!("question-option-{field}-{option}"));
-    let label = visible_controls(&choice.label).into_owned();
+    let label = visible_label(&choice.label).into_owned();
     let description = choice
         .description
         .as_deref()
-        .map(|text| visible_controls(text).into_owned());
+        .map(|text| visible_label(text).into_owned());
     let name = description
         .as_ref()
         .map_or_else(|| label.clone(), |desc| format!("{label}, {desc}"));

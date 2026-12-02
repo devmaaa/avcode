@@ -3,12 +3,15 @@
 mod actions;
 mod attention;
 mod attention_order;
-mod attention_review;
+pub(super) mod clock;
+mod dir_browser;
+mod dir_picker;
 mod folders;
 mod history;
 mod keys;
 mod presentation;
 mod question_previews;
+mod settings_modal;
 mod switcher;
 mod switcher_card;
 mod switcher_view;
@@ -23,7 +26,8 @@ use super::WorkspaceView;
 use crate::data::PreferenceFile;
 use crate::preferences;
 use crate::theme;
-use crate::thread_index::{Projection, Row, Summaries, move_cursor};
+use crate::thread_index::working::Working;
+use crate::thread_index::{Families, Projection, Row, Summaries, move_cursor};
 
 use actions::ThreadActions;
 use history::{Direction, History};
@@ -43,18 +47,32 @@ pub(super) enum RowKey {
     Thread(ThreadId),
 }
 
+/// What a summary did to the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Applied {
+    /// Nothing new.
+    Same,
+    /// Patched into its row: the tree and the order are as they were.
+    Patched,
+    /// The projection needs a rebuild.
+    Changed,
+}
+
 enum Change {
     Page(Page),
     Cursor(Option<RowKey>),
     Resize(Option<u16>),
     Select(ThreadId),
     Read(ThreadId, Seq),
-    Clock(u64),
 }
 
 pub(super) struct Shell {
     pub(super) preferences: PreferenceFile,
     pub(super) summaries: Summaries,
+    /// Delegated children by parent, kept with `summaries`.
+    pub(super) families: Families,
+    /// Threads at work under each thread, kept with `summaries`.
+    pub(super) working: Working,
     pub(super) deleted: HashSet<ThreadId>,
     pub(super) attention: attention_order::Order,
     question_previews: question_previews::Previews,
@@ -63,22 +81,31 @@ pub(super) struct Shell {
     pub(super) page: Page,
     pub(super) focus: FocusHandle,
     pub(super) attention_focus: FocusHandle,
-    pub(super) scroll: UniformListScrollHandle,
+    /// Inside the list's header line, so its tools show while focused.
+    pub(super) header_focus: FocusHandle,
+    pub(super) scroll: base::VirtualListScrollHandle,
     pub(super) cursor: Option<RowKey>,
     pub(super) resize_width: Option<u16>,
     pub(super) attention_count: usize,
     pub(super) notice: Option<SharedString>,
     pub(super) waiting_modes: std::collections::HashMap<ThreadId, avcode_events::PermissionMode>,
-    pub(super) now: u64,
     folders: folders::Folders,
-    clock: Option<Task<()>>,
+    /// The window's clocks ([`clock`]).
+    pub(super) clock: clock::Clock,
     pub(super) history: History,
     read: Option<(ThreadId, Seq)>,
     switcher: Option<Switcher>,
+    dir_picker: Option<dir_picker::DirPicker>,
+    settings_modal: Option<settings_modal::SettingsTab>,
+    settings_scroll: ScrollHandle,
     actions: Option<ThreadActions>,
 }
 
 impl Shell {
+    pub(in crate::view) fn settings_open(&self) -> bool {
+        self.settings_modal.is_some()
+    }
+
     pub(super) fn connection_lost(&mut self) {
         if let Some(ThreadActions::Rename { pending, .. }) = &mut self.actions {
             *pending = None;
@@ -89,6 +116,8 @@ impl Shell {
         Self {
             preferences,
             summaries: Summaries::new(),
+            families: Families::default(),
+            working: Working::default(),
             deleted: HashSet::new(),
             attention: attention_order::Order::default(),
             question_previews: question_previews::Previews::default(),
@@ -97,18 +126,21 @@ impl Shell {
             page: Page::Threads,
             focus: cx.focus_handle(),
             attention_focus: cx.focus_handle(),
-            scroll: UniformListScrollHandle::new(),
+            header_focus: cx.focus_handle(),
+            scroll: base::VirtualListScrollHandle::new(),
             cursor: None,
             resize_width: None,
             attention_count: 0,
             notice: None,
             waiting_modes: Default::default(),
-            now: now_ms(),
             folders: folders::Folders::default(),
-            clock: None,
+            clock: clock::Clock::new(Rc::new(now_ms)),
             history: History::default(),
             read: None,
             switcher: None,
+            dir_picker: None,
+            settings_modal: None,
+            settings_scroll: ScrollHandle::new(),
             actions: None,
         }
     }
@@ -118,7 +150,7 @@ impl Shell {
             Change::Page(page) => {
                 self.page = page;
                 self.cursor = None;
-                self.scroll = UniformListScrollHandle::new();
+                self.scroll = base::VirtualListScrollHandle::new();
                 self.rebuild();
             }
             Change::Cursor(cursor) => self.cursor = cursor,
@@ -131,14 +163,22 @@ impl Shell {
                 self.preference(preferences::Change::Selected(Some(thread)));
             }
             Change::Read(thread, through) => self.read = Some((thread, through)),
-            Change::Clock(now) => self.now = now,
         }
     }
 
     pub(super) fn rebuild(&mut self) {
-        let offset = self.scroll.0.borrow().base_handle.offset().y;
-        let top = (-offset / theme::scale::control::LIST_ROW).floor() as usize;
-        let anchor = if top > 0 { self.key_at(top) } else { None };
+        // Keep the row at the top of the list where it is when rows above it
+        // come and go: find it by position, then put it back at the same
+        // distance from the top.
+        let offset = -self.scroll.offset().y;
+        let (tops, _) = crate::thread_index::offsets(&self.rows.pitches);
+        let top = crate::thread_index::row_at(&self.rows.pitches, offset).unwrap_or(0);
+        let inside = tops.get(top).map_or(px(0.), |start| offset - *start);
+        let anchor = if offset > px(0.) {
+            self.key_at(top)
+        } else {
+            None
+        };
         self.rows = Rc::new(Projection::build(
             &self.summaries,
             &self.preferences.value,
@@ -147,8 +187,11 @@ impl Shell {
         if let Some(index) = anchor.as_ref().and_then(|key| self.cursor_index(key))
             && index != top
         {
-            self.scroll
-                .scroll_to_item_strict(index, ScrollStrategy::Top);
+            let (tops, _) = crate::thread_index::offsets(&self.rows.pitches);
+            if let Some(start) = tops.get(index) {
+                let x = self.scroll.offset().x;
+                self.scroll.set_offset(point(x, -(*start + inside)));
+            }
         }
         self.attention_count = self
             .summaries
@@ -157,7 +200,9 @@ impl Shell {
             .sum();
     }
 
-    pub(super) fn apply_summary(&mut self, summary: ThreadSummary) -> bool {
+    /// Takes a new or changed summary; a change that leaves the sidebar's
+    /// tree and order as they are is patched into its row.
+    pub(super) fn apply_summary(&mut self, summary: ThreadSummary) -> Applied {
         let id = &summary.info.id;
         if self.deleted.contains(id)
             || self
@@ -165,13 +210,30 @@ impl Shell {
                 .get(id)
                 .is_some_and(|known| **known == summary)
         {
-            return false;
+            return Applied::Same;
         }
         let summary = Rc::new(summary);
         self.attention
             .observe(&summary, self.page == Page::Attention);
-        self.summaries.insert(summary.info.id.clone(), summary);
-        true
+        self.families.observe(&summary);
+        let known = self.summaries.get(&summary.info.id).cloned();
+        self.working
+            .observe(known.as_deref(), &summary, &self.summaries);
+        let previous = self
+            .summaries
+            .insert(summary.info.id.clone(), Rc::clone(&summary));
+        let patched = previous.is_some_and(|previous| {
+            Rc::get_mut(&mut self.rows).is_some_and(|rows| rows.patch(&previous, &summary)) && {
+                let change = crate::thread_index::waiting_change(&previous, &summary);
+                self.attention_count = self.attention_count.saturating_add_signed(change);
+                true
+            }
+        });
+        if patched {
+            Applied::Patched
+        } else {
+            Applied::Changed
+        }
     }
 
     pub(super) fn preference(&mut self, change: preferences::Change) {
@@ -210,6 +272,8 @@ impl Shell {
 impl WorkspaceView {
     pub(super) fn shell_captures_text(&self) -> bool {
         self.shell.switcher.is_some()
+            || self.shell.dir_picker.is_some()
+            || self.shell.settings_modal.is_some()
             || self.shell.actions.is_some()
             || self.shell.page == Page::Attention
     }
@@ -252,7 +316,10 @@ impl WorkspaceView {
     pub(super) fn remove_thread(&mut self, id: &ThreadId) -> bool {
         self.shell.deleted.insert(id.clone());
         self.shell.attention.remove_thread(id);
-        self.shell.summaries.remove(id);
+        if let Some(gone) = self.shell.summaries.remove(id) {
+            self.shell.working.forget(&gone, &self.shell.summaries);
+        }
+        self.shell.families.forget(id);
         self.shell.waiting_modes.remove(id);
         self.shell.history.remove(id);
         self.loaded_threads.forget(id);
@@ -286,7 +353,7 @@ impl WorkspaceView {
             .filter_map(thread_row_index)
             .filter_map(|index| self.shell.rows.threads.get(index))
             .map(|row| &row.summary.info.id)
-            .find(|id| self.shell.summaries.contains_key(*id))
+            .find(|id| self.shell.summaries.contains_key(id))
             .map(|id| RowKey::Thread(id.clone()));
         self.shell.apply(Change::Cursor(next));
     }
@@ -362,7 +429,7 @@ impl WorkspaceView {
         self.shell.actions = None;
         self.shell.apply(Change::Page(page));
         if page == Page::Attention {
-            self.load_attention_reviews();
+            self.load_attention_reviews(cx);
             self.shell.attention_focus.focus(window, cx);
         } else {
             if let Some(index) = self.active_index() {

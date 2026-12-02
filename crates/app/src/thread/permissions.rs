@@ -1,8 +1,8 @@
 //! Permission requests and mode changes in the thread reducer.
 
 use avcode_events::{
-    PermissionId, PermissionMode, PermissionOption, PermissionOutcome, PermissionResolver,
-    PermissionTarget, Seq, ToolCall, ToolCallId,
+    PermissionId, PermissionMode, PermissionOption, PermissionOptionKind, PermissionOutcome,
+    PermissionResolver, PermissionTarget, Seq, ToolCall, ToolCallId,
 };
 
 use super::{Applied, AutomaticPermission, Item, ModeChange, Thread};
@@ -25,6 +25,8 @@ impl Thread {
             .or_default()
             .push(self.items.len());
         self.pending.insert(self.items.len());
+        self.permission_revision = self.last_seq;
+        self.decisions.take();
         self.push(Item::Permission {
             id: id.clone(),
             tool_call: self.tool_calls.get(tool_call).copied(),
@@ -43,6 +45,10 @@ impl Thread {
     }
 
     pub(crate) fn permission_tool(&self, id: &PermissionId) -> Option<&ToolCall> {
+        self.permission_tool_version(id).map(|(_, call)| call)
+    }
+
+    pub(crate) fn permission_tool_version(&self, id: &PermissionId) -> Option<(usize, &ToolCall)> {
         let Item::Permission {
             subagent,
             tool_call,
@@ -58,32 +64,57 @@ impl Thread {
             (self.items(), (*tool_call)?)
         };
         match items.get(index)? {
-            Item::Tool(call) => Some(call),
+            Item::Tool(call) => Some((index, call)),
             _ => None,
         }
     }
 
-    pub(crate) fn permission_input_precedes_history(&self, id: &PermissionId) -> bool {
-        if !self.turn_start.is_some_and(|start| {
-            matches!(
-                self.items.get(start),
-                Some(Item::HistoryNotice(super::replay::HistoryNotice::Continued))
-            )
-        }) {
-            return false;
-        }
-        let Some(Item::Permission { target, .. }) = self.pending_permission(id) else {
-            return false;
-        };
-        let exact = matches!(
-            target,
-            Some(
-                PermissionTarget::CommandLine { .. }
-                    | PermissionTarget::Path { .. }
-                    | PermissionTarget::NetworkHost { .. }
-            )
+    pub(crate) fn other_requests_for_grant(&self, id: &PermissionId, key: &str) -> usize {
+        let matching = self.decisions().grants.get(key).copied().unwrap_or(0);
+        let this_matches = matches!(self.pending_permission(id),
+            Some(Item::Permission { grant: Some(grant), options, .. }) if grant == key
+                && options.iter().any(|option| option.kind == PermissionOptionKind::AllowOnce)
         );
-        !exact && self.permission_tool(id).is_none()
+        matching.saturating_sub(usize::from(this_matches))
+    }
+
+    /// Older pages from this turn can still hold the named call or an early update.
+    pub(crate) fn permission_call_before_window(&self, id: &PermissionId) -> bool {
+        (self.permission_position(id).is_none() || self.pending_permission(id).is_some())
+            && self.turn_start.is_some_and(|start| {
+                matches!(
+                    self.items.get(start),
+                    Some(Item::HistoryNotice(super::replay::HistoryNotice::Continued))
+                )
+            })
+    }
+
+    pub(crate) fn permission_history_changed(&self, first: Seq) -> bool {
+        self.pending.iter().next().is_some() && self.permission_gap.is_some_and(|gap| gap >= first)
+    }
+
+    /// A missing entry from this turn could contain an early input update.
+    /// Gaps before its opening do not affect this request.
+    pub(crate) fn permission_call_gap(&self, id: &PermissionId) -> bool {
+        let Some(Item::Permission {
+            subagent,
+            tool_call,
+            ..
+        }) = self.pending_permission(id)
+        else {
+            return true;
+        };
+        let from = self
+            .turn_start
+            .into_iter()
+            .chain(*tool_call)
+            .min()
+            .and_then(|start| self.item_seq(start));
+        self.permission_gap.is_some_and(|gap| Some(gap) >= from)
+            || subagent
+                .as_deref()
+                .and_then(|owner| self.native.get(owner))
+                .is_some_and(|agent| agent.permission_gap())
     }
 
     pub(super) fn resolve_permission(
@@ -108,12 +139,18 @@ impl Thread {
             return Applied::Skipped;
         }
         self.pending.remove(&index);
+        self.permission_revision = self.last_seq;
+        self.decisions.take();
         *answer = Some(outcome.clone());
         *automatic = AutomaticPermission::new(by, outcome, options, self.mode.effective);
         Applied::Changed(index)
     }
 
     pub(super) fn settle_permissions(&mut self) {
+        if !self.pending.is_empty() {
+            self.permission_revision = self.last_seq;
+            self.decisions.take();
+        }
         for index in std::mem::take(&mut self.pending) {
             if let Some(Item::Permission { outcome, .. }) = self.items.get_mut(index) {
                 *outcome = Some(PermissionOutcome::Cancelled);

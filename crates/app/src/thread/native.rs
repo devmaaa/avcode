@@ -38,6 +38,7 @@ pub(crate) struct NativeSubagent {
     marker: usize,
     owning_turn_start: Option<Seq>,
     pub(crate) gap: Option<NativeTimelineGapReason>,
+    unknown_entry: Option<Seq>,
     announced: bool,
     has_entries: bool,
     latest_text: Option<usize>,
@@ -71,6 +72,18 @@ impl NativeTimelines {
     pub(crate) fn slot(&self, id: &str) -> Option<usize> {
         self.placement.slot(id)
     }
+
+    /// Settles each timeline's changed text, as the root settles its own.
+    pub(super) fn settle_text(&mut self) -> Vec<(String, Vec<usize>)> {
+        let mut settled: Vec<_> = self
+            .agents
+            .iter_mut()
+            .map(|(id, agent)| (id.clone(), agent.timeline.settle_text()))
+            .filter(|(_, rows)| !rows.is_empty())
+            .collect();
+        settled.sort_unstable();
+        settled
+    }
 }
 
 impl NativeSubagent {
@@ -85,6 +98,7 @@ impl NativeSubagent {
             marker,
             owning_turn_start: None,
             gap: None,
+            unknown_entry: None,
             announced: false,
             has_entries: false,
             latest_text: None,
@@ -97,6 +111,13 @@ impl NativeSubagent {
 
     pub(crate) fn partial(&self) -> bool {
         !self.announced || !self.has_entries
+    }
+
+    pub(super) fn permission_gap(&self) -> bool {
+        self.gap.is_some()
+            || self
+                .unknown_entry
+                .is_some_and(|seq| self.owning_turn_start.is_none_or(|start| seq >= start))
     }
 
     fn apply_lifecycle(&mut self, lifecycle: Lifecycle<'_>, time: u64) {
@@ -354,6 +375,9 @@ impl Thread {
         }
         if new && owning_turn_start.is_some() && owning_turn_start != open_turn {
             agent.end_with_turn(State::Stopped, time);
+        }
+        if matches!(item, NativeSubagentItem::Unknown) {
+            agent.unknown_entry = self.last_seq;
         }
         agent.record(&ThreadEvent::from(item.clone()), time);
         Some(if new {

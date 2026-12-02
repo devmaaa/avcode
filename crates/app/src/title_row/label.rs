@@ -7,13 +7,31 @@ use crate::theme::scale::typography;
 
 const ELLIPSIS: &str = "…";
 
-pub(super) fn label(text: SharedString, font: Font, color: Hsla) -> impl IntoElement {
+/// Quiet words after the title: the working folder, "· avcode".
+pub(super) struct Meta {
+    pub(super) text: SharedString,
+    pub(super) font: Font,
+    pub(super) color: Hsla,
+}
+
+/// The space between the title and its meta (8px).
+const META_GAP: Pixels = px(8.);
+
+/// The title on one line, shortened with an ellipsis at its visual end, and
+/// the meta right after it at a smaller size; the meta keeps its width and
+/// the title gives way.
+pub(super) fn label_with_meta(
+    text: SharedString,
+    font: Font,
+    color: Hsla,
+    meta: Option<Meta>,
+) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
-            let shape = |text: &str| {
+            let shape = |text: &str, size: Pixels, font: &Font, color: Hsla| {
                 window.text_system().shape_line(
                     text.to_owned().into(),
-                    typography::LABEL.size,
+                    size,
                     &[TextRun {
                         len: text.len(),
                         font: font.clone(),
@@ -23,40 +41,50 @@ pub(super) fn label(text: SharedString, font: Font, color: Hsla) -> impl IntoEle
                     None,
                 )
             };
+            let meta = meta
+                .as_ref()
+                .map(|meta| shape(&meta.text, typography::CAPTION.size, &meta.font, meta.color));
+            let room =
+                bounds.size.width - meta.as_ref().map_or(px(0.), |meta| meta.width() + META_GAP);
+            let title = |text: &str| shape(text, typography::LABEL.size, &font, color);
             let text = text.replace(['\n', '\r'], " ");
-            let full = shape(&text);
-            if full.width() <= bounds.size.width {
-                return (full, None);
+            let full = title(&text);
+            if full.width() <= room {
+                return (full, None, meta);
             }
-            let ellipsis = shape(ELLIPSIS);
+            let ellipsis = title(ELLIPSIS);
             let prefix = fit(&text, |prefix| {
-                shape(prefix).width() + ellipsis.width() <= bounds.size.width
+                title(prefix).width() + ellipsis.width() <= room
             });
             let rtl =
-                visual_start_is_right(&shape(&format!("{ELLIPSIS}{text}{ELLIPSIS}")), text.len());
-            let prefix = shape(prefix);
+                visual_start_is_right(&title(&format!("{ELLIPSIS}{text}{ELLIPSIS}")), text.len());
+            let prefix = title(prefix);
             if rtl {
-                (ellipsis, Some(prefix))
+                (ellipsis, Some(prefix), meta)
             } else {
-                (prefix, Some(ellipsis))
+                (prefix, Some(ellipsis), meta)
             }
         },
-        |bounds, (first, second), window, cx| {
+        |bounds, (first, second, meta), window, cx| {
             let origin = bounds.origin;
-            let height = typography::LABEL.line_height;
+            let height = typography::LABEL_LINE;
             let _ = first.paint(origin, height, TextAlign::Left, None, window, cx);
+            let mut end = origin.x + first.width();
             if let Some(second) = second {
-                let next = origin + point(first.width(), px(0.));
+                let next = point(end, origin.y);
                 let _ = second.paint(next, height, TextAlign::Left, None, window, cx);
+                end += second.width();
+            }
+            if let Some(meta) = meta {
+                let next = point(end + META_GAP, origin.y);
+                let _ = meta.paint(next, height, TextAlign::Left, None, window, cx);
             }
         },
     )
     .w_full()
-    .h(typography::LABEL.line_height)
+    .h(typography::LABEL_LINE)
 }
 
-/// The shaper has already resolved paragraph direction. Neutral glyphs at
-/// either edge expose that direction even when the title ends in a Latin run.
 fn visual_start_is_right(line: &ShapedLine, text_len: usize) -> bool {
     let last = ELLIPSIS.len() + text_len;
     let position = |index| {

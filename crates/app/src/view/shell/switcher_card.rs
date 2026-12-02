@@ -1,15 +1,18 @@
 //! The parts of the switcher card: its height, one result line, the footer,
 //! and the dimmed layer it shares with the delete confirmation.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Selectable as _, h_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::WorkspaceView;
 use super::switcher::ResultRow;
 use crate::sidebar_status::Status;
+use crate::surface::press::looks;
+use crate::surface::texture_button;
 use crate::theme;
+use crate::theme::motion;
 use crate::theme::scale::{border, concentric_radius, control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
 use crate::view::sidebar::marks;
@@ -74,51 +77,58 @@ pub(super) fn result_row(
         }
         _ => format!("{} · {}", row.title, row.detail),
     };
-    div().h(control::LIST_ROW).child(
-        Button::new(("switcher-result", index))
-            .ghost()
-            .w_full()
-            .h_full()
-            .px(space::SM)
-            .rounded(concentric_radius(radius::XL, space::SM))
-            .border(edge_width)
-            .border_color(edge)
-            .selected(selected)
-            .when(selected, |button| button.bg(palette.control.selected))
-            .when_some(focus, |button, focus| button.track_focus(focus))
-            .tab_stop(false)
-            .accessibility_label(label)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap(space::SM)
-                    .child(mark)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(typography::LABEL.size)
-                            .line_height(typography::LABEL.line_height)
-                            .text_color(palette.text.primary)
-                            .child(row.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(typography::SMALL.size)
-                            .line_height(typography::SMALL.line_height)
-                            .text_color(palette.text.muted)
-                            .child(row.detail.clone()),
-                    ),
-            )
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.confirm_switcher(index, window, cx)),
-            ),
-    )
+    let corner = concentric_radius(radius::XL, space::SM);
+    let look = looks::listed(
+        palette,
+        selected.then_some(palette.control.selected),
+        Vec::new(),
+        palette.text.primary,
+    );
+    let button = Button::new(("switcher-result", index))
+        .w_full()
+        .h_full()
+        .px(space::SM)
+        .border(edge_width)
+        .border_color(edge)
+        .when_some(focus, |button, focus| button.track_focus(focus))
+        .tab_stop(false)
+        .accessibility_label(label)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap(space::SM)
+                .child(mark)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(typography::LABEL.size)
+                        .line_height(typography::LABEL.line_height)
+                        .text_color(palette.text.primary)
+                        .child(row.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(typography::SMALL.size)
+                        .line_height(typography::SMALL.line_height)
+                        .text_color(palette.text.muted)
+                        .child(row.detail.clone()),
+                ),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| this.confirm_switcher(index, window, cx)));
+    div().h(control::LIST_ROW).child(texture_button::adopt_look(
+        ("switcher-result", index),
+        button,
+        look,
+        motion::CHILD_ROW,
+        corner,
+        cx,
+    ))
 }
 
 /// The dimmed layer under the switcher and the delete confirmation. Its

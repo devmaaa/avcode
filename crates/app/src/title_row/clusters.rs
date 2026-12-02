@@ -11,7 +11,7 @@ use super::layout::{self, TitleRowLayout};
 use super::{ClickHandler, RowAction, label};
 use crate::assets;
 use crate::surface::IconButton;
-use crate::theme::scale::{icon, radius, space, typography};
+use crate::theme::scale::{space, typography};
 use crate::theme::tokens::Palette;
 
 pub(super) struct Left {
@@ -62,128 +62,102 @@ pub(super) fn left(left: Left, cx: &App) -> Div {
     )
     .compact()
     .disabled(!left.can_go_forward);
-    h_flex()
+    let toggle = wire(toggle.compact(), left.on_toggle_sidebar);
+    let brand = h_flex()
         .flex_none()
+        .items_center()
+        .px(space::XS)
+        .gap(layout::BRAND_GAP)
+        .child(
+            svg()
+                .path(assets::MARK)
+                .w(layout::BRAND_MARK_WIDTH)
+                .h(layout::BRAND_MARK_HEIGHT)
+                .flex_none()
+                .text_color(palette.text.primary),
+        )
+        .when(left.metrics.show_brand_text, |brand| {
+            brand.child(
+                div()
+                    .text_size(typography::LABEL.size)
+                    .line_height(typography::LABEL.line_height)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text.primary)
+                    .whitespace_nowrap()
+                    .child(layout::BRAND_WORD),
+            )
+        });
+    let history = h_flex()
+        .flex_none()
+        .items_center()
+        .gap(space::XXS)
+        .child(wire(back, left.on_back))
+        .child(wire(forward, left.on_forward));
+    // With the sidebar open its toggle stands at the sidebar's right edge,
+    // as in the design; with it closed the toggle leads the row.
+    h_flex()
         .h_full()
         .items_center()
         .pl(left.metrics.left_inset)
-        .pr(space::XS)
         .gap(space::XS)
-        .child(wire(toggle, left.on_toggle_sidebar))
-        .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .px(space::XS)
-                .gap(layout::BRAND_GAP)
-                .child(
-                    svg()
-                        .path(assets::MARK)
-                        .w(layout::BRAND_MARK_WIDTH)
-                        .h(layout::BRAND_MARK_HEIGHT)
-                        .flex_none()
-                        .text_color(palette.text.primary),
-                )
-                .when(left.metrics.show_brand_text, |brand| {
-                    brand.child(
-                        div()
-                            .text_size(typography::LABEL.size)
-                            .line_height(typography::LABEL.line_height)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text.primary)
-                            .whitespace_nowrap()
-                            .child("avcode"),
-                    )
-                }),
-        )
-        .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .gap(space::XXS)
-                .child(wire(back, left.on_back))
-                .child(wire(forward, left.on_forward)),
-        )
+        .map(|row| {
+            if left.sidebar_visible {
+                row.flex_1()
+                    .min_w_0()
+                    .pr(layout::SIDEBAR_TOGGLE_INSET)
+                    .child(brand)
+                    .child(history)
+                    .child(div().flex_1())
+                    .child(toggle)
+            } else {
+                row.flex_none()
+                    .pr(space::XS)
+                    .child(toggle)
+                    .child(brand)
+                    .child(history)
+            }
+        })
 }
 
+/// The thread's title, then its working folder in the quiet type
+/// ("· avcode"); the full path is in the tooltip.
 pub(super) fn breadcrumb(
     folder: Option<String>,
-    full_path: Option<String>,
+    full_path: Option<&str>,
     title: SharedString,
     metrics: TitleRowLayout,
     cx: &App,
 ) -> Div {
     let palette = Palette::of(cx);
     let folder = folder.filter(|_| metrics.show_folder);
-    let tooltip = title.clone();
+    let tooltip: SharedString = match full_path {
+        Some(path) if folder.is_some() => format!("{title}\n{path}").into(),
+        _ => title.clone(),
+    };
     let mut title_font = font(cx.theme().font_family.clone());
-    title_font.weight = FontWeight::MEDIUM;
-    h_flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .items_center()
-        .gap(space::SM)
-        .when_some(folder, |row, name| {
-            row.child(folder_chip(name, full_path, metrics.folder_max_width, cx))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(typography::LABEL.size)
-                        .text_color(palette.text.disabled)
-                        .child("/"),
-                )
-        })
-        .child(
-            div()
-                .id("title-thread-name")
-                .test_support()
-                .role(Role::Label)
-                .aria_label(title.clone())
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .child(label::label(title, title_font, palette.text.primary.into())),
-        )
-}
-
-fn folder_chip(
-    name: String,
-    full_path: Option<String>,
-    width: Pixels,
-    cx: &App,
-) -> impl IntoElement {
-    let palette = Palette::of(cx);
-    h_flex()
-        .id("title-working-folder")
-        .test_support()
-        .flex_none()
-        .w(width)
-        .items_center()
-        .gap(space::XS)
-        .rounded(radius::SM)
-        .when_some(full_path, |chip, path| {
-            chip.tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
-        })
-        .child(
-            svg()
-                .path("icons/folder.svg")
-                .size(icon::XS)
-                .flex_none()
-                .text_color(palette.text.muted),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .child(label::label(
-                    name.into(),
-                    font(cx.theme().font_family.clone()),
-                    palette.text.secondary.into(),
-                )),
-        )
+    title_font.weight = FontWeight::SEMIBOLD;
+    let meta = folder.map(|name| label::Meta {
+        text: format!("· {name}").into(),
+        font: font(cx.theme().font_family.clone()),
+        color: palette.text.muted.into(),
+    });
+    h_flex().flex_1().min_w_0().h_full().items_center().child(
+        div()
+            .id("title-thread-name")
+            .test_support()
+            .role(Role::Label)
+            .aria_label(title.clone())
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(label::label_with_meta(
+                title,
+                title_font,
+                palette.text.primary.into(),
+                meta,
+            )),
+    )
 }
 
 pub(super) fn right(right: Right, cx: &App) -> Div {
@@ -199,8 +173,8 @@ pub(super) fn right(right: Right, cx: &App) -> Div {
             row.child(
                 div()
                     .mr(space::XS)
-                    .text_size(typography::SMALL.size)
-                    .line_height(typography::SMALL.line_height)
+                    .text_size(typography::CAPTION.size)
+                    .line_height(typography::CAPTION.line_height)
                     .text_color(palette.text.muted)
                     .whitespace_nowrap()
                     .child(text),

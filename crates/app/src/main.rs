@@ -3,13 +3,17 @@
 
 mod arguments;
 mod assets;
+mod catalogues;
 mod chart;
+mod clipboard;
 mod composer;
+mod context_fill;
 mod conversation;
 mod data;
 mod diff;
 mod diff_view;
 mod discovery;
+mod dock_icon;
 #[cfg(feature = "highlighting")]
 mod highlight;
 mod markdown;
@@ -31,6 +35,7 @@ mod thread_status;
 mod thread_tab;
 mod title_row;
 mod tool_card;
+mod usage_limit;
 mod view;
 
 use gpui_kit::{WindowBounds, WindowOptions, px, size};
@@ -81,6 +86,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::motion::follow_system(cx);
+            dock_icon::show_development(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

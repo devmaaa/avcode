@@ -253,7 +253,7 @@ impl WorkspaceView {
                     .py(space::XS)
                     .px(space::SM),
                 )
-                .child(etched_separator(window, cx))
+                .child(etched_separator(cx))
                 .child(switcher_footer(count, palette))
             });
         Some(

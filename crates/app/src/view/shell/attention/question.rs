@@ -1,13 +1,14 @@
 //! The question request card on the Needs you page.
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::WorkspaceView;
 use crate::surface::TextureCard;
-use crate::theme::scale::{control, icon, space, typography};
+use crate::surface::texture_button::{Tone, adopt};
+use crate::theme::scale::{control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
 use crate::thread::questions::DecisionId;
 use crate::thread_index::title;
@@ -55,15 +56,18 @@ pub(super) fn question_card(
                                 .text_color(palette.text.primary)
                                 .child(title(summary)),
                         )
-                        .child(
+                        .child(adopt(
+                            "attention-open-question",
                             Button::new("attention-open-question")
-                                .ghost()
                                 .small()
                                 .flex_none()
                                 .label("Open thread")
                                 .tooltip("Answer in the thread")
                                 .on_click(open),
-                        ),
+                            Tone::Ghost,
+                            radius::SM,
+                            cx,
+                        )),
                 )
                 .child(
                     div()

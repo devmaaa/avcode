@@ -221,6 +221,7 @@ fn an_engine_message_opens_a_turn_without_becoming_a_person_prompt() {
     apply(
         &mut thread,
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: avcode_events::StopReason::Completed,
             detail: None,
@@ -229,4 +230,38 @@ fn an_engine_message_opens_a_turn_without_becoming_a_person_prompt() {
     );
     assert_eq!(thread.timeline.elapsed, Some(17));
     assert!(!thread.turn_running());
+}
+
+#[test]
+fn a_cohort_reads_its_own_delegations_in_request_order() {
+    let mut thread = Thread::new(ThreadId::new("parent"));
+    let later = TurnId(Seq(9));
+    let mut other = request("other");
+    other.cohort = later;
+    for (index, request) in [request("b"), other, request("a"), request("b")]
+        .into_iter()
+        .enumerate()
+    {
+        apply(
+            &mut thread,
+            ThreadEvent::DelegationRequested(request),
+            index as u64,
+        );
+    }
+    let ids = |cohort| {
+        thread
+            .delegations
+            .well((cohort, TurnId(Seq::FIRST)))
+            .map(|well| {
+                well.members
+                    .iter()
+                    .map(|id| id.0.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    // A repeated request is one member; another cohort is not one.
+    assert_eq!(ids(TurnId(Seq::FIRST)), ["b", "a"]);
+    assert_eq!(ids(later), ["other"]);
+    assert!(ids(TurnId(Seq(4))).is_empty());
 }

@@ -9,10 +9,42 @@ use avcode_events::{
 use super::{Applied, Item, Thread};
 use crate::permission::visible_controls;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum DecisionId {
     Permission(PermissionId),
     Question(QuestionId),
+}
+
+/// An ordered projection of waiting decisions, with its permission-only
+/// view for a thread that is still catching up.
+#[derive(Debug, Default)]
+pub(super) struct Decisions {
+    all: Order,
+    permissions: Order,
+    pub(super) grants: HashMap<String, usize>,
+}
+
+#[derive(Debug, Default)]
+struct Order {
+    ids: Vec<DecisionId>,
+    positions: HashMap<DecisionId, usize>,
+}
+
+impl Order {
+    fn push(&mut self, id: DecisionId) {
+        self.positions.insert(id.clone(), self.ids.len());
+        self.ids.push(id);
+    }
+}
+
+impl Decisions {
+    fn order(&self, current: bool) -> &Order {
+        if current {
+            &self.all
+        } else {
+            &self.permissions
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -29,16 +61,58 @@ impl Questions {
 }
 
 impl Thread {
+    #[cfg(feature = "snapshots")]
     pub(crate) fn pending_decisions(&self) -> Vec<DecisionId> {
-        self.pending
-            .union(&self.questions.pending)
-            .copied()
-            .filter_map(|index| match &self.items[index] {
-                Item::Permission { id, .. } => Some(DecisionId::Permission(id.clone())),
-                Item::Question { id, .. } => Some(DecisionId::Question(id.clone())),
-                _ => None,
-            })
-            .collect()
+        self.decision_order(true).to_vec()
+    }
+
+    pub(crate) fn decision_order(&self, current: bool) -> &[DecisionId] {
+        &self.decisions().order(current).ids
+    }
+
+    pub(crate) fn decision_position(&self, current: bool, id: &DecisionId) -> Option<usize> {
+        self.decisions().order(current).positions.get(id).copied()
+    }
+
+    pub(crate) fn permission_revision(&self) -> Option<avcode_events::Seq> {
+        self.permission_revision
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn decision_records_inspected(&self) -> usize {
+        self.decision_records_inspected.get()
+    }
+
+    pub(super) fn decisions(&self) -> &Decisions {
+        self.decisions.get_or_init(|| {
+            let mut result = Decisions::default();
+            for &index in self.pending.union(&self.questions.pending) {
+                #[cfg(feature = "snapshots")]
+                self.decision_records_inspected
+                    .set(self.decision_records_inspected.get() + 1);
+                match &self.items[index] {
+                    Item::Permission {
+                        id, grant, options, ..
+                    } => {
+                        if let Some(grant) = grant
+                            && options.iter().any(|option| {
+                                option.kind == avcode_events::PermissionOptionKind::AllowOnce
+                            })
+                        {
+                            *result.grants.entry(grant.clone()).or_default() += 1;
+                        }
+                        let id = DecisionId::Permission(id.clone());
+                        result.permissions.push(id.clone());
+                        result.all.push(id);
+                    }
+                    Item::Question { id, .. } => {
+                        result.all.push(DecisionId::Question(id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            result
+        })
     }
 
     pub(crate) fn pending_decision_count(&self) -> usize {
@@ -100,6 +174,7 @@ impl Thread {
         let outcome = self.questions.orphaned.remove(id);
         if outcome.is_none() {
             self.questions.pending.insert(index);
+            self.decisions.take();
         }
         self.push(Item::Question {
             id: id.clone(),
@@ -124,6 +199,7 @@ impl Thread {
         }
         *outcome = Some(value.clone());
         self.questions.pending.remove(&index);
+        self.decisions.take();
         Applied::Changed(index)
     }
 }

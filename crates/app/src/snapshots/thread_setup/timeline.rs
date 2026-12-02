@@ -59,6 +59,7 @@ pub(super) fn events() -> Vec<ThreadEvent> {
         Some("npm test"),
     ));
     events.push(ThreadEvent::TurnEnd {
+        failure: None,
         stop_origin: None,
         reason: StopReason::Completed,
         detail: None,

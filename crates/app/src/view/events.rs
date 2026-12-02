@@ -21,6 +21,7 @@ impl WorkspaceView {
         let was_connected = !self.conversation.disconnected;
         let mut changed = false;
         let mut rebuild = false;
+        let mut patched = false;
         let mut check_folders = false;
         let mut restore = false;
         let mut deleted_cursor = None;
@@ -53,9 +54,10 @@ impl WorkspaceView {
                         .and_then(|row| row.working_directory.as_ref())
                         != summary.working_directory.as_ref();
                     self.summary_for_actions(&summary, window, cx);
-                    let updated = self.shell.apply_summary(summary);
-                    rebuild |= updated;
-                    updated || resumed
+                    let applied = self.shell.apply_summary(summary);
+                    rebuild |= applied == super::shell::Applied::Changed;
+                    patched |= applied == super::shell::Applied::Patched;
+                    applied != super::shell::Applied::Same || resumed
                 }
                 EngineEvent::ThreadDeleted { thread } => {
                     self.forget_questions(&thread);
@@ -73,6 +75,8 @@ impl WorkspaceView {
                     self.discovery.apply(result);
                     true
                 }
+                event @ (EngineEvent::HarnessCatalogues { .. }
+                | EngineEvent::HarnessCatalogueChanged { .. }) => self.apply_catalogues(event),
                 EngineEvent::ThreadSaveFailed { thread, reason } => {
                     let updated = self.thread_save_failed(&thread, reason);
                     rebuild |= updated;
@@ -95,11 +99,7 @@ impl WorkspaceView {
         if let Some(position) = deleted_cursor {
             self.recover_deleted_cursor(position);
         }
-        if rebuild {
-            self.shell.rebuild();
-            self.refresh_switcher(cx);
-            self.load_attention_reviews();
-        }
+        self.refresh_sidebar(rebuild, patched, cx);
         if check_folders {
             self.check_working_folders(false, cx);
         }
@@ -115,12 +115,41 @@ impl WorkspaceView {
         }
     }
 
+    /// The sidebar after a batch: rebuilt when its tree may have changed;
+    /// what reads the summaries is refreshed after a patched row too.
+    fn refresh_sidebar(&mut self, rebuild: bool, patched: bool, cx: &mut Context<Self>) {
+        if rebuild {
+            self.shell.rebuild();
+        }
+        if rebuild || patched {
+            self.refresh_switcher(cx);
+            self.load_attention_reviews(cx);
+        }
+    }
+
+    /// The engine's catalogues: the answer to the list sent at start, then
+    /// each change it announces.
+    fn apply_catalogues(&mut self, event: EngineEvent) -> bool {
+        match event {
+            EngineEvent::HarnessCatalogues { catalogues, .. } => {
+                self.catalogues.replace(catalogues);
+                true
+            }
+            EngineEvent::HarnessCatalogueChanged { catalogue } => {
+                self.catalogues.changed(catalogue)
+            }
+            _ => false,
+        }
+    }
+
     fn replace_thread_list(&mut self, threads: Vec<avcode_events::ThreadSummary>) -> bool {
         let first = !self.shell.loaded;
         self.pending_list = None;
         self.list_failed = false;
         self.shell.loaded = true;
         self.shell.summaries.clear();
+        self.shell.families.clear();
+        self.shell.working.clear();
         for summary in threads {
             self.shell.apply_summary(summary);
         }
@@ -185,6 +214,10 @@ impl WorkspaceView {
         let command = tab.prepare_seed();
         let index = self.insert_tab(tab);
         self.save_draft(index);
+        self.conversation.drafts.set_new_thread("");
+        self.draft_input
+            .entity
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.remember_new_thread();
         self.leave_new_thread();
         self.select_thread(&id, window, cx);
@@ -259,14 +292,16 @@ impl WorkspaceView {
                 .is_some_and(|index| self.tabs[index].command_rejected(kind));
             return changed;
         };
-        if self.finish_delegation_command(thread, request, Some(kind)) {
+        if thread.is_some_and(|thread| self.finish_tool_content(thread, request, None, None))
+            || self.finish_delegation_command(thread, request, Some(kind))
+        {
             return true;
         }
         if self.reject_rebind(thread, request, kind)
             || self.question_rejected(thread, request, kind)
-            || self.permission_rejected(thread, request)
-            || self.reject_attention_review(thread, request)
+            || self.permission_rejected(thread, request, kind)
             || self.reject_question_preview(thread, request)
+            || self.reject_copy_page(request, cx)
         {
             return true;
         }

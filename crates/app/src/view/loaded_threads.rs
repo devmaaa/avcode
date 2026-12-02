@@ -39,11 +39,20 @@ impl Loaded {
 }
 
 impl WorkspaceView {
+    pub(super) fn thread_cache_has_room(&self) -> bool {
+        self.tabs.len() < LOADED_THREADS
+    }
+
     pub(super) fn trim_loaded_threads(&mut self, shown: &ThreadId, cx: &App) {
-        let Some(evicted) = self.loaded_threads.show(shown) else {
-            return;
-        };
-        let Some(index) = self.tab_index(&evicted) else {
+        if let Some(evicted) = self.loaded_threads.show(shown) {
+            self.evict(&evicted, cx);
+        }
+    }
+
+    /// Drops a thread's copy, keeping its reading anchor, a prompt still
+    /// waiting for its receipt and its draft cursor.
+    fn evict(&mut self, evicted: &ThreadId, cx: &App) {
+        let Some(index) = self.tab_index(evicted) else {
             return;
         };
         let tab = &mut self.tabs[index];
@@ -58,7 +67,7 @@ impl WorkspaceView {
         let cursor = self
             .conversation
             .editors
-            .take(&evicted)
+            .take(evicted)
             .map(|editor| Cursor::read(editor.read(cx)))
             .or_else(|| tab.draft_cursor.take());
         if let Some(cursor) = cursor {
@@ -66,7 +75,7 @@ impl WorkspaceView {
                 .draft_cursors
                 .insert(evicted.clone(), cursor);
         }
-        self.unload_tab(&evicted);
+        self.unload_tab(evicted);
     }
 
     pub(super) fn restore_reading_position(&mut self, index: usize) {
@@ -83,6 +92,23 @@ impl WorkspaceView {
         } else if tab.history.retry().is_none() {
             self.request_history(index, PageKind::Older);
         }
+    }
+}
+
+#[cfg(feature = "snapshots")]
+impl WorkspaceView {
+    pub(crate) fn snapshot_evict(&mut self, thread: &ThreadId, cx: &App) {
+        self.loaded_threads.recent.retain(|known| known != thread);
+        self.evict(thread, cx);
+    }
+
+    /// Whether an evicted thread's prompt still waits for its receipt.
+    pub(crate) fn snapshot_submission_waits(&self, thread: &ThreadId) -> bool {
+        self.loaded_threads.submissions.contains_key(thread)
+    }
+
+    pub(crate) fn snapshot_saved_draft(&self, thread: &ThreadId) -> String {
+        self.conversation.drafts.get(thread).to_owned()
     }
 }
 
