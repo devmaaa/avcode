@@ -142,6 +142,8 @@ pub(super) fn usage_reset_redraws() -> Result<()> {
     fixture.wait("the turn to end", scenes::ended)?;
     let reset = 1_796_040_000_000;
     fixture.update(|view, _, cx| view.set_snapshot_clock(move || reset - 60_000, cx))?;
+    // The person looks at the window: a focused window waits for the reset.
+    fixture.focus_window()?;
     let limits = UsageLimits {
         primary: Some(UsageWindow {
             used_percent: Some(100.),

@@ -106,3 +106,21 @@ fn a_second_app_cannot_create_or_migrate_drafts() -> std::io::Result<()> {
     assert!(open(directory.path(), HarnessSet::NONE).is_ok());
     Ok(())
 }
+
+#[test]
+fn a_full_disk_names_the_space_to_free_and_retry() {
+    let error: std::io::Error = std::io::ErrorKind::StorageFull.into();
+    let failure = Failure::from_io(&error);
+    assert_eq!(
+        failure,
+        Failure::DiskFull {
+            additional_bytes: 64 << 20
+        }
+    );
+    let (title, detail) = failure.words();
+    assert_eq!(title, "Your threads need more disk space");
+    assert_eq!(
+        detail.as_ref(),
+        "Free at least 64 MiB on this disk, then try again."
+    );
+}

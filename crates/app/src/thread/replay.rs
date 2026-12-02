@@ -50,7 +50,12 @@ impl Record<'_> {
 }
 
 impl Window {
+    /// Adds the next older page. The first page read is the newest, and
+    /// whether a turn is still open after it comes from that page alone.
     pub(crate) fn prepend(&mut self, page: ThreadLogPage) {
+        if self.is_empty() {
+            self.trailing_turn = page.turn_open_after;
+        }
         self.leading_turn = page.turn_started_before;
         // The engine returns disjoint backwards pages, ordered within each stream.
         for entry in page.entries.into_iter().rev() {

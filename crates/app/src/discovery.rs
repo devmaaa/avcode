@@ -2,8 +2,11 @@
 
 mod recheck;
 
+use std::path::Path;
+
 use avcode_events::{
-    DiscoveryResult, DriverSpec, Harness, HarnessDiscovery, LoginKind, LoginState, Readiness,
+    DiscoveryResult, DriverSpec, Harness, HarnessDiscovery, Installation, LoginKind, LoginState,
+    Readiness,
 };
 
 pub(crate) use recheck::Recheck;
@@ -135,6 +138,21 @@ impl<'a> HarnessChoice<'a> {
     }
 
     pub(crate) fn detail(&self) -> String {
+        let status = self.status_detail();
+        match self.search_order_note() {
+            Some(note) => format!("{status}\n{note}"),
+            None => status,
+        }
+    }
+
+    pub(crate) fn search_order_note(&self) -> Option<String> {
+        let selected = self.report.selected.filter(|&index| index > 0)?;
+        let selected = shown_path(&self.report.installations.get(selected)?.executable);
+        let first = shown_path(&self.report.installations.first()?.executable);
+        Some(format!("Using {selected}. Search finds {first} first."))
+    }
+
+    pub(crate) fn status_detail(&self) -> String {
         match self.status {
             Readiness::Ready => self
                 .report
@@ -170,25 +188,25 @@ impl<'a> HarnessChoice<'a> {
         let Readiness::UpdateNeeded { reason } = self.status else {
             return None;
         };
-        let facts = self
-            .report
-            .preferred()
-            .zip(self.report.minimum_release.as_deref());
-        let Some((installation, floor)) = facts else {
+        Some(
+            self.report
+                .preferred()
+                .and_then(|installation| self.installation_update_detail(installation))
+                .unwrap_or_else(|| reason.clone()),
+        )
+    }
+
+    pub(crate) fn installation_update_detail(&self, installation: &Installation) -> Option<String> {
+        let Readiness::UpdateNeeded { reason } = &installation.readiness else {
+            return None;
+        };
+        let Some(floor) = self.report.minimum_release.as_deref() else {
             return Some(reason.clone());
         };
-        let floor = release_label(Some(floor));
         let version = release_label(installation.version.release());
-        if matches!(
-            installation.version,
-            avcode_events::VersionState::UpdateNeeded { .. }
-        ) {
-            return Some(format!(
-                "Installed {version}. Requires {floor} or later. Refresh after updating."
-            ));
-        }
+        let floor = release_label(Some(floor));
         Some(format!(
-            "{reason} Installed release {version}. Release floor {floor}."
+            "Installed {version}. Release floor {floor}. {reason}"
         ))
     }
 
@@ -213,6 +231,10 @@ impl<'a> HarnessChoice<'a> {
         let quoted = path.replace('\'', "'\\''");
         Some(format!("'{quoted}'{suffix}"))
     }
+}
+
+pub(crate) fn shown_path(path: &Path) -> String {
+    crate::permission::visible_controls(&path.to_string_lossy()).into_owned()
 }
 
 pub(crate) fn state_label(status: &Readiness) -> &'static str {

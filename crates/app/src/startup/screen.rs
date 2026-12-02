@@ -23,7 +23,11 @@ impl Failure {
     /// person; damage or a missing folder is a failure.
     fn state(self) -> StateKind {
         match self {
-            Self::AlreadyOpen | Self::Locked | Self::Newer => StateKind::Attention,
+            Self::AlreadyOpen
+            | Self::Locked
+            | Self::Newer
+            | Self::DiskFull { .. }
+            | Self::UpgradeCopyConflict => StateKind::Attention,
             Self::Damaged | Self::Unavailable => StateKind::Failure,
         }
     }
@@ -133,15 +137,29 @@ impl Render for StartupView {
         let palette = Palette::of(cx);
         let content = match &self.state {
             State::Ready(view) => return view.clone().into_any_element(),
-            State::Opening { upgrading } => div()
+            State::Opening(upgrading) => v_flex()
+                .gap(space::XS)
+                .items_center()
+                .max_w(MESSAGE_WIDTH)
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .text_color(palette.text.muted)
-                .child(if *upgrading {
+                .child(if upgrading.is_some() {
                     "Upgrading saved threads…"
                 } else {
                     "Opening threads…"
                 })
+                .when_some(
+                    upgrading.as_ref().and_then(|upgrade| upgrade.copy.as_ref()),
+                    |line, path| {
+                        line.child("Previous store copy location").child(
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .child(path.display().to_string()),
+                        )
+                    },
+                )
                 .into_any_element(),
             State::Failed(failure) => self.failure(*failure, cx).into_any_element(),
         };

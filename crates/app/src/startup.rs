@@ -22,6 +22,8 @@ pub(crate) enum Failure {
     AlreadyOpen,
     Locked,
     Damaged,
+    DiskFull { additional_bytes: u64 },
+    UpgradeCopyConflict,
     Newer,
     Unavailable,
 }
@@ -39,12 +41,19 @@ impl Failure {
             Some(DatabaseOpenFailure::Locked) => Self::Locked,
             Some(DatabaseOpenFailure::NewerSchema { .. }) => Self::Newer,
             Some(DatabaseOpenFailure::Damaged) => Self::Damaged,
+            Some(DatabaseOpenFailure::DiskFull { additional_bytes }) => {
+                Self::DiskFull { additional_bytes }
+            }
+            Some(DatabaseOpenFailure::UpgradeCopyConflict) => Self::UpgradeCopyConflict,
+            _ if error.kind() == io::ErrorKind::StorageFull => Self::DiskFull {
+                additional_bytes: 64 * 1024 * 1024,
+            },
             _ => Self::Unavailable,
         }
     }
 
-    fn words(self) -> (&'static str, &'static str) {
-        match self {
+    fn words(self) -> (&'static str, SharedString) {
+        let (title, detail) = match self {
             Self::AlreadyOpen => (
                 "avcode is already open with this data",
                 "Your threads and drafts are unavailable here. Close the other window, then try again.",
@@ -61,11 +70,23 @@ impl Failure {
                 "Your threads need a newer version of avcode",
                 "Open them in the version of avcode that last saved them, or in a newer version.",
             ),
+            Self::DiskFull { additional_bytes } => {
+                let mib = additional_bytes.div_ceil(1024 * 1024);
+                return (
+                    "Your threads need more disk space",
+                    format!("Free at least {mib} MiB on this disk, then try again.").into(),
+                );
+            }
+            Self::UpgradeCopyConflict => (
+                "The copy of your previous thread database needs attention",
+                "Keep the existing .before-upgrade file in another folder, then try again.",
+            ),
             Self::Unavailable => (
                 "Couldn’t open your threads",
                 "Check that the data folder is available and you can write to it, then try again.",
             ),
-        }
+        };
+        (title, detail.into())
     }
 }
 
@@ -107,9 +128,13 @@ fn open_with_upgrade_notice(
 }
 
 enum State {
-    Opening { upgrading: bool },
+    Opening(Option<OpeningUpgrade>),
     Failed(Failure),
     Ready(Entity<WorkspaceView>),
+}
+
+struct OpeningUpgrade {
+    copy: Option<PathBuf>,
 }
 
 pub(crate) struct StartupView {
@@ -177,7 +202,7 @@ impl StartupView {
         Self {
             directory,
             harnesses,
-            state: State::Opening { upgrading: false },
+            state: State::Opening(None),
             attempt: None,
             upgrade_notice: None,
         }
@@ -194,7 +219,7 @@ impl StartupView {
         if self.attempt.is_some() {
             return;
         }
-        self.state = State::Opening { upgrading: false };
+        self.state = State::Opening(None);
         let directory = self.directory.clone();
         let harnesses = self.harnesses;
         let (notice, upgrading) = StorageUpgradeNotice::channel();
@@ -203,10 +228,10 @@ impl StartupView {
             open_with_upgrade_notice(&directory, harnesses, Some(notice))
         });
         self.upgrade_notice = Some(cx.spawn(async move |this, cx| {
-            if upgrading.await {
+            if let Ok(copy) = upgrading.await {
                 let _ = this.update(cx, |view, cx| {
-                    if let State::Opening { upgrading } = &mut view.state {
-                        *upgrading = true;
+                    if let State::Opening(upgrading) = &mut view.state {
+                        *upgrading = Some(OpeningUpgrade { copy });
                         cx.notify();
                     }
                 });

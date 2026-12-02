@@ -89,3 +89,63 @@ fn a_failed_run_keeps_refresh_available() {
     assert!(discovery.refresh());
     assert!(!discovery.can_refresh());
 }
+
+#[test]
+fn settings_explains_a_floor_prerelease() {
+    let found = report(
+        Readiness::UpdateNeeded {
+            reason: "This Codex pre-release build needs released Codex v0.171.0 or later. A ready installation is selected automatically.".into(),
+        },
+        VersionState::UpdateNeeded {
+            version: "0.171.0-alpha.13.2".into(),
+            minimum: "0.171.0".into(),
+        },
+        LoginState::SignedIn {
+            kind: LoginKind::SubscriptionLogin,
+        },
+    );
+    let incompatible = HarnessChoice::new(&found).unwrap().detail();
+    assert!(incompatible.contains("pre-release build"), "{incompatible}");
+    assert!(
+        incompatible.contains("v0.171.0-alpha.13.2"),
+        "{incompatible}"
+    );
+    assert!(incompatible.contains("automatically"), "{incompatible}");
+}
+
+#[test]
+fn settings_and_the_shelf_can_name_both_paths_when_the_first_installation_is_skipped() {
+    let mut found = report(
+        Readiness::SignedOut,
+        VersionState::Known {
+            version: "0.171.0".into(),
+        },
+        LoginState::NotSignedIn,
+    );
+    found.installations.push(Installation {
+        executable: "/Tools/released/codex".into(),
+        real_path: "/Tools/released/codex".into(),
+        version: VersionState::Known {
+            version: "0.171.0".into(),
+        },
+        readiness: Readiness::Ready,
+        login: LoginState::SignedIn {
+            kind: LoginKind::SubscriptionLogin,
+        },
+    });
+    found.selected = Some(1);
+    let choice = HarnessChoice::new(&found).unwrap();
+    let detail = choice.detail();
+    let shelf = choice.search_order_note().unwrap();
+    for path in ["/Tools/O'Neil Tools/codex", "/Tools/released/codex"] {
+        assert!(detail.contains(path), "{detail}");
+        assert!(shelf.contains(path), "{shelf}");
+    }
+    found.selected = Some(0);
+    assert!(
+        HarnessChoice::new(&found)
+            .unwrap()
+            .search_order_note()
+            .is_none()
+    );
+}

@@ -3,6 +3,12 @@
 mod unicode;
 pub(crate) use unicode::Notes;
 
+/// Whether a drawable cluster carries marks over or under its base, whose
+/// height decides how small the letter has to be drawn.
+pub(crate) fn has_marks(cluster: &str) -> bool {
+    cluster.chars().skip(1).any(unicode::mark)
+}
+
 use std::{borrow::Cow, ops::Range};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;

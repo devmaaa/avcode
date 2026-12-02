@@ -27,7 +27,7 @@ fn crash_worker() -> io::Result<()> {
     let place = Place::new(None, None);
     let id = Engine::new_thread_id();
     drafts.set_first(&place, "prepared first message", settings());
-    drafts.record_start(&place, id.clone())?;
+    drafts.record_start(&place, &id)?;
     fs::write(directory.join("started-id"), id.as_str())?;
     let mut blocker = None;
     if case == BEFORE_ENGINE_COMMIT {
@@ -91,7 +91,7 @@ fn restart_reconciles_every_first_message_crash_boundary() -> io::Result<()> {
             assert_eq!(first.text, "prepared first message", "{case}");
             assert!(!drafts.first_locked(&place), "{case}");
             let id = Engine::new_thread_id();
-            drafts.record_start(&place, id.clone())?;
+            drafts.record_start(&place, &id)?;
             dispatch(&engine, &id);
             assert_opening(&engine, &mut events, &id);
             assert_eq!(list(&engine, &mut events).len(), 1, "{case}");

@@ -231,6 +231,8 @@ pub(super) fn kind(node: &Node) -> Kind {
     }
 }
 
+#[cfg(test)]
+mod part_work_tests;
 #[cfg(any(test, feature = "snapshots"))]
 pub(crate) mod replies;
 #[cfg(test)]

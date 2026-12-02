@@ -11,6 +11,7 @@ use crate::composer::drafts::first::Place;
 use crate::new_thread::{Draft, Edit, StartState};
 
 mod first_message;
+mod first_send;
 mod recovery;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -340,15 +341,20 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
-        if self.conversation.drafts.unreadable() {
-            self.try_save_drafts(window, cx);
-        }
-        self.send_start(Some(value.to_string()), cx);
+        let Some((request, command)) = self.start_command(Some(value.to_string()), cx) else {
+            return;
+        };
+        self.send_first(request, command, value.to_string(), window, cx);
     }
 
-    fn send_start(&mut self, prompt: Option<String>, cx: &mut Context<Self>) {
+    /// The start command for the New Thread draft, or why there is none.
+    fn start_command(
+        &mut self,
+        prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<(avcode_events::RequestId, Command)> {
         if self.conversation.disconnected {
-            return;
+            return None;
         }
         let parent = self
             .new_thread
@@ -357,41 +363,36 @@ impl WorkspaceView {
             .and_then(|draft| draft.parent.as_ref());
         let limit = self.parent_limit(parent);
         let request = self.request_id();
-
-        let Some(command) = self
+        let command = self
             .new_thread
-            .start(request, limit, &self.discovery, prompt.clone())
-        else {
+            .start(request, limit, &self.discovery, prompt);
+        if command.is_none() {
             self.change_draft(
                 Edit::Rejected("Choose an available harness or use the demo.".into()),
                 cx,
             );
-            return;
-        };
-        let start_id = if prompt.is_some() {
-            let Some(place) = self.first_place() else {
-                return;
-            };
-            let id = avcode_engine::Engine::new_thread_id();
-            if self
-                .conversation
-                .drafts
-                .record_start(&place, id.clone())
-                .is_err()
-            {
-                self.change_draft(
-                    Edit::Rejected(
-                        "Couldn’t save the first message before sending. Retry saving your drafts."
-                            .into(),
-                    ),
-                    cx,
-                );
-                return;
-            }
-            Some(id)
-        } else {
-            None
-        };
+        }
+        command.map(|command| (request, command))
+    }
+
+    /// Sends a start that carries no first message: nothing to save first.
+    #[cfg(feature = "snapshots")]
+    fn send_start(&mut self, cx: &mut Context<Self>) {
+        if let Some((request, command)) = self.start_command(None, cx) {
+            self.dispatch_start(request, command, None, None, cx);
+        }
+    }
+
+    /// Hands a start to the engine. A first message's start was saved
+    /// before ([`first_send`]); a refused one is ready to send again.
+    fn dispatch_start(
+        &mut self,
+        request: avcode_events::RequestId,
+        command: Command,
+        prompt: Option<String>,
+        start_id: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
         self.new_thread.apply(Edit::Submitted(request, prompt));
         if !self.send_with_start_id(command, start_id)
             && let Some(place) = self.first_place()
@@ -482,7 +483,7 @@ impl WorkspaceView {
             if folder.is_some() {
                 self.new_thread.apply(Edit::Folder(folder));
             }
-            self.send_start(None, cx);
+            self.send_start(cx);
         }
     }
 }

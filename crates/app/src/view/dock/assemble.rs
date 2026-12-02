@@ -172,7 +172,7 @@ impl WorkspaceView {
                 StateKind::Neutral,
             ),
             (Some(_), Some(status)) => (
-                status.detail(),
+                status.status_detail(),
                 if status.status.ready() {
                     StateKind::Success
                 } else {
@@ -195,6 +195,10 @@ impl WorkspaceView {
                 .map_or("Demos", |driver| discovery::label(&driver))
                 .into(),
             provider: tab.provider(),
+            search_order_note: status
+                .as_ref()
+                .and_then(|choice| choice.search_order_note())
+                .map(Into::into),
             version: status.and_then(|choice| choice.version()).map(Into::into),
             status: text.into(),
             state,

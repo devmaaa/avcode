@@ -10,7 +10,7 @@ use super::{DraftFile, MAX_DRAFT_BYTES, recovery};
 
 const PREFIX: &str = "\0first:";
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Place(pub(super) String);
 
 impl Place {
@@ -96,8 +96,11 @@ impl DraftFile {
         true
     }
 
-    /// The engine must not receive the command until this revision is durable.
-    pub(crate) fn record_start(&mut self, place: &Place, thread: ThreadId) -> io::Result<()> {
+    /// Records that the first message at `place` is about to start
+    /// `thread`. The engine must not receive the command until this revision
+    /// is durable: the window saves it in the background and then calls
+    /// [`Self::start_saved`].
+    pub(crate) fn mark_start(&mut self, place: &Place, thread: ThreadId) -> io::Result<()> {
         if self.unreadable() || self.first_locked(place) {
             return Err(io::Error::other("the first draft is not ready"));
         }
@@ -108,16 +111,35 @@ impl DraftFile {
             return Err(io::Error::other("could not record the first draft's start"));
         };
         self.write([(place.0.clone(), row)]);
-        match self.flush() {
-            Ok(_) => {
-                self.in_flight = Some(thread);
-                Ok(())
-            }
-            Err(error) => {
-                self.settle_start(place, &thread, false);
-                Err(error)
-            }
+        // Until its save answers, a thread list must not settle it.
+        self.in_flight = Some(thread);
+        Ok(())
+    }
+
+    /// The save after [`Self::mark_start`] finished (`saved`) or failed or
+    /// ran out of time. True: the start is durable and may be sent. Else
+    /// the first message is ready to send again.
+    pub(crate) fn start_saved(&mut self, place: &Place, thread: &ThreadId, saved: bool) -> bool {
+        let marked = self.first(place).is_some_and(
+            |first| matches!(&first.start, Start::Starting(recorded) if recorded == thread),
+        );
+        if saved && marked {
+            return true;
         }
+        if self.in_flight.as_ref() == Some(thread) {
+            self.in_flight = None;
+        }
+        self.settle_start(place, thread, false);
+        false
+    }
+
+    /// [`Self::mark_start`] and its save in one call, for the tests.
+    #[cfg(test)]
+    pub(crate) fn record_start(&mut self, place: &Place, thread: &ThreadId) -> io::Result<()> {
+        self.mark_start(place, thread.clone())?;
+        let saved = self.flush();
+        self.start_saved(place, thread, saved.is_ok());
+        saved.map(drop)
     }
 
     pub(crate) fn finish_start(&mut self, place: &Place, thread: &ThreadId) {

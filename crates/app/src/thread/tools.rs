@@ -95,6 +95,7 @@ fn apply_update(call: &mut ToolCall, update: &ToolCallUpdate) {
 }
 
 fn merge(previous: &mut ToolCallUpdate, update: &ToolCallUpdate) {
+    previous.payload.edit_versions_omitted |= update.payload.edit_versions_omitted;
     previous.title = update.title.clone().or(previous.title.take());
     previous.kind = update.kind.or(previous.kind);
     if update.content.is_some() {

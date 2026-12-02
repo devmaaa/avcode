@@ -87,15 +87,32 @@ impl WorkspaceView {
         self.close_thread_actions(window, cx);
         if deletion(&self.shell.summaries, &id).busy {
             self.shell.notice = Some(delete_notice().into());
-        } else if !self.conversation.drafts.unreadable()
-            && (!self.conversation.drafts.dirty() || self.retry_draft_store(window, cx))
-        {
-            let request = Some(self.request_id());
-            self.send_command(Command::DeleteThread {
-                thread: id,
-                request,
+        } else if self.conversation.drafts.unreadable() {
+            // Nothing is deleted while the saved drafts can't be read.
+        } else if !self.conversation.drafts.dirty() {
+            self.delete_saved_thread(id, cx);
+        } else {
+            // The drafts are saved first, off the window's thread.
+            let then: crate::view::draft_saves::Then = Box::new(move |view, saved, _, cx| {
+                if saved && !view.conversation.drafts.unreadable() {
+                    view.delete_saved_thread(id, cx);
+                }
             });
+            self.retry_draft_store(Some(then), window, cx);
         }
+    }
+
+    fn delete_saved_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if deletion(&self.shell.summaries, &id).busy {
+            self.shell.notice = Some(delete_notice().into());
+            cx.notify();
+            return;
+        }
+        let request = Some(self.request_id());
+        self.send_command(Command::DeleteThread {
+            thread: id,
+            request,
+        });
     }
 
     pub(in crate::view) fn delete_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {

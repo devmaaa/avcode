@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use avcode_engine::{
     EngineConfig, Script,
-    session_measure::process_memory,
+    session_measure::{process_footprint, process_memory},
     stress_data::{CLOCK, Data, SEED, Session},
 };
 use avcode_events::{Seq, ThreadId};
@@ -27,6 +27,21 @@ use crate::thread_tab::{WINDOW_BYTES, WINDOW_ENTRIES};
 
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Two threads' history windows are full after about 13 simulated
+/// minutes; the short soak judges the 120 minutes after its warm-up (a
+/// simulated minute takes a few milliseconds).
+const SHORT_SOAK: many::Soak = many::Soak {
+    threads: 2,
+    minutes: 140,
+    warmup: 20,
+};
+/// Eight threads take about 100 simulated minutes to fill their windows.
+const FULL_SOAK: many::Soak = many::Soak {
+    threads: 8,
+    minutes: 240,
+    warmup: 120,
+};
+
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let case = args.next().ok_or("name a stress case")?;
     let count = args
@@ -40,7 +55,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 controls::run(100, true),
                 live::run(900, 128, 4, true),
                 many::run(16, 12, true),
-                many::soak(8, true),
+                many::soak(SHORT_SOAK),
             ] {
                 result?;
             }
@@ -53,7 +68,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         ("live", None) => live::run(50_000, 20_000, 100, false),
         ("live-short", None) => live::run(900, 128, 4, true),
         ("many", None) => many::run(500, 600, false),
-        ("soak", None) => many::soak(60, false),
+        ("soak", None) => many::soak(FULL_SOAK),
         _ => Err(
             "usage: measure stress [short|open ENTRIES|walk ENTRIES|controls|live|many|soak]"
                 .into(),

@@ -230,6 +230,8 @@ fn activity_clock(fixture: &mut Fixture) -> Result<()> {
     let now = Rc::new(Cell::new(BASE_TIME + 59_999));
     let clock = now.clone();
     fixture.update(|view, _, cx| view.set_snapshot_clock(move || clock.get(), cx))?;
+    // Labels change on their own only in a focused window.
+    fixture.focus_window()?;
     fixture.frame()?;
     for (timestamp, expected) in [
         (BASE_TIME + 59_999, "now"),

@@ -13,6 +13,8 @@ pub(crate) mod first;
 mod legacy;
 pub(crate) mod recovery;
 mod writer;
+#[cfg(feature = "snapshots")]
+pub(crate) use writer::STALL;
 
 use writer::{Changes, Writer};
 
@@ -31,6 +33,9 @@ pub(crate) struct DraftFile {
     revision: u64,
     in_flight: Option<ThreadId>,
     unreadable: bool,
+    /// While a background flush is out: every edit made since it left,
+    /// laid again over the rows a reopen returns.
+    flushing: Option<Changes>,
 }
 
 impl DraftFile {
@@ -68,6 +73,13 @@ impl DraftFile {
             return;
         }
         apply_changes(&mut self.drafts, &changes);
+        if let Some(since) = &mut self.flushing {
+            since.extend(
+                changes
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
         self.revision += 1;
         if let Some(writer) = &self.writer {
             writer.save(changes, self.revision);
@@ -92,11 +104,35 @@ impl DraftFile {
         self.unreadable
     }
 
-    /// Attempts a pending save. True says previously unreadable rows were loaded.
-    pub(crate) fn save_pending(&mut self) -> bool {
-        self.dirty() && matches!(self.flush(), Ok(true))
+    /// Starts saving every edit so far off the window's thread; a failed
+    /// store is reopened. Hand the result to [`Self::end_flush`].
+    pub(crate) fn begin_flush(&mut self, cx: &App) -> Task<io::Result<Option<Drafts>>> {
+        let Some(writer) = self.writer.clone() else {
+            return Task::ready(Ok(None));
+        };
+        self.flushing.get_or_insert_default();
+        cx.background_spawn(async move { writer.flush() })
     }
 
+    /// Takes a background flush's result. Returns whether reopening made
+    /// previously unreadable rows available; the edits made while the
+    /// flush was out stay on top of them.
+    pub(crate) fn end_flush(&mut self, result: io::Result<Option<Drafts>>) -> io::Result<bool> {
+        // A file opened after the flush left takes nothing from it.
+        let Some(since) = self.flushing.take() else {
+            return result.map(|_| false);
+        };
+        let Some(mut rows) = result? else {
+            return Ok(false);
+        };
+        apply_changes(&mut rows, &since);
+        self.drafts = rows;
+        self.unreadable = false;
+        Ok(true)
+    }
+
+    /// Saves on the calling thread, which waits. Only for platform shutdown,
+    /// where nothing else is left to run, and for the tests.
     /// Returns whether reopening made previously unreadable rows available.
     pub(crate) fn flush(&mut self) -> io::Result<bool> {
         let Some(writer) = &self.writer else {

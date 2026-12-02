@@ -8,7 +8,11 @@
 //! then wakes once, takes a new sample and redraws, and parks when no
 //! drawn label asked again. A label that changes later (the sidebar's "5m"
 //! or a usage window's reset) names the instant ([`Clock::changes_at`]);
-//! the deadline task sleeps until the nearest one. Nothing else wakes.
+//! the deadline task sleeps until the nearest one, but only while the
+//! window is focused: an unfocused window drops its deadline and takes a
+//! new sample when it is focused again ([`WorkspaceView::clock_focus`]).
+//! Nothing else wakes; the working folders are looked at on a real cause
+//! (`folders.rs`), not on a timer.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -28,9 +32,9 @@ pub(crate) struct Wakes {
     pub(crate) seconds: usize,
     /// The deadline task woke at a label's change.
     pub(crate) deadlines: usize,
-    /// The folder probe ran.
+    /// The working folders were looked at.
     pub(crate) folders: usize,
-    /// The folder probe found a folder come or go, and redrew.
+    /// A look at the folders found one come or go, and redrew.
     pub(crate) folder_redraws: usize,
     /// Frames drawn (not a wake: what the wakes and input cost).
     pub(crate) frames: usize,
@@ -102,14 +106,11 @@ pub(in crate::view) struct Clock {
     armed: Cell<Option<u64>>,
     rearm: Rc<Signal>,
     wakes: Cell<Wakes>,
+    /// The window is focused: only then does a label's change wake it.
+    focused: Cell<bool>,
     _seconds_task: Option<Task<()>>,
     _deadline_task: Option<Task<()>>,
-    _folder_task: Option<Task<()>>,
 }
-
-/// How often the working folders are looked at again. The probe redraws
-/// only when a folder came or went.
-const FOLDER_PROBE: Duration = Duration::from_secs(60);
 
 impl Clock {
     pub(in crate::view) fn new(wall: Rc<dyn Fn() -> u64>) -> Self {
@@ -122,9 +123,9 @@ impl Clock {
             armed: Cell::new(None),
             rearm: Rc::default(),
             wakes: Cell::default(),
+            focused: Cell::new(false),
             _seconds_task: None,
             _deadline_task: None,
-            _folder_task: None,
         }
     }
 
@@ -138,9 +139,13 @@ impl Clock {
         self.seconds.raise();
     }
 
-    /// A drawn label changes at `at`: wake then, unless sooner already.
+    /// A drawn label changes at `at`: wake then, unless sooner already or
+    /// the window is not focused.
     pub(in crate::view) fn changes_at(&self, at: u64) {
-        if at <= self.sample.get() || self.armed.get().is_some_and(|armed| at >= armed) {
+        if !self.focused.get()
+            || at <= self.sample.get()
+            || self.armed.get().is_some_and(|armed| at >= armed)
+        {
             return;
         }
         if self.nearest.get().is_none_or(|nearest| at < nearest) {
@@ -154,9 +159,32 @@ impl Clock {
         self.count(|wakes| wakes.frames += 1);
     }
 
-    /// The folder probe found a change and redraws.
+    /// The working folders are looked at.
+    pub(in crate::view) fn folders_looked(&self) {
+        self.count(|wakes| wakes.folders += 1);
+    }
+
+    /// A look at the folders found a change and redraws.
     pub(in crate::view) fn folder_redrew(&self) {
         self.count(|wakes| wakes.folder_redraws += 1);
+    }
+
+    /// The window gains or loses focus. Losing it drops the deadline, so
+    /// the deadline task sleeps until a focused frame names one again;
+    /// gaining it takes a new sample, so every label is current on return.
+    /// Whether the clock changed what labels read.
+    fn focus(&self, focused: bool) -> bool {
+        if self.focused.replace(focused) == focused {
+            return false;
+        }
+        if focused {
+            self.resample();
+        } else {
+            self.nearest.set(None);
+            self.armed.set(None);
+            self.rearm.raise();
+        }
+        focused
     }
 
     pub(in crate::view) fn wakes(&self) -> Wakes {
@@ -182,9 +210,10 @@ impl WorkspaceView {
         wall: impl Fn() -> u64 + 'static,
         cx: &mut Context<Self>,
     ) {
-        let wakes = self.shell.clock.wakes();
+        let (wakes, focused) = (self.shell.clock.wakes(), self.shell.clock.focused.get());
         self.shell.clock = Clock::new(Rc::new(wall));
         self.shell.clock.wakes.set(wakes);
+        self.shell.clock.focused.set(focused);
         let seconds = Rc::clone(&self.shell.clock.seconds);
         self.shell.clock._seconds_task = Some(cx.spawn(async move |view, cx| {
             loop {
@@ -229,23 +258,17 @@ impl WorkspaceView {
                 }
             }
         }));
-        self.start_folder_probe(cx);
         cx.notify();
     }
 
-    fn start_folder_probe(&mut self, cx: &mut Context<Self>) {
-        self.shell.clock._folder_task = Some(cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor().timer(FOLDER_PROBE).await;
-                let probed = view.update(cx, |view, cx| {
-                    view.shell.clock.count(|wakes| wakes.folders += 1);
-                    view.check_working_folders(true, cx);
-                });
-                if probed.is_err() {
-                    break;
-                }
-            }
-        }));
+    /// The window gained or lost focus. On return every label is drawn
+    /// again from a new sample and the working folders are looked at, so
+    /// nothing that stood still while the person was away reads stale.
+    pub(in crate::view) fn clock_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.shell.clock.focus(focused) {
+            self.check_working_folders(true, cx);
+            cx.notify();
+        }
     }
 
     /// The armed instant came: draw again with a new sample. A timer that
@@ -293,6 +316,7 @@ mod tests {
     #[test]
     fn a_later_change_keeps_the_nearer_one_and_a_nearer_one_rearms() {
         let clock = Clock::new(Rc::new(|| 1_000));
+        clock.focused.set(true);
         clock.changes_at(500);
         assert_eq!(clock.nearest.get(), None, "a change already past");
         clock.changes_at(61_000);
@@ -304,6 +328,29 @@ mod tests {
         clock.changes_at(31_000);
         assert!(clock.rearm.raised.get(), "nearer than the armed one");
         assert_eq!(clock.arm(), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn only_a_focused_window_waits_for_a_label() {
+        let wall = Rc::new(Cell::new(1_000));
+        let now = Rc::clone(&wall);
+        let clock = Clock::new(Rc::new(move || now.get()));
+        clock.changes_at(61_000);
+        assert_eq!(clock.arm(), None, "an unfocused window names no deadline");
+        assert!(clock.focus(true));
+        clock.changes_at(61_000);
+        assert_eq!(clock.arm(), Some(Duration::from_secs(60)));
+        clock.rearm.raised.set(false);
+        assert!(!clock.focus(false));
+        assert!(
+            clock.rearm.raised.get(),
+            "losing focus wakes the deadline task"
+        );
+        assert_eq!(clock.arm(), None, "and it then sleeps with nothing armed");
+        wall.set(3_600_000);
+        assert!(clock.focus(true));
+        assert_eq!(clock.now(), 3_600_000, "focus again reads the time anew");
+        assert!(!clock.focus(true), "a second focus changes nothing");
     }
 
     #[test]

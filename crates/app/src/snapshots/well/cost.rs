@@ -5,8 +5,9 @@
 //!   the visible well as without it;
 //! - a running row's time moves only while it is drawn, by the window's
 //!   one-second clock, and a folded well asks for no second;
-//! - an untouched window with nothing moving wakes for nothing in a minute,
-//!   and a sidebar time wakes it exactly when its words change;
+//! - an untouched window in the background wakes for nothing in ten
+//!   minutes; focused, a sidebar time wakes it exactly when its words
+//!   change, and coming back reads the time anew and looks at the folders;
 //! - a summary that leaves the tree as it was patches one sidebar row.
 
 use std::cell::Cell;
@@ -226,21 +227,36 @@ fn an_idle_window_wakes_for_nothing() -> Result<()> {
     // No text field holds the caret: the keyboard moves to the sidebar.
     fixture.window(|window, cx| window.press("f6", cx))?;
     fixture.frame()?;
+    // A window left in the background wakes for nothing at all: no label,
+    // no look at the working folders.
     let before = wakes(&mut fixture);
-    for _ in 0..60 {
+    for _ in 0..600 {
         step(&mut fixture, &now, Duration::from_secs(1))?;
     }
     let after = wakes(&mut fixture);
-    // The folder probe looks once in the minute and draws nothing, since no
-    // folder came or went.
-    if (after.seconds, after.deadlines, after.folder_redraws)
-        != (before.seconds, before.deadlines, before.folder_redraws)
-        || after.folders != before.folders + 1
-    {
-        return Err(format!("an idle minute woke the window: {before:?}, then {after:?}").into());
+    if idle(after) != idle(before) {
+        return Err(format!("ten idle minutes woke the window: {before:?}, then {after:?}").into());
+    }
+    // Coming back looks at the folders once and reads the time anew.
+    fixture.focus_window()?;
+    let back = wakes(&mut fixture);
+    if back.folders != after.folders + 1 {
+        return Err(
+            format!("focus did not look at the folders once: {after:?}, then {back:?}").into(),
+        );
+    }
+    let focused = wakes(&mut fixture);
+    for _ in 0..60 {
+        step(&mut fixture, &now, Duration::from_secs(1))?;
+    }
+    let minute = wakes(&mut fixture);
+    if (minute.seconds, minute.folders) != (focused.seconds, focused.folders) {
+        return Err(
+            format!("a focused idle minute woke the window: {focused:?}, then {minute:?}").into(),
+        );
     }
     // A thread made just now reads "now", and "1m" a minute later: the
-    // window wakes once for it, at that minute.
+    // focused window wakes once for it, at that minute.
     let mut fresh = avcode_events::ThreadSummary::new(
         avcode_events::ThreadInfo {
             id: ThreadId::new("fresh"),
@@ -274,7 +290,49 @@ fn an_idle_window_wakes_for_nothing() -> Result<()> {
         )
         .into());
     }
+    if !shows(&mut fixture, "1m")? {
+        return Err("a focused sidebar time did not turn to 1m".into());
+    }
+    // In the background the "1m" waits: its change to "2m" names no
+    // deadline, and five minutes pass with no wake.
+    fixture.blur_window()?;
+    let away = wakes(&mut fixture);
+    if fixture.read(|view| view.snapshot_clock().1).is_some() {
+        return Err("a window in the background kept a label deadline".into());
+    }
+    for _ in 0..300 {
+        step(&mut fixture, &now, Duration::from_secs(1))?;
+    }
+    let later = wakes(&mut fixture);
+    if idle(later) != idle(away) {
+        return Err(format!("a label woke the background window: {away:?}, then {later:?}").into());
+    }
+    // On return the label reads the current time at once.
+    fixture.focus_window()?;
+    fixture.frame()?;
+    if !shows(&mut fixture, "6m")? {
+        return Err("coming back did not bring the sidebar time up to date".into());
+    }
     Ok(())
+}
+
+/// The wake-ups an idle window may not have: every one of them.
+fn idle(wakes: crate::view::Wakes) -> (usize, usize, usize, usize) {
+    (
+        wakes.seconds,
+        wakes.deadlines,
+        wakes.folders,
+        wakes.folder_redraws,
+    )
+}
+
+/// Whether a drawn text reads exactly `text`.
+fn shows(fixture: &mut Fixture, text: &str) -> Result<bool> {
+    fixture.window(|window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|drawn| drawn.visible() && drawn.text() == text)
+    })
 }
 
 fn a_summary_change_patches_the_sidebar() -> Result<()> {

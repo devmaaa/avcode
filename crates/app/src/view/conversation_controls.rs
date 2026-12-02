@@ -14,6 +14,10 @@ pub(super) struct ConversationControls {
     pub(super) permission_focus: FocusHandle,
     pub(super) drafts: DraftFile,
     pub(super) draft_check: Option<Task<()>>,
+    /// Background draft saves and who waits for them.
+    pub(super) draft_saves: super::draft_saves::Saves<super::draft_saves::Then>,
+    /// Ends a New Thread send whose start is not saved in time.
+    pub(super) first_send_bound: Option<Task<()>>,
     pub(super) recovery_key: Option<String>,
     pub(super) editor_owner: Option<ThreadId>,
     pub(super) editors: Recent<Entity<TextareaState>>,
@@ -36,6 +40,8 @@ impl ConversationControls {
             permission_focus: cx.focus_handle(),
             drafts: DraftFile::default(),
             draft_check: None,
+            draft_saves: Default::default(),
+            first_send_bound: None,
             recovery_key: None,
             editor_owner: None,
             editors: Recent::default(),

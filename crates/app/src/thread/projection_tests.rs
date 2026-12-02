@@ -343,15 +343,19 @@ fn generated_log(mut seed: u64, turns: usize) -> Vec<ThreadLogEntry> {
     log(events)
 }
 
+/// Compares the live thread with the whole replay and with Copy as the app
+/// reads it: the open turn and the missing ranges come from saved pages.
 fn compare_prefixes(entries: &[ThreadLogEntry], sample: usize) {
+    use avcode_engine::ThreadLog;
     use avcode_events::ReplayGap;
 
     let mut live = new_thread();
+    let mut saved = saved_pages::SavedLog::default();
     let mut seen = Vec::new();
     let mut gaps = Vec::new();
-    let mut open = None;
     for (index, entry) in entries.iter().enumerate() {
-        if matches!(entry.event, ThreadEvent::Unknown) && index % 3 == 0 {
+        let gap = matches!(entry.event, ThreadEvent::Unknown) && index % 3 == 0;
+        if gap {
             let gap = ReplayGap {
                 first: entry.seq,
                 last: entry.seq,
@@ -360,12 +364,8 @@ fn compare_prefixes(entries: &[ThreadLogEntry], sample: usize) {
             gaps.push(gap);
         } else {
             live.apply(entry);
+            saved.append(entry).unwrap();
             seen.push(entry);
-        }
-        match &entry.event {
-            event if event.opens_turn() => open = Some(entry.seq),
-            ThreadEvent::TurnEnd { .. } => open = None,
-            _ => {}
         }
         live.take_changed_text();
         if index % sample == 0 || index + 1 == entries.len() {
@@ -374,15 +374,25 @@ fn compare_prefixes(entries: &[ThreadLogEntry], sample: usize) {
                 &mut replayed,
                 replay::records(seen.iter().copied(), gaps.iter().copied()),
                 None,
-                open,
+                saved.open_turn(),
             );
             assert_projection(&live, &replayed, entry.seq);
+            let copy = crate::thread_markdown::thread("Projection", &live);
             assert_eq!(
-                crate::thread_markdown::thread("Projection", &live),
+                copy,
                 crate::thread_markdown::thread("Projection", &replayed),
-                "Copy at {}",
+                "replay at {}",
                 entry.seq,
             );
+            // A missing range after the newest saved entry is not a page.
+            if !gap {
+                assert_eq!(
+                    copy,
+                    crate::thread_markdown::thread("Projection", &saved.copied(7)),
+                    "Copy at {}",
+                    entry.seq,
+                );
+            }
         }
     }
 }

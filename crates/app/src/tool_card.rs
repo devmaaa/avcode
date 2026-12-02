@@ -172,6 +172,15 @@ type Details<'a> = (
     (&'a avcode_events::ThreadId, Option<&'a str>),
 );
 
+/// One small muted line of a card's details.
+fn quiet_line(palette: &Palette, text: SharedString) -> Div {
+    div()
+        .text_size(typography::SMALL.size)
+        .line_height(typography::SMALL.line_height)
+        .text_color(palette.text.muted)
+        .child(text)
+}
+
 fn details(
     call: &ToolCall,
     content: &[ToolCallContent],
@@ -186,14 +195,9 @@ fn details(
     let empty = call.locations.is_empty()
         && content.is_empty()
         && raw.is_empty()
-        && call.progress.is_none();
-    let quiet = |text: SharedString| {
-        div()
-            .text_size(typography::SMALL.size)
-            .line_height(typography::SMALL.line_height)
-            .text_color(palette.text.muted)
-            .child(text)
-    };
+        && call.progress.is_none()
+        && !call.payload.edit_versions_omitted;
+    let quiet = |text: SharedString| quiet_line(palette, text);
     v_flex()
         .gap(space::SM)
         .px(column::CARD_INSET)
@@ -203,6 +207,11 @@ fn details(
                 .as_ref()
                 .map(|text| quiet(text.clone().into()).px(space::XS)),
         )
+        .when(call.payload.edit_versions_omitted, |details| {
+            details.child(
+                quiet("Some intermediate edit versions were not saved.".into()).px(space::XS),
+            )
+        })
         .children(locations(call, working_directory, cx))
         .children(content.iter().enumerate().filter_map(|(index, detail)| {
             let code = exit

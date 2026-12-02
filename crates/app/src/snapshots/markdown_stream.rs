@@ -3,8 +3,8 @@
 //! conversation row uses; at every state the finished blocks' view and the
 //! tail's view must lay out exactly as one text view of the same text,
 //! and once the reply ends they must be that text view. Pictures of the
-//! streaming moments and the HTML replies go to `markdown-stream/` under
-//! the target folder.
+//! streaming moments and the HTML replies go to a folder of each run's own
+//! under `markdown-stream/` in the target folder.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -428,10 +428,21 @@ const PICTURES: &[(&str, &str, bool)] = &[
     ),
 ];
 
+/// A folder of this run's own, `markdown-stream/run-<ms>-<pid>/pictures`,
+/// so a run never writes over the pictures of an earlier one.
 fn output() -> Result<PathBuf> {
     let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
-    let output = Path::new(&target).join("markdown-stream").join("pictures");
-    std::fs::create_dir_all(&output)?;
+    let runs = Path::new(&target).join("markdown-stream");
+    std::fs::create_dir_all(&runs)?;
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis();
+    let run = runs.join(format!("run-{started}-{}", std::process::id()));
+    // `create_dir` refuses a folder that already exists.
+    std::fs::create_dir(&run)?;
+    let output = run.join("pictures");
+    std::fs::create_dir(&output)?;
+    log::info!("pictures go to {}", output.display());
     Ok(output)
 }
 

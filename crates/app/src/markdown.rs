@@ -12,6 +12,7 @@ pub(crate) mod drawn;
 pub(crate) mod literal;
 mod long;
 mod mend;
+pub(crate) mod parser_panics;
 mod parts;
 mod reference_links;
 pub(crate) mod search_mark;

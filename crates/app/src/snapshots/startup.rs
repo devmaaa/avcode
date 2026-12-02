@@ -14,6 +14,7 @@ use crate::startup::{Failure, StartupView};
 use crate::theme;
 
 mod draft_failure;
+mod draft_stall;
 
 const SCENES: &[(&str, Failure)] = &[
     ("startup-database-damaged", Failure::Damaged),
@@ -76,7 +77,8 @@ pub(super) fn verify() -> Result<()> {
     let result = damaged_retry(&folder)
         .and_then(|()| locked_retry(&folder.join("locked")))
         .and_then(|()| drafts_retry(&folder.join("drafts")))
-        .and_then(|()| draft_failure::check(&folder.join("draft-failure")));
+        .and_then(|()| draft_failure::check(&folder.join("draft-failure")))
+        .and_then(|()| draft_stall::check(&folder.join("draft-stall")));
     let cleanup = fs::remove_dir_all(folder);
     result.and_then(|()| Ok(cleanup?))
 }
@@ -133,8 +135,13 @@ fn drafts_retry(folder: &Path) -> Result<()> {
     })??;
 
     fs::remove_dir(&database)?;
+    // Retry and closing New Thread save off the window's thread: the check
+    // lets that work run, and nothing else, before it reads the result.
     cx.update_window(window.into(), |_, window, cx| {
         window.click("retry-drafts", cx);
+    })?;
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         if window.try_find("draft-store-failure").is_some() {
             return Err("Retry did not reopen the draft store".into());
@@ -143,13 +150,14 @@ fn drafts_retry(folder: &Path) -> Result<()> {
         window.render_frame(cx);
         window.input("A draft immediately before closing.", cx);
         window.press("escape", cx);
-        let sqlite = rusqlite::Connection::open(database)?;
-        let value: String = sqlite.query_row("SELECT value FROM drafts", [], |row| row.get(0))?;
-        if !value.ends_with("\nA draft immediately before closing.") {
-            return Err("closing New Thread before the save interval lost the edit".into());
-        }
         Ok::<(), Box<dyn std::error::Error>>(())
     })??;
+    cx.run_until_parked();
+    let sqlite = rusqlite::Connection::open(database)?;
+    let value: String = sqlite.query_row("SELECT value FROM drafts", [], |row| row.get(0))?;
+    if !value.ends_with("\nA draft immediately before closing.") {
+        return Err("closing New Thread before the save interval lost the edit".into());
+    }
     log::info!("Draft Retry reopened the store and closing New Thread saved its edit");
     Ok(())
 }

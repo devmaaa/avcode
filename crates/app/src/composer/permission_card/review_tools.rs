@@ -80,7 +80,11 @@ pub(super) fn notes(source: &Source, form: Fit, scroll: &OpenReview, cx: &App) -
                 let noun = if marked == 1 { "character" } else { "characters" };
                 note.child(review_note(
                     "permission-review-confusables",
-                    format!("{} marked {noun}. Underlined characters differ from any Latin letters they resemble.", crate::thread_index::count(marked)),
+                    format!(
+                        "{} marked {noun} ({}). Underlined characters differ from any Latin letters they resemble.",
+                        crate::thread_index::count(marked),
+                        scripts(source)
+                    ),
                     cx,
                 ))
             })
@@ -88,6 +92,21 @@ pub(super) fn notes(source: &Source, form: Fit, scroll: &OpenReview, cx: &App) -
                 note.child(target::detail_line(COPY_LIMIT, cx))
             })
     })
+}
+
+/// "Cyrillic", "Cyrillic and Greek", "Cyrillic, Greek and symbols".
+fn scripts(source: &Source) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for name in source.note_sections().flat_map(|notes| notes.scripts()) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    match names.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
 }
 
 fn review_note(id: &'static str, text: String, cx: &App) -> impl IntoElement {

@@ -10,6 +10,9 @@ pub(crate) struct ReviewFontSystem(pub(crate) Arc<dyn PlatformTextSystem>);
 impl Global for ReviewFontSystem {}
 
 const CACHE_LIMIT: usize = 1024;
+/// The smallest share of the review's size a letter under stacked marks is
+/// drawn at. Marks of ordinary words need no shrinking at all.
+const READABLE_SCALE: f32 = 0.75;
 
 pub(super) struct Glyphs {
     system: Arc<dyn PlatformTextSystem>,
@@ -120,9 +123,17 @@ impl Glyphs {
         }
         let width = self.cell * columns as f32;
         let mut scale = 1.;
-        for _ in 0..4 {
+        for attempt in 0..4 {
             let (ink, mut run) = self.measure(&glyphs, scale)?;
             let (drawn_width, drawn_height) = (ink.right - ink.left, ink.bottom - ink.top);
+            // Marks stacked on one letter would shrink it below a readable
+            // size: draw the code points instead, like any undrawable cluster.
+            if attempt == 0
+                && (self.height - 4.) / drawn_height < READABLE_SCALE
+                && crate::permission::rows::has_marks(text)
+            {
+                return None;
+            }
             if drawn_width <= width && drawn_height <= self.height - 3. {
                 let x = ((width - drawn_width) / 2.).floor() - ink.left;
                 let y = self

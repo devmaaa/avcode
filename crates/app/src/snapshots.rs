@@ -339,6 +339,26 @@ impl Fixture {
         Ok(started.elapsed())
     }
 
+    /// Focuses the window, as the person coming back to it. A headless
+    /// window opens unfocused, like one left in the background.
+    fn focus_window(&mut self) -> Result<()> {
+        self.window(|window, _| window.activate_window())?;
+        self.cx.run_until_parked();
+        Ok(())
+    }
+
+    /// Takes focus away from the window, as the person switching to
+    /// another app: a second window takes it.
+    fn blur_window(&mut self) -> Result<()> {
+        let other = self
+            .cx
+            .open_window(size(px(10.), px(10.)), |_, cx| cx.new(|_| gpui_kit::Empty))?;
+        self.cx
+            .update_window(other.into(), |_, window, _| window.activate_window())?;
+        self.cx.run_until_parked();
+        Ok(())
+    }
+
     fn wait(&mut self, label: &str, mut ready: impl FnMut(&WorkspaceView) -> bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {

@@ -63,6 +63,7 @@ pub(crate) struct ShelfFooter {
     /// The harness's version, in monospace after its state.
     pub(crate) version: Option<SharedString>,
     pub(crate) status: SharedString,
+    pub(crate) search_order_note: Option<SharedString>,
     pub(crate) state: StateKind,
     /// The harness's own setup page, while it is not ready.
     pub(crate) help: Option<&'static str>,
@@ -112,6 +113,24 @@ pub(super) fn render(
         .is_some_and(|notice| !notice.refusal);
     parts.push(EtchedSeparator.into_any_element());
     parts.push(footer(&harness.footer, (harness.roomy, waiting), cx).into_any_element());
+    if let Some(note) = harness.footer.search_order_note.clone() {
+        let palette = Palette::of(cx);
+        parts.push(
+            div()
+                .id("harness-search-order")
+                .test_support()
+                .role(Role::Status)
+                .px(shelf::FOOT_PAD)
+                .pb(space::XS)
+                .min_w_0()
+                .bg(palette.surface.paper_soft)
+                .text_size(typography::MICRO.size)
+                .line_height(typography::MICRO.line_height)
+                .text_color(palette.text.muted)
+                .child(note)
+                .into_any_element(),
+        );
+    }
     parts
 }
 

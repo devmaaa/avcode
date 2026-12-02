@@ -25,6 +25,7 @@ impl WorkspaceView {
         let mut rebuild = false;
         let mut patched = false;
         let mut check_folders = false;
+        let mut turn_ended = false;
         let mut restore = false;
         let mut deleted_cursor = None;
         let mut lost_focus = false;
@@ -49,6 +50,7 @@ impl WorkspaceView {
                 EngineEvent::ThreadSummaryChanged { summary }
                     if !self.shell.deleted.contains(&summary.info.id) =>
                 {
+                    turn_ended |= self.ends_turn(&summary);
                     let resumed = self.observe_thread_summary(&summary, window, cx);
                     check_folders |= self
                         .summary(&summary.info.id)
@@ -98,8 +100,8 @@ impl WorkspaceView {
             self.recover_deleted_cursor(position);
         }
         self.refresh_sidebar(rebuild, patched, cx);
-        if check_folders {
-            self.check_working_folders(false, cx);
+        if check_folders || turn_ended {
+            self.check_working_folders(turn_ended, cx);
         }
         if deleted_cursor.is_some() || lost_focus {
             self.recover_sidebar_focus(deleted_cursor.is_some(), lost_focus, window, cx);

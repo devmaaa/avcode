@@ -3,6 +3,7 @@
 use gpui_kit::*;
 
 use super::WorkspaceView;
+use super::draft_saves::Then;
 use crate::preferences;
 
 impl WorkspaceView {
@@ -106,11 +107,17 @@ impl WorkspaceView {
                     view.quit_prompt = None;
                     match answer.ok().map(quit_draft_choice) {
                         Some(QuitDraftChoice::Retry) => {
-                            if view.retry_draft_store(window, cx) {
-                                view.quit_after_saving(window, cx);
-                            } else {
-                                view.draft_save_failed_to_quit(window, cx);
-                            }
+                            // A quit is under way until the save answers.
+                            view.quit_prompt = Some(Task::ready(()));
+                            let then: Then = Box::new(|view, saved, window, cx| {
+                                view.quit_prompt = None;
+                                if saved {
+                                    view.quit_after_saving(window, cx);
+                                } else {
+                                    view.draft_save_failed_to_quit(window, cx);
+                                }
+                            });
+                            view.retry_draft_store(Some(then), window, cx);
                         }
                         Some(QuitDraftChoice::ShowFolder) => {
                             if let Ok(path) = crate::data::application_directory() {
@@ -153,35 +160,33 @@ impl WorkspaceView {
         }));
     }
 
-    /// Try to save pending edits before continuing an ordinary app action.
+    /// Starts saving pending edits in the background; the ordinary app
+    /// action that asked goes on at once ([`super::draft_saves`]).
     pub(super) fn try_save_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.conversation.drafts.dirty() {
-            if self.conversation.drafts.save_pending() {
-                self.load_reopened_drafts(window, cx);
-            }
+            self.save_drafts_then(None, window, cx);
             cx.notify();
         }
     }
 
+    /// Saves every edit, reopening a failed store, in the background;
+    /// `then` learns whether it saved.
     pub(in crate::view) fn retry_draft_store(
         &mut self,
+        then: Option<Then>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.new_thread.draft.is_some() {
             self.persist_first_editor(window, cx);
         } else {
             self.changed_draft(window, cx);
         }
-        let saved = self.conversation.drafts.flush();
-        if matches!(saved, Ok(true)) {
-            self.load_reopened_drafts(window, cx);
-        }
+        self.save_drafts_then(then, window, cx);
         cx.notify();
-        saved.is_ok()
     }
 
-    fn load_reopened_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_reopened_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_first_drafts(true, window, cx);
         for index in 0..self.tabs.len() {
             let text = self.conversation.drafts.get(&self.tabs[index].info.id);

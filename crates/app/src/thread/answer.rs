@@ -66,6 +66,11 @@ impl Answers {
         self.resets.last() == Some(&next)
     }
 
+    /// Whether a boundary was recorded after row `index`.
+    pub(super) fn resets_after(&self, index: usize) -> bool {
+        self.resets.last().is_some_and(|&reset| reset > index)
+    }
+
     pub(super) fn reflow(
         &mut self,
         items: &[Item],

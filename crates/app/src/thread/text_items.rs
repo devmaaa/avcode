@@ -100,12 +100,21 @@ impl Thread {
 
     fn append_message(&mut self, text: &str) -> Applied {
         if !self.message_items.starts_row()
-            && let Some(Item::Message { text: message }) = self.items.last_mut()
+            && let Some(Item::Message { text: message }) = self.items.last()
         {
-            let was_empty = message.is_empty();
-            message.push_str(text);
             let index = self.items.len() - 1;
-            if was_empty && !text.is_empty() && self.reflow_from.is_none() {
+            let filled = message.is_empty() && !text.is_empty();
+            // An empty row filled after a boundary recorded behind it (a
+            // native timeline settled in between): the reflow decides its
+            // context, the same rule a later correction or a replay uses.
+            let late = (filled && self.answers.resets_after(index))
+                .then(|| self.answers.correction_head(index, &self.items));
+            if let Some(Item::Message { text: message }) = self.items.last_mut() {
+                message.push_str(text);
+            }
+            if let Some(head) = late {
+                self.reflow_answers_from(head);
+            } else if filled && self.reflow_from.is_none() {
                 self.answers.record(index, &self.items);
             }
             return Applied::Changed(index);

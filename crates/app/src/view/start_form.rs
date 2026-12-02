@@ -294,7 +294,7 @@ impl WorkspaceView {
                     Dress::new(Tone::Raised, Scale::Regular).dimmed(stopping, dock::DISABLED);
                 texture_button::press(id, button, dress, cx).into_any_element()
             }
-            StartState::Starting { .. } => {
+            StartState::Starting { .. } | StartState::Saving(_) => {
                 let (id, button) = starting(button, "Starting…", "starting");
                 let dress = Dress::new(Tone::Raised, Scale::Regular).dimmed(true, dock::DISABLED);
                 texture_button::press(id, button.disabled(true), dress, cx).into_any_element()

@@ -108,6 +108,9 @@ fn check_new_thread(window: WindowHandle<base::Root>, cx: &mut HeadlessAppContex
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     })??;
+    // The saves these actions asked for run in the background; they end
+    // before the store is repaired.
+    cx.run_until_parked();
     Ok(())
 }
 
@@ -116,6 +119,10 @@ fn check_recovery(window: WindowHandle<base::Root>, cx: &mut HeadlessAppContext)
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("retry-drafts", cx);
+    })?;
+    // Retry saves in the background.
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("review-earlier-drafts", cx);
         window.render_frame(cx);

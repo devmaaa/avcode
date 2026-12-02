@@ -55,6 +55,7 @@ fn main() {
         return;
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    markdown::parser_panics::quiet();
 
     #[cfg(feature = "snapshots")]
     if let Some(command) = std::env::args_os().nth(1)

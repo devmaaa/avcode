@@ -541,6 +541,8 @@ impl Thread {
 }
 
 #[cfg(test)]
+mod oracle_tests;
+#[cfg(test)]
 mod order_tests;
 #[cfg(test)]
 mod permission_tests;
@@ -548,5 +550,7 @@ mod permission_tests;
 mod projection_tests;
 #[cfg(test)]
 mod retained_output_tests;
+#[cfg(test)]
+mod saved_pages;
 #[cfg(test)]
 mod tests;

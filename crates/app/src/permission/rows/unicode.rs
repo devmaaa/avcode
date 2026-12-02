@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use icu_properties::{
-    CodePointMapData, CodePointSetData,
+    CodePointMapData, CodePointSetData, PropertyNamesLong,
     props::{BidiClass, ExtendedPictographic, GeneralCategory, Script, VariationSelector},
 };
 
@@ -70,6 +70,8 @@ pub(crate) struct Notes {
     pub(crate) right_to_left: bool,
     pub(crate) marked_count: usize,
     marked: Vec<Range<usize>>,
+    /// The scripts of the marked characters, in order of first appearance.
+    scripts: Vec<Script>,
 }
 
 impl Notes {
@@ -83,7 +85,8 @@ impl Notes {
         for part in text.split_inclusive(token_boundary) {
             let token = part.trim_end_matches(token_boundary);
             if !token.is_ascii() {
-                let ascii_context = token.bytes().any(|byte| byte.is_ascii_alphanumeric());
+                let ascii_context = token.bytes().any(|byte| byte.is_ascii_alphanumeric())
+                    || reads_as_ascii_word(text, start, token, &mut confusable);
                 let mut offset = start;
                 for word in token.split_inclusive(word_boundary) {
                     if !word.is_ascii() {
@@ -128,6 +131,10 @@ impl Notes {
                     .or_insert_with(|| ascii_skeleton(character))
             {
                 self.add(base + at..base + at + character.len_utf8());
+                let script = scripts.get(character);
+                if !self.scripts.contains(&script) {
+                    self.scripts.push(script);
+                }
             }
         }
     }
@@ -141,6 +148,24 @@ impl Notes {
         } else {
             self.marked.push(range);
         }
+    }
+
+    /// Names for the note under the review: a script's own name, or
+    /// "symbols" and "other Latin forms" for look-alikes that are not
+    /// letters of another script.
+    pub(crate) fn scripts(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.scripts.iter().map(|&script| match script {
+            Script::Common | Script::Inherited => "symbols",
+            Script::Latin => "other Latin forms",
+            script => PropertyNamesLong::<Script>::new()
+                .get(script)
+                .unwrap_or("another script"),
+        })
+    }
+
+    /// Whether a one-line preview must send the reader to the full review.
+    pub(crate) fn needs_full_review(&self) -> bool {
+        self.right_to_left || self.marked_count > 0
     }
 
     pub(crate) fn marks(&self, start: usize) -> impl Iterator<Item = &Range<usize>> {
@@ -161,6 +186,94 @@ fn token_boundary(character: char) -> bool {
             '\'' | '"' | '/' | '\\' | ';' | '|' | '&' | '(' | ')' | '<' | '>'
         )
         || escaped(character)
+}
+
+/// Whether a word of the token at `start` reads as ASCII, apart from a
+/// one-letter word inside running text of its own script.
+fn reads_as_ascii_word(
+    text: &str,
+    start: usize,
+    token: &str,
+    confusable: &mut std::collections::HashMap<char, bool>,
+) -> bool {
+    let mut at = start;
+    for part in token.split_inclusive(word_boundary) {
+        let word = part.trim_end_matches(word_boundary);
+        if reads_as_ascii(word, confusable)
+            && !in_running_text(text, at..at + word.len(), confusable)
+        {
+            return true;
+        }
+        at += part.len();
+    }
+    false
+}
+
+/// A one-letter word such as Russian «с» in «поиск с кэшем». The word
+/// right before it, separated by spaces only, belongs to the same script
+/// and has a letter with no ASCII look-alike; after it comes a space, the
+/// end of the text, or one sentence punctuation mark followed by a space or
+/// the end. `| а поиск`, `а поиск` at the start, `поиск а.сом`, `поиск а/б`
+/// and `rm -r а` stay marked.
+fn in_running_text(
+    text: &str,
+    word: Range<usize>,
+    confusable: &mut std::collections::HashMap<char, bool>,
+) -> bool {
+    let mut letters = text[word.clone()].chars();
+    let Some(letter) = letters.next() else {
+        return false;
+    };
+    if !letters.all(mark) {
+        return false;
+    }
+    let (before, after) = (&text[..word.start], &text[word.end..]);
+    let mut next = after.chars();
+    let ends_like_a_word = match next.next() {
+        None | Some(' ') => true,
+        Some(
+            '.' | ',' | '!' | '?' | ':' | ';' | '\'' | '"' | '\u{bb}' | '\u{201d}' | '\u{2019}'
+            | ')' | ']' | '}',
+        ) => matches!(next.next(), None | Some(' ')),
+        Some(_) => false,
+    };
+    let Some(rest) = before.strip_suffix(' ') else {
+        return false;
+    };
+    let rest = rest.trim_end_matches(' ');
+    let from = rest
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| !word_boundary(c))
+        .last()
+        .map_or(rest.len(), |(at, _)| at);
+    let script = CodePointMapData::<Script>::new().get(letter);
+    ends_like_a_word && own_script_word(&rest[from..], script, confusable)
+}
+
+fn own_script_word(
+    word: &str,
+    script: Script,
+    confusable: &mut std::collections::HashMap<char, bool>,
+) -> bool {
+    let scripts = CodePointMapData::<Script>::new();
+    let mut own = false;
+    for c in word.chars().filter(|c| c.is_alphabetic()) {
+        if scripts.get(c) != script {
+            return false;
+        }
+        own |= !*confusable.entry(c).or_insert_with(|| ascii_skeleton(c));
+    }
+    own
+}
+
+/// A word with letters, every one of which has an ASCII look-alike, such
+/// as `ѕһ` in Cyrillic. Real words of that script are marked too, because
+/// they can stand for the ASCII word they resemble.
+fn reads_as_ascii(word: &str, confusable: &mut std::collections::HashMap<char, bool>) -> bool {
+    let mut letters = word.chars().filter(|c| c.is_alphabetic()).peekable();
+    letters.peek().is_some()
+        && letters.all(|c| *confusable.entry(c).or_insert_with(|| ascii_skeleton(c)))
 }
 
 fn ascii_skeleton(character: char) -> bool {

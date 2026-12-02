@@ -33,6 +33,8 @@ pub(crate) enum StartState {
     #[default]
     Editing,
     ChoosingFolder,
+    /// The first message's start is being saved before it is sent.
+    Saving(ThreadId),
     Starting {
         request: RequestId,
         prompt: Option<String>,
@@ -52,6 +54,8 @@ pub(crate) enum Edit {
     Mode(PermissionMode),
     ChooseFolder,
     Folder(Option<PathBuf>),
+    /// The first message will start this thread once its start is saved.
+    Saving(ThreadId),
     Submitted(RequestId, Option<String>),
     Disconnected,
     StartStopRejected(String),
@@ -124,6 +128,7 @@ impl NewThread {
                 }
                 StartState::Editing
             }
+            Edit::Saving(thread) => StartState::Saving(thread),
             Edit::Submitted(request, prompt) => StartState::Starting {
                 request,
                 prompt,
@@ -153,6 +158,14 @@ impl NewThread {
         draft.awaits_discovery = false;
         draft.set_driver(driver);
         true
+    }
+
+    /// The thread whose first message's start is being saved.
+    pub(crate) fn saving(&self) -> Option<&ThreadId> {
+        match &self.draft.as_ref()?.state {
+            StartState::Saving(thread) => Some(thread),
+            _ => None,
+        }
     }
 
     pub(crate) fn pending(&self) -> Option<RequestId> {
@@ -251,7 +264,7 @@ impl Draft {
     pub(crate) fn busy(&self) -> bool {
         matches!(
             self.state,
-            StartState::Starting { .. } | StartState::ChoosingFolder
+            StartState::Saving(_) | StartState::Starting { .. } | StartState::ChoosingFolder
         )
     }
 

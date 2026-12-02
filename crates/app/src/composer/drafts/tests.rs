@@ -72,7 +72,7 @@ fn drafts_survive_reopening_at_their_own_folder_and_parent() -> io::Result<()> {
     assert!(!file.move_first(&root, &child));
     assert!(file.move_first(&root, &other));
     let started = ThreadId::new("started");
-    file.record_start(&other, started.clone())?;
+    file.record_start(&other, &started)?;
     file.finish_start(&other, &started);
     file.flush()?;
     drop(file);
@@ -192,7 +192,7 @@ fn a_version_one_database_keeps_its_rows_and_can_record_a_start() -> io::Result<
     assert_eq!(first.start, Start::Ready);
     assert_eq!(first.text, "first");
     let id = Engine::new_thread_id();
-    file.record_start(&place, id.clone())?;
+    file.record_start(&place, &id)?;
     drop(file);
     let file = open(&path)?;
     assert_eq!(file.first(&place).unwrap().start, Start::Starting(id));
@@ -282,7 +282,7 @@ fn an_unseen_first_message_waits_for_its_start_to_be_reconciled() -> io::Result<
         let started = Engine::new_thread_id();
         let mut initial = open(&path)?;
         initial.set_first(&place, "earlier first message", settings());
-        initial.record_start(&place, started.clone())?;
+        initial.record_start(&place, &started)?;
         drop(initial);
         let disk = path.with_extension("sqlite3");
         let saved = path.with_extension("saved");
@@ -327,16 +327,103 @@ fn a_failed_save_leaves_the_edit_available_to_the_next_action() -> io::Result<()
     drafts.set(&thread, "a");
 
     for _ in 0..3 {
-        drafts.save_pending();
+        next_action(&mut drafts);
         assert!(drafts.failed() && drafts.dirty());
         assert_eq!(drafts.get(&thread), "a");
     }
     drafts.set(&thread, "");
-    drafts.save_pending();
+    next_action(&mut drafts);
     assert!(drafts.failed() && drafts.dirty());
     fs::remove_dir(disk)?;
     drafts.flush()?;
     assert!(!drafts.failed() && !drafts.dirty());
+    Ok(())
+}
+
+/// What an action's background flush does, on the test's thread.
+fn next_action(drafts: &mut DraftFile) {
+    if drafts.dirty() {
+        drafts.flushing = Some(Changes::new());
+        let result = drafts.writer.as_ref().unwrap().flush();
+        let _ = drafts.end_flush(result);
+    }
+}
+
+#[test]
+fn edits_made_while_a_background_flush_is_out_stay_over_the_reopened_rows() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let thread = ThreadId::new("thread");
+    let other = ThreadId::new("other");
+    let mut initial = open(&path)?;
+    initial.set(&other, "saved before");
+    initial.flush()?;
+    drop(initial);
+    let disk = path.with_extension("sqlite3");
+    let saved = path.with_extension("saved");
+    fs::rename(&disk, &saved)?;
+    fs::create_dir(&disk)?;
+    let mut drafts = open(&path)?;
+    assert!(drafts.unreadable());
+    drafts.set(&thread, "typed before the flush");
+    fs::remove_dir(&disk)?;
+    fs::rename(saved, &disk)?;
+    // The flush leaves; the writer reopens the store and answers; the
+    // person types on before the answer reaches the window.
+    drafts.flushing = Some(Changes::new());
+    let result = drafts.writer.as_ref().unwrap().flush();
+    drafts.set(&thread, "typed while it was out");
+    assert!(drafts.end_flush(result)?);
+    assert!(!drafts.unreadable());
+    assert_eq!(drafts.get(&other), "saved before");
+    assert_eq!(drafts.get(&thread), "typed while it was out");
+    drafts.flush()?;
+    drop(drafts);
+    let drafts = open(&path)?;
+    assert_eq!(drafts.get(&thread), "typed while it was out");
+    Ok(())
+}
+
+#[test]
+fn a_start_is_sent_only_after_its_save_and_a_failed_save_frees_the_message() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let mut drafts = open(&path)?;
+    let place = Place::new(Some("/prepared"), None);
+    drafts.set_first(&place, "first", settings());
+    let failed = Engine::new_thread_id();
+    drafts.mark_start(&place, failed.clone())?;
+    assert!(
+        drafts.first_locked(&place),
+        "marked, the message can't be sent twice"
+    );
+    assert!(!drafts.start_saved(&place, &failed, false));
+    assert!(!drafts.first_locked(&place), "a failed save frees it again");
+    let started = Engine::new_thread_id();
+    drafts.mark_start(&place, started.clone())?;
+    drafts.flush()?;
+    assert!(drafts.start_saved(&place, &started, true));
+    assert!(
+        !drafts.start_saved(&place, &failed, true),
+        "an older start is no longer marked"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_marked_start_survives_a_thread_list_while_its_save_is_out() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut drafts = open(&directory.path().join("drafts"))?;
+    let place = Place::new(Some("/prepared"), None);
+    drafts.set_first(&place, "first", settings());
+    let id = Engine::new_thread_id();
+    drafts.mark_start(&place, id.clone())?;
+    drafts.reconcile_starts(|_| false);
+    assert!(
+        drafts.first_locked(&place),
+        "a listing settled a start not yet sent"
+    );
+    assert!(drafts.start_saved(&place, &id, true));
     Ok(())
 }
 

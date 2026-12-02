@@ -18,6 +18,7 @@ mod conversation_events;
 mod delegations;
 mod discovery;
 mod dock;
+mod draft_saves;
 mod events;
 mod keyboard;
 mod layout;
@@ -181,9 +182,11 @@ impl WorkspaceView {
         let request = view.request_id();
         view.send_command(Command::ListHarnessCatalogues { request });
         view.start_sidebar_clock(shell::now_ms, cx);
+        view.clock_focus(window.is_window_active(), cx);
         cx.observe_window_activation(window, |this, window, cx| {
             crate::theme::caret_policy(window.is_window_active(), cx);
             this.discovery_window_activation(window.is_window_active(), cx);
+            this.clock_focus(window.is_window_active(), cx);
             let was_connected = !this.conversation.disconnected;
             this.mark_active_read(window);
             if was_connected && this.conversation.disconnected {
@@ -250,6 +253,8 @@ impl WorkspaceView {
                 index
             }
         };
+        // The thread shows whether its working folder is still there.
+        self.check_working_folders(true, cx);
         if self.active.as_ref() == Some(id) {
             self.thread_selected(id, cx);
             self.recover_thread(index);

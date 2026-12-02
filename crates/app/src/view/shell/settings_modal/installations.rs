@@ -5,7 +5,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::WorkspaceView;
-use crate::discovery::{self, HarnessChoice};
+use crate::discovery::{self, HarnessChoice, shown_path};
 use crate::surface::texture_button::{self, Tone};
 use crate::theme::scale::{radius, space, typography};
 use crate::theme::tokens::Palette;
@@ -75,6 +75,9 @@ pub(super) fn installations(
                             discovery::state_label(&installation.readiness),
                             if selected { " · Selected" } else { "" },
                         );
+                        let update = (!selected)
+                            .then(|| choice.installation_update_detail(installation))
+                            .flatten();
                         h_flex()
                             .gap(space::XS)
                             .items_center()
@@ -87,7 +90,8 @@ pub(super) fn installations(
                                             .font_family(cx.theme().mono_font_family.clone())
                                             .child(shown_path(path)),
                                     )
-                                    .child(describe),
+                                    .child(describe)
+                                    .children(update),
                             )
                             .child(texture_button::adopt(
                                 id.clone(),
@@ -104,8 +108,4 @@ pub(super) fn installations(
                     }),
             ),
     )
-}
-
-fn shown_path(path: &Path) -> String {
-    crate::permission::visible_controls(&path.to_string_lossy()).into_owned()
 }

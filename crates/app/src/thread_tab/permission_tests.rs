@@ -145,3 +145,29 @@ fn evidence_without_an_engine_version_never_allows() {
     );
     assert_eq!(tab.permission_evidence_version(&id), None);
 }
+
+#[test]
+fn missing_saved_input_cannot_allow_even_when_the_review_reached_the_end() {
+    let (mut tab, id, tool) = tab();
+    let mut entries = evidence(&id, &tool);
+    let ThreadEvent::ToolCall(call) = &mut entries[0].event else {
+        panic!("expected a tool call");
+    };
+    call.raw_input = None;
+    call.payload.raw_input_at = Some(Seq(3));
+    call.payload.raw_input_bytes = Some(70_000);
+    tab.begin_permission_read(&id, RequestId(1));
+    assert!(tab.accept_permission_read(
+        (&id, Seq(400), RequestId(1), Seq::FIRST),
+        None,
+        0,
+        &entries
+    ));
+    assert!(
+        tab.permission_review(&id)
+            .unwrap()
+            .blocked_as(Shown::Whole)
+            .is_some()
+    );
+    assert_eq!(tab.permission_evidence_version(&id), None);
+}

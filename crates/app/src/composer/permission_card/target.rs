@@ -250,7 +250,7 @@ pub(super) fn one_line(
             "{text}\n(Some characters hidden here; open the full input to see them)"
         ))
     };
-    let first = if section.notes.right_to_left || section.notes.marked_count > 0 {
+    let first = if section.notes.needs_full_review() {
         "Open the full input to review this text.".to_owned()
     } else {
         first

@@ -24,6 +24,11 @@ pub(super) const BUSY_BUDGET: Duration = Duration::from_millis(50);
 const BUSY_RETRY: Duration = Duration::from_millis(5);
 pub(super) type Changes = BTreeMap<String, SharedString>;
 
+/// Off-screen checks hold every draft write here, as a stalled network
+/// volume holds it.
+#[cfg(feature = "snapshots")]
+pub(crate) static STALL: Mutex<()> = Mutex::new(());
+
 #[derive(Clone)]
 pub(super) struct Writer(Arc<Worker>);
 
@@ -178,6 +183,12 @@ struct Disk {
 
 impl Disk {
     fn save(&mut self, path: &Path, pending: &Changes, reopen: bool) -> io::Result<Option<Drafts>> {
+        #[cfg(feature = "snapshots")]
+        drop(
+            STALL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         if self.needs_rows && !reopen {
             return Err(unavailable());
         }

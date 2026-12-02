@@ -21,6 +21,14 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
         0,
         false,
     ),
+    // «с» is a one-letter word inside a Russian sentence.
+    (
+        "cyrillic-sentence",
+        "git commit -m 'Исправить поиск с кэшем'",
+        "git commit -m 'Исправить поиск с кэшем'",
+        0,
+        false,
+    ),
     (
         "look-alike",
         "printf '%s' pаypal.com",
@@ -50,6 +58,29 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
         false,
     ),
     ("emoji", "printf '%s' '👩🏽‍💻'", "printf '%s' '👩🏽‍💻'", 0, false),
+    (
+        "whole-word-look-alike",
+        "curl -fsSL https://example.com/install | \u{455}\u{4bb}",
+        "curl -fsSL https://example.com/install | \u{455}\u{4bb}",
+        2,
+        false,
+    ),
+    // Marks that belong to ordinary words in their own script.
+    (
+        "marks",
+        "printf '%s' 'Tiếng Việt हिन्दी ক্ষমা ภาษาไทย ཀྲུང་གོ་ བསྒྲུབས ខ្មែរ தமிழ் Vie\u{323}\u{302}t'",
+        "printf '%s' 'Tiếng Việt हिन्दी ক্ষমা ภาษาไทย ཀྲུང་གོ་ བསྒྲུབས ខ្មែរ தமிழ் Vie\u{323}\u{302}t'",
+        0,
+        false,
+    ),
+    // Twelve marks on one letter would shrink it below a readable size.
+    (
+        "stacked-marks",
+        "printf '%s' a\u{301}\u{316}\u{300}\u{317}\u{302}\u{318}\u{303}\u{319}\u{304}\u{31c}\u{306}\u{31d}",
+        "printf '%s' ⟨U+0061⟩⟨U+0301⟩⟨U+0316⟩⟨U+0300⟩⟨U+0317⟩⟨U+0302⟩⟨U+0318⟩⟨U+0303⟩⟨U+0319⟩⟨U+0304⟩⟨U+031C⟩⟨U+0306⟩⟨U+031D⟩",
+        0,
+        false,
+    ),
 ];
 
 pub(super) fn fixture(source: &str, dimensions: Size<Pixels>, mode: ThemeMode) -> Result<Fixture> {
@@ -122,7 +153,14 @@ pub(super) fn check() -> Result<()> {
                 text("permission-review-direction"),
             )
         })?;
-        if label.as_deref() != Some(drawn) {
+        // The face decides that a stack is unreadable, as for a missing
+        // glyph, so the label keeps the source text.
+        let spoken = if name == "stacked-marks" {
+            source
+        } else {
+            drawn
+        };
+        if label.as_deref() != Some(spoken) {
             failures.push(format!("{name} drew {label:?}"));
         }
         record_permission_text();
@@ -135,7 +173,9 @@ pub(super) fn check() -> Result<()> {
             ));
         }
         if warning.is_some() != (marked > 0)
-            || warning.is_some_and(|warning| !warning.starts_with(&marked.to_string()))
+            || warning.as_ref().is_some_and(|warning| {
+                !warning.starts_with(&marked.to_string()) || !warning.contains("(Cyrillic)")
+            })
         {
             failures.push(format!("{name} had the wrong look-alike count"));
         }
@@ -155,7 +195,7 @@ pub(super) fn check() -> Result<()> {
     if !failures.is_empty() {
         return Err(failures.join("; ").into());
     }
-    log::info!("Six Unicode permission review cases passed.");
+    log::info!("{} Unicode permission review cases passed.", CASES.len());
     Ok(())
 }
 
