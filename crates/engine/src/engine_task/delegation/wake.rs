@@ -91,6 +91,9 @@ impl EngineTask {
             }
             return Ok(None);
         }
+        if !manual && self.defer_automatic_wake(parent).await? {
+            return Ok(None);
+        }
         let id = WakeId(uuid::Uuid::new_v4().to_string());
         let (wake, text) = result_wake(&ledger, cohort, id);
         self.claim_wake(parent, ledger, wake, text, manual).await

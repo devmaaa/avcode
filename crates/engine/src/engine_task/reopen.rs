@@ -49,6 +49,19 @@ impl EngineTask {
         self.open_saved(thread, command).await
     }
 
+    pub(super) async fn passive_log(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<ThreadLogRecorder, crate::LogError> {
+        let last = self.store.last_seq(thread).await?;
+        Ok(ThreadLogRecorder::new(
+            thread.clone(),
+            self.store.clone(),
+            last,
+            self.events.clone(),
+        ))
+    }
+
     pub(super) async fn open_saved(
         &mut self,
         thread: &ThreadId,
@@ -57,6 +70,23 @@ impl EngineTask {
         if !needs_reopening(&command.action)? {
             return Ok(());
         }
+        if matches!(&command.action, ThreadAction::RecordSubtreeStop(_))
+            && self.store.is_durable()
+            && self.store.control_if_ready(thread).await?.is_none()
+            && let ThreadAction::RecordSubtreeStop(recorded) = command.action
+        {
+            let mut log = self.passive_log(thread).await?;
+            record_subtree_stop(&mut log, recorded).await;
+            return Ok(());
+        }
+        self.open_prepared(thread, command).await
+    }
+
+    async fn open_prepared(
+        &mut self,
+        thread: &ThreadId,
+        command: ThreadCommand,
+    ) -> Result<(), Rejection> {
         let record = self.store.thread(thread).await?;
         let (mut log, control, mut repaired) =
             ThreadLogRecorder::open(&record, self.store.clone(), self.events.clone())

@@ -2,23 +2,71 @@
 
 use avcode_events::{Seq, ThreadId};
 use avcode_storage::{ControlSummary, NativeOwner};
+use tokio::sync::oneshot;
 
 use crate::thread_log::LogError;
 
-use super::ThreadStore;
 use super::backend::Tables;
 use super::writer::retry_locked;
+use super::{ThreadStore, Work};
+
+pub(crate) enum PreparationProgress {
+    Ready,
+    More,
+    Locked,
+    Yielded,
+}
 
 impl ThreadStore {
+    /// Reads control facts for a recorder after the engine has prepared the thread.
     pub(crate) async fn prepare_control(&self, id: &ThreadId) -> Result<ControlSummary, LogError> {
+        self.control_if_ready(id)
+            .await?
+            .ok_or_else(|| LogError::new("the thread's control facts are still preparing"))
+    }
+
+    pub(crate) async fn control_if_ready(
+        &self,
+        id: &ThreadId,
+    ) -> Result<Option<ControlSummary>, LogError> {
         let id = id.clone();
         self.ask(move |backend| match &mut backend.tables {
-            Tables::Disk(store) => Ok(retry_locked(|| store.prepare_control(&id))?),
+            Tables::Disk(store) => Ok(retry_locked(|| store.control_summary(&id))?),
             Tables::Memory(memory) => {
                 let thread = memory.get_mut(&id)?;
                 thread.sync_control()?;
-                Ok(thread.control.summary.clone())
+                Ok(Some(thread.control.summary.clone()))
             }
+        })
+        .await
+    }
+
+    pub(crate) async fn prepare_slice(
+        &self,
+        id: &ThreadId,
+    ) -> Result<PreparationProgress, LogError> {
+        let id = id.clone();
+        let (ack, reply) = oneshot::channel();
+        let result = self
+            .send(Work::Preparation { thread: id, ack }, reply)
+            .await;
+        #[cfg(test)]
+        if matches!(result, Ok(PreparationProgress::More))
+            && let Some(pause) = self
+                .database_path
+                .as_deref()
+                .and_then(avcode_storage::read_counts::CountSlices::pause_after_slice)
+        {
+            tokio::time::sleep(pause).await;
+        }
+        result
+    }
+
+    pub(crate) async fn last_seq(&self, id: &ThreadId) -> Result<Option<Seq>, LogError> {
+        let id = id.clone();
+        self.ask(move |backend| match &backend.tables {
+            Tables::Disk(store) => Ok(retry_locked(|| store.last_seq(&id))?),
+            Tables::Memory(memory) => Ok(memory.get(&id)?.log.last_seq()),
         })
         .await
     }
@@ -113,16 +161,45 @@ impl ThreadStore {
     ) -> Result<Option<avcode_events::DelegationError>, LogError> {
         let id = parent.clone();
         let delegation = delegation.clone();
-        self.ask(move |backend| match &mut backend.tables {
-            Tables::Disk(store) => {
-                retry_locked(|| store.prepare_control(&id))?;
-                Ok(retry_locked(|| {
-                    store.delegation_refusal(&id, &delegation, after)
-                })?)
+        let lookup = self
+            .ask({
+                let id = id.clone();
+                let delegation = delegation.clone();
+                move |backend| match &backend.tables {
+                    Tables::Disk(store) if store.control_summary(&id)?.is_none() => Ok(None),
+                    Tables::Disk(store) => Ok(Some(retry_locked(|| {
+                        store.delegation_refusal(&id, &delegation, after)
+                    })?)),
+                    Tables::Memory(memory) => {
+                        Ok(Some(memory.get(&id)?.control.refusal(&delegation, after)))
+                    }
+                }
+            })
+            .await?;
+        if let Some(found) = lookup {
+            return Ok(found);
+        }
+        // Startup can reconcile an old receipt without preparing its whole
+        // thread. Only the suffix after the outstanding request matters.
+        let mut cursor = after;
+        let mut found = None;
+        loop {
+            let page = self.control_page(&id, cursor).await?;
+            if page.entries.is_empty() {
+                return Ok(found);
             }
-            Tables::Memory(memory) => Ok(memory.get(&id)?.control.refusal(&delegation, after)),
-        })
-        .await
+            for entry in page.entries {
+                cursor = entry.seq;
+                if let avcode_events::ThreadEvent::DelegationChanged {
+                    delegation: saved,
+                    state: avcode_events::DelegationState::Rejected { error },
+                } = entry.event
+                    && saved == delegation
+                {
+                    found = Some(error);
+                }
+            }
+        }
     }
 
     pub(crate) async fn control_page(

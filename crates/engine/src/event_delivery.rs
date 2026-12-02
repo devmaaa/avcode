@@ -86,6 +86,7 @@ fn kind(event: &EngineEvent) -> Kind {
         | EngineEvent::ThreadSummaryChanged { .. }
         | EngineEvent::ThreadDeleted { .. }
         | EngineEvent::ThreadSaveFailed { .. }
+        | EngineEvent::ThreadPreparation { .. }
         | EngineEvent::HarnessCatalogueChanged { .. }
         | EngineEvent::Unknown => Kind::Update,
         EngineEvent::ThreadList { .. } => Kind::List,

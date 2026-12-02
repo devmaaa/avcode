@@ -211,3 +211,6 @@ impl crate::Engine {
         )
     }
 }
+
+#[cfg(test)]
+mod preparation_checks;

@@ -17,6 +17,12 @@ mod rebind;
 
 impl EngineTask {
     pub(super) async fn handle(&mut self, incoming: Incoming) {
+        if let Some(incoming) = self.defer_while_preparing(incoming).await {
+            self.handle_ready(incoming).await;
+        }
+    }
+
+    pub(super) async fn handle_ready(&mut self, incoming: Incoming) {
         let requestless = incoming.command.request_id().is_none();
         self.dispatch_incoming(incoming).await;
         if requestless {
@@ -320,6 +326,12 @@ impl EngineTask {
                 .await;
             return;
         };
+        if self.preparation.active()
+            && let Some(reader) = &self.preparation.reader
+            && reader.replay(&thread, after, range, request).await.is_ok()
+        {
+            return;
+        }
         if let Err(error) = self.store.replay_page(&thread, after, range, request).await {
             self.reject(Some(thread), request, error.into()).await;
         }
@@ -408,6 +420,7 @@ impl EngineTask {
         }
         self.report_stop(Some(thread.clone()), request, answer)
             .await;
+        self.cancel_preparing_prompt(&thread).await;
         if let StopAnswer::Accepted {
             cohort: Some(cohort),
         } = answer
@@ -483,6 +496,8 @@ impl EngineTask {
                 Rejection(error.kind, format!("could not list threads: {error}")),
             )
             .await;
+        } else if self.preparation.has_notice() {
+            self.publish_preparations().await;
         }
     }
 
@@ -492,6 +507,7 @@ impl EngineTask {
         let subtree = self.store.subtree(thread).await?;
         self.fence(&subtree).await;
         for deleted in self.store.delete(thread).await? {
+            self.discard_preparation(&deleted).await;
             self.threads.remove(&deleted);
             self.archived.remove(&deleted);
             self.modes.remove(&deleted);

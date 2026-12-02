@@ -8,6 +8,7 @@ mod memory_recovery;
 pub(crate) mod opening;
 #[cfg(test)]
 mod permission_tests;
+mod replay_reader;
 mod updates;
 mod writer;
 
@@ -24,7 +25,9 @@ use crate::thread_log::{LogError, LogStore};
 use crate::turn_stop::TurnEndCommit;
 
 use self::backend::Backend;
-pub(crate) use self::writer::StorageThread;
+pub(crate) use self::control::PreparationProgress;
+pub(crate) use self::replay_reader::ReplayReader;
+pub(crate) use self::writer::{PREPARATION_HEAD_START, StorageThread};
 
 const QUEUE_CAPACITY: usize = 64;
 pub(crate) const MAX_APPEND_BATCH: usize = 64;
@@ -39,12 +42,14 @@ pub(crate) enum StorageConfig {
 pub(crate) struct ThreadStore {
     sender: mpsc::Sender<Work>,
     durable: bool,
+    database_path: Option<PathBuf>,
     permission_io: Arc<Semaphore>,
 }
 
 #[derive(Default)]
 pub(crate) struct SavedThreads {
     pub(crate) ids: Vec<ThreadId>,
+    database_path: Option<PathBuf>,
     pub(crate) archived: HashSet<ThreadId>,
     pub(crate) process_journal: Option<crate::harness_process::ProcessJournal>,
     pub(crate) kept_upgrade_copy: Option<PathBuf>,
@@ -52,6 +57,10 @@ pub(crate) struct SavedThreads {
 
 enum Work {
     Operation(Box<dyn FnOnce(&mut Backend) + Send>),
+    Preparation {
+        thread: ThreadId,
+        ack: oneshot::Sender<Result<PreparationProgress, LogError>>,
+    },
     Append(Append),
     Shutdown,
 }
@@ -87,6 +96,7 @@ impl ThreadStore {
             Self {
                 sender,
                 durable,
+                database_path: ids.database_path.clone(),
                 permission_io: Arc::new(Semaphore::new(1)),
             },
             ids,
@@ -330,6 +340,17 @@ impl ThreadStore {
             reply,
         )
         .await
+    }
+
+    pub(crate) fn replay_reader(&self, events: EventSender) -> Option<ReplayReader> {
+        let path = self.database_path.as_ref()?.clone();
+        match ReplayReader::start(path, events) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                log::warn!("could not start the replay reader: {error}");
+                None
+            }
+        }
     }
 
     pub(crate) async fn replay_page(

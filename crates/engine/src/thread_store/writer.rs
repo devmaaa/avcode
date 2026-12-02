@@ -1,5 +1,7 @@
 //! The SQLite connection and its bounded work queue.
 
+#[cfg(test)]
+mod control_parity;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
@@ -11,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use avcode_events::ThreadActivity;
+use avcode_events::{ThreadActivity, ThreadId};
 use avcode_storage::{StorageError, Store, ThreadRecord};
 use tokio::sync::mpsc;
 
@@ -21,7 +23,10 @@ use crate::thread_log::LogError;
 
 use super::backend::{Backend, MemoryThreads, Tables};
 use super::opening::{DataFolderLease, DatabaseOpenError, StorageUpgradeNotice, lock_database};
-use super::{Append, MAX_APPEND_BATCH, SavedThreads, StorageConfig, Work};
+use super::{Append, MAX_APPEND_BATCH, PreparationProgress, SavedThreads, StorageConfig, Work};
+
+pub(crate) const PREPARATION_HEAD_START: Duration = Duration::from_millis(2);
+const MAX_PREPARATION_HEAD_STARTS: u8 = 8;
 
 #[derive(Debug)]
 pub(crate) struct StorageThread {
@@ -113,6 +118,7 @@ fn open(
     let (backend, mut ids) = load(&resolved, events, &journal, notice)
         .map_err(|error| DatabaseOpenError::storage(&path, error))?;
     journal.clear();
+    ids.database_path = Some(resolved);
     ids.process_journal = Some(journal);
     Ok((backend, ids, Some(lock)))
 }
@@ -165,6 +171,7 @@ fn load(
         Backend::new(Tables::Disk(store), events),
         SavedThreads {
             ids,
+            database_path: None,
             archived,
             process_journal: None,
             kept_upgrade_copy,
@@ -193,6 +200,7 @@ fn restart_notice(journal: &ProcessJournal, record: &ThreadRecord) -> Option<&'s
 
 fn run(mut backend: Backend, mut inbox: mpsc::Receiver<Work>, stopping: &AtomicBool) {
     let mut deferred = None;
+    let mut preparation = PreparationWriter::default();
     loop {
         if stopping.load(Ordering::Acquire) {
             inbox.close();
@@ -201,12 +209,75 @@ fn run(mut backend: Backend, mut inbox: mpsc::Receiver<Work>, stopping: &AtomicB
             break;
         };
         match work {
-            Work::Operation(run) => run(&mut backend),
+            Work::Operation(run) => {
+                run(&mut backend);
+                preparation.foreground_finished = Some(Instant::now());
+            }
+            Work::Preparation { thread, ack } => {
+                if !stopping.load(Ordering::Acquire) && !ack.is_closed() {
+                    let _ = ack.send(preparation.slice(&mut backend.tables, thread));
+                }
+            }
             Work::Append(first) => {
                 let batch = collect_batch(first, &mut inbox, &mut deferred);
                 commit(&mut backend, batch);
+                preparation.foreground_finished = Some(Instant::now());
             }
             Work::Shutdown => inbox.close(),
+        }
+    }
+    preparation.close(&backend.tables);
+}
+
+#[derive(Default)]
+struct PreparationWriter {
+    foreground_finished: Option<Instant>,
+    head_starts: u8,
+    unfinished: std::collections::HashSet<ThreadId>,
+}
+
+impl PreparationWriter {
+    fn slice(
+        &mut self,
+        tables: &mut Tables,
+        thread: ThreadId,
+    ) -> Result<PreparationProgress, LogError> {
+        let Tables::Disk(store) = tables else {
+            return Ok(PreparationProgress::Ready);
+        };
+        // Let a foreground transaction's caller submit its next operation.
+        // Cap the number of head starts so sustained traffic also makes room
+        // for preparation.
+        if self.head_starts < MAX_PREPARATION_HEAD_STARTS
+            && self
+                .foreground_finished
+                .take()
+                .is_some_and(|when| when.elapsed() < PREPARATION_HEAD_START)
+        {
+            self.head_starts += 1;
+            return Ok(PreparationProgress::Yielded);
+        }
+        self.head_starts = 0;
+        match store.prepare_control_slice(&thread) {
+            Ok(Some(_)) => {
+                self.unfinished.remove(&thread);
+                Ok(PreparationProgress::Ready)
+            }
+            Ok(None) => {
+                self.unfinished.insert(thread);
+                Ok(PreparationProgress::More)
+            }
+            Err(StorageError::Locked(_)) => Ok(PreparationProgress::Locked),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn close(&self, tables: &Tables) {
+        if !self.unfinished.is_empty()
+            && let Tables::Disk(store) = tables
+            && let Err(error) = store.retain_preparation_wal_on_close()
+        {
+            log::warn!("could not retain the preparation WAL on close: {error}");
         }
     }
 }

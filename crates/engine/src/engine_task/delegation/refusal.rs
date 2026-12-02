@@ -58,15 +58,21 @@ impl EngineTask {
                 return;
             }
         }
-        let Ok(record) = self.store.thread(thread).await else {
-            return;
-        };
-        if let Ok((mut log, _, _)) =
-            ThreadLogRecorder::open(&record, self.store.clone(), self.events.clone()).await
+        if let Ok(mut log) = self.refusal_log(thread).await
             && let Err(error) = log.record(event).await
         {
             log.save_failed(&error).await;
         }
+    }
+
+    async fn refusal_log(&self, thread: &ThreadId) -> Result<ThreadLogRecorder, crate::LogError> {
+        if self.store.control_if_ready(thread).await?.is_none() {
+            return self.passive_log(thread).await;
+        }
+        let record = self.store.thread(thread).await?;
+        let (log, _, _) =
+            ThreadLogRecorder::open(&record, self.store.clone(), self.events.clone()).await?;
+        Ok(log)
     }
 
     /// The error for a launch whose permission request was refused: by the

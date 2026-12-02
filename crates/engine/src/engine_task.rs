@@ -4,6 +4,7 @@
 mod catalogues;
 mod commands;
 mod delegation;
+mod preparation;
 mod reopen;
 mod run;
 mod session;
@@ -46,6 +47,7 @@ pub(crate) struct EngineTask {
     threads: HashMap<ThreadId, Option<mpsc::UnboundedSender<ThreadCommand>>>,
     archived: HashSet<ThreadId>,
     modes: ModeIndex,
+    preparation: preparation::Preparations,
     delegation: Supervisor,
     tool_server: crate::tool_server::ServerSlot,
     catalogues: Catalogues,
@@ -84,6 +86,7 @@ impl EngineTask {
             threads: saved.ids.into_iter().map(|id| (id, None)).collect(),
             archived: saved.archived,
             modes: ModeIndex::default(),
+            preparation: preparation::Preparations::default(),
             delegation: Supervisor::new(),
             tool_server,
         }
