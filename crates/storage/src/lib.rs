@@ -4,6 +4,7 @@
 //! successful write means SQLite committed it. Open separate stores at the
 //! same path to read and write from different threads of execution.
 
+mod catalogues;
 mod delegation;
 mod error;
 mod management;
@@ -36,7 +37,7 @@ pub use replay::{
 };
 pub use thread_title::UNTITLED;
 pub use threads::ThreadRecord;
-pub use tool_payload::{TOOL_INLINE_BYTES, bound_tool_payload};
+pub use tool_payload::{TOOL_INLINE_BYTES, ToolReview, bounded_tool_review, preview_tool_entry};
 
 #[derive(Debug)]
 pub struct Store {

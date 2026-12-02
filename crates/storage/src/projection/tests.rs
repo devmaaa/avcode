@@ -41,6 +41,7 @@ fn projects_turn_boundaries_and_permission_transitions() {
         by: PermissionResolver::Person,
     };
     let end = |reason| ThreadEvent::TurnEnd {
+        failure: None,
         stop_origin: None,
         reason,
         detail: None,
@@ -119,4 +120,158 @@ fn projects_turn_boundaries_and_permission_transitions() {
             assert_eq!(result.title, "Check this");
         }
     }
+}
+
+#[test]
+fn projects_the_model_choice_and_the_reported_model_and_level() {
+    use avcode_events::ModelChoice;
+
+    let mut record = empty_thread();
+    let choice = ModelChoice {
+        model: Some("large".into()),
+        reasoning_level: Some("high".into()),
+    };
+    for (seq, event, changed) in [
+        (
+            1,
+            ThreadEvent::ModelChoiceChanged {
+                choice: choice.clone(),
+            },
+            true,
+        ),
+        (
+            2,
+            ThreadEvent::ModelChoiceChanged {
+                choice: choice.clone(),
+            },
+            false,
+        ),
+        (
+            3,
+            ThreadEvent::ThreadModelReported {
+                model: "large-2".into(),
+            },
+            true,
+        ),
+        (
+            4,
+            ThreadEvent::ReasoningLevelReported {
+                level: "high".into(),
+            },
+            true,
+        ),
+        (
+            5,
+            ThreadEvent::ReasoningLevelReported {
+                level: "high".into(),
+            },
+            false,
+        ),
+    ] {
+        assert!(affects_summary(&event));
+        let entry = ThreadLogEntry {
+            seq: Seq(seq),
+            time_ms: seq,
+            event,
+        };
+        assert_eq!(project(&mut record, &entry, None, false), changed, "{seq}");
+    }
+    let summary = record.summary();
+    assert_eq!(summary.model_choice, choice);
+    assert_eq!(summary.model.as_deref(), Some("large-2"));
+    assert_eq!(summary.reasoning_level.as_deref(), Some("high"));
+}
+
+#[test]
+fn stalled_activity_projects_only_inside_a_running_turn() {
+    use ThreadActivity::{Idle, Running, Stalled};
+    let mut record = empty_thread();
+    for (index, (event, expected)) in [
+        (ThreadEvent::TurnProgress { stalled: true }, Idle),
+        (
+            ThreadEvent::UserMessage {
+                text: "Start".into(),
+            },
+            Running,
+        ),
+        (ThreadEvent::TurnProgress { stalled: true }, Stalled),
+        (ThreadEvent::TurnProgress { stalled: false }, Running),
+        (ThreadEvent::TurnProgress { stalled: true }, Stalled),
+        (
+            ThreadEvent::TurnEnd {
+                reason: StopReason::Completed,
+                detail: None,
+                failure: None,
+                stop_origin: None,
+            },
+            Idle,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = ThreadLogEntry {
+            seq: Seq(index as u64 + 1),
+            time_ms: 2,
+            event,
+        };
+        project(&mut record, &entry, None, false);
+        assert_eq!(record.summary().activity, expected);
+    }
+}
+
+#[test]
+fn keeps_how_the_last_turn_ended_and_clears_it_when_a_turn_begins() {
+    use avcode_events::{StopOrigin, StopReason, TurnEnding};
+    let mut record = empty_thread();
+    let at = |seq, event| ThreadLogEntry {
+        seq: Seq(seq),
+        time_ms: seq,
+        event,
+    };
+    let end = |reason, detail: Option<&str>, stop_origin| ThreadEvent::TurnEnd {
+        reason,
+        failure: None,
+        detail: detail.map(str::to_owned),
+        stop_origin,
+    };
+    let user = || ThreadEvent::UserMessage {
+        text: "Check".into(),
+    };
+    let apply = |record: &mut ThreadRecord, entry: &ThreadLogEntry| {
+        project(record, entry, None, false);
+    };
+    apply(&mut record, &at(1, user()));
+    assert_eq!(record.projection.last_turn_end, None);
+    apply(
+        &mut record,
+        &at(
+            2,
+            end(StopReason::Cancelled, None, Some(StopOrigin::SubtreeStop)),
+        ),
+    );
+    let kept = Some(TurnEnding {
+        reason: StopReason::Cancelled,
+        origin: Some(StopOrigin::SubtreeStop),
+    });
+    assert_eq!(record.projection.last_turn_end, kept);
+    assert_eq!(record.summary().last_turn_end, kept);
+    apply(&mut record, &at(3, user()));
+    assert_eq!(record.projection.last_turn_end, None, "a new turn runs");
+    // Older logs wrote the engine's repair as a cancellation.
+    apply(
+        &mut record,
+        &at(
+            4,
+            end(
+                StopReason::Cancelled,
+                Some("The previous turn was interrupted before it could finish."),
+                None,
+            ),
+        ),
+    );
+    assert_eq!(
+        record.projection.last_turn_end.map(|end| end.reason),
+        Some(StopReason::Interrupted)
+    );
 }

@@ -63,6 +63,20 @@ impl Store {
         Ok(())
     }
 
+    /// Commits a batch and returns the changed previews in input order.
+    pub fn append_batch_with_previews(
+        &mut self,
+        entries: &[(&ThreadId, &ThreadLogEntry)],
+    ) -> Result<Vec<Option<ThreadLogEntry>>, StorageError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut previews = Vec::with_capacity(entries.len());
+        write_entries(&transaction, entries, |preview| previews.push(preview))?;
+        transaction.commit()?;
+        Ok(previews)
+    }
+
     /// Returns all entries after a sequence number, or from the start for `None`.
     pub fn read_after(
         &self,
@@ -102,14 +116,14 @@ pub(super) fn decode_entry(row: &Row<'_>) -> Result<ThreadLogEntry, StorageError
         }
         _ => ThreadEvent::LogEntryUnreadable,
     };
-    let event = match crate::bound_tool_payload(&event) {
-        std::borrow::Cow::Owned(bounded) => bounded,
-        std::borrow::Cow::Borrowed(_) => event,
-    };
-    Ok(ThreadLogEntry {
+    let entry = ThreadLogEntry {
         seq: Seq(unsigned_integer(0, row.get(0)?)?),
         time_ms: unsigned_integer(1, row.get(1)?)?,
         event,
+    };
+    Ok(match crate::preview_tool_entry(&entry) {
+        std::borrow::Cow::Owned(preview) => preview,
+        std::borrow::Cow::Borrowed(_) => entry,
     })
 }
 
@@ -117,8 +131,21 @@ pub(crate) fn append_entries(
     transaction: &Transaction<'_>,
     entries: &[(&ThreadId, &ThreadLogEntry)],
 ) -> Result<(), StorageError> {
+    write_entries(transaction, entries, |_| {})
+}
+
+fn write_entries(
+    transaction: &Transaction<'_>,
+    entries: &[(&ThreadId, &ThreadLogEntry)],
+    mut collect_preview: impl FnMut(Option<ThreadLogEntry>),
+) -> Result<(), StorageError> {
     for (index, &(thread, entry)) in entries.iter().enumerate() {
-        EncodedEntry::new(thread, entry)?.insert(transaction)?;
+        let (preview, original) = crate::tool_payload::prepare_tool_entry(entry);
+        EncodedEntry::new(thread, preview.as_ref().unwrap_or(entry))?.insert(transaction)?;
+        if let Some(original) = original {
+            crate::tool_payload::retain_original(transaction, thread, entry.seq, &original)?;
+        }
+        collect_preview(preview);
         if affects_summary(&entry.event) {
             let next = entries
                 .get(index + 1)
@@ -317,7 +344,7 @@ impl<'a> EncodedEntry<'a> {
             thread,
             seq: entry.seq,
             time: sqlite_integer("time_ms", entry.time_ms)?,
-            json: serde_json::to_string(&crate::bound_tool_payload(&entry.event))?,
+            json: serde_json::to_string(&entry.event)?,
         })
     }
 

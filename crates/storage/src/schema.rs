@@ -18,8 +18,15 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (7, include_str!("schema/007_used_thread_ids.sql")),
     (8, include_str!("schema/008_pending_questions.sql")),
     (9, include_str!("schema/009_active_tools.sql")),
+    (
+        10,
+        include_str!("schema/010_model_choice_and_catalogues.sql"),
+    ),
+    (11, include_str!("schema/011_tool_payloads.sql")),
+    (12, include_str!("schema/012_last_turn_end.sql")),
+    (13, include_str!("schema/013_fill_last_turn_end.sql")),
 ];
-const CURRENT_VERSION: i32 = 9;
+const CURRENT_VERSION: i32 = 13;
 
 #[cfg(test)]
 mod tests;
@@ -80,7 +87,15 @@ fn migrate_transaction(transaction: &Transaction<'_>) -> Result<(), StorageError
     crate::replay::validate_schema(transaction)
         .map_err(StorageError::from)
         .map_err(schema_error)?;
+    transaction
+        .prepare("SELECT thread_id, seq, event_json FROM tool_payloads LIMIT 0")
+        .map_err(StorageError::from)
+        .map_err(schema_error)?;
     crate::threads::list_records(transaction).map_err(schema_error)?;
+    transaction
+        .prepare("SELECT key_json, catalogue_json FROM harness_catalogues LIMIT 0")
+        .map_err(StorageError::from)
+        .map_err(schema_error)?;
     transaction
         .prepare("SELECT id FROM used_thread_ids LIMIT 0")
         .map_err(StorageError::from)

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use avcode_events::{
     ReplayGap, ReplayPage, Seq, ThreadEvent, ThreadId, ThreadLogEntry, ThreadLogPage,
 };
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Transaction, params, types::ValueRef};
 
 use crate::error::unsigned_integer;
 use crate::thread_log::decode_entry;
@@ -17,6 +17,9 @@ pub const MAX_REPLAY_ENTRY_BYTES: u64 = 256 * 1024;
 pub const MAX_REPLAY_PAGE_BYTES: u64 = 1024 * 1024;
 // Each gap takes at most 64 bytes in JSON. The other metadata is at most
 // three cursors, keys and punctuation.
+// A JSON control character can expand to six bytes. Preserve the opening
+// sequence and the complete prompt together, including its event envelope.
+const MAX_OPENING_ENTRY_BYTES: u64 = 6 * avcode_events::MAX_PROMPT_BYTES as u64 + 256;
 const PAGE_METADATA_BYTES: u64 = 64 * (MAX_REPLAY_ENTRIES as u64 + 1) + 256;
 
 // The predicates match the partial indexes in migration 006 so turn
@@ -34,7 +37,14 @@ const BOUNDARIES: &str = "SELECT
      ELSE 0 END ORDER BY seq DESC LIMIT 1)";
 
 const PAGE: &str = "SELECT seq, time_ms,
-    CASE WHEN octet_length(event_json) <= ?5 THEN event_json END,
+    CASE
+      WHEN octet_length(event_json) <= ?5 THEN event_json
+      WHEN octet_length(event_json) <= ?7 AND json_valid(event_json) THEN
+        CASE
+          WHEN json_extract(event_json, '$.type') IN ('tool_call', 'tool_call_update', 'native_subagent_entry') THEN event_json
+          WHEN octet_length(event_json) <= ?6 AND json_extract(event_json, '$.type') IN ('user_message', 'engine_message') THEN event_json
+        END
+    END,
     octet_length(event_json) FROM thread_log
     WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT ?4";
 
@@ -72,6 +82,8 @@ fn read_page(
         page.through.0 as i64,
         (page.limit + 1) as i64,
         MAX_REPLAY_ENTRY_BYTES as i64,
+        MAX_OPENING_ENTRY_BYTES as i64,
+        crate::tool_payload::REVIEW_BYTES,
     ])?;
     let mut bytes_decoded = 0;
     while let Some(row) = rows.next()? {
@@ -80,7 +92,7 @@ fn read_page(
             break;
         }
         let bytes = unsigned_integer(3, row.get(3)?)?;
-        let entry = if bytes > MAX_REPLAY_ENTRY_BYTES {
+        let entry = if matches!(row.get_ref(2)?, ValueRef::Null) && bytes > MAX_REPLAY_ENTRY_BYTES {
             ThreadLogEntry {
                 seq: Seq(unsigned_integer(0, row.get(0)?)?),
                 time_ms: unsigned_integer(1, row.get(1)?)?,
@@ -90,7 +102,7 @@ fn read_page(
             }
         } else {
             bytes_decoded += bytes;
-            if bytes_decoded > MAX_REPLAY_PAGE_BYTES {
+            if bytes_decoded > MAX_REPLAY_PAGE_BYTES && !page.entries.is_empty() {
                 page.has_older = true;
                 break;
             }
@@ -141,7 +153,7 @@ pub fn page_from_entries(
         .rev()
         .take_while(|entry| entry.seq > after.unwrap_or(Seq(0)))
     {
-        if !page.push(Cow::Borrowed(entry)) {
+        if !page.push(crate::preview_tool_entry(entry)) {
             break;
         }
     }
@@ -201,7 +213,13 @@ impl ReplayWindow {
             return false;
         }
         let size = json_size(entry.as_ref());
-        let (entry, size) = if size > MAX_REPLAY_ENTRY_BYTES {
+        let opening = entry.event.opens_turn();
+        let entry_budget = if opening {
+            MAX_OPENING_ENTRY_BYTES
+        } else {
+            MAX_REPLAY_ENTRY_BYTES
+        };
+        let (entry, size) = if size > entry_budget {
             let marker = ThreadLogEntry {
                 seq: entry.seq,
                 time_ms: entry.time_ms,
@@ -215,7 +233,12 @@ impl ReplayWindow {
             (entry, size)
         };
         // Count the comma and reserve room for bounded page metadata.
-        if self.bytes + size + 1 + PAGE_METADATA_BYTES > MAX_REPLAY_PAGE_BYTES {
+        let budget = if opening && self.entries.is_empty() {
+            MAX_REPLAY_PAGE_BYTES.max(MAX_OPENING_ENTRY_BYTES + 1 + PAGE_METADATA_BYTES)
+        } else {
+            MAX_REPLAY_PAGE_BYTES
+        };
+        if self.bytes + size + 1 + PAGE_METADATA_BYTES > budget {
             self.has_older = true;
             return false;
         }

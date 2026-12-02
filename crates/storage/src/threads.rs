@@ -32,7 +32,8 @@ const THREAD_COLUMNS: &str = "id, parent_id, driver_json, harness_session_id, ti
                              unread, pinned, archived, title_is_manual, derived_title,
                              turn_started_at_ms, turn_started_seq, last_attention_seq,
                              read_through_seq, summary_updated_at_ms, delegations_json,
-                             delegated_harness_json, pending_questions_json, active_tools_json";
+                             delegated_harness_json, pending_questions_json, active_tools_json,
+                             reasoning_level, model_choice_json, last_turn_end_json";
 
 impl ThreadRecord {
     pub fn summary(&self) -> ThreadSummary {
@@ -41,6 +42,9 @@ impl ThreadRecord {
             info: self.info.clone(),
             title: self.title.clone(),
             model: self.model.clone(),
+            reasoning_level: state.reasoning_level.clone(),
+            model_choice: state.model_choice.clone(),
+            last_turn_end: state.last_turn_end,
             working_directory: self.working_directory.clone(),
             permission_mode: self.permission_mode,
             created_at_ms: self.created_at_ms,
@@ -302,7 +306,8 @@ pub(crate) fn write_projection(
          title_is_manual = ?9, derived_title = ?10, turn_started_at_ms = ?11,
          turn_started_seq = ?12, last_attention_seq = ?13, read_through_seq = ?14,
          summary_updated_at_ms = ?15, model = ?16, delegated_harness_json = ?17,
-         pending_questions_json = ?18, active_tools_json = ?19 WHERE id = ?1",
+         pending_questions_json = ?18, active_tools_json = ?19, reasoning_level = ?20,
+         model_choice_json = ?21, last_turn_end_json = ?22 WHERE id = ?1",
         )?
         .execute(params![
             record.info.id.as_str(),
@@ -331,6 +336,15 @@ pub(crate) fn write_projection(
                 .transpose()?,
             serde_json::to_string(&state.pending_questions)?,
             serde_json::to_string(&state.active_tools)?,
+            state.reasoning_level,
+            (!state.model_choice.is_harness_default())
+                .then(|| serde_json::to_string(&state.model_choice))
+                .transpose()?,
+            state
+                .last_turn_end
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
         ])?;
     Ok(())
 }
@@ -374,7 +388,10 @@ fn read_thread(
             updated_at_ms: read_optional_integer(row, 21)?,
             pending_questions: json.read(row, 24)?.unwrap_or_default(),
             active_tools: json.read(row, 25)?.unwrap_or_default(),
-            activity_order: unsigned_integer(26, row.get(26)?)?,
+            activity_order: unsigned_integer(29, row.get(29)?)?,
+            reasoning_level: row.get(26)?,
+            model_choice: json.read(row, 27)?.unwrap_or_default(),
+            last_turn_end: json.read(row, 28)?,
             delegations: json.read(row, 22)?,
             delegated_harness: json.read(row, 23)?,
         },

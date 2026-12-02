@@ -1,8 +1,9 @@
 //! The listing state derived from a thread log and the person's commands.
 
 use avcode_events::{
-    DelegationOverview, EngineMessageSource, Harness, NativeSubagentItem, PendingPermissionSummary,
-    Seq, StopReason, ThreadActivity, ThreadEvent, ThreadLogEntry, ToolCallId,
+    DelegationOverview, DelegationSelection, EngineMessageSource, Harness, ModelChoice,
+    NativeSubagentItem, PendingPermissionSummary, Seq, StopOrigin, StopReason, ThreadActivity,
+    ThreadEvent, ThreadLogEntry, ToolCallId, TurnEnding,
 };
 
 use crate::{
@@ -37,6 +38,12 @@ pub struct ThreadProjection {
     pub turn_started_seq: Option<Seq>,
     pub activity_order: u64,
     pub(crate) active_tools: Vec<ActiveTool>,
+    /// The reasoning level the harness last reported in use.
+    pub reasoning_level: Option<String>,
+    /// The person's model choice, as last recorded in the log.
+    pub model_choice: ModelChoice,
+    /// How the last turn ended; cleared when a turn begins.
+    pub last_turn_end: Option<TurnEnding>,
 }
 
 impl ThreadProjection {
@@ -51,6 +58,7 @@ impl ThreadProjection {
         matches!(
             self.activity,
             ThreadActivity::Running
+                | ThreadActivity::Stalled
                 | ThreadActivity::WaitingForPermission
                 | ThreadActivity::WaitingForQuestion
         )
@@ -58,11 +66,40 @@ impl ThreadProjection {
 
     fn begin(&mut self, entry: &ThreadLogEntry) {
         self.activity = ThreadActivity::Running;
+        self.last_turn_end = None;
         self.turn_started_at_ms = Some(entry.time_ms);
         self.turn_started_seq = Some(entry.seq);
         self.pending_permissions.clear();
         self.active_tools.clear();
         self.pending_questions.clear();
+    }
+
+    fn end(
+        &mut self,
+        seq: Seq,
+        reason: StopReason,
+        (detail, origin): (Option<&str>, Option<StopOrigin>),
+    ) {
+        // Older logs wrote the engine's repair as a cancellation.
+        let reason = if reason.is_interrupted(detail) {
+            StopReason::Interrupted
+        } else {
+            reason
+        };
+        self.last_turn_end = Some(TurnEnding { reason, origin });
+        self.activity = if reason == StopReason::Interrupted {
+            ThreadActivity::Interrupted
+        } else if reason == StopReason::Failed {
+            ThreadActivity::Failed
+        } else {
+            ThreadActivity::Idle
+        };
+        self.turn_started_at_ms = None;
+        self.turn_started_seq = None;
+        self.active_tools.clear();
+        self.pending_permissions.clear();
+        self.pending_questions.clear();
+        self.attention(seq);
     }
 
     fn attention(&mut self, seq: Seq) {
@@ -83,8 +120,11 @@ pub fn affects_summary(event: &ThreadEvent) -> bool {
             | ThreadEvent::QuestionRequested { .. }
             | ThreadEvent::QuestionResolved { .. }
             | ThreadEvent::TurnEnd { .. }
+            | ThreadEvent::TurnProgress { .. }
             | ThreadEvent::PermissionModeChanged { .. }
             | ThreadEvent::ThreadModelReported { .. }
+            | ThreadEvent::ReasoningLevelReported { .. }
+            | ThreadEvent::ModelChoiceChanged { .. }
             | ThreadEvent::WorkingFolderRebound { .. }
     ) || title_of_tool(event).is_some()
         || active_tools::changes_status(event)
@@ -132,17 +172,9 @@ pub fn project(
         }
         ThreadEvent::EngineMessage { text, source } => {
             if let EngineMessageSource::DelegatedAssignment { selection, .. } = source {
-                state.delegated_harness = Some(selection.harness);
-                record.model = Some(selection.model.clone());
-                if state.derived_title.is_none() {
-                    state.derived_title = Some(record.title.clone());
-                }
-                if record.title == UNTITLED {
-                    record.title = derive_title(text);
-                    state.derived_title = Some(record.title.clone());
-                }
+                project_assignment(record, selection, text);
             }
-            state.begin(entry);
+            record.projection.begin(entry);
         }
         ThreadEvent::DelegationChanged {
             state: avcode_events::DelegationState::Settled { .. },
@@ -181,24 +213,32 @@ pub fn project(
             }
             state.update_waiting_activity();
         }
-        ThreadEvent::TurnEnd { reason, detail, .. } => {
-            state.activity = if reason.is_interrupted(detail.as_deref()) {
-                ThreadActivity::Interrupted
-            } else if *reason == StopReason::Failed {
-                ThreadActivity::Failed
+        ThreadEvent::TurnProgress { stalled } => {
+            let (from, to) = if *stalled {
+                (ThreadActivity::Running, ThreadActivity::Stalled)
             } else {
-                ThreadActivity::Idle
+                (ThreadActivity::Stalled, ThreadActivity::Running)
             };
-            state.turn_started_at_ms = None;
-            state.turn_started_seq = None;
-            state.active_tools.clear();
-            state.pending_permissions.clear();
-            state.pending_questions.clear();
-            state.attention(entry.seq);
+            if state.activity != from {
+                return false;
+            }
+            state.activity = to;
+        }
+        ThreadEvent::TurnEnd {
+            reason,
+            detail,
+            stop_origin,
+            ..
+        } => {
+            state.end(entry.seq, *reason, (detail.as_deref(), *stop_origin));
         }
         ThreadEvent::PermissionModeChanged { effective, .. } => record.permission_mode = *effective,
-        ThreadEvent::ThreadModelReported { model } if record.model.as_ref() != Some(model) => {
-            record.model = Some(model.clone());
+        ThreadEvent::ThreadModelReported { .. }
+        | ThreadEvent::ReasoningLevelReported { .. }
+        | ThreadEvent::ModelChoiceChanged { .. } => {
+            if !project_model(record, &entry.event) {
+                return false;
+            }
         }
         ThreadEvent::WorkingFolderRebound { working_directory } => {
             record.working_directory = Some(working_directory.clone());
@@ -215,6 +255,46 @@ pub fn project(
         }
     }
     touch_summary(record, entry.time_ms);
+    true
+}
+
+/// A delegated thread lists under its assignment and the selected harness and
+/// model, which is also its model choice.
+fn project_assignment(record: &mut ThreadRecord, selection: &DelegationSelection, text: &str) {
+    let state = &mut record.projection;
+    state.delegated_harness = Some(selection.harness);
+    record.model = Some(selection.model.clone());
+    state.model_choice = ModelChoice {
+        model: record.model.clone(),
+        reasoning_level: None,
+    };
+    if state.derived_title.is_none() {
+        state.derived_title = Some(record.title.clone());
+    }
+    if record.title == UNTITLED {
+        record.title = derive_title(text);
+        state.derived_title = Some(record.title.clone());
+    }
+}
+
+/// Applies a reported model or level, or the person's choice. Returns
+/// whether the listing changed.
+fn project_model(record: &mut ThreadRecord, event: &ThreadEvent) -> bool {
+    let state = &mut record.projection;
+    match event {
+        ThreadEvent::ThreadModelReported { model } if record.model.as_ref() != Some(model) => {
+            record.model = Some(model.clone());
+        }
+        ThreadEvent::ReasoningLevelReported { level }
+            if state.reasoning_level.as_ref() != Some(level) =>
+        {
+            state.reasoning_level = Some(level.clone());
+        }
+        ThreadEvent::ModelChoiceChanged { choice } if state.model_choice != *choice => {
+            state.model_choice = choice.clone();
+        }
+        _ => return false,
+    }
     true
 }
 

@@ -42,6 +42,47 @@ fn a_full_database_does_not_advance_the_log_or_activity_time() {
     assert_eq!(store.read_after(id, None).unwrap(), vec![entry]);
 }
 
+#[test]
+fn the_model_choice_and_reported_level_survive_reopening() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("threads.db");
+    let mut store = Store::open(&path).unwrap();
+    let thread = thread_record("thread");
+    let id = thread.info.id.clone();
+    store.create_thread(&thread).unwrap();
+    let choice = avcode_events::ModelChoice {
+        model: Some("large".into()),
+        reasoning_level: Some("max".into()),
+    };
+    for (seq, event) in [
+        ThreadEvent::ModelChoiceChanged {
+            choice: choice.clone(),
+        },
+        ThreadEvent::ReasoningLevelReported {
+            level: "max".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = Seq(u64::try_from(seq).unwrap() + 1);
+        store
+            .append(
+                &id,
+                &ThreadLogEntry {
+                    seq,
+                    time_ms: 2,
+                    event,
+                },
+            )
+            .unwrap();
+    }
+    drop(store);
+    let record = Store::open(&path).unwrap().thread(&id).unwrap().unwrap();
+    assert_eq!(record.projection.model_choice, choice);
+    assert_eq!(record.projection.reasoning_level.as_deref(), Some("max"));
+}
+
 fn thread_record(id: &str) -> ThreadRecord {
     ThreadRecord {
         info: ThreadInfo {
