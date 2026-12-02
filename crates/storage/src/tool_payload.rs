@@ -297,14 +297,85 @@ impl Store {
         thread: &ThreadId,
         seq: Seq,
     ) -> Result<ToolReview, StorageError> {
+        Ok(self
+            .read_tool_event(thread, seq)?
+            .map(tool_review)
+            .unwrap_or_default())
+    }
+
+    /// Check that a saved original belongs to the exact source whose preview is being reviewed.
+    pub fn permission_original_matches(
+        &self,
+        thread: &ThreadId,
+        entry: &ThreadLogEntry,
+    ) -> Result<bool, StorageError> {
+        Ok(match self.read_tool_event(thread, entry.seq)? {
+            Some(original) => permission_original_matches(entry, &original),
+            None => false,
+        })
+    }
+
+    fn read_tool_event(
+        &self,
+        thread: &ThreadId,
+        seq: Seq,
+    ) -> Result<Option<ThreadEvent>, StorageError> {
         let json = self.connection.prepare_cached(
             "SELECT event_json FROM tool_payloads WHERE thread_id=?1 AND seq=?2 AND octet_length(event_json) <= ?3
              UNION ALL
              SELECT event_json FROM thread_log WHERE thread_id=?1 AND seq=?2 AND octet_length(event_json) <= ?3
              AND NOT EXISTS (SELECT 1 FROM tool_payloads WHERE thread_id=?1 AND seq=?2) LIMIT 1",
         )?.query_row(params![thread.as_str(), sqlite_integer("seq", seq.0)?, REVIEW_BYTES], |row| row.get::<_, String>(0)).optional()?;
-        let event = json.map(|json| serde_json::from_str(&json)).transpose()?;
-        Ok(event.map(tool_review).unwrap_or_default())
+        Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
+    }
+}
+
+/// Whether this preview names a retained original at its own sequence.
+pub fn permission_original_required(entry: &ThreadLogEntry) -> bool {
+    permission_payload(&entry.event).is_some_and(|(_, _, _, payload)| {
+        payload.raw_input_at.is_some() || payload.content_at.is_some()
+    })
+}
+
+pub fn permission_original_matches(entry: &ThreadLogEntry, original: &ThreadEvent) -> bool {
+    let Some((owner, tool, update, payload)) = permission_payload(&entry.event) else {
+        return false;
+    };
+    if permission_payload(original)
+        .is_none_or(|(from, id, is_update, _)| (owner, tool, update) != (from, id, is_update))
+    {
+        return false;
+    }
+    let Some(restored) =
+        (json_size(original) <= REVIEW_BYTES as u64).then(|| tool_review(original.clone()))
+    else {
+        return false;
+    };
+    payload.raw_input_at.is_none_or(|seq| {
+        seq == entry.seq
+            && restored
+                .raw_input
+                .as_ref()
+                .is_some_and(|input| payload.raw_input_bytes == Some(json_size(input)))
+    }) && payload
+        .content_at
+        .is_none_or(|seq| seq == entry.seq && restored.content.is_some())
+}
+
+fn permission_payload(
+    event: &ThreadEvent,
+) -> Option<(Option<&str>, &avcode_events::ToolCallId, bool, ToolPayload)> {
+    match event {
+        ThreadEvent::ToolCall(call) => Some((None, &call.id, false, call.payload)),
+        ThreadEvent::ToolCallUpdate(update) => Some((None, &update.id, true, update.payload)),
+        ThreadEvent::NativeSubagentEntry { id, item, .. } => match item {
+            NativeSubagentItem::ToolCall(call) => Some((Some(id), &call.id, false, call.payload)),
+            NativeSubagentItem::ToolCallUpdate(update) => {
+                Some((Some(id), &update.id, true, update.payload))
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 

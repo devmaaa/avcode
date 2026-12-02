@@ -62,3 +62,42 @@ fn only_omissions_that_can_be_reviewed_keep_originals() {
         }
     }
 }
+
+#[test]
+fn permission_originals_belong_to_the_source_call_scope_and_sequence() {
+    let seq = Seq(7);
+    let input = "x".repeat(TOOL_INLINE_BYTES as usize);
+    let mut call = ToolCall::new(
+        ToolCallId::new("call"),
+        "Prepared input",
+        avcode_events::ToolKind::Execute,
+    );
+    call.raw_input = Some(input);
+    let original = ThreadEvent::ToolCall(call.clone());
+    let source = ThreadLogEntry {
+        seq,
+        time_ms: 0,
+        event: original.clone(),
+    };
+    let preview = preview_tool_entry(&source).into_owned();
+    assert!(permission_original_required(&preview));
+    assert!(permission_original_matches(&preview, &original));
+
+    let native = ThreadEvent::NativeSubagentEntry {
+        id: "other owner".into(),
+        item: NativeSubagentItem::ToolCall(call.clone()),
+        owning_turn_start: Some(Seq::FIRST),
+    };
+    assert!(!permission_original_matches(&preview, &native));
+    call.id = ToolCallId::new("other call");
+    assert!(!permission_original_matches(
+        &preview,
+        &ThreadEvent::ToolCall(call)
+    ));
+
+    let wrong_sequence = ThreadLogEntry {
+        seq: seq.next(),
+        ..preview
+    };
+    assert!(!permission_original_matches(&wrong_sequence, &original));
+}

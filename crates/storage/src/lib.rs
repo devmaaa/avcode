@@ -36,9 +36,13 @@ pub use replay::{
     MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRY_BYTES, MAX_REPLAY_PAGE_BYTES, page_from_entries,
     page_from_indexed_entries,
 };
+pub use thread_log::MAX_PERMISSION_REVIEW_BYTES;
 pub use thread_title::UNTITLED;
 pub use threads::ThreadRecord;
-pub use tool_payload::{TOOL_INLINE_BYTES, ToolReview, bounded_tool_review, preview_tool_entry};
+pub use tool_payload::{
+    TOOL_INLINE_BYTES, ToolReview, bounded_tool_review, permission_original_matches,
+    permission_original_required, preview_tool_entry,
+};
 
 #[derive(Debug)]
 pub struct Store {

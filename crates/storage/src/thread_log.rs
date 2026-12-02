@@ -11,6 +11,8 @@ use crate::threads::{
 };
 use crate::{StorageError, Store, ThreadRecord};
 
+pub const MAX_PERMISSION_REVIEW_BYTES: usize = 4 * 1024 * 1024;
+
 const READ_AFTER: &str = "SELECT seq, time_ms, event_json FROM thread_log
                           WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq";
 
@@ -85,6 +87,24 @@ impl Store {
     ) -> Result<Vec<ThreadLogEntry>, StorageError> {
         self.last_seq(thread)?;
         read_entries(&self.connection, thread, after)
+    }
+
+    /// Reads one exact permission dependency, independent of the history page limits.
+    pub fn read_permission_entry(
+        &self,
+        thread: &ThreadId,
+        seq: Seq,
+    ) -> Result<Option<ThreadLogEntry>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT seq, time_ms, event_json FROM thread_log
+             WHERE thread_id = ?1 AND seq = ?2 AND octet_length(event_json) <= ?3",
+        )?;
+        let mut rows = statement.query(params![
+            thread.as_str(),
+            sqlite_integer("seq", seq.0)?,
+            MAX_PERMISSION_REVIEW_BYTES as i64
+        ])?;
+        rows.next()?.map(decode_entry).transpose()
     }
 
     /// Returns the last entry's number, or `None` for an existing, empty thread.
