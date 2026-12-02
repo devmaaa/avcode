@@ -70,3 +70,44 @@ Read the stage's terminal record and keep the diagnostic directory for review. A
 Stop on any permission or question request, tool activity, model reroute, missing acknowledgement, settings mismatch, usage limit, extra turn, failed shutdown or recorder cap. The diagnostic refuses these paths or stops the local group. A failed preflight requires a fresh diagnostic directory before any further experiment. Keep the successful first run focused on one turn. Permission grants, stop mid-turn, resume, long output and MCP exercises are separate owner decisions.
 
 The private trace files are capped at 512 KiB each. Each stage stops at 32 MiB of total wire traffic or a 1 MiB frame. The trace keeps direction, elapsed time, byte lengths, safe protocol literals and aliases for identifiers. Open-ended payloads, including the prompt, response text, paths, unknown fields, raw probe output and stderr, are represented by lengths or aggregate lengths. The recorder never opens the Codex profile or writes arbitrary wire strings. The files still reveal timing, activity and resource use. Review them before sharing. The normal app never enables this recorder.
+
+## Afterwards: the normal app, Codex only
+
+The diagnostic above is the first contact. The second step is the app itself, with the person's own Codex profile. It is a separate owner decision, and it differs from the diagnostic in ways worth reading first.
+
+### What is different
+
+- Codex runs with the person's real profile: their login, their configuration, and whatever MCP servers, hooks and memories that configuration enables. avcode switches off only Codex's goals feature. Model work the profile itself starts is outside avcode's control.
+- avcode registers its own tool server for the thread. Codex starts it as `avcode mcp-bridge`.
+- The default permission mode is Ask: Codex may write in the working folder after asking, with no network. Choose Read only for the first thread.
+- Threads are saved in avcode's data folder. A debug build uses `~/Library/Application Support/avcode-dev`.
+
+### What a launch with `--harnesses=codex` runs
+
+1. The login shell, once per discovery run, to read `PATH`, proxy, certificate, locale and profile-location settings. The shell profile runs as it does in a new terminal. Two seconds at most.
+2. `/bin/launchctl getenv PATH`, only when step 1 fails.
+3. `codex --version`, then `codex login status`, for each Codex file found. Five seconds each at most, in an empty temporary folder.
+4. Nothing more until a message is sent. Then `codex app-server` in the thread's working folder. Before the message avcode sends `initialize` (client name `avcode`), `initialized`, `model/list` when it has no saved catalogue, and `thread/start`. None of these asks a model for anything.
+
+Steps 1 to 3 repeat at Refresh, after a pin change, and after a turn fails for sign-in or a stale check, at most once a minute. `claude` and `agy` are never run, opened or looked up. A plain launch without the flag runs none of this.
+
+### Which Codex is used
+
+avcode needs Codex 0.171.0 or later. A pre-release of a later release is accepted. A pre-release of 0.171.0 itself is refused, and Settings says so. The Codex bundled inside a vendor's desktop app can be such a build. In that case install the official CLI beside it. To leave the terminal's own `codex` as it is, install into a folder of its own and put that folder on `PATH` for this one launch:
+
+```sh
+npm install --prefix "$SCRATCH/codex-cli" @openai/codex@0.171.0
+PATH="$SCRATCH/codex-cli/node_modules/.bin:$PATH" "$AVCODE" --harnesses=codex
+```
+
+avcode selects the first installation that is ready, and Settings says when that is not the first one found.
+
+### Steps
+
+1. Quit avcode. Copy its data folder. This build upgrades the thread store in a way older builds cannot read. avcode keeps its own copy of the old store beside it until the next successful start, and says where.
+2. Launch with `--harnesses=codex`. Send nothing. Open Settings and read the Codex row: the file selected, its release, the sign-in state. Stop if the file or the login is not the one intended.
+3. Create a thread in an empty scratch folder. Choose Read only, a low-cost model and its lowest reasoning level. Send one short prompt, for example `Reply only: OK. Do not use tools.`
+4. Read the answer, the usage the thread reports, and the provider's own usage page.
+5. Quit and start again. The thread is listed and opens with the same content.
+
+Stop on anything unexpected: a request that was not made, a tool call in Read only, a second turn, a different account, a window that does not answer. Keep the data folder and the terminal's output for review; avcode logs to the terminal it was started from. Stop mid-turn, permission requests, long output, resume and subagents are each a later step of their own.

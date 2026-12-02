@@ -23,6 +23,10 @@ T3 Code states in its FAQ that it stays within the terms of each harness and del
 
 Consequence: running the person's own `claude` binary directly is the closest fit to the wording. This is one reason avcode does not go through an SDK or an ACP adapter for Claude Code.
 
+Before Claude Code is connected, decide whether to preserve an inherited
+`AWS_PROFILE` for Bedrock. Without it, the harness can choose a different AWS
+profile from the terminal, with charges going to a different account.
+
 Sources: [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance), [Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), [Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview).
 
 ## Google: Antigravity

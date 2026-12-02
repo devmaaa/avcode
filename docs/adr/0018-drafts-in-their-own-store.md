@@ -21,9 +21,12 @@ absent, the first message stays in its form and can be sent.
 Typing saves once per batch, at most 300 ms after its first edit, with up
 to 50 ms of retries for SQLite contention. A crash can lose an edit that
 has yet to commit. A failed save leaves the text in avcode and offers a
-retry. Send in an existing thread and navigation continue after the save
-attempt. A first message requires its start record on disk. Normal quit
-saves pending edits. Quitting without saving requires an explicit choice.
+retry. Send in an existing thread and navigation start a save attempt and
+continue without waiting for it; no save runs on the window's thread
+except at platform shutdown. A first message requires its start record on
+disk; if that save fails or has not answered within 350 ms, the message
+stays ready to send. Normal quit saves pending edits. Quitting without
+saving requires an explicit choice.
 
 The first database version imports the old flat file once and keeps the
 file intact. Its first message has no known folder or parent and can be
