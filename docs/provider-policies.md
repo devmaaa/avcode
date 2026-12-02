@@ -38,13 +38,13 @@ Sources: [FAQ](https://antigravity.google/docs/faq), [terms](https://antigravity
 
 ## OpenAI: Codex
 
+Checked on 2026-12-02.
+
 - `codex app-server` is the documented interface for building clients.
-- The documentation asks clients to identify themselves through `clientInfo.name`, and asks integrations meant for enterprise use to contact OpenAI to be added to a known clients list.
-- No rule about blocking accounts for third-party clients was found.
+- The documentation asks clients to identify themselves through `clientInfo.name`. Integrations meant for enterprise use are asked to contact OpenAI about inclusion on the known clients list.
+- OpenAI says local or open-source applications using app-server authentication may continue and recommends migrating to Sign in with ChatGPT. The app-server authentication route has never been permitted for commercial or hosted services. OpenAI documents Sign in with ChatGPT for those uses.
 
-Consequence: lowest risk of the three. Contacting OpenAI about the known clients list is worth doing before a public release.
-
-Source: [Codex app-server](https://developers.openai.com/codex/app-server). The page was read only in part; the two points above are paraphrased, not quoted.
+Sources: [Codex app-server](https://learn.chatgpt.com/docs/app-server), [app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints), [Sign in with ChatGPT](https://developers.openai.com/siwc).
 
 ## Local delegation tools (2026-11-30)
 
@@ -62,4 +62,4 @@ avcode passes a chosen model and reasoning level per process or per session, thr
 - Codex: `model` and `effort` on `turn/start`; the models come from `model/list`. [Codex app-server](https://developers.openai.com/codex/app-server)
 - Antigravity: `session/set_config_option` for the session's `model` and `thought_level` options. [ACP session config options](https://agentclientprotocol.com/protocol/v1/session-config-options), [Antigravity ACP](https://antigravity.google/docs/cli/acp/)
 
-A harness that refuses a value keeps running on what it chose; avcode records the refusal. Which models an account may use stays with the harness and the provider.
+avcode records a refused choice. Codex can reject a request or report a failed or rerouted turn. Which models an account may use stays with the harness and the provider. Codex behavior rechecked on 2026-12-02. [Codex app-server API](https://learn.chatgpt.com/docs/app-server#api-overview)

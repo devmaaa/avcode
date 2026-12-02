@@ -52,6 +52,12 @@ _Avoid_: UI, frontend, client
 The part of the engine that speaks one harness's protocol and turns it into thread events.
 _Avoid_: adapter, backend, connector, provider
 
+**Process journal**:
+The private file next to the database that records the operating system identity and owning thread of each live harness process. Startup uses it to verify and stop a process lost during a crash.
+
+**Codex diagnostic**:
+The owner-run stages that describe and check one Codex install, verify a handshake and allow one explicit turn under a deadline. They use a private folder and save a redacted wire trace.
+
 **Tool server**:
 The engine's local MCP endpoint for calling the delegation service during a running turn.
 
@@ -101,11 +107,17 @@ _Avoid_: run, request, step
 **Stalled turn**:
 An open turn that has received no owned harness progress for 90 seconds and is not waiting for the person. Owned progress clears the indication. Stop remains available.
 
+**Unconfirmed prompt**:
+An opening message that may have reached the harness before avcode could verify which prompt the harness took up. The thread records the uncertainty and the person decides whether to send another message.
+
 **Turn context**:
 The working folder and last verified model saved with a turn’s opening.
 
 **Answer item**:
 The addressed text of one harness reply item. An answer correction replaces its text. A retraction withdraws it before a retry.
+
+**Context compaction**:
+A harness replacing parts of its conversation context with a retained summary. It can report when compaction started, its result and the summary it kept.
 
 **Usage limit**:
 An account usage window or a reported stop for reaching a limit. A usage window may include a reset time and the percentage used. Token counts and context occupancy are usage figures.
@@ -118,8 +130,20 @@ _Avoid_: message, update, notification
 The ordered, numbered record of every thread event in a thread. It is what avcode saves and what a thread is redrawn from.
 _Avoid_: history, transcript
 
+**Projected item**:
+The current committed form of one item derived from a thread log, such as an answer segment, a tool call or a question request. It keeps the address where the item first appeared.
+
+**History window**:
+The bounded portion of a thread log the app keeps for reading. It loads an adjacent page at either edge. The live tail can advance while the reading position stays further up the log.
+
+**Engine notice**:
+A thread log entry about an engine observation that needs the person's attention without starting or ending a turn.
+
 **Thread summary**:
 The saved listing information for a thread, including its title, turn activity, pending permissions and questions, and whether it is unread. The app can use it without opening the thread log.
+
+**Thread control facts**:
+The saved facts the engine uses to reopen a thread or recover after an interruption, including its permission modes, grants, native ownership and unfinished work.
 
 **Active step**:
 The one-line tool title shown while the tool is running in a child thread. A terminal command uses its tool label so the summary carries no shell command or environment values.
@@ -131,11 +155,18 @@ _Avoid_: tool use, action, function call
 **Tool payload**:
 The structured content and raw input and output of a tool call or update. A large payload has an inline preview in the thread log and an original saved at the same sequence for review.
 
+**Mend step**:
+Making the text received so far of a streaming reply's last block into the Markdown drawn for it: a construct still open at the end draws without the markers that would vanish once it closes. The stored source is never changed.
+_Avoid_: repair, fix-up, auto-close
+
 **Chart**:
 A native GPUI visual (bar, line, area, pie, donut or stat row) drawn from a small JSON description inside a fenced `chart` block in a harness's reply.
 _Avoid_: widget, embed, card
 
 ### Control
+
+**Uncertain admission**:
+A diagnostic turn may have reached Codex before avcode could confirm the matching root turn reply. Its saved receipt requires the person to review possible work and explicitly authorize another prompt.
 
 **Permission request**:
 A harness asking to allow or reject one tool call. The person, the permission mode or a thread grant can answer.
@@ -154,7 +185,7 @@ At most 64 permission requests wait in one thread. One more is refused at once w
 The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.
 
 **Question request**:
-A harness asking the person for one or more choices or pieces of text. The person answers or declines it.
+A harness asking the person for one or more choices or pieces of text. The person answers or declines it. An asynchronous question can stay open between turns on its owning harness connection.
 
 **Question resolution**:
 The saved outcome of a question request, including the person's answer when provided.
@@ -186,6 +217,9 @@ _Avoid_: child agent, worker, task
 **Native timeline**:
 A read-only view of one native subagent's activity, drawn from entries in the owning thread's log.
 
+**Native task link**:
+The saved association between a harness task and its native timeline, scoped to the owning harness session. It lets avcode put resumed activity in the same timeline after a reconnect.
+
 **Native timeline gap**:
 A log entry identifying a native subagent whose activity is incomplete and the reason avcode could not retain it.
 
@@ -206,7 +240,10 @@ The delegations accepted during one turn of the person and any result turns that
 A turn opened by an engine-written message containing the unreported results of a settled cohort.
 
 **Wake dispatch**:
-The handoff of a recorded wake to the driver. A driver receipt marks delivery after the harness accepts the prompt.
+The stage at which a saved wake may reach the harness. A wake is delivered when the harness acknowledges its input.
+
+**Unconfirmed wake**:
+A wake that may have reached the harness before avcode received an acknowledgement. Resending it may give the harness the same results twice.
 
 **Subtree stop**:
 A person's command to record and interrupt work in a thread and its descendants together.

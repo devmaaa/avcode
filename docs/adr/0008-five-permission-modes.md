@@ -9,6 +9,7 @@ A thread has one of five permission modes, ordered from narrowest to widest: **R
 Rules that go with the modes:
 
 - **Narrower, never wider.** When a harness cannot run a mode, the thread falls back to a narrower one and the thread log says which was asked for and which is in effect. If no narrower mode can run, the command is rejected.
+- **Read only requires verified enforcement.** Antigravity’s default mode can bypass avcode’s callbacks when harness settings already allow an action. avcode shows Read only as unavailable there. A stored Read only thread cannot send a prompt until an allowed mode is explicitly selected, and a child with a Read only ceiling cannot start on that harness.
 - **The harness cannot widen its own mode.** The engine holds a running harness to the thread's effective mode and stops a process whose mode it cannot hold.
 - **A wider choice waits for the next turn.** The thread log preserves the waiting choice across restarts. A later effective mode entry replaces it.
 - **The engine answers for the mode only where it supplies the policy.** In Read only it refuses requests other than reads and searches. In Accept edits it can allow an edit, move, or delete once when the driver delegates the decision and every affected path is strictly below the working folder. A file with multiple hard links counts as outside. Other requests reach the person unless a thread grant covers them.

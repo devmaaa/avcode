@@ -67,6 +67,7 @@ Not yet judged by a person on a real display: how the motion looks, and the syst
 - Browser panel for the person, then browser tools for harnesses.
 - Windows and Linux.
 - More harnesses through the generic ACP driver.
+- ZCode as a fourth harness. It offers its own app-server protocol on stdio and no ACP, so it needs a driver of its own, a sign-in check that reads no credentials, and Z.ai's position on third-party hosts. Until then a Z.ai coding plan is reached the way Z.ai documents: the person configures their own Claude Code for it, and avcode shows the provider and model that harness reports.
 - Isolation of delegated children in git worktrees.
 - Remote access to delegation tools, subject to a separate decision.
 - Shopify integration as a visible strength: one-switch Shopify MCP for every harness, theme and app preview in the browser panel, Liquid highlighting.
