@@ -307,7 +307,11 @@ async fn streaming_ten_thousand_chunks_keeps_result_and_parent_summary_updates_b
     let root = app.root("parent", PermissionMode::FullAccess).await;
     let link = app.link(&root).await;
     let result = app.result(&root, &link).await;
-    assert!(result.truncated && result.excerpt.len() <= 2048 && result.excerpt.ends_with('…'));
+    assert!(
+        result.truncated
+            && result.excerpt.len() <= 2048
+            && result.excerpt.contains(" bytes omitted] ")
+    );
     let wake = app.wake(&root, WakeState::Delivered).await;
     after_wake_end(&mut app, &root, &wake).await;
     let log = app.replay(&root).await;

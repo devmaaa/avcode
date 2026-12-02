@@ -50,10 +50,9 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
     };
     plan.push(json!({"mcp_start":source}));
     plan.extend(client::handshake());
+    let assignment = json!({"title":"字".repeat(120),"assignment":"Review the change."});
     plan.extend([
-        client::send(client::tool(3, "capabilities", json!({}), false)),
-        client::answer(3, json!({"type":"capabilities","targets":[{"harness":"codex","models":["review"]}],"permission_ceiling":"ask"})),
-        client::send(client::launch(4, "Review", true)),
+        client::send(client::tool(4, "delegate", assignment.clone(), true)),
         client::progress(4),
         client::launched(4, "delegation"),
         json!("mcp_close"),
@@ -61,18 +60,20 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
     ]);
     plan.extend(client::handshake());
     plan.extend([
-        client::send(client::launch(5, "Review", false)),
+        client::send(client::tool(5, "delegate", assignment, false)),
         client::launched(5, "delegation"),
+        client::send(client::tool(3, "capabilities", json!({}), false)),
+        client::success(
+            3,
+            &json!({"targets":[{"harness":"codex","models":["review"]}],"permission_ceiling":"ask"}),
+        ),
         client::send(client::tool(
             6,
             "status",
             json!({"delegation_id":"{{delegation}}"}),
             false,
         )),
-        client::success(
-            6,
-            json!({"type":"status","delegation":{"id":"{{delegation}}"}}),
-        ),
+        client::receive(json!({"id":6,"result":{"isError":false}})),
         json!("mcp_close"),
     ]);
     let mut replay = Replay::start(

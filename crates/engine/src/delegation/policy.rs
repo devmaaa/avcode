@@ -6,6 +6,9 @@ use avcode_events::{
 };
 use avcode_storage::{DelegationAssignment, DelegationCohort, DelegationLedger, DelegationReceipt};
 
+pub(crate) const MODEL_ID_BYTES: usize = 200;
+pub(crate) const TITLE_CHARS: usize = avcode_events::MAX_THREAD_TITLE_CHARS;
+
 pub(crate) const LIMITS: DelegationLimits = DelegationLimits {
     depth: 1,
     per_root: 3,
@@ -45,13 +48,29 @@ pub(crate) fn error(code: Code) -> DelegationError {
     }
 }
 
+pub(crate) fn title_limit_error() -> DelegationError {
+    DelegationError {
+        message: format!("Use a nonempty title of at most {TITLE_CHARS} characters."),
+        ..error(Code::InvalidArgument)
+    }
+}
+
 pub(crate) fn validate(args: &Delegate) -> Result<(), DelegationError> {
+    if args
+        .title
+        .as_ref()
+        .is_some_and(|title| title.chars().count() > TITLE_CHARS)
+    {
+        return Err(title_limit_error());
+    }
     if args.client_request_id.trim().is_empty()
         || args.client_request_id.len() > 64
         || args.task.trim().is_empty()
         || args.task.len() > 16 * 1024
-        || args.title.as_ref().is_some_and(|title| title.len() > 120)
-        || args.model.as_ref().is_some_and(|model| model.len() > 256)
+        || args
+            .model
+            .as_ref()
+            .is_some_and(|model| model.len() > MODEL_ID_BYTES)
         || args.permission_mode == Some(PermissionMode::Unknown)
         || args.harness == Some(Harness::Unknown)
     {

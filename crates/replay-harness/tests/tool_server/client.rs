@@ -73,23 +73,25 @@ pub(super) fn progress(id: u64) -> Value {
     )
 }
 
-pub(super) fn answer(id: u64, result: Value) -> Value {
-    let mut step = success(id, result);
-    step["mcp_receive"]["result"]["content"] = json!([{"type":"text","text":"Here are the available delegation targets, limits and permission ceiling."}]);
-    step
+pub(super) fn success(id: u64, payload: &Value) -> Value {
+    receive(json!({"id":id,"result":{"isError":false,
+        "content":[{"type":"text","text":payload}]
+    }}))
 }
 
-pub(super) fn success(id: u64, result: Value) -> Value {
-    let mut response = json!({"id":id,"result":{"isError":false}});
-    response["result"]["structuredContent"] = result;
-    receive(response)
+pub(super) fn payload(result: &Value) -> Value {
+    assert!(result.get("structuredContent").is_none(), "{result}");
+    let parts = result["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 1, "{result}");
+    assert_eq!(parts[0]["type"], "text", "{result}");
+    let text = parts[0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload.to_string(), text);
+    payload
 }
 
 pub(super) fn launched(id: u64, capture: &str) -> Value {
-    success(
-        id,
-        json!({"type":"delegated","delegation":{"id":format!("{{{{{capture}}}}}")}}),
-    )
+    success(id, &json!({"delegation_id":format!("{{{{{capture}}}}}")}))
 }
 
 use std::path::Path;

@@ -6,16 +6,17 @@ use std::collections::HashSet;
 
 use avcode_events::{CatalogueModel, HarnessCatalogue, ReasoningLevel};
 
-const MAX_MODELS: usize = 128;
+use crate::delegation::policy::MODEL_ID_BYTES;
+
+pub(crate) const MAX_MODELS: usize = 128;
 const MAX_LEVELS: usize = 16;
-const MAX_ID_BYTES: usize = 200;
 const MAX_LABEL_CHARS: usize = 120;
 const MAX_DESCRIPTION_CHARS: usize = 400;
 
 /// Whether an id can be passed back to a harness: not blank, within the size
 /// limit and free of control characters.
 pub(crate) fn valid_id(id: &str) -> bool {
-    !id.trim().is_empty() && id.len() <= MAX_ID_BYTES && !id.chars().any(char::is_control)
+    !id.trim().is_empty() && id.len() <= MODEL_ID_BYTES && !id.chars().any(char::is_control)
 }
 
 /// A level's word when the harness gives only its id: `extra_high` reads

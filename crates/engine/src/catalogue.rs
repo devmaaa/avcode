@@ -20,6 +20,8 @@ use tokio::sync::mpsc;
 
 use crate::thread_log::recording::now_ms;
 
+#[cfg(all(test, unix))]
+pub(crate) use bounds::MAX_MODELS;
 pub(crate) use bounds::{level_label, valid_id};
 
 /// Every catalogue the engine knows, and the releases discovery last found.

@@ -182,13 +182,7 @@ fn track_request(line: &[u8], pending: &mut Vec<Value>) {
 }
 
 fn unavailable(id: Value) -> Value {
-    wire::response(
-        id,
-        wire::tool_error(
-            "engine_unavailable",
-            "Continue without delegation because avcode's local engine is unavailable.",
-        ),
-    )
+    wire::response(id, wire::engine_unavailable())
 }
 
 fn offline(frame: &Frame) -> Option<Value> {

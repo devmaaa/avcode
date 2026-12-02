@@ -4,7 +4,7 @@ use avcode_events::DelegationCall;
 use avcode_mcp_bridge::wire::{self, Frame};
 use serde_json::{Value, json};
 
-use super::tools;
+use super::{model_result, tools};
 
 #[derive(Default)]
 pub(super) enum Protocol {
@@ -117,6 +117,6 @@ fn call(id: Value, params: &Value) -> Action {
                 .filter(|token| valid_id(token))
                 .cloned(),
         },
-        Err(error) => Action::Reply(wire::response(id, tools::result(&Err(error)))),
+        Err(error) => Action::Reply(wire::response(id, model_result::result(&Err(error)))),
     }
 }

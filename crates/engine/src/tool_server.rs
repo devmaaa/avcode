@@ -13,6 +13,8 @@ mod endpoint;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(unix)]
+mod model_result;
+#[cfg(unix)]
 pub(crate) mod process;
 #[cfg(unix)]
 mod protocol;

@@ -69,7 +69,7 @@ fn negotiated_clients_can_list_tools_and_unsolicited_responses_are_ignored() {
 }
 
 #[test]
-fn delegation_inputs_keep_visible_text_and_reply_content_is_one_sentence() {
+fn delegation_inputs_keep_visible_text() {
     let params = json!({"name":"avcode_delegate","arguments":{
         "title":" Review\n\t changes\u{0000} ",
         "assignment":"Review.\nThen report.\u{001b}"
@@ -84,14 +84,58 @@ fn delegation_inputs_keep_visible_text_and_reply_content_is_one_sentence() {
     };
     assert_eq!(args.title.as_deref(), Some("Review changes"));
     assert_eq!(args.task, "Review.\nThen report.");
-    let result = super::super::tools::result(&Err(crate::delegation::policy::error(
+}
+
+#[test]
+fn catalogue_fits_the_model_budget() {
+    let catalogue = reply(send(&mut ready(), &request("tools/list", json!({}))));
+    assert!(catalogue["result"].to_string().len() <= 1800);
+}
+
+#[test]
+fn results_carry_compact_json_once_in_the_text_block() {
+    let result = super::super::model_result::result(&Err(crate::delegation::policy::error(
         avcode_events::DelegationErrorCode::NoActiveTurn,
     )));
+    assert!(result.get("structuredContent").is_none());
     assert_eq!(
-        result["content"][0]["text"],
-        "Delegation tools require an active root turn."
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()["code"],
+        "no_active_turn"
     );
-    assert_eq!(result["structuredContent"]["code"], "no_active_turn");
+}
+
+#[test]
+fn delegation_title_counts_unicode_characters_and_model_counts_bytes() {
+    let mut arguments =
+        json!({"title":"字".repeat(120),"assignment":"Review", "model":"é".repeat(100)});
+    let parse = |arguments: &Value| {
+        send(
+            &mut ready(),
+            &request(
+                "tools/call",
+                json!({"name":"avcode_delegate","arguments":arguments}),
+            ),
+        )
+    };
+    let Action::Call {
+        call: DelegationCall::Delegate(args),
+        ..
+    } = parse(&arguments)
+    else {
+        panic!("120 CJK characters should fit");
+    };
+    assert_eq!(args.title.unwrap(), "字".repeat(120));
+    arguments["title"] = json!("字".repeat(121));
+    let error = reply(parse(&arguments));
+    assert!(
+        error["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("120 characters")
+    );
+    arguments["title"] = json!("Review");
+    arguments["model"] = json!("é".repeat(101));
+    assert!(matches!(parse(&arguments), Action::Reply(_)));
 }
 
 #[test]
@@ -159,7 +203,7 @@ fn protocol_table_for_malformed_and_unsupported_input() {
 }
 
 #[test]
-fn lists_exact_tools_and_rejects_unexpected_arguments_by_name() {
+fn lists_exact_tools_and_rejects_unexpected_arguments() {
     let mut protocol = ready();
     let list = reply(send(&mut protocol, &request("tools/list", json!({}))));
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -184,14 +228,12 @@ fn lists_exact_tools_and_rejects_unexpected_arguments_by_name() {
         );
         let result = reply(send(&mut protocol, &request));
         assert_eq!(
-            result["result"]["structuredContent"]["code"],
+            super::payload(&result["result"])["code"],
             "invalid_argument"
         );
-        assert!(
-            result["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("thread")
+        assert_eq!(
+            super::payload(&result["result"])["message"],
+            "Remove arguments outside the tool schema."
         );
     }
 }
@@ -267,7 +309,7 @@ fn missing_null_and_invalid_delegate_arguments_fail_at_the_protocol_boundary() {
         let params = json!({"name":"avcode_delegate","arguments":args});
         let result = reply(send(&mut protocol, &request("tools/call", params)));
         assert!(
-            result["result"]["structuredContent"]["message"]
+            super::payload(&result["result"])["message"]
                 .as_str()
                 .unwrap()
                 .contains(field)

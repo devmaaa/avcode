@@ -103,12 +103,13 @@ pub fn initialize(requested: &str) -> Value {
         "serverInfo":{"name":"avcode","version":env!("CARGO_PKG_VERSION")}})
 }
 
-pub fn tool_error(code: &str, message: &str) -> Value {
-    tool_result(json!({"code":code,"message":message}), message, true)
+pub fn engine_unavailable() -> Value {
+    tool_result(
+        &json!({"code":"engine_unavailable","message":"Continue without delegation because avcode is unavailable."}),
+        true,
+    )
 }
 
-pub fn tool_result(structured: Value, text: &str, failed: bool) -> Value {
-    let mut result = json!({"isError":failed,"content":[{"type":"text","text":text}]});
-    result["structuredContent"] = structured;
-    result
+pub fn tool_result(payload: &Value, failed: bool) -> Value {
+    json!({"isError":failed,"content":[{"type":"text","text":payload.to_string()}]})
 }

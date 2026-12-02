@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use crate::delegation::GRANT;
 use crate::delegation::channel::{Caller, Notice, Origin, PermissionAnswer};
 use crate::delegation::policy::{
-    canonical_task, capacity, cohort_mut, error, refused, refused_task, validate,
+    TITLE_CHARS, canonical_task, capacity, cohort_mut, error, refused, refused_task, validate,
 };
 use crate::delegation::result::preview;
 use crate::driver::{PermissionDetails, PermissionRequest};
@@ -337,7 +337,7 @@ fn task_title(task: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("Delegated task");
-    title[..title.floor_char_boundary(120)].to_owned()
+    title.chars().take(TITLE_CHARS).collect()
 }
 
 fn tool_card(assignment: &DelegationAssignment, task: &str) -> ToolCall {

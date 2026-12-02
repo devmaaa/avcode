@@ -16,11 +16,11 @@ use tokio::sync::{mpsc, oneshot};
 use crate::delegation::policy::error;
 
 use super::Call;
+use super::model_result;
 use super::process::{Harness, Identity};
 use super::protocol::{Action, Protocol};
 use super::server::Message;
 use super::session::Binding;
-use super::tools;
 
 const MAX_CALLS: usize = 16;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
@@ -173,7 +173,7 @@ impl Connection {
                 output,
                 &wire::response(
                     id,
-                    tools::result(&Err(error(DelegationErrorCode::NoActiveTurn))),
+                    model_result::result(&Err(error(DelegationErrorCode::NoActiveTurn))),
                 ),
             )
             .await;
@@ -244,5 +244,5 @@ async fn answer(pending: &mut Vec<Pending>) -> Value {
     };
     let id = pending.swap_remove(index).id;
     let result = result.unwrap_or_else(|_| Err(error(DelegationErrorCode::NoActiveTurn)));
-    wire::response(id, tools::result(&result))
+    wire::response(id, model_result::result(&result))
 }

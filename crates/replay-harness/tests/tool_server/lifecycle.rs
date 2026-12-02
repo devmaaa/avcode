@@ -123,18 +123,18 @@ async fn denied_permission_and_read_only_return_typed_refusals() {
     ask.replay
         .permission(PermissionOptionKind::RejectOnce, Some("avcode:delegate"))
         .await;
-    assert_refusal(&ask.bridge.result(2).await, "person_refused", "person");
+    assert_refusal(&ask.bridge.result(2).await, "person_refused", None);
     let mut retry = client::launch(3, "Different title", true);
     retry["params"]["arguments"]["request_id"] = json!("another-id");
     retry["params"]["arguments"]["permission_mode"] = json!("read_only");
     retry["params"]["arguments"]["assignment"] = json!("  CHECK   wide. ");
     ask.bridge.send(retry).await;
-    assert_refusal(&ask.bridge.result(3).await, "person_refused", "person");
+    assert_refusal(&ask.bridge.result(3).await, "person_refused", None);
     let mut retry = client::launch(4, "Deny", false);
     retry["params"]["arguments"]["request_id"] = json!("denied-id");
     retry["params"]["arguments"]["assignment"] = json!("  CHECK   wide. ");
     ask.bridge.send(retry).await;
-    assert_refusal(&ask.bridge.result(4).await, "person_refused", "person");
+    assert_refusal(&ask.bridge.result(4).await, "person_refused", None);
     ask.bridge.close().await;
     drop(ask.gate);
     ask.replay.finished_root().await;
@@ -153,7 +153,7 @@ async fn denied_permission_and_read_only_return_typed_refusals() {
     assert_refusal(
         &read.bridge.result(2).await,
         "permission_ceiling",
-        "read_only",
+        Some("read_only"),
     );
     read.bridge.close().await;
     drop(read.gate);
@@ -192,11 +192,11 @@ async fn turn_end_withdraws_approval_and_idle_tool_calls_are_refused() {
     running.gate.unlock().unwrap();
     running.withdrawn(&waiting).await;
     assert_eq!(
-        running.bridge.result(2).await["structuredContent"]["code"],
+        client::payload(&running.bridge.result(2).await)["code"],
         "no_active_turn"
     );
     let result = running.bridge.call(3, "capabilities", json!({})).await;
-    assert_eq!(result["structuredContent"]["code"], "no_active_turn");
+    assert_eq!(client::payload(&result)["code"], "no_active_turn");
 }
 
 #[tokio::test]
@@ -249,9 +249,9 @@ async fn loss_of_the_engine_resolves_a_forwarded_call_and_then_reports_unavailab
         .send(client::launch(2, "Stop the engine", false))
         .await;
     let error = bridge.result(2).await;
-    assert_eq!(error["structuredContent"]["code"], "engine_unavailable");
+    assert_eq!(client::payload(&error)["code"], "engine_unavailable");
     let offline = bridge.call(3, "capabilities", json!({})).await;
-    assert_eq!(offline["structuredContent"]["code"], "engine_unavailable");
+    assert_eq!(client::payload(&offline)["code"], "engine_unavailable");
     bridge.close().await;
     endpoint.await.unwrap();
 }
@@ -264,7 +264,7 @@ async fn absent_socket_still_negotiates_and_answers_in_stdio() {
         .await;
     assert_eq!(bridge.result(2).await, json!({"tools":[]}));
     assert_eq!(
-        bridge.call(3, "capabilities", json!({})).await["structuredContent"]["code"],
+        client::payload(&bridge.call(3, "capabilities", json!({})).await)["code"],
         "engine_unavailable"
     );
     bridge.close().await;
@@ -325,12 +325,12 @@ async fn a_retry_while_waiting_reuses_the_launch_and_explicit_conflicts_are_refu
     let first = running.bridge.result(2).await;
     let second = running.bridge.result(3).await;
     assert_eq!(first, second);
-    assert_eq!(first["structuredContent"]["type"], "delegated");
+    assert!(client::payload(&first)["delegation_id"].is_string());
     retry["id"] = json!(5);
     retry["params"]["arguments"]["title"] = json!("Different");
     running.bridge.send(retry).await;
     assert_eq!(
-        running.bridge.result(5).await["structuredContent"]["code"],
+        client::payload(&running.bridge.result(5).await)["code"],
         "request_conflict"
     );
 }
@@ -428,8 +428,8 @@ fn ready() -> Value {
     }}))
 }
 
-fn assert_refusal(result: &Value, code: &str, reason: &str) {
+fn assert_refusal(result: &Value, code: &str, reason: Option<&str>) {
     assert_eq!(result["isError"], true);
-    assert_eq!(result["structuredContent"]["code"], code);
-    assert_eq!(result["structuredContent"]["refusal"], reason);
+    assert_eq!(client::payload(result)["code"], code);
+    assert_eq!(client::payload(result)["refusal"].as_str(), reason);
 }
