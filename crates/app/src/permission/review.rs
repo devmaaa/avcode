@@ -69,11 +69,8 @@ pub(crate) fn review_details(
         .or_else(|| call.and_then(call_target))
         .or_else(|| grant_details.as_ref().map(|scope| scope.subject.clone()));
     ReviewDetails {
-        target: visible_controls(target.as_deref().unwrap_or(MISSING_TARGET)).into_owned(),
-        input: input
-            .into_iter()
-            .map(|part| visible_controls(&part).into_owned())
-            .collect(),
+        target: target.unwrap_or_else(|| MISSING_TARGET.to_owned()),
+        input,
         launch: None,
         title: call.map(|call| visible_label(&call.title).into_owned()),
         requester: None,
@@ -157,8 +154,11 @@ pub(super) fn delegation_details(
             .map(|folder| format!("Folder: {}", visible_controls(folder))),
     };
     Some(ReviewDetails {
-        target: visible_controls(request.assignment.as_deref().unwrap_or(MISSING_TARGET))
-            .into_owned(),
+        target: request
+            .assignment
+            .as_deref()
+            .unwrap_or(MISSING_TARGET)
+            .to_owned(),
         input: Vec::new(),
         launch: Some(launch),
         title: Some(visible_label(&request.title).into_owned()),
@@ -292,7 +292,7 @@ pub(crate) fn visible_label(text: &str) -> Cow<'_, str> {
     Cow::Owned(label)
 }
 
-fn hidden_control(character: char) -> bool {
+pub(super) fn hidden_control(character: char) -> bool {
     use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory, LineBreak};
     use icu_properties::{CodePointMapData, CodePointSetData};
 
@@ -337,7 +337,7 @@ mod tests {
         };
         assert_eq!(
             review_details(None, None, Some(&target)).target,
-            "run x⟨U+202E⟩txt⟨U+2069⟩⟨U+200B⟩"
+            "run x\u{202e}txt\u{2069}\u{200b}"
         );
     }
 

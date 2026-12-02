@@ -224,7 +224,7 @@ mod tests {
             [Item::Tool(actual), Item::QuestionNotice(text)] if *actual == call
                 && text == "Codex⟨U+202E⟩ asked you to open example⟨U+200B⟩.test. avcode declined the request."
         ));
-        let copied = crate::thread_markdown::thread("Review", thread.items());
+        let copied = crate::thread_markdown::thread("Review", &thread);
         assert!(!copied.contains("example"));
     }
 

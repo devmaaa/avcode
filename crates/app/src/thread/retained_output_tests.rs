@@ -188,7 +188,7 @@ fn corrected_reply_replaces_the_target_and_keeps_the_intervening_tool() {
     assert!(matches!(thread.items(), [
         Item::User { .. }, Item::Message { text: first }, Item::Tool(_), Item::Message { text: second },
     ] if first == "Keep bar" && second == "Newer answer"));
-    let markdown = crate::thread_markdown::thread("Review", thread.items());
+    let markdown = crate::thread_markdown::thread("Review", &thread);
     assert!(markdown.contains("Keep bar") && !markdown.contains("Keep foo"));
 }
 
@@ -301,7 +301,7 @@ fn refusing_a_reply_keeps_the_completed_tool_and_accepts_new_text() {
     for entry in &entries {
         thread.apply(entry);
     }
-    let copied = crate::thread_markdown::thread("Review", thread.items());
+    let copied = crate::thread_markdown::thread("Review", &thread);
     assert!(copied.contains("withdrew its first answer") && copied.contains("Final text"));
     assert!(copied.contains("Raw output") && copied.contains(r#"{"answer":"kept"}"#));
     assert!(!copied.contains("Superseded text") && !copied.contains("Second superseded"));

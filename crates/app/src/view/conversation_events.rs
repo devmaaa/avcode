@@ -21,22 +21,23 @@ impl WorkspaceView {
                 thread,
                 id,
                 seq,
+                scope_start,
                 request,
                 version,
                 other_waiting,
                 entries,
             } => {
-                let Some(index) = self.tab_index(&thread) else {
-                    return false;
-                };
-                let applied = self.tabs[index].accept_permission_read(
-                    (&id, seq, request),
-                    version,
-                    other_waiting,
-                    &entries,
-                );
-                if applied {
-                    self.load_waiting_decisions(index);
+                let completed = self.finish_decision_read(&thread, request);
+                let applied = self.tab_index(&thread).is_some_and(|index| {
+                    self.tabs[index].accept_permission_read(
+                        (&id, seq, request, scope_start),
+                        version,
+                        other_waiting,
+                        &entries,
+                    )
+                });
+                if completed {
+                    self.continue_decision_reads(cx);
                 }
                 applied
             }
@@ -59,6 +60,9 @@ impl WorkspaceView {
                         self.finish_tool_content(&thread, request, Some(seq), answer.content)
                     }
                 };
+                if self.finish_decision_read(&thread, request) {
+                    self.continue_decision_reads(cx);
+                }
                 self.enforce_loaded_history(cx);
                 changed
             }
@@ -68,35 +72,20 @@ impl WorkspaceView {
                 } = &entry.event
                     && crate::conversation::turn::refreshes_discovery(*reason, *failure)
                 {
-                    // Nothing reached the harness: discovery checks it again
-                    // so the next send can use what it finds.
-                    self.refresh_discovery(cx);
+                    self.refresh_discovery_automatically(cx);
                 }
                 self.live_entries(&thread, &[entry], window, cx)
             }
-            EngineEvent::ThreadReplay { thread, entries } => {
-                self.live_entries(&thread, &entries, window, cx)
-            }
+            EngineEvent::ThreadReplay {
+                thread, entries, ..
+            } => self.live_entries(&thread, &entries, window, cx),
             EngineEvent::ThreadReplayPage {
                 thread,
                 request,
                 page,
             } => self.apply_replay_page(thread, request, page, window, cx),
             EngineEvent::ThreadStreamLagged => {
-                self.pending_list = None;
-                self.refresh_threads();
-                let request = self.request_id();
-                self.send_command(avcode_events::Command::ListHarnessCatalogues { request });
-                for tab in &mut self.tabs {
-                    tab.history.lagged();
-                    tab.tool_review.borrow_mut().interrupted();
-                    tab.invalidate_permission_reads();
-                }
-                for index in 0..self.tabs.len() {
-                    self.recover_thread(index);
-                    self.load_waiting_decisions(index);
-                }
-                self.load_attention_reviews(cx);
+                self.recover_event_stream(cx);
                 true
             }
             EngineEvent::ModelChoiceAccepted { thread, request } => {
@@ -112,6 +101,30 @@ impl WorkspaceView {
         }
     }
 
+    fn recover_event_stream(&mut self, cx: &App) {
+        for tab in &mut self.tabs {
+            tab.history.lagged();
+            tab.tool_review.borrow_mut().interrupted();
+            tab.invalidate_permission_reads();
+        }
+        let shown = self.visible_thread_index();
+        if let Some(index) = shown {
+            self.recover_thread(index);
+            self.commands.shown_first(&self.tabs[index].info.id);
+        }
+        self.pending_list = None;
+        self.refresh_threads();
+        let request = self.request_id();
+        self.send_command(avcode_events::Command::ListHarnessCatalogues { request });
+        for index in 0..self.tabs.len() {
+            if Some(index) != shown {
+                self.recover_thread(index);
+            }
+            self.load_waiting_decisions(index);
+        }
+        self.load_attention_reviews(cx);
+    }
+
     fn apply_replay_page(
         &mut self,
         thread: ThreadId,
@@ -122,11 +135,18 @@ impl WorkspaceView {
     ) -> bool {
         #[cfg(feature = "snapshots")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "snapshots")]
+        Self::snapshot_record_replay(&page);
         if self.awaits_copy_page(&thread, request) {
             self.receive_copy_page(page, cx);
             return false;
         }
-        if self.receive_question_preview(&thread, request, &page) {
+        let question = self.receive_question_preview(&thread, request, &page);
+        if request.is_some_and(|request| self.finish_decision_read(&thread, request)) {
+            self.continue_decision_reads(cx);
+            return question;
+        }
+        if question {
             return true;
         }
         let rebound = self.finish_rebind(&thread, &page.entries);
@@ -268,6 +288,9 @@ impl WorkspaceView {
         }
         let permission_stale = self.tabs[index].observe_permission_changes(entries);
         self.thread_entries_applied(index, thread, commands);
+        if permission_stale && self.attention_follows(thread) {
+            self.load_attention_reviews(cx);
+        }
         self.focus_delegated_permission(thread, window, cx);
         let visible = rebound
             || self.attention_follows(thread)

@@ -13,6 +13,7 @@ mod find_parity;
 mod long;
 mod paste;
 mod retry;
+mod window_limits;
 
 pub(super) fn run() -> Result<()> {
     sending_a_recalled_prompt_keeps_the_draft()?;
@@ -27,6 +28,7 @@ pub(super) fn run() -> Result<()> {
     edge::paste_grow_and_undo()?;
     edge::markdown_parity()?;
     find_parity::shown_text_is_drawn_text()?;
+    window_limits::run()?;
     edge::distinct_code_copy()?;
     retry::keeps_an_identical_draft()?;
     disclosure_anchor()?;

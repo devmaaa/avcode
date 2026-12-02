@@ -343,6 +343,7 @@ fn changed_evidence(
         thread: thread.clone(),
         id,
         seq,
+        scope_start: Seq(seq.0 - 1),
         request,
         version: Some(update.seq),
         other_waiting: 0,

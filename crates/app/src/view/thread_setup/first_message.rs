@@ -87,6 +87,7 @@ impl WorkspaceView {
         if let Some(first) = self.conversation.drafts.first(place) {
             text = first.text.to_owned().into();
             if let Some(draft) = &mut self.new_thread.draft {
+                draft.awaits_discovery = false;
                 draft.driver = first.settings.driver;
                 draft.choice = first.settings.choice;
                 draft.mode = first.settings.mode.min(limit);
@@ -99,16 +100,25 @@ impl WorkspaceView {
 
     pub(in crate::view) fn recover_first_message(
         &mut self,
+        key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.persist_first_editor(window, cx);
         let (Some(place), Some(settings)) = (self.first_place(), self.first_settings()) else {
             return;
         };
-        if self.conversation.drafts.recover_first(&place, settings) {
-            let input = self.draft_input.entity.clone();
-            let text = self.first_message().to_owned();
-            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        if self
+            .conversation
+            .drafts
+            .recover_first(key, &place, settings)
+        {
+            let parent = self
+                .new_thread
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.parent.as_ref());
+            self.load_first_message(&place, self.parent_limit(parent), window, cx);
             self.focus_draft(window, cx);
             self.watch_draft_save(cx);
             cx.notify();
@@ -125,7 +135,7 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
-        if self.first_draft_locked() || !self.flush_drafts(window, cx) {
+        if self.first_draft_locked() {
             self.new_thread.apply(Edit::Folder(None));
             return;
         }
@@ -134,11 +144,13 @@ impl WorkspaceView {
         };
         let Some(folder) = folder else {
             self.new_thread.apply(Edit::Folder(None));
+            self.try_save_drafts(window, cx);
             cx.notify();
             return;
         };
         let Some(path) = folder.to_str().filter(|_| folder.is_absolute()) else {
             self.new_thread.apply(Edit::Folder(Some(folder)));
+            self.try_save_drafts(window, cx);
             cx.notify();
             return;
         };
@@ -152,17 +164,13 @@ impl WorkspaceView {
             self.new_thread.apply(Edit::FolderFailed(
                 "There is already a first message saved for that folder. Choose another folder or reopen New Thread there.".into(),
             ));
-        } else if self.flush_drafts(window, cx) {
+        } else {
             self.new_thread.apply(Edit::Folder(Some(folder)));
             if was_empty && self.conversation.drafts.first(&target).is_some() {
                 self.load_first_message(&target, limit, window, cx);
             }
-        } else {
-            if !was_empty {
-                self.conversation.drafts.move_first(&target, &current);
-            }
-            self.new_thread.apply(Edit::Folder(None));
         }
+        self.try_save_drafts(window, cx);
         cx.notify();
     }
 }

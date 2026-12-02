@@ -30,6 +30,50 @@ fn open() -> Search {
 }
 
 #[test]
+fn tool_find_reads_the_revealable_text() {
+    use avcode_events::{Diff, ToolCall, ToolCallId, ToolKind};
+
+    let mut call = ToolCall::new(ToolCallId::new("reader"), "Inspect", ToolKind::Read);
+    call.progress = Some("progress-word".into());
+    call.raw_input = Some(r#"{"path":"raw-word"}"#.into());
+    call.content = vec![
+        ToolCallContent::Text {
+            text: "[the label](https://example.invalid/hidden-word) and `code-word`".into(),
+        },
+        ToolCallContent::Terminal {
+            output: "retired-word\r\x1b[2Kterminal-word".into(),
+            exit_code: Some(0),
+        },
+        ToolCallContent::Diff(Diff {
+            path: "file.txt".into(),
+            old_text: Some("old-word".into()),
+            new_text: format!("visible-word {} clipped-word", "x".repeat(2048)),
+            operation: None,
+            unified_patch: None,
+        }),
+    ];
+    let copy = thread([prompt("Go"), ThreadEvent::ToolCall(call)]);
+    let mut find = open();
+    for term in ["hidden-word", "retired-word", "clipped-word"] {
+        find.set_query(term.into(), &copy);
+        assert_eq!(find.count(), "No matches", "{term}");
+    }
+    for term in [
+        "the label",
+        "code-word",
+        "raw-word",
+        "progress-word",
+        "terminal-word",
+        "old-word",
+        "visible-word",
+    ] {
+        find.set_query(term.into(), &copy);
+        assert_eq!(find.count(), "1 of 1", "{term}");
+        assert_eq!(find.current_item(), Some(1));
+    }
+}
+
+#[test]
 fn search_batches_streamed_chunks_and_finds_a_match_across_chunk_boundaries() {
     let mut search = Search::default();
     let mut copy = thread([prompt("Go"), reply("Log")]);

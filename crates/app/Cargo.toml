@@ -45,6 +45,8 @@ serde_json.workspace = true
 sha2.workspace = true
 tree-sitter = { workspace = true, optional = true }
 unicode-segmentation.workspace = true
+unicode-width.workspace = true
+unicode-security.workspace = true
 icu_properties.workspace = true
 
 [dev-dependencies]

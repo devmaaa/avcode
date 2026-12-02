@@ -22,6 +22,9 @@ use crate::markdown::snapshot_stream::{self, Probe, probe};
 use crate::markdown::stream_replies as replies;
 use crate::theme;
 
+mod handoff;
+mod parity;
+
 const WIDTH: f32 = 560.;
 
 struct Host {
@@ -240,7 +243,8 @@ fn check_reply(window: &mut Window2, reply: &str) -> Result<()> {
 /// The streaming views lay out as one text view at every state.
 pub(super) fn check() -> Result<()> {
     let mut window = Window2::open(ThemeMode::Light)?;
-    final_cuts(&mut window)?;
+    handoff::check(&mut window)?;
+    parity::check(&mut window)?;
     bounded_work(&mut window)?;
     raw_html_is_disabled(&mut window)?;
     for reply in replies::SHORT {
@@ -278,17 +282,22 @@ fn tool_html_is_literal(window: &mut Window2) -> Result<()> {
 fn bounded_work(window: &mut Window2) -> Result<()> {
     let fence = format!("\x60\x60\x60text\n{}", "a".repeat(24 * 1024 - 8));
     let heading = "# Heading with &amp; and several words in it.\n\n";
-    for (label, reply, stride) in [
+    let cases = [
         ("open fence", fence, 48),
         ("headings", heading.repeat(1_000), heading.len()),
-    ] {
+    ];
+    for (label, reply, stride) in cases.into_iter().chain(
+        replies::long_blocks()
+            .into_iter()
+            .map(|(label, reply)| (label, reply, 48)),
+    ) {
         window.host(|host, cx| {
             host.probe = probe(cx);
             snapshot_stream::start(cx);
         })?;
         let mut max_layouts = 0;
         let mut layouts = 0;
-        for at in (stride..=reply.len()).step_by(stride) {
+        for at in (stride..reply.len()).step_by(stride).chain([reply.len()]) {
             window.feed(&reply[..at], true)?;
             let total = window.host(|_, cx| snapshot_stream::work(cx).layouts)?;
             max_layouts = max_layouts.max(total - layouts);
@@ -331,49 +340,6 @@ fn raw_html_is_disabled(window: &mut Window2) -> Result<()> {
             return Err(
                 format!("raw HTML override {raw_html} drew {drawn:?} for {written:?}").into(),
             );
-        }
-    }
-    Ok(())
-}
-
-fn final_cuts(window: &mut Window2) -> Result<()> {
-    for reply in std::iter::once("[x][r&copy;]\n\n> quote\n\n[r&copy;]: /url".to_owned())
-        .chain((0..4).map(|n| format!(
-            "[label &amp;][r{n}&#169;] and [^n{n}].\n\n> *note*\n\n[r{n}&#169;]: /url-{n}\n\n[^n{n}]: \x60&lt;\x60 **footnote**."
-        )))
-    {
-        window.host(|host, cx| host.probe = probe(cx))?;
-        window.host(|host, cx| {
-            snapshot_stream::start(cx);
-            let display = literal::source(&reply);
-            host.cold = Some(cx.new(|cx| TextViewState::markdown(&display, cx)));
-        })?;
-        window.frames()?;
-        let (cold, cold_links) = window.host(|host, cx| {
-            let text = host.cold.as_ref().map(|state| state.read(cx).rendered_text().as_str().to_owned());
-            host.cold = None;
-            (text.unwrap_or_default(), snapshot_stream::links(cx))
-        })?;
-        if !cold_links.iter().any(|link| link.starts_with('/')) {
-            return Err(format!("the cold view drew {cold:?} with {cold_links:?} for {reply:?}").into());
-        }
-        for cut in 0..=reply.len() {
-            if !reply.is_char_boundary(cut) {
-                continue;
-            }
-            window.host(|host, cx| host.probe = probe(cx))?;
-            window.feed(&reply[..cut], true)?;
-            window.feed(&reply, true)?;
-            window.host(|_, cx| snapshot_stream::start(cx))?;
-            window.feed(&reply, false)?;
-            let (streamed, links) = window.host(|host, cx| {
-                (host.probe.rendered(cx), snapshot_stream::links(cx))
-            })?;
-            if streamed != cold || links != cold_links {
-                return Err(format!(
-                    "cut {cut} of {reply:?} drew {streamed:?} and {links:?}; cold drew {cold:?} and {cold_links:?}"
-                ).into());
-            }
         }
     }
     Ok(())

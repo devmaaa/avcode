@@ -302,7 +302,9 @@ pub(super) fn discovery(fixture: &mut Fixture) -> Result<()> {
                 version: version.into(),
             },
             login,
+            readiness: crate::snapshots::thread_setup::prepared_readiness(login),
         }],
+        ..HarnessDiscovery::default()
     };
     let signed_in = || LoginState::SignedIn {
         kind: Default::default(),
@@ -330,7 +332,10 @@ pub(super) fn discovery(fixture: &mut Fixture) -> Result<()> {
     fixture.update(|view, window, cx| {
         view.apply_batch(
             vec![EngineEvent::DiscoveryFinished {
-                result: DiscoveryResult::Completed { harnesses },
+                result: DiscoveryResult::Completed {
+                    harnesses,
+                    warning: None,
+                },
             }],
             window,
             cx,

@@ -6,6 +6,13 @@ use std::io::{self, Write};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Version([u8; 32]);
 
+/// The version and the material currently present in the review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceVersion {
+    pub(crate) request: Version,
+    pub(crate) read_back: bool,
+}
+
 impl Version {
     pub(super) fn of(source: &impl serde::Serialize) -> Option<Self> {
         let mut digest = DigestWriter(Sha256::new());

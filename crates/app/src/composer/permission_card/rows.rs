@@ -1,31 +1,33 @@
-//! The review text drawn by rows in a window: the text is cut into rows at
-//! the well's width once (`permission::rows`), the element is as tall as
-//! all of them, and each frame shapes and paints only the rows inside the
-//! visible part of the scroll box and a margin around it. A line of any
-//! length wraps and is windowed the same way, so a request of the engine's
-//! largest size opens and scrolls in one frame, and the scroll box's end
-//! is still the end of the text.
+//! The permission review keeps its full row plan and draws only the rows
+//! in the viewport and its immediate margin.
 
-use std::cell::RefCell;
-use std::ops::Range;
-use std::panic::Location;
-use std::rc::Rc;
+use std::{cell::RefCell, ops::Range, panic::Location, rc::Rc};
 
 use gpui_kit::*;
 
-use crate::permission::rows;
-use crate::permission::scroll::ReviewPaint;
+use crate::permission::rows::{self, Kind, Piece};
+use crate::permission::scroll::{OpenReview, ReviewPaint, RowLayout};
+use crate::permission::selection::{HitRows, Section};
 
-/// Rows shaped above and below the visible ones, so a scroll step of a
-/// few lines lands on rows already laid out in this frame's terms.
+mod alphabet;
+mod glyphs;
+mod pointer;
+
+use alphabet::Alphabet;
+use glyphs::Glyphs;
+pub(crate) use glyphs::ReviewFontSystem;
+
 const MARGIN: usize = 8;
+const WIDTHS: usize = 4;
 
 #[derive(IntoElement)]
 pub(super) struct Review {
     pub(super) id: &'static str,
-    pub(super) text: SharedString,
+    pub(super) section: Section,
     pub(super) line_height: Pixels,
     pub(super) paint: ReviewPaint,
+    pub(super) scroll: OpenReview,
+    pub(super) selection_color: Rgba,
 }
 
 impl RenderOnce for Review {
@@ -35,78 +37,111 @@ impl RenderOnce for Review {
             .read(cx)
             .clone();
         Rows {
-            text: self.text,
-            line_height: self.line_height,
-            paint: self.paint,
+            review: self,
             cut: cache,
         }
     }
 }
 
-/// Widths kept per text: layout can measure at more than one width in a
-/// frame, and each must not cut the text again.
-const WIDTHS: usize = 4;
+type Face = (Font, Pixels, u32, Pixels);
 
-/// A width, a face and a size the text is cut at.
-type Measure = (Pixels, Font, Pixels);
-
-/// The rows of one text at the last few widths and faces, kept between
-/// frames.
 #[derive(Default)]
 struct Cut {
     text: SharedString,
-    cuts: Vec<(Measure, Rc<Vec<Range<usize>>>)>,
+    face: Option<Face>,
+    font: Option<Rc<ReviewFont>>,
+    plan: Option<Rc<rows::Text>>,
+    widths: Vec<(usize, Rc<Vec<rows::Row>>)>,
+}
+
+struct ReviewFont {
+    alphabet: Alphabet,
+    glyphs: Glyphs,
+}
+
+struct CutRows {
+    font: Rc<ReviewFont>,
+    plan: Rc<rows::Text>,
+    rows: Rc<Vec<rows::Row>>,
 }
 
 impl Cut {
-    fn rows(
+    fn plan(
         &mut self,
-        text: &SharedString,
-        (width, font, size): (Pixels, &Font, Pixels),
+        section: &Section,
+        width: Pixels,
+        face: &Face,
         window: &Window,
-    ) -> Rc<Vec<Range<usize>>> {
-        if self.text != *text {
-            self.text = text.clone();
-            self.cuts.clear();
+        cx: &App,
+    ) -> Option<CutRows> {
+        let face_changed = self.face.as_ref() != Some(face);
+        if face_changed {
+            self.face = Some(face.clone());
+            self.font = ReviewFont::new(face, window, cx).map(Rc::new);
         }
-        let key = (width, font.clone(), size);
-        if let Some((_, rows)) = self.cuts.iter().find(|(cut, _)| *cut == key) {
-            return rows.clone();
+        let font = self.font.as_ref()?.clone();
+        if face_changed || self.plan.is_none() || self.text != section.text {
+            self.text = section.text.clone();
+            self.plan = Some(
+                section
+                    .plan
+                    .with_fallback(&section.text, |piece| {
+                        font.glyphs.get(&piece.display(), piece.cells).is_some()
+                    })
+                    .map_or_else(|| section.plan.clone(), Rc::new),
+            );
+            self.widths.clear();
         }
-        let system = window.text_system();
-        let id = Some(system.resolve_font(font));
-        let mut measured = std::collections::HashMap::new();
-        let mut advance = |character: char| {
-            *measured.entry(character).or_insert_with(|| {
-                id.and_then(|id| system.advance(id, size, character).ok())
-                    // A character the face lacks comes from a fallback face:
-                    // count it wide so its row can never overflow.
-                    .map_or(f32::from(size) * 2., |advance| f32::from(advance.width))
-            })
-        };
-        let first = advance(' ');
-        let uniform = (' '..='~')
-            .all(|character| advance(character) == first)
-            .then_some(first);
-        let rows = Rc::new(rows::wrap(text, f32::from(width), uniform, &mut advance));
-        if self.cuts.len() == WIDTHS {
-            self.cuts.remove(0);
+        let plan = self.plan.as_ref()?.clone();
+        let columns = font.alphabet.columns(width);
+        if columns < rows::MAX_CELLS {
+            return None;
         }
-        self.cuts.push((key, rows.clone()));
-        rows
+        if let Some((_, rows)) = self.widths.iter().find(|(cached, _)| *cached == columns) {
+            return Some(CutRows {
+                font,
+                plan,
+                rows: rows.clone(),
+            });
+        }
+        let rows = Rc::new(plan.wrap(&section.text, columns));
+        if self.widths.len() == WIDTHS {
+            self.widths.remove(0);
+        }
+        self.widths.push((columns, rows.clone()));
+        Some(CutRows { font, plan, rows })
+    }
+}
+
+impl ReviewFont {
+    fn new((face, size, _, line): &Face, window: &Window, cx: &App) -> Option<Self> {
+        let system = cx.try_global::<ReviewFontSystem>()?;
+        let alphabet = Alphabet::new(face, *size, window)?;
+        let glyphs = Glyphs::new(
+            system,
+            window.text_system().resolve_font(face),
+            (alphabet.cell, *line, alphabet.baseline(*line)),
+            *size,
+            window.scale_factor(),
+        );
+        Some(Self { alphabet, glyphs })
     }
 }
 
 struct Rows {
-    text: SharedString,
-    line_height: Pixels,
-    paint: ReviewPaint,
+    review: Review,
     cut: Rc<RefCell<Cut>>,
+}
+
+struct Prepared {
+    cut: CutRows,
+    painted: Range<usize>,
+    hitbox: Option<Hitbox>,
 }
 
 impl Element for Rows {
     type RequestLayoutState = ();
-    type PrepaintState = Vec<(Point<Pixels>, ShapedLine)>;
+    type PrepaintState = Option<Prepared>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -123,26 +158,25 @@ impl Element for Rows {
         window: &mut Window,
         _: &mut App,
     ) -> (LayoutId, ()) {
-        let face = face(window);
-        let text = self.text.clone();
+        let face = face(window, self.review.line_height);
+        let section = self.review.section.clone();
         let cut = self.cut.clone();
-        let line_height = self.line_height;
+        let line = self.review.line_height;
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        let layout = window.request_measured_layout(style, move |known, available, window, _| {
+        let layout = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = known.width.or(match available.width {
                 AvailableSpace::Definite(width) => Some(width),
                 _ => None,
             });
-            // Asked for its own width, the review claims none: it takes
-            // the width it is given and wraps to it.
             let Some(width) = width else {
-                return size(Pixels::ZERO, line_height);
+                return size(Pixels::ZERO, line);
             };
-            let rows = cut
+            let count = cut
                 .borrow_mut()
-                .rows(&text, (width, &face.0, face.1), window);
-            size(width, line_height * rows.len() as f32)
+                .plan(&section, width, &face, window, cx)
+                .map_or(1, |cut| cut.rows.len());
+            size(width, line * count as f32)
         });
         (layout, ())
     }
@@ -154,84 +188,252 @@ impl Element for Rows {
         bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
-        let (font, size) = face(window);
-        let rows = self
-            .cut
-            .borrow_mut()
-            .rows(&self.text, (bounds.size.width, &font, size), window);
-        let visible = bounds.intersect(&window.content_mask().bounds);
-        if visible.size.height <= Pixels::ZERO || self.line_height <= Pixels::ZERO {
-            return Vec::new();
+        let face = face(window, self.review.line_height);
+        let prepared =
+            self.cut
+                .borrow_mut()
+                .plan(&self.review.section, bounds.size.width, &face, window, cx);
+        let Some(cut) = prepared else {
+            self.review.paint.cut_text();
+            return None;
+        };
+        let (alphabet, rows) = (&cut.font.alphabet, &cut.rows);
+        let (clip, line) = (
+            bounds.intersect(&window.content_mask().bounds),
+            self.review.line_height,
+        );
+        let mut visible = 0..0;
+        if clip.size.height > Pixels::ZERO && clip.size.width > Pixels::ZERO && line > Pixels::ZERO
+        {
+            let first = ((clip.top() - bounds.top()) / line).floor() as usize;
+            let last = ((clip.bottom() - bounds.top()) / line).ceil() as usize;
+            visible = rows::window(first, last, 0, rows.len());
         }
-        let first = ((visible.top() - bounds.top()) / self.line_height).floor() as usize;
-        let last = ((visible.bottom() - bounds.top()) / self.line_height).ceil() as usize;
-        let color = window.text_style().color;
-        let window_rows = rows::window(first, last, MARGIN, rows.len());
+        // Draw the same bounded set of rows even for a megabyte on one line.
+        let painted = if visible.is_empty() {
+            0..0
+        } else {
+            rows::window(visible.start, visible.end, MARGIN, rows.len())
+        };
         #[cfg(feature = "snapshots")]
-        SHAPED.with(|most| most.set(most.get().max(window_rows.len())));
-        let mut shaped = Vec::new();
-        for index in window_rows {
-            // A space the row breaks after may hang past the edge; it
-            // draws nothing, so it is not shaped.
-            let row = self.text[rows[index].clone()].trim_end_matches(' ');
-            let text = SharedString::from(row.to_owned());
-            let run = TextRun {
-                len: text.len(),
-                font: font.clone(),
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window.text_system().shape_line(text, size, &[run], None);
-            if line.width() > bounds.size.width + px(0.5) {
-                // A row the model measured too narrow would be cut at the
-                // edge; the request then cannot count as shown.
-                self.paint.cut_text();
-            }
-            let origin = point(
-                bounds.left(),
-                bounds.top() + self.line_height * index as f32,
-            );
-            shaped.push((origin, line));
-        }
-        shaped
+        VISITED_ROWS.with(|most| most.set(most.get().max(painted.len())));
+        let hitbox =
+            (!visible.is_empty()).then(|| window.insert_hitbox(clip, HitboxBehavior::Normal));
+        self.review.paint.rows(
+            RowLayout {
+                width: bounds.size.width,
+                font: face.0,
+                size: face.1,
+                line,
+                cell: alphabet.cell,
+                rows: rows.len(),
+            },
+            HitRows {
+                section: self.review.section.clone(),
+                rows: rows.clone(),
+                plan: cut.plan.clone(),
+                visible,
+                bounds,
+                clip,
+                line,
+                cell: alphabet.cell,
+                left: alphabet.left(bounds.left()),
+            },
+        );
+        Some(Prepared {
+            cut,
+            painted,
+            hitbox,
+        })
     }
 
     fn paint(
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
-        shaped: &mut Self::PrepaintState,
+        prepared: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        for (origin, line) in shaped.iter() {
-            let _ = line.paint(*origin, self.line_height, TextAlign::Left, None, window, cx);
+        let Some(prepared) = prepared else { return };
+        #[cfg(feature = "snapshots")]
+        if self.review.id == "permission-details" {
+            PAINTED_TEXT.with_borrow_mut(|report| {
+                if let Some((text, underlines)) = report {
+                    text.clear();
+                    *underlines = 0;
+                }
+            });
+        }
+        if let Some(hitbox) = &prepared.hitbox {
+            pointer::bind(&self.review, hitbox, window, cx);
+        }
+        let selection = self.review.scroll.selection.borrow().range();
+        let color = window.text_style().color;
+        let left = prepared.cut.font.alphabet.left(bounds.left());
+        let line = self.review.line_height;
+        for index in prepared.painted.clone() {
+            let row = &prepared.cut.rows[index];
+            let origin = point(left, bounds.top() + line * index as f32);
+            if prepared.hitbox.as_ref().is_some_and(|hit| {
+                origin.y < hit.bounds.bottom() && origin.y + line > hit.bounds.top()
+            }) {
+                self.paint_row(&prepared.cut, row, (origin, color), &selection, window);
+            }
         }
     }
 }
 
-/// The face and size the surrounding text style sets.
-fn face(window: &Window) -> (Font, Pixels) {
+impl Rows {
+    fn paint_row(
+        &self,
+        cut: &CutRows,
+        row: &rows::Row,
+        (origin, color): (Point<Pixels>, Hsla),
+        selection: &Range<usize>,
+        window: &mut Window,
+    ) {
+        let section = &self.review.section;
+        let line = self.review.line_height;
+        let font = &cut.font;
+        let cell = font.alphabet.cell;
+        let mut marks = section.notes.marks(row.source.start).peekable();
+        if let Some(span) = selected_columns(section, &cut.plan, row, selection) {
+            let at = origin + point(cell * span.start as f32, px(0.));
+            window.paint_quad(fill(
+                Bounds::new(at, size(cell * span.len() as f32, line)),
+                self.review.selection_color,
+            ));
+        }
+        let mut x = origin.x;
+        #[cfg(feature = "snapshots")]
+        let recording =
+            self.review.id == "permission-details" && PAINTED_TEXT.with_borrow(Option::is_some);
+        for piece in cut.plan.pieces(&section.text, row) {
+            let at = point(x, origin.y);
+            let drawn = font.paint_piece(&piece, at, line, color, window);
+            while marks.peek().is_some_and(|mark| mark.end <= piece.start) {
+                marks.next();
+            }
+            let marked = marks
+                .peek()
+                .is_some_and(|mark| mark.start < piece.start + piece.text.len());
+            if marked {
+                let from = point(x, origin.y + line - px(2.));
+                window.paint_quad(fill(
+                    Bounds::new(from, size(cell * piece.cells as f32, px(1.))),
+                    color,
+                ));
+            }
+            #[cfg(feature = "snapshots")]
+            if recording && drawn {
+                PAINTED_TEXT.with_borrow_mut(|report| {
+                    if let Some((text, underlines)) = report {
+                        text.push_str(&piece.display());
+                        *underlines += usize::from(marked);
+                    }
+                });
+            }
+            if !drawn {
+                self.review.paint.cut_text();
+                window.request_animation_frame();
+            }
+            x += cell * piece.cells as f32;
+        }
+    }
+}
+
+fn selected_columns(
+    section: &Section,
+    plan: &rows::Text,
+    row: &rows::Row,
+    selection: &Range<usize>,
+) -> Option<Range<usize>> {
+    if selection.is_empty()
+        || section.start + row.source.start >= selection.end
+        || section.start + row.source.end <= selection.start
+    {
+        return None;
+    }
+    let mut column = 0;
+    let mut selected = None;
+    for piece in plan.pieces(&section.text, row) {
+        let offset = section.start + piece.start;
+        if offset < selection.end && offset + piece.text.len() > selection.start {
+            let span: &mut Range<usize> = selected.get_or_insert(column..column);
+            span.end = column + piece.cells;
+        }
+        column += piece.cells;
+    }
+    selected
+}
+
+impl ReviewFont {
+    fn paint_piece(
+        &self,
+        piece: &Piece<'_>,
+        origin: Point<Pixels>,
+        line: Pixels,
+        color: Hsla,
+        window: &mut Window,
+    ) -> bool {
+        let display = piece.display();
+        if matches!(piece.kind, Kind::Escape | Kind::LineBreak) {
+            let at = origin + point(px(0.), px(1.));
+            let bounds = Bounds::new(
+                at,
+                size(self.alphabet.cell * piece.cells as f32, line - px(2.)),
+            );
+            window.paint_quad(outline(bounds, color.opacity(0.45), BorderStyle::Solid));
+            self.alphabet.paint(&display, origin, line, color, window);
+        } else if display.is_ascii() {
+            self.alphabet.paint(&display, origin, line, color, window);
+        } else if let Some(run) = self.glyphs.get(&display, piece.cells) {
+            return run.paint(
+                point(origin.x, self.glyphs.snap_top(origin.y)),
+                color,
+                window,
+            );
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+fn face(window: &Window, line: Pixels) -> Face {
     let style = window.text_style();
-    (style.font(), style.font_size.to_pixels(window.rem_size()))
+    (
+        style.font(),
+        style.font_size.to_pixels(window.rem_size()),
+        window.scale_factor().to_bits(),
+        line,
+    )
 }
 
 #[cfg(feature = "snapshots")]
 thread_local! {
-    static SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VISITED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAINTED_TEXT: RefCell<Option<(String, usize)>> = const { RefCell::new(None) };
 }
 
-/// The most review rows one layout pass shaped since the last call, for
-/// the off-screen checks that keep a pass's work to the rows on screen.
-/// (GPUI may lay a card out more than once in a frame; shaping a row again
-/// in the same frame is answered from its line layout cache.)
 #[cfg(feature = "snapshots")]
-pub(crate) fn take_shaped() -> usize {
-    SHAPED.with(|shaped| shaped.replace(0))
+pub(crate) fn record_permission_text() {
+    PAINTED_TEXT.set(Some((String::new(), 0)));
+}
+
+#[cfg(feature = "snapshots")]
+pub(crate) fn take_permission_text() -> (String, usize) {
+    PAINTED_TEXT.take().unwrap_or_default()
+}
+
+/// Bounds the review rows visited per layout pass. The alphabet is
+/// prepared once per face and the rows need no contextual shaping.
+#[cfg(feature = "snapshots")]
+pub(crate) fn take_visited_rows() -> usize {
+    VISITED_ROWS.with(|shaped| shaped.replace(0))
 }

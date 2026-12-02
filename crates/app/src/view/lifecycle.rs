@@ -8,9 +8,7 @@ use crate::preferences;
 impl WorkspaceView {
     pub(super) fn close_selected_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.park_draft_preview(window, cx);
-        if !self.flush_drafts(window, cx) {
-            return;
-        }
+        self.try_save_drafts(window, cx);
         self.active = None;
         self.shell.preference(preferences::Change::Selected(None));
         base::TextSelection::clear(window, cx);
@@ -155,9 +153,14 @@ impl WorkspaceView {
         }));
     }
 
-    /// Leaving an editor or sending a message waits for its draft revision.
-    pub(super) fn flush_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        !self.conversation.drafts.dirty() || self.retry_draft_store(window, cx)
+    /// Try to save pending edits before continuing an ordinary app action.
+    pub(super) fn try_save_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.conversation.drafts.dirty() {
+            if self.conversation.drafts.save_pending() {
+                self.load_reopened_drafts(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     pub(in crate::view) fn retry_draft_store(
@@ -165,22 +168,27 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.new_thread.draft.is_some() {
+            self.persist_first_editor(window, cx);
+        } else {
+            self.changed_draft(window, cx);
+        }
         let saved = self.conversation.drafts.flush();
         if matches!(saved, Ok(true)) {
-            self.refresh_first_drafts(true, window, cx);
-            for index in 0..self.tabs.len() {
-                let text = self
-                    .conversation
-                    .drafts
-                    .get(&self.tabs[index].info.id)
-                    .to_owned();
-                if self.tabs[index].draft.as_ref() != text {
-                    self.set_thread_draft(index, text.into(), window, cx);
-                }
-            }
+            self.load_reopened_drafts(window, cx);
         }
         cx.notify();
         saved.is_ok()
+    }
+
+    fn load_reopened_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_first_drafts(true, window, cx);
+        for index in 0..self.tabs.len() {
+            let text = self.conversation.drafts.get(&self.tabs[index].info.id);
+            if self.tabs[index].draft.as_ref() != text {
+                self.set_thread_draft(index, text.to_owned().into(), window, cx);
+            }
+        }
     }
 }
 

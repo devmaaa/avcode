@@ -9,11 +9,12 @@ use std::{
 use avcode_events::{PendingPermissionSummary, ThreadId, ThreadSummary};
 
 use crate::permission::allow_rule::Presented;
-use crate::view::permissions::{Key, SETTLING_TIME};
+use crate::view::permissions::{DecisionKey, Key, SETTLING_TIME};
 
 #[derive(Default)]
 pub(in crate::view) struct Order {
     pub(super) cards: Vec<Entry>,
+    pub(super) viewport: Rc<RefCell<Vec<DecisionKey>>>,
     open: bool,
 }
 
@@ -88,6 +89,9 @@ impl Order {
     pub(in crate::view) fn present(&mut self, open: bool, now: Instant) -> Option<Instant> {
         if !std::mem::replace(&mut self.open, open) && !open {
             return None;
+        }
+        if !open {
+            self.viewport.borrow_mut().clear();
         }
         let mut moved = false;
         let mut deadline = None;

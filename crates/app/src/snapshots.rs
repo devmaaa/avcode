@@ -58,6 +58,7 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
     }
     if command == "check-thread-controls" {
         thread_setup::first_draft()?;
+        thread_setup::first_discovery()?;
         return thread_setup::keyboard();
     }
     if command == "check-shell" {
@@ -248,13 +249,17 @@ impl Fixture {
         show_discovery: bool,
         preferences: crate::data::PreferenceFile,
     ) -> Result<Self> {
+        let text_system = gpui_kit::platform::current_platform(true).text_system();
         let mut cx = HeadlessAppContext::with_platform(
-            gpui_kit::platform::current_platform(true).text_system(),
+            text_system.clone(),
             Arc::new(crate::assets::AppAssets),
             gpui_kit::platform::current_headless_renderer,
         );
         cx.update(|cx| {
             gpui_kit::init(cx);
+            cx.set_global(crate::composer::permission_card::ReviewFontSystem(
+                text_system,
+            ));
             theme::install(mode, cx);
             // Pictures show the end state of every animation.
             cx.set_reduce_motion(true);
@@ -263,7 +268,12 @@ impl Fixture {
         let mut view = None;
         let window = cx.open_window(dimensions, |window, cx| {
             let root = cx.new(|cx| {
-                WorkspaceView::new(engine, events, show_discovery, preferences, window, cx)
+                let harnesses = if show_discovery {
+                    avcode_events::HarnessSet::ALL
+                } else {
+                    avcode_events::HarnessSet::NONE
+                };
+                WorkspaceView::new(engine, events, harnesses, preferences, window, cx)
             });
             view = Some(root.clone());
             cx.new(|cx| base::Root::new(root, window, cx))

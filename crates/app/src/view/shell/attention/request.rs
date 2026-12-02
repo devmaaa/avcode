@@ -1,7 +1,5 @@
 //! The permission review and choices on the Needs you page.
 
-use std::rc::Rc;
-
 use avcode_events::{Command, PermissionOptionKind, PermissionOutcome};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -41,7 +39,7 @@ pub(super) fn request_card(
     let facts = if entry.resolved {
         entry.last_review.borrow().clone()
     } else {
-        let facts = view.attention_review(&entry.key).map(Rc::new);
+        let facts = view.attention_review(&entry.key);
         entry.last_review.replace(facts.clone());
         facts
     };
@@ -77,6 +75,19 @@ pub(super) fn request_card(
                         },
                     )
                     .child(review)
+                    .children(
+                        (!entry.resolved
+                            && view.attention_tab(&entry.key).is_some_and(|tab| {
+                                tab.permission_read_failed(&entry.key.permission)
+                            }))
+                        .then(|| {
+                            WorkspaceView::permission_retry_button(
+                                &entry.key.thread,
+                                &entry.key.permission,
+                                cx,
+                            )
+                        }),
+                    )
                     .child(
                         v_flex()
                             .h(typography::SMALL.line_height * 2.)
@@ -283,7 +294,7 @@ fn review(
     let (content, presented, scroll_pending) = match review {
         Some(review) => {
             let paint = permission::scroll::ReviewPaint::default();
-            let scroll = entry.review_scroll.open(review.version());
+            let scroll = entry.review_scroll.open(review.source_version());
             let scroll_pending = !scroll.exposure().shown;
             let target::Drawn { body, form, toggle } = target::review(
                 &review.details,
@@ -291,9 +302,9 @@ fn review(
                 &entry.key.permission,
                 target::Layout {
                     expanded: entry.expanded,
-                    scroll: Some(scroll.clone()),
+                    scroll: scroll.clone(),
                     width,
-                    deck: false,
+                    place: target::Place::NeedsYou,
                     paint: paint.clone(),
                 },
                 cx,
@@ -352,7 +363,6 @@ fn track_review(
         let shortened = paint.shortened() || exposure.shortened;
         let all_visible = !shortened
             && exposure.shown
-            && paint.ready()
             && children
                 .first()
                 .is_some_and(|bounds| fit::inside(*bounds, window.content_mask().bounds));

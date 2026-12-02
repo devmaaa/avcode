@@ -11,7 +11,7 @@ use crate::composer::dock::harness_tab::{HarnessTab, ShelfTab};
 use crate::composer::dock::meter::{self, Meter};
 use crate::composer::dock::models::{self, ModelRow, Source};
 use crate::composer::dock::shelf::{Pick, Row};
-use crate::discovery::{self, Availability};
+use crate::discovery;
 use crate::thread::model_choice::Refusal;
 
 /// What the dock's thread or draft says about its model.
@@ -167,7 +167,7 @@ impl WorkspaceView {
             _ => match tab.driver() {
                 None => true,
                 Some(driver) => {
-                    self.harnesses_enabled
+                    self.can_use(&driver)
                         && self
                             .discovery
                             .choices()
@@ -261,14 +261,14 @@ impl WorkspaceView {
             .choices()
             .find(|choice| choice.driver == driver)
             .map(|choice| choice.status);
-        let ready = status.as_ref().is_some_and(Availability::ready);
-        let detail = status.as_ref().map_or_else(
+        let ready = status.is_some_and(avcode_events::Readiness::ready);
+        let detail = status.map_or_else(
             || {
                 self.discovery
                     .message()
                     .unwrap_or_else(|| discovery::REAL_HARNESSES_OFF.into())
             },
-            |status| status.issue().unwrap_or("Signed in").into(),
+            |status| discovery::state_label(status).into(),
         );
         vec![Row {
             selected: ready && self.dock_driver().as_ref() == Some(&driver),

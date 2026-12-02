@@ -23,6 +23,7 @@ pub(crate) mod worker;
 
 /// Entries per page while reading a thread for a copy.
 const PAGE_ENTRIES: u32 = 512;
+const CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 
 use crate::thread_tab::copy_notice::CopyNotice;
 #[cfg(feature = "snapshots")]
@@ -198,13 +199,15 @@ impl WorkspaceView {
         else {
             return;
         };
-        if clipboard::unchanged(&load.began, &clipboard::mark(cx)) {
+        let notice = if !fits_clipboard(markdown.len(), markdown.capacity()) {
+            CopyNotice::TooLarge
+        } else if clipboard::unchanged(&load.began, &clipboard::mark(cx)) {
             clipboard::write(cx, ClipboardItem::new_string(markdown));
-            let copied = CopyNotice::Copied(clipboard::stamp(cx));
-            self.say_copy(&load.thread, Some(copied));
+            CopyNotice::Copied(clipboard::stamp(cx))
         } else {
-            self.say_copy(&load.thread, Some(CopyNotice::Superseded));
-        }
+            CopyNotice::Superseded
+        };
+        self.say_copy(&load.thread, Some(notice));
         cx.notify();
     }
 
@@ -226,17 +229,37 @@ impl WorkspaceView {
     }
 }
 
+fn fits_clipboard(bytes: usize, capacity: usize) -> bool {
+    // GPUI moves the String, creates NSData from its UTF-8 bytes and gives
+    // those bytes to the pasteboard. Allow room for both handoff copies.
+    capacity.saturating_add(bytes.saturating_mul(2)) <= CLIPBOARD_BYTES
+}
+
 /// Replays the pages read and writes them as Markdown, on the worker.
 fn markdown(title: &str, thread: ThreadId, history: &History, partial: bool) -> String {
     worker::note_markdown();
     let mut copy = Thread::new(thread);
     history.replay(&mut copy);
-    let markdown = crate::thread_markdown::thread(title, copy.items());
+    let markdown = crate::thread_markdown::thread(title, &copy);
     if partial {
         format!(
             "> This copy includes the newest history only: older history could not be read.\n\n{markdown}"
         )
     } else {
         markdown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLIPBOARD_BYTES, fits_clipboard};
+
+    #[test]
+    fn copy_charges_the_finished_buffer_and_platform_copies() {
+        let exact = CLIPBOARD_BYTES / 4;
+        assert!(fits_clipboard(exact, exact * 2));
+        assert!(!fits_clipboard(exact, exact * 2 + 1));
+        assert!(!fits_clipboard(43 * 1024 * 1024, 43 * 1024 * 1024));
+        assert!(!fits_clipboard(usize::MAX, usize::MAX));
     }
 }

@@ -30,6 +30,7 @@ fn run(reply: &str, cuts: &[usize]) -> Result<(), String> {
     let expected = blocks(&whole);
     let mut stream = Stream::default();
     let mut settled = String::new();
+    let mut tail = String::new();
     for &cut in cuts {
         let text = &reply[..cut];
         let last_before = stream.last();
@@ -37,10 +38,9 @@ fn run(reply: &str, cuts: &[usize]) -> Result<(), String> {
         for piece in update.settled {
             settled.push_str(&piece.display);
         }
-        let tail = update
-            .tail
-            .as_ref()
-            .map_or("", |piece| piece.display.as_str());
+        if !update.keep_tail {
+            tail = update.tail.map_or_else(String::new, |piece| piece.display);
+        }
         let display = format!("{settled}{tail}");
         if syntax::parse(&display).is_none() {
             return Err(format!("the view could not read the state at {cut}"));
@@ -142,4 +142,54 @@ fn an_open_fence_does_not_keep_parsing_its_prefix() {
         "parsed {total} bytes for {} input bytes",
         text.len()
     );
+}
+
+#[test]
+fn long_blocks_fit_the_stream_work_budget() {
+    let mut failures = Vec::new();
+    for (label, text) in replies::long_blocks() {
+        let mut stream = Stream::default();
+        let mut parsed = 0;
+        let mut input = 0;
+        for end in (48..text.len()).step_by(48).chain([text.len()]) {
+            let update = stream.update(&text[..end]);
+            parsed += update.parsed;
+            input += update
+                .settled
+                .iter()
+                .chain(&update.tail)
+                .map(|piece| piece.display.len())
+                .sum::<usize>();
+        }
+        if parsed > 5 * text.len() || input > 9 * text.len() {
+            failures.push(format!(
+                "{label}: {parsed} parser bytes, {input} view bytes, {} source bytes",
+                text.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_split_ordered_list_keeps_counting_from_the_original_start() {
+    let source = format!(
+        "7. first\n{}",
+        "1. another item to be numbered in order\n".repeat(70)
+    );
+    let mut stream = Stream::default();
+    let mut ordinal = 7;
+    for end in (48..source.len()).step_by(48).chain([source.len()]) {
+        for piece in stream.update(&source[..end]).settled {
+            let root = syntax::parse(&piece.display).expect("a Markdown fragment");
+            let Some(markdown::mdast::Node::List(list)) =
+                root.children().and_then(|nodes| nodes.first())
+            else {
+                panic!("fragment lost its ordered list: {:?}", piece.display);
+            };
+            assert_eq!(list.start, Some(ordinal));
+            ordinal += u32::try_from(list.children.len()).unwrap();
+        }
+    }
+    assert!(ordinal > 49, "long list did not settle its completed items");
 }

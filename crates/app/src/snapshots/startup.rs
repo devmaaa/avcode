@@ -13,6 +13,8 @@ use super::Result;
 use crate::startup::{Failure, StartupView};
 use crate::theme;
 
+mod draft_failure;
+
 const SCENES: &[(&str, Failure)] = &[
     ("startup-database-damaged", Failure::Damaged),
     ("startup-database-locked", Failure::Locked),
@@ -73,7 +75,8 @@ pub(super) fn verify() -> Result<()> {
     fs::create_dir(&folder)?;
     let result = damaged_retry(&folder)
         .and_then(|()| locked_retry(&folder.join("locked")))
-        .and_then(|()| drafts_retry(&folder.join("drafts")));
+        .and_then(|()| drafts_retry(&folder.join("drafts")))
+        .and_then(|()| draft_failure::check(&folder.join("draft-failure")));
     let cleanup = fs::remove_dir_all(folder);
     result.and_then(|()| Ok(cleanup?))
 }
@@ -154,7 +157,12 @@ fn drafts_retry(folder: &Path) -> Result<()> {
 fn mount(folder: &Path, cx: &mut HeadlessAppContext) -> Result<WindowHandle<base::Root>> {
     Ok(
         cx.open_window(size(theme::MIN_WIDTH, theme::MIN_HEIGHT), |window, cx| {
-            let view = StartupView::mount_at(Some(folder.to_owned()), false, window, cx);
+            let view = StartupView::mount_at(
+                Some(folder.to_owned()),
+                avcode_events::HarnessSet::NONE,
+                window,
+                cx,
+            );
             cx.new(|cx| base::Root::new(view, window, cx))
         })?,
     )

@@ -28,7 +28,8 @@ impl WorkspaceView {
         let mut restore = false;
         let mut deleted_cursor = None;
         let mut lost_focus = false;
-        for event in batch {
+        for mut event in batch {
+            self.commands.received(&mut event);
             changed |= match event {
                 EngineEvent::ThreadStarted { request, thread } => {
                     self.thread_started(request, thread, window, cx);
@@ -69,7 +70,7 @@ impl WorkspaceView {
                     true
                 }
                 EngineEvent::DiscoveryFinished { result } => {
-                    self.discovery.apply(result);
+                    self.discovery_finished(result, window, cx);
                     true
                 }
                 event @ (EngineEvent::HarnessCatalogues { .. }
@@ -110,6 +111,7 @@ impl WorkspaceView {
             self.load_waiting_decisions(index);
         }
         self.mark_active_read(window);
+        self.flush_commands();
         if changed || (was_connected && self.conversation.disconnected) {
             self.queue_paint(window, cx);
         }
@@ -360,10 +362,17 @@ impl WorkspaceView {
             }
             return true;
         }
-        if thread.is_some_and(|thread| {
-            self.reject_permission_read(thread, request)
-                || self.finish_tool_content(thread, request, None, None)
-        }) || self.finish_delegation_command(thread, request, Some(kind))
+        if let Some(owner) = self.decision_read_owner(request)
+            && thread.is_none_or(|thread| thread == &owner)
+            && self.finish_decision_read(&owner, request)
+        {
+            self.reject_permission_read(&owner, request);
+            self.reject_question_preview(Some(&owner), request);
+            self.continue_decision_reads(cx);
+            return true;
+        }
+        if thread.is_some_and(|thread| self.finish_tool_content(thread, request, None, None))
+            || self.finish_delegation_command(thread, request, Some(kind))
         {
             return true;
         }
@@ -406,6 +415,12 @@ impl WorkspaceView {
                     |driver| self.discovery.update_needed(driver),
                 );
             self.new_thread.apply(Edit::Rejected(notice));
+            if matches!(
+                kind,
+                RejectionKind::HarnessNotReady | RejectionKind::HarnessUpdateNeeded
+            ) {
+                self.refresh_discovery_automatically(cx);
+            }
             self.focus_draft(window, cx);
             return true;
         } else if Some(request) == self.pending_list {

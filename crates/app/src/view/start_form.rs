@@ -63,7 +63,6 @@ impl WorkspaceView {
                 ),
             )
             .children(self.start_notice(draft, cx))
-            .children(self.recover_first_button(draft, cx))
             .child(self.start_heading(draft, cx))
             .child(
                 v_flex()
@@ -78,6 +77,7 @@ impl WorkspaceView {
                     } else {
                         dock::BOTTOM_NARROW
                     })
+                    .children(self.draft_recovery(draft, cx))
                     .children(self.shelf(window, cx))
                     .child(composer::editor_card(
                         "new-thread-editor",
@@ -97,32 +97,6 @@ impl WorkspaceView {
                         },
                     )),
             )
-    }
-
-    fn recover_first_button(&self, draft: &Draft, cx: &Context<Self>) -> Option<Div> {
-        if draft.busy()
-            || self.first_draft_locked()
-            || !self.first_message().is_empty()
-            || self.conversation.drafts.unplaced_first().is_empty()
-        {
-            return None;
-        }
-        let button = Button::new("recover-first-message")
-            .small()
-            .label("Restore earlier draft here")
-            .on_click(cx.listener(|this, _, window, cx| this.recover_first_message(window, cx)));
-        Some(
-            h_flex()
-                .px(space::LG)
-                .py(space::SM)
-                .child(texture_button::adopt(
-                    "recover-first-message",
-                    button,
-                    Tone::Ghost,
-                    radius::SM,
-                    cx,
-                )),
-        )
     }
 
     /// The middle of the screen: where the thread will run and what to do.
@@ -249,7 +223,7 @@ impl WorkspaceView {
         .into_any_element()
     }
 
-    fn start_notice(&self, draft: &Draft, cx: &Context<Self>) -> Option<Div> {
+    fn start_notice(&self, draft: &Draft, cx: &Context<Self>) -> Option<AnyElement> {
         let notice = match &draft.state {
             StartState::Rejected(notice) => notice,
             _ => match &draft.stop_notice {
@@ -259,13 +233,17 @@ impl WorkspaceView {
                         .input_notice
                         .as_deref()
                         .or_else(|| (!draft.busy()).then(|| self.first_draft_notice()).flatten())
-                        .map(|notice| input_notice(notice, cx));
+                        .map(|notice| input_notice(notice, cx).into_any_element());
                 }
             },
         };
         let data_folder = notice.contains("data folder");
         Some(
             v_flex()
+                .id("new-thread-start-notice")
+                .test_support()
+                .role(Role::Alert)
+                .aria_label(notice.clone())
                 .items_start()
                 .px(space::LG)
                 .py(space::SM)
@@ -284,7 +262,8 @@ impl WorkspaceView {
                             }
                         });
                     texture_button::adopt("show-data-folder", button, Tone::Ghost, radius::SM, cx)
-                })),
+                }))
+                .into_any_element(),
         )
     }
 

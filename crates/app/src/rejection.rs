@@ -55,6 +55,7 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
         (Storage, Scope::Thread) => {
             "Couldn’t read or save the thread. Check avcode’s data folder and try again."
         }
+        (Busy, _) => "avcode is busy. Try the read again.",
         (ModelChoiceInvalid, _) => {
             "This model or reasoning level can’t be passed to the harness. Choose another one."
         }

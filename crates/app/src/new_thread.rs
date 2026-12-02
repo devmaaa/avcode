@@ -16,6 +16,7 @@ pub(crate) struct NewThread {
 pub(crate) struct Draft {
     pub(crate) parent: Option<ThreadId>,
     pub(crate) driver: Option<DriverSpec>,
+    pub(crate) awaits_discovery: bool,
     /// The model and level for the harness in `driver`; left to the harness
     /// until the person picks one, and reset when the harness changes.
     pub(crate) choice: ModelChoice,
@@ -67,6 +68,7 @@ impl NewThread {
                 self.draft = Some(Draft {
                     parent,
                     driver: None,
+                    awaits_discovery: false,
                     choice: ModelChoice::default(),
                     mode: PermissionMode::Ask.min(limit),
                     state: StartState::Editing,
@@ -91,10 +93,12 @@ impl NewThread {
         }
         draft.state = match event {
             Edit::Driver(driver) => {
+                draft.awaits_discovery = false;
                 draft.set_driver(driver);
                 StartState::Editing
             }
             Edit::Model(driver, choice) => {
+                draft.awaits_discovery = false;
                 draft.driver = Some(driver);
                 draft.choice = choice;
                 StartState::Editing
@@ -134,6 +138,21 @@ impl NewThread {
             Edit::Rejected(reason) => StartState::Rejected(reason),
             _ => return,
         };
+    }
+
+    pub(crate) fn discovery_finished(&mut self, driver: Option<DriverSpec>) -> bool {
+        let Some(draft) = &mut self.draft else {
+            return false;
+        };
+        if !draft.awaits_discovery || matches!(draft.state, StartState::Starting { .. }) {
+            return false;
+        }
+        let Some(driver) = driver else {
+            return false;
+        };
+        draft.awaits_discovery = false;
+        draft.set_driver(driver);
+        true
     }
 
     pub(crate) fn pending(&self) -> Option<RequestId> {
@@ -381,13 +400,15 @@ mod tests {
     #[test]
     fn a_real_harness_requires_a_folder_and_a_current_signed_in_installation() {
         use avcode_events::{
-            DiscoveryResult, Harness, HarnessDiscovery, Installation, LoginState, VersionState,
+            DiscoveryResult, Harness, HarnessDiscovery, Installation, LoginState, Readiness,
+            VersionState,
         };
 
         let mut setup = NewThread::default();
         setup.apply(Edit::Open(None, PermissionMode::FullAccess));
         setup.apply(Edit::Driver(DriverSpec::Claude));
         let mut discovery = Discovery::Finished(DiscoveryResult::Completed {
+            warning: None,
             harnesses: vec![HarnessDiscovery {
                 harness: Harness::ClaudeCode,
                 installations: vec![Installation {
@@ -396,10 +417,12 @@ mod tests {
                     login: LoginState::SignedIn {
                         kind: Default::default(),
                     },
+                    readiness: Readiness::Ready,
                     version: VersionState::Known {
                         version: "1.0.0".into(),
                     },
                 }],
+                ..HarnessDiscovery::default()
             }],
         });
 

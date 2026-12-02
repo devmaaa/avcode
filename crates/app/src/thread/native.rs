@@ -150,9 +150,9 @@ impl NativeSubagent {
         }
     }
 
-    fn record(&mut self, event: &ThreadEvent, time: u64) {
+    fn record(&mut self, event: &ThreadEvent, seq: Seq, time: u64) {
         self.has_entries |= !matches!(event, ThreadEvent::Unknown);
-        self.reduce(event, time);
+        self.reduce(event, seq, time);
         if matches!(
             event,
             ThreadEvent::MessageChunk { .. } | ThreadEvent::ThoughtChunk { .. }
@@ -175,11 +175,12 @@ impl NativeSubagent {
         }
     }
 
-    fn reduce(&mut self, event: &ThreadEvent, time: u64) {
+    fn reduce(&mut self, event: &ThreadEvent, seq: Seq, time: u64) {
         self.changed = match self.timeline.apply_timed(event, time) {
             Applied::Changed(index) => Some(index),
             _ => None,
         };
+        self.timeline.note_openings(seq);
     }
 
     fn settle(&mut self, time: u64) {
@@ -188,7 +189,7 @@ impl NativeSubagent {
             self.timeline
                 .timeline
                 .settle(time, &self.timeline.items, &self.timeline.native);
-        self.timeline.answers.settle();
+        self.timeline.answers.reset_at(self.timeline.items.len());
         self.update_totals();
     }
 
@@ -301,39 +302,13 @@ impl Thread {
                 agent.changed = None;
                 Some(Applied::Changed(agent.marker))
             }
-            ThreadEvent::QuestionRequested { id, question } => {
-                let owner = question.subagent.as_deref()?;
-                if self.has_question_request(id) {
-                    return Some(Applied::Skipped);
-                }
-                self.ensure_native(owner, time);
-                let prior = self.questions.outcome_without_request(id).cloned();
-                let agent = self.native.agents.get_mut(owner)?;
-                if let Some(outcome) = prior {
-                    agent.reduce(
-                        &ThreadEvent::QuestionResolved {
-                            id: id.clone(),
-                            outcome,
-                        },
-                        time,
-                    );
-                }
-                let mut local = question.clone();
-                local.subagent = None;
-                agent.reduce(
-                    &ThreadEvent::QuestionRequested {
-                        id: id.clone(),
-                        question: local,
-                    },
-                    time,
-                );
-                self.apply_question(event)
-            }
+            ThreadEvent::QuestionRequested { .. } => self.request_native_question(event, time),
             ThreadEvent::QuestionResolved { id, .. } => {
+                let seq = self.last_seq?;
                 if let Some(owner) = self.question_owner(id).map(str::to_owned)
                     && let Some(agent) = self.native.agents.get_mut(&owner)
                 {
-                    agent.reduce(event, time);
+                    agent.reduce(event, seq, time);
                 }
                 self.apply_question(event)
             }
@@ -349,14 +324,50 @@ impl Thread {
                 ..
             } => self.request_native_permission(id, owner, event, time),
             ThreadEvent::PermissionResolved { id, .. } => {
+                let seq = self.last_seq?;
                 let owner = self.native.requests.get(id)?;
                 let agent = self.native.agents.get_mut(owner)?;
                 agent.timeline.mode = self.mode;
-                agent.reduce(event, time);
+                agent.reduce(event, seq, time);
                 Some(self.apply_event(event))
             }
             _ => None,
         }
+    }
+
+    fn request_native_question(&mut self, event: &ThreadEvent, time: u64) -> Option<Applied> {
+        let ThreadEvent::QuestionRequested { id, question } = event else {
+            return None;
+        };
+        let seq = self.last_seq?;
+        let owner = question.subagent.as_deref()?;
+        if self.has_question_request(id) {
+            return Some(Applied::Skipped);
+        }
+        self.ensure_native(owner, time);
+        let prior = self.questions.outcome_without_request(id).cloned();
+        let agent = self.native.agents.get_mut(owner)?;
+        if let Some(outcome) = prior {
+            agent.reduce(
+                &ThreadEvent::QuestionResolved {
+                    id: id.clone(),
+                    outcome,
+                },
+                seq,
+                time,
+            );
+        }
+        let mut local = question.clone();
+        local.subagent = None;
+        agent.reduce(
+            &ThreadEvent::QuestionRequested {
+                id: id.clone(),
+                question: local,
+            },
+            seq,
+            time,
+        );
+        self.apply_question(event)
     }
 
     fn record_question_decline(
@@ -367,6 +378,7 @@ impl Thread {
         host: Option<&str>,
         time: u64,
     ) -> Option<Applied> {
+        let seq = self.last_seq?;
         let new = self.ensure_native(owner, time);
         let agent = self.native.agents.get_mut(owner)?;
         agent.record(
@@ -376,6 +388,7 @@ impl Thread {
                 host: host.map(str::to_owned),
                 subagent: None,
             },
+            seq,
             time,
         );
         Some(if new {
@@ -392,11 +405,9 @@ impl Thread {
         owning_turn_start: Option<Seq>,
         time: u64,
     ) -> Option<Applied> {
+        let seq = self.last_seq?;
         let new = self.ensure_native(id, time);
-        let open_turn = self
-            .turn_start
-            .and_then(|index| self.item_sequences.get(index))
-            .copied();
+        let open_turn = self.turn_start.and_then(|index| self.item_seq(index));
         let agent = self.native.agents.get_mut(id)?;
         if agent.owning_turn_start.is_none() && owning_turn_start.is_some() {
             agent.owning_turn_start = owning_turn_start;
@@ -408,7 +419,7 @@ impl Thread {
         if matches!(item, NativeSubagentItem::Unknown) {
             agent.unknown_entry = self.last_seq;
         }
-        agent.record(&ThreadEvent::from(item.clone()), time);
+        agent.record(&ThreadEvent::from(item.clone()), seq, time);
         Some(if new {
             Applied::Changed(agent.marker)
         } else {
@@ -455,6 +466,7 @@ impl Thread {
         event: &ThreadEvent,
         time: u64,
     ) -> Option<Applied> {
+        let seq = self.last_seq?;
         if self.permissions.contains_key(id) {
             return Some(Applied::Skipped);
         }
@@ -468,6 +480,7 @@ impl Thread {
                 .update(item, &agent.timeline.items, &agent.timeline.native);
             agent.changed = Some(item);
         }
+        agent.timeline.note_openings(seq);
         let applied = self.apply_event(event);
         if let Applied::Changed(index) = applied
             && let Item::Permission {

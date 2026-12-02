@@ -1,12 +1,13 @@
 //! Separate Settings & Harnesses modal (`⌘,`) with Recessed Latch navigation
-//! and read-only CLI Discovery cards.
+//! and installation readiness cards.
 
+use avcode_events::Readiness;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::WorkspaceView;
-use crate::discovery::{self, Availability, Discovery};
+use crate::discovery::{self, Discovery, HarnessChoice};
 use crate::preferences::{Appearance, Change, Grouping, Sort};
 use crate::surface::press::{Press, looks};
 use crate::surface::texture_button::{self, Dress, Scale, Tone};
@@ -231,27 +232,10 @@ impl WorkspaceView {
                     .child(msg)
             }))
             .children(choices.into_iter().map(|choice| {
-                let label = discovery::label(&choice.driver);
-                let version = match &choice.status {
-                    Availability::Ready(version) => {
-                        Some(format!("v{}", version.trim_start_matches('v')))
-                    }
-                    _ => None,
-                };
-                let detail = (!choice.status.ready()).then(|| choice.settings_detail());
-                let path = choice.path.as_ref().map(|path| crate::permission::visible_controls(&path.to_string_lossy()).into_owned());
-                let command = choice.sign_in_command();
-                let install = matches!(choice.status, Availability::Missing)
-                    .then(|| discovery::instructions(&choice.driver))
-                    .flatten();
-                let (kind, word) = match &choice.status {
-                    Availability::Ready(_) => (StateKind::Success, "Signed in"),
-                    Availability::SignedOut => (StateKind::Attention, "Sign in needed"),
-                    Availability::Missing => (StateKind::Neutral, "Not installed"),
-                    Availability::Unsupported => (StateKind::Attention, "Update needed"),
-                    Availability::Unchecked(_) => (StateKind::Attention, "Unchecked"),
-                };
-                provider_card((label, version), (detail, path), (kind, word), (command, install), cx)
+                let pinned = choice.report.harness.index().and_then(|index| {
+                    self.shell.preferences.value.harness_pins[index].as_deref()
+                });
+                provider_card(&choice, pinned, cx)
             }))
     }
 
@@ -440,14 +424,22 @@ fn setting_group<const N: usize>(
 /// One harness as discovery found it (`.provider-card`): its mark on a
 /// raised tile, its name, what discovery says, and the state in words.
 fn provider_card(
-    (label, version): (&'static str, Option<String>),
-    (detail, path): (Option<String>, Option<String>),
-    (kind, word): (StateKind, &'static str),
-    (command, install): (Option<String>, Option<&'static str>),
+    choice: &HarnessChoice<'_>,
+    pinned: Option<&std::path::Path>,
     cx: &Context<WorkspaceView>,
 ) -> Div {
+    let label = discovery::label(&choice.driver);
+    let kind = match choice.status {
+        Readiness::Ready => StateKind::Success,
+        Readiness::NotInstalled | Readiness::NotChecked => StateKind::Neutral,
+        _ => StateKind::Attention,
+    };
+    let word = discovery::state_label(choice.status);
+    let command = choice.sign_in_command();
+    let install = matches!(choice.status, Readiness::NotInstalled)
+        .then(|| discovery::instructions(&choice.driver))
+        .flatten();
     let palette = Palette::of(cx);
-    let tone = palette.state.tone(kind);
     h_flex()
         .w_full()
         .py(overlay::CARD_Y)
@@ -487,7 +479,8 @@ fn provider_card(
                 .child(
                     h_flex()
                         .gap(overlay::NAME_GAP)
-                        .items_baseline()
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
                                 .text_size(typography::LABEL.size)
@@ -496,52 +489,41 @@ fn provider_card(
                                 .text_color(palette.text.primary)
                                 .child(label),
                         )
-                        .children(version.map(|version| {
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(typography::MICRO.size)
-                                .text_color(palette.text.muted)
-                                .child(version)
-                        })),
+                        .child(provider_state(kind, word, cx)),
                 )
-                .children(path.map(|path| {
-                    div()
-                        .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(typography::MICRO.size)
-                        .line_height(typography::MICRO.line_height)
-                        .text_color(palette.text.muted)
-                        .child(path)
-                }))
-                .children(detail.map(|detail| {
+                .child(
                     div()
                         .text_size(typography::MICRO.size)
                         .line_height(typography::MICRO.line_height)
                         .text_color(palette.text.muted)
-                        .child(detail)
-                }))
+                        .child(choice.detail()),
+                )
+                .children(installations(choice, pinned, cx))
                 .children(provider_help(label, command, install, cx)),
         )
-        .child(
-            h_flex()
-                .flex_none()
-                .gap(overlay::DOT_GAP)
-                .text_size(typography::CAPTION.size)
-                .text_color(if kind == StateKind::Attention {
-                    tone.foreground
-                } else {
-                    palette.text.secondary
-                })
-                .child(div().size(overlay::DOT).rounded(radius::PILL).bg(tone.mark))
-                .child(word),
-        )
+}
+
+fn provider_state(kind: StateKind, word: &'static str, cx: &App) -> Div {
+    let palette = Palette::of(cx);
+    let tone = palette.state.tone(kind);
+    h_flex()
+        .flex_none()
+        .gap(overlay::DOT_GAP)
+        .text_size(typography::CAPTION.size)
+        .text_color(if kind == StateKind::Attention {
+            tone.foreground
+        } else {
+            palette.text.secondary
+        })
+        .child(div().size(overlay::DOT).rounded(radius::PILL).bg(tone.mark))
+        .child(word)
 }
 
 fn provider_help(
     label: &'static str,
     command: Option<String>,
     install: Option<&'static str>,
-    cx: &App,
+    cx: &Context<WorkspaceView>,
 ) -> Option<AnyElement> {
     let button = if let Some(command) = command {
         let tooltip = command.clone();
@@ -549,9 +531,10 @@ fn provider_help(
             .small()
             .label("Copy sign-in command")
             .tooltip(tooltip)
-            .on_click(move |_, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 crate::clipboard::write(cx, ClipboardItem::new_string(command.clone()));
-            })
+                this.discovery_recheck.copied_command();
+            }))
     } else {
         let url = install?;
         Button::new("harness-install-instructions")
@@ -570,3 +553,6 @@ fn provider_help(
         .into_any_element(),
     )
 }
+
+mod installations;
+use installations::installations;

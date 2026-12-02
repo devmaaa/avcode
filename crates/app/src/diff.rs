@@ -8,7 +8,7 @@ mod handover;
 pub(crate) use handover::{STEP_BYTES, snapshot_steps};
 mod patch;
 pub(super) mod presentation;
-mod preview;
+pub(super) mod preview;
 #[cfg(test)]
 mod regressions;
 #[cfg(all(test, feature = "snapshots"))]

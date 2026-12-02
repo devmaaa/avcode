@@ -17,6 +17,8 @@ use super::{Fixture, Result};
 mod assignment;
 mod history;
 mod input;
+mod reads;
+mod unicode;
 mod versions;
 mod withheld;
 
@@ -37,6 +39,8 @@ pub(super) const SCENES: &[&str] = &[
 ];
 
 pub(super) fn check() -> Result<()> {
+    unicode::check()?;
+    reads::check()?;
     held_key()?;
     double_click()?;
     attention_order()?;
@@ -316,6 +320,14 @@ pub(super) fn captures(
     output: &Path,
     label: &str,
 ) -> Result<bool> {
+    if requested == "permission-unicode-performance" {
+        unicode::measure(dimensions)?;
+        return Ok(true);
+    }
+    if requested == "permission-unicode" {
+        unicode::captures(modes, dimensions, output, label)?;
+        return Ok(true);
+    }
     if input::captures(requested, modes, dimensions, output, label)? {
         return Ok(true);
     }

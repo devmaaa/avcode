@@ -40,3 +40,36 @@ pub(crate) fn long() -> String {
     }
     text
 }
+
+/// Prepared long blocks fed to the view in the same 48-byte chunks.
+pub(crate) fn long_blocks() -> Vec<(&'static str, String)> {
+    let line = "word ".repeat(31);
+    let rows =
+        |prefix: &str| -> String { (0..148).map(|n| format!("{prefix}{n} {line}\n")).collect() };
+    let table: String = (0..148).map(|n| format!("| {n} | {line} |\n")).collect();
+    let cell = "word ".repeat((24 * 1024 - 40) / 5);
+    let quote_blocks = format!("> {line}{line}\n>\n").repeat(75);
+    vec![
+        (
+            "list",
+            (0..150).map(|n| format!("- {n} {line}\n")).collect(),
+        ),
+        ("table", format!("| a | b |\n|---|---|\n{table}")),
+        (
+            "quote",
+            (0..150).map(|n| format!("> {n} {line}\n")).collect(),
+        ),
+        ("paragraph", "word ".repeat(24 * 1024 / 5)),
+        ("list fence", format!("- item\n\n  ```text\n{}", rows("  "))),
+        ("quote fence", format!("> ```text\n{}", rows("> "))),
+        (
+            "nested list",
+            format!("> - item\n>   1. heading\n{}", rows(">      - ")),
+        ),
+        (
+            "long table cell",
+            format!("| a | b |\n|---|---|\n| 1 | {cell} |\n"),
+        ),
+        ("quote child blocks", quote_blocks),
+    ]
+}

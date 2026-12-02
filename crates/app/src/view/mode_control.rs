@@ -169,7 +169,13 @@ impl WorkspaceView {
             })
             .or_else(|| copy.mode().explanation())
             .or_else(|| {
-                (!self.can_use(&tab.info.driver)).then(|| discovery::REAL_HARNESSES_OFF.into())
+                (!self.can_use(&tab.info.driver)).then(|| {
+                    if self.checked_harnesses.is_empty() {
+                        discovery::REAL_HARNESSES_OFF.into()
+                    } else {
+                        "This harness wasn’t enabled for this launch.".into()
+                    }
+                })
             })
             .map(SharedString::from)
     }

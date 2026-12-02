@@ -9,7 +9,27 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::markdown::drawn::{self, Drawn};
 use crate::thread::{Item, Thread};
-use avcode_events::ToolCallContent;
+use avcode_events::{EngineMessageSource, ToolCall, ToolCallContent};
+
+/// History outside the window used to count Find matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unsearched {
+    Older,
+    Newer,
+    OlderAndNewer,
+}
+
+impl Unsearched {
+    pub(crate) fn note(self) -> &'static str {
+        match self {
+            Self::Older => "Count covers the loaded part. Older history is outside this search.",
+            Self::Newer => "Count covers the loaded part. Newer history is outside this search.",
+            Self::OlderAndNewer => {
+                "Count covers the loaded part. Older and newer history are outside this search."
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Search {
@@ -136,7 +156,7 @@ impl Search {
                 drawn.update(source);
                 drawn.counts(query).to_vec()
             }
-            None => vec![plain_matches(&thread.items()[index], query)],
+            None => vec![plain_matches(thread, index, query)],
         };
         let count = parts.iter().sum();
         (count > 0).then_some(Row {
@@ -255,7 +275,6 @@ fn drawn_source(thread: &Thread, index: usize) -> Option<drawn::Source<'_>> {
             let (opening, text) = thread.answers.display_parts(index, text);
             (text, opening, false)
         }
-        Item::Engine { text, .. } | Item::Thought { text } => (text.as_str(), "", false),
         _ => return None,
     };
     Some(drawn::Source {
@@ -267,29 +286,189 @@ fn drawn_source(thread: &Thread, index: usize) -> Option<drawn::Source<'_>> {
 }
 
 /// How many times an item not drawn as Markdown matches.
-fn plain_matches(item: &Item, query: &str) -> usize {
-    let text: Vec<&str> = match item {
-        Item::Tool(tool) => {
-            let mut parts = vec![tool.title.as_str()];
-            parts.extend(tool.locations.iter().map(|location| location.path.as_str()));
-            parts.extend(tool.content.iter().filter_map(|content| match content {
-                ToolCallContent::Text { text } => Some(text.as_str()),
-                ToolCallContent::Diff(diff) => Some(diff.new_text.as_str()),
-                ToolCallContent::Terminal { output, .. } => Some(output.as_str()),
-                _ => None,
-            }));
-            parts
+fn plain_matches(thread: &Thread, index: usize, query: &str) -> usize {
+    let item = &thread.items()[index];
+    match item {
+        Item::Tool(tool) if !thread.native.replaces_tool(index, item) => tool_matches(tool, query),
+        Item::Engine {
+            text,
+            source: EngineMessageSource::DelegationResults { .. },
+        } => {
+            let shown = super::delegation::wake_text(text);
+            matches(shown.as_deref().unwrap_or(text), query)
         }
-        Item::Plan(steps) => steps.iter().map(|step| step.content.as_str()).collect(),
-        Item::Subagent { title, .. } => vec![title],
+        Item::Plan(steps) => steps.iter().map(|step| matches(&step.content, query)).sum(),
+        Item::HistoryNotice(notice) => matches(&notice.text(), query),
+        Item::WorkingFolderRebound(path) => {
+            matches(&crate::permission::visible_controls(path), query)
+        }
+        Item::Engine { text, .. }
+        | Item::Thought { text }
+        | Item::WithdrawnMessage { text }
+        | Item::QuestionNotice(text)
+        | Item::EngineNotice(text)
+        | Item::Subagent { title: text, .. } => matches(text, query),
         Item::TurnEnd {
-            detail: Some(text), ..
-        } => vec![text],
-        _ => return 0,
+            reason,
+            detail,
+            stop_origin,
+            ..
+        } => {
+            let ending = super::turn::ending(*reason, detail.as_deref());
+            let text = stop_origin
+                .and_then(super::turn::stop_origin_label)
+                .or(ending.detail);
+            text.map_or(0, |text| matches(text, query))
+        }
+        _ => 0,
+    }
+}
+
+fn matches(text: &str, query: &str) -> usize {
+    text.to_lowercase().matches(query).count()
+}
+
+fn tool_matches(tool: &ToolCall, query: &str) -> usize {
+    use crate::thread_markdown::{fence, raw_fields, raw_omission};
+    use crate::tool_card::terminal;
+
+    let progress = tool
+        .progress
+        .as_deref()
+        .map_or(0, |text| matches(text, query));
+    let locations: usize = tool
+        .locations
+        .iter()
+        .filter(|location| {
+            !tool.content.iter().any(|content| match content {
+                ToolCallContent::Diff(diff) => diff.path == location.path,
+                ToolCallContent::BinaryDiff { path, .. } => path == &location.path,
+                _ => false,
+            })
+        })
+        .map(|location| match location.line {
+            Some(line) => matches(&format!("{}:{line}", location.path), query),
+            None => matches(&location.path, query),
+        })
+        .sum();
+    let exit = terminal::reported_exit(&tool.content);
+    let details: usize = tool
+        .content
+        .iter()
+        .enumerate()
+        .map(|(index, content)| {
+            tool_detail_matches(
+                content,
+                &tool.content[..index],
+                exit.map(|(_, code)| code),
+                query,
+            )
+        })
+        .sum();
+    let exit = exit.map_or(0, |(_, code)| matches(&terminal::exit_label(code), query));
+    let raw: usize = raw_fields(tool)
+        .into_iter()
+        .map(|(label, text, omitted)| {
+            let body = if let Some(text) = text {
+                let mut source = String::new();
+                fence(&mut source, "json", text);
+                crate::markdown::shown::text(&source)
+            } else if let Some(bytes) = omitted {
+                raw_omission(bytes)
+            } else {
+                return 0;
+            };
+            matches(label, query) + matches(&body, query)
+        })
+        .sum();
+    matches(&tool.title, query) + progress + locations + details + exit + raw
+}
+
+fn tool_detail_matches(
+    content: &ToolCallContent,
+    preceding: &[ToolCallContent],
+    exit: Option<i64>,
+    query: &str,
+) -> usize {
+    use crate::thread_markdown::{shortened, terminal_omission};
+
+    match content {
+        ToolCallContent::Text { text } => {
+            if exit.is_some_and(|code| crate::tool_card::terminal::legacy_exit(text, code)) {
+                return 0;
+            }
+            let mut drawn = Drawn::default();
+            drawn.update(drawn::Source {
+                text,
+                opening: "",
+                user: false,
+                revision: 0,
+            });
+            drawn.counts(query).iter().sum()
+        }
+        ToolCallContent::Terminal { output, .. } => {
+            matches(&crate::markdown::terminal::visible(output), query)
+        }
+        ToolCallContent::Diff(diff) => diff_matches(diff, query),
+        ToolCallContent::BinaryDiff { path, .. } => path
+            .rsplitn(2, '/')
+            .map(|piece| matches(&crate::permission::visible_controls(piece), query))
+            .sum(),
+        ToolCallContent::Truncated {
+            original_bytes,
+            omitted_bytes,
+        } => matches(
+            &shortened(*original_bytes, *omitted_bytes, preceding),
+            query,
+        ),
+        ToolCallContent::TerminalOmitted { omitted_bytes } => {
+            matches(&terminal_omission(*omitted_bytes), query)
+        }
+        ToolCallContent::Unknown => matches("Unsupported tool output", query),
+    }
+}
+
+fn diff_matches(diff: &avcode_events::Diff, query: &str) -> usize {
+    use crate::diff::preview;
+
+    let before = diff.old_text.as_deref();
+    let preview = match &diff.unified_patch {
+        Some(patch) => preview::supplied(&diff.path, patch),
+        None => preview::prepare(&diff.path, before, &diff.new_text),
     };
-    text.iter()
-        .map(|text| text.to_lowercase().matches(query).count())
-        .sum()
+    let mut count = matches(&crate::permission::visible_controls(&diff.path), query)
+        + patch_matches(&preview.display_patch, query);
+    if let Some(before) = before {
+        // The card also offers bounded pages of omitted unchanged lines.
+        for gap in preview.gaps {
+            for page in 0..gap.pages() {
+                if let Some((patch, _, _)) = gap.page(before, page) {
+                    count += patch_matches(&patch, query);
+                }
+            }
+        }
+    }
+    count
+}
+
+fn patch_matches(patch: &str, query: &str) -> usize {
+    use gpui_kit::component::diff::DiffFile;
+
+    if patch.is_empty() || DiffFile::parse(patch).is_err() {
+        return 0;
+    }
+    let mut in_hunk = false;
+    let mut count = 0;
+    for line in patch.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+        } else if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if in_hunk && line.starts_with([' ', '+', '-']) {
+            count += matches(&line[1..], query);
+        }
+    }
+    count
 }
 
 #[cfg(test)]

@@ -15,6 +15,10 @@ pub(super) struct Prior {
 impl Prior {
     pub(super) fn before(&mut self, next: Kind, font: Pixels, paragraph: Pixels) -> Pixels {
         let block = self.block.replace(next);
+        if matches!(next, Kind::Continuation | Kind::TableRows) {
+            self.visible = Some(next);
+            return px(0.);
+        }
         let bottom = match block {
             None | Some(Kind::Hidden | Kind::FenceStart | Kind::FenceMiddle) => px(0.),
             Some(Kind::Heading(level)) => font * heading(level).0 * 0.35,

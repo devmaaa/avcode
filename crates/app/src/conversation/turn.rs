@@ -240,12 +240,9 @@ pub(crate) fn checks_again(reason: StopReason, failure: Option<TurnFailure>) -> 
         )
 }
 
-/// Whether the turn failed before anything reached the harness because
-/// discovery's record of it is stale; avcode then checks by itself. Not
-/// when discovery chose another installation (checking again chooses the
-/// same) or the harness needs an update (it would find the same release).
+/// A failure about sign-in, staleness or compatibility can trigger a recheck.
 pub(crate) fn refreshes_discovery(reason: StopReason, failure: Option<TurnFailure>) -> bool {
-    reason == StopReason::Failed && failure == Some(TurnFailure::DiscoveryStale)
+    checks_again(reason, failure)
 }
 
 pub(crate) fn stop_origin_label(origin: avcode_events::StopOrigin) -> Option<&'static str> {
@@ -393,7 +390,7 @@ mod tests {
     #[test]
     fn the_failure_kind_decides_check_again_and_the_automatic_check() {
         for (reason, failure, check, refresh) in [
-            (StopReason::Failed, Some(TurnFailure::SignIn), true, false),
+            (StopReason::Failed, Some(TurnFailure::SignIn), true, true),
             (
                 StopReason::Failed,
                 Some(TurnFailure::DiscoveryStale),
@@ -404,7 +401,7 @@ mod tests {
                 StopReason::Failed,
                 Some(TurnFailure::UpdateNeeded),
                 true,
-                false,
+                true,
             ),
             (
                 StopReason::Failed,

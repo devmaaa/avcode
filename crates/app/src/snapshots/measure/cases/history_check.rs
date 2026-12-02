@@ -290,6 +290,7 @@ fn append_while_reading(
         fixture.update(|view, window, cx| {
             view.apply_batch(
                 vec![EngineEvent::ThreadReplay {
+                    request: None,
                     thread: id.clone(),
                     entries: batch,
                 }],

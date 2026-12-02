@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use avcode_events::{ToolCall, ToolCallContent};
 
-use crate::thread::Item;
+use crate::thread::{Item, Thread};
 use crate::{diff, permission, thread_status};
 
 pub(crate) fn message(item: &Item) -> Option<&str> {
@@ -17,9 +17,10 @@ pub(crate) fn message(item: &Item) -> Option<&str> {
     }
 }
 
-pub(crate) fn thread(title: &str, items: &[Item]) -> String {
+pub(crate) fn thread(title: &str, thread: &Thread) -> String {
     let mut markdown = format!("# {title}\n\n");
-    let answers = crate::thread::answer::Answers::from_items(items);
+    let items = thread.items();
+    let answers = &thread.answers;
     for (index, item) in items.iter().enumerate() {
         match item {
             Item::User { text } => section(&mut markdown, "You", text),

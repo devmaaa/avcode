@@ -1,9 +1,11 @@
 //! Versioned records. Tabs separate fields and percent escapes preserve arbitrary paths.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
 
-use avcode_events::{DriverSpec, ThreadId};
+use avcode_events::{DriverSpec, Harness, ThreadId};
 
 use super::{Appearance, Change, Grouping, Preferences, Sort};
 use crate::composer::dock::harness_tab::HarnessTab;
@@ -71,6 +73,15 @@ pub(super) fn encode(prefs: &Preferences) -> String {
     }
     for (tab, model) in &prefs.pinned_models {
         let _ = writeln!(text, "pin\t{tab}\t{}", escape(model));
+    }
+    for (harness, path) in Harness::KNOWN.into_iter().zip(&prefs.harness_pins) {
+        if let Some(path) = path {
+            let _ = write!(text, "installation-pin\t{}\t", harness.key());
+            for byte in path.as_os_str().as_bytes() {
+                let _ = write!(text, "{byte:02x}");
+            }
+            text.push('\n');
+        }
     }
     if let Some(thread) = &prefs.last_thread {
         let _ = writeln!(text, "thread\t{}", escape(thread.as_str()));
@@ -156,6 +167,7 @@ pub(super) fn decode(text: &str) -> Option<Preferences> {
                     prefs.pinned_models.insert(pin);
                 }
             }
+            ("installation-pin", value) => read_installation_pin(value, &mut prefs),
             ("harness", value) => {
                 if let Some((folder, driver)) = folder_driver(value) {
                     prefs.last_driver.insert(folder, driver);
@@ -165,6 +177,29 @@ pub(super) fn decode(text: &str) -> Option<Preferences> {
         }
     }
     seen.into_iter().all(|field| field).then_some(prefs)
+}
+
+fn read_installation_pin(value: &str, prefs: &mut Preferences) {
+    if let Some((harness, path)) = installation_pin(value) {
+        prefs.apply(Change::HarnessPin(harness, Some(path)));
+    }
+}
+
+fn installation_pin(value: &str) -> Option<(Harness, PathBuf)> {
+    let (harness, path) = value.split_once('\t')?;
+    if !path.is_ascii() || !path.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = (0..path.len())
+        .step_by(2)
+        .map(|offset| u8::from_str_radix(&path[offset..offset + 2], 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let harness = Harness::from_key(harness)?;
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    path.is_absolute().then_some((harness, path))
 }
 
 fn folder_driver(value: &str) -> Option<(String, DriverSpec)> {
@@ -267,4 +302,24 @@ mod tests {
             [("codex".to_owned(), "gpt".to_owned())]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_installation_pin_preserves_native_paths_and_opens_older_preferences() {
+    let old = Preferences::default();
+    assert_eq!(
+        decode(&encode(&old)).unwrap().harness_pins,
+        [None, None, None]
+    );
+    let mut new = old;
+    let path = PathBuf::from(OsString::from_vec(
+        b"/Tools/\xff/non-Unicode\tcodex".to_vec(),
+    ));
+    assert!(new.apply(Change::HarnessPin(Harness::Codex, Some(path))));
+    assert!(!new.apply(Change::HarnessPin(
+        Harness::ClaudeCode,
+        Some("relative".into())
+    )));
+    assert_eq!(decode(&encode(&new)), Some(new));
 }

@@ -413,6 +413,8 @@ mod tests;
 
 #[cfg(test)]
 mod permission_tests;
+#[cfg(test)]
+mod recheck_permission_tests;
 
 #[cfg(test)]
 mod correction_tests;

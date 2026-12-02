@@ -205,7 +205,7 @@ fn delegation_review_uses_the_assignment_and_cannot_bless_its_preview() {
         let review = facts(&thread, None);
         assert!(!review.details.target.contains("misleading"));
         if has_assignment {
-            assert!(review.details.target.starts_with("⟨U+200B⟩"));
+            assert!(review.details.target.starts_with('\u{200b}'));
             assert!(
                 review
                     .details
@@ -249,7 +249,7 @@ fn a_source_change_invalidates_the_drawn_version_even_with_identical_visible_tex
     assert_eq!(initial.blocked(drawn, now + SETTLING_TIME), None);
 
     let mut update = ToolCallUpdate::new(ToolCallId::new(ID));
-    update.raw_input = Some(r#"{"command":"test⟨U+200B⟩"}"#.into());
+    update.raw_input = Some("{\"command\":\"test\u{200b}\"}".into());
     apply(&mut thread, ThreadEvent::ToolCallUpdate(update));
     let current = facts(&thread, None);
     assert_eq!(current.details.target, initial.details.target);

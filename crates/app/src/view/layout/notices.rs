@@ -18,36 +18,55 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let drafts = &self.conversation.drafts;
-        if !drafts.failed() {
-            return None;
-        }
-        let text = if drafts.unreadable() {
-            "Saved drafts are unavailable. Retry to open them."
+        let (notice_id, text, state, button) = if drafts.failed() {
+            let text = if drafts.unreadable() {
+                "Saved drafts are unavailable. You can keep editing and retry saving."
+            } else {
+                "Couldn’t save your drafts. Unsaved edits are held in avcode."
+            };
+            let retry = Button::new("retry-drafts")
+                .small()
+                .label("Retry")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.retry_draft_store(window, cx);
+                }));
+            (
+                "draft-store-failure",
+                text,
+                StateKind::Failure,
+                texture_button::adopt("retry-drafts", retry, Tone::Raised, radius::SM, cx),
+            )
+        } else if self.new_thread.draft.is_none() && drafts.next_recovery(None).is_some() {
+            let open = Button::new("review-earlier-drafts")
+                .small()
+                .label("Open New Thread")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_new_thread(None, window, cx);
+                }));
+            (
+                "draft-recovery-notice",
+                "Earlier drafts are available in New Thread.",
+                StateKind::Attention,
+                texture_button::adopt("review-earlier-drafts", open, Tone::Raised, radius::SM, cx),
+            )
         } else {
-            "Couldn’t save your drafts. Unsaved edits are held in avcode."
+            return None;
         };
-        let failure = Palette::of(cx).state.tone(StateKind::Failure);
-        let retry = Button::new("retry-drafts")
-            .small()
-            .label("Retry")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.retry_draft_store(window, cx);
-            }));
-        let retry = texture_button::adopt("retry-drafts", retry, Tone::Raised, radius::SM, cx);
+        let tone = Palette::of(cx).state.tone(state);
         Some(
             banner(
-                message(text.into(), failure.mark.into(), failure.foreground.into()),
-                [retry.into_any_element()],
+                message(text.into(), tone.mark.into(), tone.foreground.into()),
+                [button.into_any_element()],
             )
-            .id("draft-store-failure")
+            .id(notice_id)
             .test_support()
             .role(Role::Alert)
             .flex_none()
             .px(space::MD)
             .py(space::XXS)
-            .bg(failure.background)
+            .bg(tone.background)
             .border_b(border::hairline(window.scale_factor()))
-            .border_color(failure.border),
+            .border_color(tone.border),
         )
     }
 

@@ -17,7 +17,7 @@ use avcode_engine::DataFolderLease;
 use gpui_kit::SharedString;
 use rusqlite::{Connection, ErrorCode};
 
-use super::{Drafts, database};
+use super::{Drafts, database, recovery};
 
 pub(super) const SAVE_INTERVAL: Duration = Duration::from_millis(300);
 pub(super) const BUSY_BUDGET: Duration = Duration::from_millis(50);
@@ -190,15 +190,23 @@ impl Disk {
             None
         };
         let connection = self.connection.as_mut().ok_or_else(unavailable)?;
-        if !pending.is_empty() {
-            retry_busy(|| database::write(connection, pending)).map_err(io::Error::other)?;
-        }
         if let Some(rows) = &mut rows {
+            let writes = recovery::protect_unseen(rows, pending)?;
+            save_rows(connection, &writes)?;
+            super::apply_changes(rows, &writes);
             self.needs_rows = false;
-            super::apply_changes(rows, pending);
+        } else {
+            save_rows(connection, pending)?;
         }
         Ok(rows)
     }
+}
+
+fn save_rows(connection: &mut Connection, writes: &Changes) -> io::Result<()> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    retry_busy(|| database::write(connection, writes)).map_err(io::Error::other)
 }
 
 fn retry_busy(mut operation: impl FnMut() -> rusqlite::Result<()>) -> rusqlite::Result<()> {

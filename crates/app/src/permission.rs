@@ -181,6 +181,7 @@ mod grant;
 mod review;
 pub(crate) mod rows;
 pub(crate) mod scroll;
+pub(crate) mod selection;
 pub(crate) mod subject;
 mod version;
 pub(crate) use review::{

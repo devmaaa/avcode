@@ -225,6 +225,7 @@ fn background_replay(
     fixture.update(|view, window, cx| {
         view.apply_batch(
             vec![EngineEvent::ThreadReplay {
+                request: None,
                 thread: second.clone(),
                 entries: vec![ThreadLogEntry {
                     seq: next_seq,

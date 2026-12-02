@@ -30,6 +30,12 @@ impl Catalogues {
         true
     }
 
+    pub(crate) fn stale(&self, key: &CatalogueKey) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|catalogue| catalogue.stale)
+    }
+
     /// The catalogue under `key`, when it lists anything.
     pub(crate) fn get(&self, key: &CatalogueKey) -> Option<&HarnessCatalogue> {
         self.entries

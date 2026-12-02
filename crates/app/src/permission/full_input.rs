@@ -45,7 +45,7 @@ impl Saved {
 
 /// What loading the withheld input of one request has reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Progress {
+pub(crate) enum Progress {
     Loading,
     /// Every withheld part arrived. The review is built from them and the
     /// call's other fields as they are at the time, so a later change to
@@ -79,6 +79,14 @@ impl FullInput {
     /// Whether this reading is for the call as it is now.
     pub(crate) fn reads(&self, saved: Saved) -> bool {
         self.saved == saved
+    }
+
+    pub(crate) fn next_read(&self) -> Option<(RequestId, Seq)> {
+        self.pending.first().copied()
+    }
+
+    pub(crate) fn unavailable(&self) -> bool {
+        self.progress == Progress::Unavailable
     }
 
     pub(crate) fn awaits(&self, request: RequestId) -> bool {
@@ -132,6 +140,10 @@ impl FullInput {
 
     pub(super) fn loading(&self) -> bool {
         self.progress == Progress::Loading
+    }
+
+    pub(crate) fn revision(&self) -> (Saved, Progress) {
+        (self.saved, self.progress)
     }
 
     pub(super) fn completed_call(&self, call: &ToolCall) -> Option<ToolCall> {

@@ -33,13 +33,13 @@ fn imports_previous_drafts_once_and_keeps_the_unplaced_first_message() -> io::Re
     let mut file = open(&path)?;
     let thread = ThreadId::new("a");
     assert_eq!(file.get(&thread), "one");
-    assert_eq!(file.unplaced_first(), "first");
+    assert_eq!(file.next_recovery(None).unwrap().text, "first");
     file.set(&thread, "");
     file.flush()?;
     drop(file);
     let file = open(&path)?;
     assert_eq!(file.get(&thread), "");
-    assert_eq!(file.unplaced_first(), "first");
+    assert_eq!(file.next_recovery(None).unwrap().text, "first");
     assert_eq!(fs::read(path)?, original);
     Ok(())
 }
@@ -210,3 +210,165 @@ fn settings() -> Settings {
 }
 
 mod crash;
+
+#[test]
+fn retry_keeps_an_unseen_draft_beside_the_new_edit() -> io::Result<()> {
+    check_unseen_draft("typed while unavailable")
+}
+
+#[test]
+fn retry_keeps_an_unseen_draft_after_send_cleared_the_composer() -> io::Result<()> {
+    check_unseen_draft("")
+}
+
+fn check_unseen_draft(latest: &str) -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let thread = ThreadId::new("thread");
+    let mut initial = open(&path)?;
+    initial.set(&thread, "draft written yesterday");
+    initial.flush()?;
+    drop(initial);
+    let (connection, _) = database::open(&path)?;
+    connection
+        .pragma_update(None, "user_version", 2)
+        .map_err(io::Error::other)?;
+    drop(connection);
+
+    let disk = path.with_extension("sqlite3");
+    let saved = path.with_extension("saved");
+    fs::rename(&disk, &saved)?;
+    fs::create_dir(&disk)?;
+    let mut drafts = open(&path)?;
+    assert!(drafts.unreadable());
+    assert!(drafts.get(&thread).is_empty());
+    drafts.set(&thread, "typed while unavailable");
+    if latest.is_empty() {
+        drafts.set(&thread, "");
+    }
+    fs::remove_dir(&disk)?;
+    fs::rename(saved, disk)?;
+
+    assert!(drafts.flush()?);
+    assert_eq!(drafts.get(&thread), latest);
+    drop(drafts);
+    let mut drafts = open(&path)?;
+    let earlier = drafts.next_recovery(None).unwrap();
+    assert_eq!(earlier.text, "draft written yesterday");
+    assert!(matches!(earlier.source, recovery::Source::Thread("thread")));
+    let key = earlier.key.to_owned();
+    let place = Place::new(Some("/prepared"), None);
+    drafts.set_first(&place, "keep this first draft", settings());
+    assert!(!drafts.recover_first(&key, &place, settings()));
+    assert!(drafts.recovery(&key).is_some());
+    drafts.set_first(&place, "", settings());
+    assert!(drafts.recover_first(&key, &place, settings()));
+    drafts.flush()?;
+    assert!(drafts.recovery(&key).is_none());
+    assert_eq!(
+        drafts.first(&place).unwrap().text,
+        "draft written yesterday"
+    );
+    assert_eq!(drafts.get(&thread), latest);
+    Ok(())
+}
+
+#[test]
+fn an_unseen_first_message_waits_for_its_start_to_be_reconciled() -> io::Result<()> {
+    for exists in [true, false] {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("drafts");
+        let place = Place::new(Some("/prepared"), Some(&ThreadId::new("parent")));
+        let started = Engine::new_thread_id();
+        let mut initial = open(&path)?;
+        initial.set_first(&place, "earlier first message", settings());
+        initial.record_start(&place, started.clone())?;
+        drop(initial);
+        let disk = path.with_extension("sqlite3");
+        let saved = path.with_extension("saved");
+        fs::rename(&disk, &saved)?;
+        fs::create_dir(&disk)?;
+        let mut drafts = open(&path)?;
+        drafts.set_first(&place, "current first message", settings());
+        assert_eq!(drafts.first(&place).unwrap().text, "current first message");
+        fs::remove_dir(&disk)?;
+        fs::rename(saved, disk)?;
+
+        assert!(drafts.flush()?);
+        assert!(drafts.next_recovery(None).is_none());
+        drafts.reconcile_starts(|id| exists && id == &started);
+        if exists {
+            assert!(drafts.next_recovery(None).is_none());
+        } else {
+            let earlier = drafts.next_recovery(None).unwrap();
+            assert_eq!(earlier.text, "earlier first message");
+            assert!(matches!(
+                earlier.source,
+                recovery::Source::NewThread {
+                    folder: "/prepared",
+                    parent: "parent"
+                }
+            ));
+        }
+        assert_eq!(drafts.first(&place).unwrap().text, "current first message");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_save_leaves_the_edit_available_to_the_next_action() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let disk = path.with_extension("sqlite3");
+    fs::create_dir(&disk)?;
+    let mut drafts = open(&path)?;
+    let thread = ThreadId::new("thread");
+    assert!(!drafts.dirty());
+    drafts.set(&thread, "a");
+
+    for _ in 0..3 {
+        drafts.save_pending();
+        assert!(drafts.failed() && drafts.dirty());
+        assert_eq!(drafts.get(&thread), "a");
+    }
+    drafts.set(&thread, "");
+    drafts.save_pending();
+    assert!(drafts.failed() && drafts.dirty());
+    fs::remove_dir(disk)?;
+    drafts.flush()?;
+    assert!(!drafts.failed() && !drafts.dirty());
+    Ok(())
+}
+
+#[test]
+fn recovery_keeps_multiple_earlier_drafts_and_the_imported_message() -> io::Result<()> {
+    let mut rows = Drafts::from([
+        (legacy::FIRST_MESSAGE.into(), "imported".into()),
+        ("a".into(), "earlier a".into()),
+        ("b".into(), "earlier b".into()),
+    ]);
+    let writes = recovery::protect_unseen(
+        &rows,
+        &Drafts::from([("a".into(), "new a".into()), ("b".into(), "".into())]),
+    )?;
+    apply_changes(&mut rows, &writes);
+    let writes = recovery::protect_unseen(&rows, &Drafts::from([("a".into(), "latest a".into())]))?;
+    apply_changes(&mut rows, &writes);
+
+    let drafts = DraftFile {
+        drafts: rows,
+        ..DraftFile::default()
+    };
+    let imported = drafts.next_recovery(None).unwrap();
+    let a = drafts.next_recovery(Some(imported.key)).unwrap();
+    let b = drafts.next_recovery(Some(a.key)).unwrap();
+    let newer_a = drafts.next_recovery(Some(b.key)).unwrap();
+    assert_eq!(
+        [imported.text, a.text, b.text, newer_a.text],
+        ["imported", "earlier a", "earlier b", "new a"],
+    );
+    assert!(drafts.next_recovery(Some(newer_a.key)).is_none());
+    assert_eq!(drafts.get(&ThreadId::new("a")), "latest a");
+    assert!(drafts.get(&ThreadId::new("b")).is_empty());
+    Ok(())
+}

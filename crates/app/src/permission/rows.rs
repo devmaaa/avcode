@@ -1,168 +1,331 @@
-//! A review text cut into the rows it is drawn in at a width, so the card
-//! shapes only the rows on screen. A line of any length wraps after the
-//! last space that fits, or at the last character that fits when a word is
-//! longer than a row; every character is in exactly one row, in order, so
-//! scrolling through the rows shows all of the text.
+//! A pure plan over source ranges and fixed cell widths.
 
-use std::ops::Range;
+mod unicode;
+pub(crate) use unicode::Notes;
 
-/// The rows of `text` at `width`. `advance` gives a character's width;
-/// `uniform` is the width every printable ASCII character shares in a
-/// monospaced face, which lets an ASCII line be cut without measuring each
-/// character. A character wider than the row still gets a row of its own.
-pub(crate) fn wrap(
-    text: &str,
-    width: f32,
-    uniform: Option<f32>,
-    advance: &mut impl FnMut(char) -> f32,
-) -> Vec<Range<usize>> {
-    let mut rows = Vec::new();
-    let mut start = 0;
-    for line in text.split('\n') {
-        let end = start + line.len();
-        // Control characters were made visible before the review is drawn
-        // (`visible_controls`), so an ASCII line is printable.
-        match uniform.filter(|_| line.is_ascii()) {
-            Some(each) => uniform_rows(text, start..end, width, each, &mut rows),
-            None => measured_rows(text, start..end, width, advance, &mut rows),
-        }
-        start = end + 1;
-    }
-    rows
+use std::{borrow::Cow, ops::Range};
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
+
+/// The longest escape is ⟨U+10FFFF⟩.
+pub(crate) const MAX_CELLS: usize = 10;
+const LINE_BREAK: &str = "⟨LF⟩";
+const LINE_BREAK_CELLS: usize = 4;
+// A single grapheme can have arbitrarily many overlaid marks. Expose the
+// scalars if the cluster would make a terminal-style line unreadable.
+const MAX_CLUSTER_BYTES: usize = 96;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Text,
+    OrphanMark,
+    Escape,
+    LineBreak,
 }
 
-fn uniform_rows(
-    text: &str,
-    line: Range<usize>,
-    width: f32,
-    each: f32,
-    rows: &mut Vec<Range<usize>>,
-) {
-    let columns = ((width / each).floor() as usize).max(1);
-    if line.is_empty() {
-        rows.push(line);
+#[derive(Clone, Copy)]
+struct Unit {
+    end: u32,
+    cells: u8,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+pub(crate) struct Row {
+    /// Includes the original newline if this row ends a source line.
+    pub(crate) source: Range<usize>,
+    pub(crate) cells: usize,
+    units: Range<usize>,
+}
+
+pub(crate) struct Piece<'a> {
+    pub(crate) start: usize,
+    pub(crate) text: &'a str,
+    pub(crate) cells: usize,
+    pub(crate) kind: Kind,
+}
+
+impl Piece<'_> {
+    pub(crate) fn display(&self) -> Cow<'_, str> {
+        match self.kind {
+            Kind::LineBreak => Cow::Borrowed(LINE_BREAK),
+            Kind::Escape if self.text == "\t" => Cow::Borrowed("⟨TAB⟩"),
+            Kind::Escape => self.text.chars().next().map_or(Cow::Borrowed(""), |c| {
+                Cow::Owned(format!("⟨U+{:04X}⟩", u32::from(c)))
+            }),
+            Kind::OrphanMark => Cow::Owned(format!("◌{}", self.text)),
+            _ => Cow::Borrowed(self.text),
+        }
+    }
+}
+
+/// Printable ASCII needs no per-character entries. Other text indexes
+/// graphemes and escapes in the original source.
+pub(crate) struct Text(Option<Vec<Unit>>);
+
+impl Text {
+    pub(crate) fn new(source: &str) -> Self {
+        if source.is_ascii() && !source.bytes().any(|b| (b < b' ' && b != b'\n') || b == 127) {
+            return Self(None);
+        }
+        let mut units = Vec::new();
+        for (at, cluster) in source.grapheme_indices(true) {
+            push_cluster(&mut units, at, cluster);
+        }
+        Self(Some(units))
+    }
+
+    /// Apply the font's coverage before wrapping. The widths of the
+    /// resulting graphemes and escapes do not depend on font advances.
+    pub(crate) fn with_fallback(
+        &self,
+        source: &str,
+        mut supports: impl FnMut(Piece<'_>) -> bool,
+    ) -> Option<Self> {
+        let units = self.0.as_deref()?;
+        let mut changed = None;
+        let mut start = 0;
+        for (index, &unit) in units.iter().enumerate() {
+            let piece = at(source, start, unit);
+            let end = unit.end as usize;
+            if matches!(unit.kind, Kind::Text | Kind::OrphanMark)
+                && !piece.text.is_ascii()
+                && !supports(piece)
+            {
+                let output = changed.get_or_insert_with(|| units[..index].to_vec());
+                push_escapes(output, start, &source[start..end]);
+            } else if let Some(output) = &mut changed {
+                output.push(unit);
+            }
+            start = end;
+        }
+        changed.map(|units| Self(Some(units)))
+    }
+
+    pub(crate) fn display<'a>(&self, source: &'a str) -> Cow<'a, str> {
+        let Some(units) = &self.0 else {
+            return if source.contains('\n') {
+                Cow::Owned(source.replace('\n', "⟨LF⟩\n"))
+            } else {
+                Cow::Borrowed(source)
+            };
+        };
+        if !units.iter().any(|unit| unit.kind != Kind::Text) {
+            return Cow::Borrowed(source);
+        }
+        let mut display = String::with_capacity(source.len());
+        let mut start = 0;
+        for &unit in units {
+            display.push_str(&at(source, start, unit).display());
+            if unit.kind == Kind::LineBreak {
+                display.push('\n');
+            }
+            start = unit.end as usize;
+        }
+        Cow::Owned(display)
+    }
+
+    pub(crate) fn wrap(&self, source: &str, columns: usize) -> Vec<Row> {
+        let columns = columns.max(MAX_CELLS);
+        let mut rows = Vec::new();
+        if let Some(units) = &self.0 {
+            wrap_units(source, units, columns, &mut rows);
+        } else {
+            let mut start = 0;
+            for line in source.split_inclusive('\n') {
+                let body = line.strip_suffix('\n').unwrap_or(line);
+                ascii_rows(body.as_bytes(), start, columns, &mut rows);
+                start += line.len();
+                if body.len() != line.len() {
+                    ascii_line_break(&mut rows, start, columns);
+                }
+            }
+        }
+        if source.is_empty() || source.ends_with('\n') {
+            rows.push(Row {
+                source: source.len()..source.len(),
+                cells: 0,
+                units: 0..0,
+            });
+        }
+        rows
+    }
+
+    pub(crate) fn pieces<'a>(
+        &'a self,
+        source: &'a str,
+        row: &'a Row,
+    ) -> impl Iterator<Item = Piece<'a>> {
+        let body = if self.0.is_none() {
+            &source[row.source.clone()]
+        } else {
+            ""
+        };
+        let ascii = body.bytes().enumerate().map(move |(i, byte)| {
+            let (kind, cells) = if byte == b'\n' {
+                (Kind::LineBreak, LINE_BREAK_CELLS)
+            } else {
+                (Kind::Text, 1)
+            };
+            Piece {
+                start: row.source.start + i,
+                text: &body[i..i + 1],
+                cells,
+                kind,
+            }
+        });
+        let units = self
+            .0
+            .as_ref()
+            .map_or(&[][..], |units| &units[row.units.clone()]);
+        let unicode = units.iter().scan(row.source.start, move |start, &unit| {
+            let piece = at(source, *start, unit);
+            *start = unit.end as usize;
+            Some(piece)
+        });
+        ascii.chain(unicode)
+    }
+}
+
+fn at(source: &str, start: usize, unit: Unit) -> Piece<'_> {
+    Piece {
+        start,
+        text: &source[start..unit.end as usize],
+        cells: unit.cells.into(),
+        kind: unit.kind,
+    }
+}
+
+fn push_cluster(units: &mut Vec<Unit>, mut start: usize, mut cluster: &str) {
+    if cluster.len() > MAX_CLUSTER_BYTES {
+        push_escapes(units, start, cluster);
         return;
     }
-    let bytes = text.as_bytes();
-    let mut at = line.start;
-    while at < line.end {
-        let mut end = (at + columns).min(line.end);
-        if end < line.end && bytes[end] == b' ' {
-            // A space at the edge hangs past it and draws nothing.
-            end += 1;
-        } else if end < line.end
-            && let Some(space) = bytes[at..end].iter().rposition(|&b| b == b' ')
+    while !cluster.is_empty() {
+        let prefix = unicode::literal_prefix(cluster);
+        if prefix > 0 {
+            let text = &cluster[..prefix];
+            let kind = match text.chars().next() {
+                Some('\n') => Kind::LineBreak,
+                Some(c) if unicode::mark(c) => Kind::OrphanMark,
+                _ => Kind::Text,
+            };
+            let cells = if kind == Kind::LineBreak {
+                LINE_BREAK_CELLS as u8
+            } else {
+                text.width().clamp(1, 2) as u8
+            };
+            start += prefix;
+            units.push(Unit {
+                end: start as u32,
+                cells,
+                kind,
+            });
+            cluster = &cluster[prefix..];
+        } else if let Some(character) = cluster.chars().next() {
+            let bytes = character.len_utf8();
+            push_escapes(units, start, &cluster[..bytes]);
+            start += bytes;
+            cluster = &cluster[bytes..];
+        }
+    }
+}
+
+fn push_escapes(units: &mut Vec<Unit>, base: usize, text: &str) {
+    for (offset, character) in text.char_indices() {
+        let cells = match character {
+            '\t' => 5,
+            '\0'..='\u{ffff}' => 8,
+            '\u{10000}'..='\u{fffff}' => 9,
+            _ => 10,
+        };
+        units.push(Unit {
+            end: (base + offset + character.len_utf8()) as u32,
+            cells,
+            kind: Kind::Escape,
+        });
+    }
+}
+
+fn ascii_rows(line: &[u8], base: usize, columns: usize, rows: &mut Vec<Row>) {
+    if line.is_empty() {
+        rows.push(Row {
+            source: base..base,
+            cells: 0,
+            units: 0..0,
+        });
+        return;
+    }
+    let mut at = 0;
+    while at < line.len() {
+        let mut end = (at + columns).min(line.len());
+        if end < line.len()
+            && let Some(space) = line[at..end].iter().rposition(|&b| b == b' ')
         {
-            // Break after the last space in the row.
             end = at + space + 1;
         }
-        rows.push(at..end);
+        rows.push(Row {
+            source: base + at..base + end,
+            cells: end - at,
+            units: 0..0,
+        });
         at = end;
     }
 }
 
-fn measured_rows(
-    text: &str,
-    line: Range<usize>,
-    width: f32,
-    advance: &mut impl FnMut(char) -> f32,
-    rows: &mut Vec<Range<usize>>,
-) {
-    let mut row_start = line.start;
-    let mut used = 0.;
-    // The end of the last space in the row, and the width up to it.
-    let mut after_space: Option<(usize, f32)> = None;
-    for (offset, character) in text[line.clone()].char_indices() {
-        let at = line.start + offset;
-        let wide = advance(character);
-        if used + wide > width && at > row_start && character != ' ' {
-            let (end, before) = after_space.unwrap_or((at, used));
-            rows.push(row_start..end);
-            row_start = end;
-            used -= before;
-            after_space = None;
-        }
-        used += wide;
-        if character == ' ' {
-            after_space = Some((at + 1, used));
-        }
+fn ascii_line_break(rows: &mut Vec<Row>, end: usize, columns: usize) {
+    if let Some(last) = rows.last_mut()
+        && last.cells + LINE_BREAK_CELLS <= columns
+    {
+        last.source.end = end;
+        last.cells += LINE_BREAK_CELLS;
+    } else {
+        rows.push(Row {
+            source: end - 1..end,
+            cells: LINE_BREAK_CELLS,
+            units: 0..0,
+        });
     }
-    rows.push(row_start..line.end);
 }
 
-/// The rows from `first` to `last` (exclusive) that a viewport shows,
-/// widened by `margin` rows on each side and clamped to `count`.
+fn wrap_units(source: &str, units: &[Unit], columns: usize, rows: &mut Vec<Row>) {
+    let mut start = 0;
+    let mut byte = 0;
+    while start < units.len() {
+        let (mut end, mut used) = (start, 0);
+        let mut after_space = None;
+        for unit in &units[start..] {
+            let wide = usize::from(unit.cells);
+            if used + wide > columns {
+                if unit.kind != Kind::LineBreak {
+                    (end, used) = after_space.unwrap_or((end, used));
+                }
+                break;
+            }
+            used += wide;
+            end += 1;
+            if unit.kind == Kind::LineBreak {
+                break;
+            }
+            if unit.kind == Kind::Text
+                && source.as_bytes().get(unit.end as usize - 1) == Some(&b' ')
+            {
+                after_space = Some((end, used));
+            }
+        }
+        let next = units[end - 1].end as usize;
+        rows.push(Row {
+            source: byte..next,
+            cells: used,
+            units: start..end,
+        });
+        (start, byte) = (end, next);
+    }
+}
+
 pub(crate) fn window(first: usize, last: usize, margin: usize, count: usize) -> Range<usize> {
     first.saturating_sub(margin).min(count)..last.saturating_add(margin).min(count)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn width_of(row: &str) -> usize {
-        row.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-    }
-
-    fn rows(text: &str, width: f32, uniform: Option<f32>) -> Vec<&str> {
-        let mut advance = |c: char| if c.is_ascii() { 1. } else { 2. };
-        wrap(text, width, uniform, &mut advance)
-            .into_iter()
-            .map(|row| &text[row])
-            .collect()
-    }
-
-    #[test]
-    fn every_character_is_in_one_row_in_order() {
-        let text = format!(
-            "{}\n\nnext 界界界 line\n{} and words to wrap",
-            "a".repeat(25),
-            "b".repeat(3)
-        );
-        for uniform in [None, Some(1.)] {
-            let drawn = rows(&text, 10., uniform);
-            assert_eq!(drawn.join(""), text.replace('\n', ""), "{uniform:?}");
-            // A trailing space may hang past the edge; it draws nothing.
-            assert!(drawn.iter().all(|row| width_of(row.trim_end()) <= 10));
-        }
-        assert_eq!(
-            rows("aaaaaaaaaaaaa", 5., Some(1.)),
-            ["aaaaa", "aaaaa", "aaa"]
-        );
-        assert_eq!(rows("界界界", 3., None), ["界", "界", "界"]);
-        assert_eq!(rows("", 5., Some(1.)), [""]);
-        assert_eq!(rows("a\n", 5., None), ["a", ""]);
-    }
-
-    #[test]
-    fn a_row_breaks_after_its_last_space() {
-        for uniform in [None, Some(1.)] {
-            assert_eq!(
-                rows("copy the exact input", 16., uniform),
-                ["copy the exact ", "input"],
-                "{uniform:?}"
-            );
-            assert_eq!(rows("ab cdefgh", 4., uniform), ["ab ", "cdef", "gh"]);
-        }
-    }
-
-    #[test]
-    fn a_megabyte_line_is_cut_without_measuring_each_character() {
-        let text = "x".repeat(1024 * 1024);
-        let mut measured = 0;
-        let mut advance = |_| {
-            measured += 1;
-            1.
-        };
-        let cut = wrap(&text, 80., Some(1.), &mut advance);
-        assert_eq!(cut.len(), (1024 * 1024usize).div_ceil(80));
-        assert_eq!(measured, 0);
-    }
-
-    #[test]
-    fn the_window_is_clamped_to_the_rows() {
-        assert_eq!(window(10, 20, 4, 100), 6..24);
-        assert_eq!(window(0, 5, 4, 3), 0..3);
-        assert_eq!(window(98, 120, 4, 100), 94..100);
-    }
-}
+mod tests;

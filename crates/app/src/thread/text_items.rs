@@ -23,6 +23,13 @@ pub(super) struct TextItems {
 }
 
 impl TextItems {
+    pub(super) fn new_scope() -> Self {
+        Self {
+            new_item: true,
+            ..Self::default()
+        }
+    }
+
     fn announce(&mut self, id: &str) {
         if self.active.as_deref() != Some(id) {
             self.active = Some(id.into());
@@ -46,6 +53,14 @@ impl TextItems {
 }
 
 impl Thread {
+    pub(super) fn reset_at_history_notice(&mut self) {
+        self.answers.reset_at(self.items.len());
+        if !self.turn_running() {
+            self.message_items = TextItems::new_scope();
+            self.thought_items = TextItems::new_scope();
+        }
+    }
+
     pub(super) fn apply_text(&mut self, event: &ThreadEvent) -> Option<Applied> {
         Some(match event {
             ThreadEvent::MessageChunk { text } => self.append_message(text),
@@ -87,32 +102,37 @@ impl Thread {
         if !self.message_items.starts_row()
             && let Some(Item::Message { text: message }) = self.items.last_mut()
         {
+            let was_empty = message.is_empty();
             message.push_str(text);
-            return Applied::Changed(self.items.len() - 1);
+            let index = self.items.len() - 1;
+            if was_empty && !text.is_empty() && self.reflow_from.is_none() {
+                self.answers.record(index, &self.items);
+            }
+            return Applied::Changed(index);
         }
         let index = self.items.len();
         self.message_items.record(index);
-        self.answers.record(index, &self.items);
+        if !text.is_empty() {
+            self.answers.record(index, &self.items);
+        }
         self.turns.reply(index);
         self.push(Item::Message { text: text.into() })
     }
 
     fn correct_message(&mut self, id: &str, text: &str) -> Applied {
-        if !self.message_items.rows.contains_key(id) {
+        let Some((first, head)) = self.replace_message(id, text) else {
             self.message_items.announce(id);
             return self.append_message(text);
-        }
-        let Some(first) = self.replace_message(id, text) else {
-            return Applied::Skipped;
         };
-        self.reflow_answers(first);
+        self.reflow_answers_from(head);
         Applied::Changed(first)
     }
 
     /// Replaces the text of an item's rows: the first holds `text`, the
     /// others are emptied. Answers are not reflowed here.
-    fn replace_message(&mut self, id: &str, text: &str) -> Option<usize> {
+    fn replace_message(&mut self, id: &str, text: &str) -> Option<(usize, usize)> {
         let (&first, rest) = self.message_items.rows.get(id)?.split_first()?;
+        let head = self.answers.correction_head(first, &self.items);
         for &index in rest {
             if let Some(Item::Message { text }) = self.items.get_mut(index) {
                 text.clear();
@@ -128,15 +148,13 @@ impl Thread {
             previous.push_str(text);
         }
         *self.revisions.entry(first).or_default() += 1;
-        Some(first)
+        Some((first, head))
     }
 
-    /// Marks the answers for reflowing from the first row of the answer that
-    /// `row` belongs to (rows before it do not depend on its text). The
+    /// Marks the answers for reflowing from the earliest changed answer. The
     /// reflow runs once, when the changed rows are taken: a correction that
     /// arrives in many entries reflows once per batch, not per entry.
-    fn reflow_answers(&mut self, row: usize) {
-        let head = self.answers.head_of(row);
+    fn reflow_answers_from(&mut self, head: usize) {
         self.reflow_from = Some(self.reflow_from.map_or(head, |from| from.min(head)));
     }
 
@@ -149,10 +167,11 @@ impl Thread {
         else {
             return Applied::Skipped;
         };
+        let head = self.answers.correction_head(index, &self.items);
         if let Some(Item::Message { text: old }) = self.items.get_mut(index) {
             old.push_str(text);
         }
-        self.reflow_answers(index);
+        self.reflow_answers_from(head);
         Applied::Changed(index)
     }
 
@@ -164,7 +183,7 @@ impl Thread {
             .iter()
             .filter_map(|id| {
                 let rows = self.message_items.rows.remove(id)?;
-                let head = self.answers.head_of(*rows.first()?);
+                let head = self.answers.correction_head(*rows.first()?, &self.items);
                 for index in rows {
                     if let Some(item @ Item::Message { .. }) = self.items.get_mut(index)
                         && let Item::Message { text } = item
@@ -179,9 +198,11 @@ impl Thread {
             })
             .min();
         if let Some(head) = earliest {
-            self.reflow_answers(head);
+            self.reflow_answers_from(head);
         }
         self.message_items.active = None;
+        self.message_items.new_item = true;
+        self.answers.reset_at(self.items.len());
         if continued {
             return earliest.map_or(Applied::Other, Applied::Changed);
         }
@@ -210,7 +231,12 @@ impl Thread {
     pub(super) fn settle_text(&mut self) -> Vec<usize> {
         if let Some(from) = self.reflow_from.take() {
             self.answers
-                .reflow(&self.items, from, &mut self.changed_text);
+                .reflow(&self.items, from, |index, context_changed| {
+                    self.changed_text.push(index);
+                    if context_changed {
+                        *self.revisions.entry(index).or_default() += 1;
+                    }
+                });
         }
         let mut changed = std::mem::take(&mut self.changed_text);
         changed.sort_unstable();

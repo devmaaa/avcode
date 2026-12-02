@@ -49,19 +49,6 @@ pub(crate) enum ChartBlock {
 /// What a `chart` block shows while its fence is still open.
 const UNCLOSED: &str = "Drawing chart…";
 
-/// The text a `chart` block draws in place of its code, as `parse_block`
-/// gives it: the waiting words while its fence is open, its table when it
-/// draws, its source when it cannot. Find reads the same text.
-pub(crate) fn drawn_text(value: &str, block_source: &str) -> String {
-    if !fence::is_closed(block_source) {
-        return UNCLOSED.into();
-    }
-    match cache::parse_cached(value).as_ref() {
-        Ok(chart) => chart.markdown_table.clone(),
-        Err(_) => value.to_owned(),
-    }
-}
-
 pub(crate) fn parse_block(
     node: &markdown_ast::Node,
     cx: &MarkdownParseContext<'_>,

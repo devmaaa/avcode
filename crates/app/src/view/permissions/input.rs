@@ -1,86 +1,201 @@
-//! Look up the current decision and its saved evidence independently of history.
+//! Load waiting evidence one reply at a time, independently of history.
 
 use avcode_events::{Command, PermissionId, RequestId, ThreadId};
+use gpui_kit::{App, Context};
 
-use crate::permission::full_input::{Answer, FullInput, Saved};
+use crate::permission::full_input::{Answer, FullInput};
 use crate::thread::questions::DecisionId;
 
 use super::{WorkspaceView, selected_decision};
 
+#[derive(Default)]
+pub(super) struct ReadGate(Option<(ThreadId, RequestId)>);
+
+impl ReadGate {
+    fn begin(&mut self, thread: &ThreadId, request: RequestId) -> bool {
+        if self.0.is_some() {
+            return false;
+        }
+        self.0 = Some((thread.clone(), request));
+        true
+    }
+
+    fn finish(&mut self, thread: &ThreadId, request: RequestId) -> bool {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(owner, key)| owner == thread && *key == request)
+        {
+            self.0 = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl WorkspaceView {
+    pub(in crate::view) fn decision_read_in_flight(&self) -> bool {
+        self.permissions.read.0.is_some()
+    }
+
+    pub(in crate::view) fn send_decision_read(
+        &mut self,
+        thread: &ThreadId,
+        request: RequestId,
+        command: Command,
+    ) -> bool {
+        if !self.permissions.read.begin(thread, request) {
+            return false;
+        }
+        if self.send_command(command) {
+            return true;
+        }
+        self.permissions.read.finish(thread, request);
+        false
+    }
+
+    pub(in crate::view) fn finish_decision_read(
+        &mut self,
+        thread: &ThreadId,
+        request: RequestId,
+    ) -> bool {
+        self.permissions.read.finish(thread, request)
+    }
+
+    pub(in crate::view) fn decision_read_owner(&self, request: RequestId) -> Option<ThreadId> {
+        self.permissions
+            .read
+            .0
+            .as_ref()
+            .filter(|(_, waiting)| *waiting == request)
+            .map(|(thread, _)| thread.clone())
+    }
+
+    pub(in crate::view) fn continue_decision_reads(&mut self, cx: &App) {
+        if let Some(index) = self.visible_thread_index() {
+            self.load_waiting_decisions(index);
+        }
+        self.load_attention_reviews(cx);
+    }
+
     pub(in crate::view) fn load_waiting_decisions(&mut self, index: usize) {
-        if self.conversation.disconnected {
+        if self.conversation.disconnected
+            || self.decision_read_in_flight()
+            || self.visible_thread_index() != Some(index)
+            || !self.decision_exposed(&self.tabs[index])
+        {
             return;
         }
         let thread = self.tabs[index].info.id.clone();
-        if self.visible_thread_index() == Some(index) {
-            match selected_decision(&self.tabs[index]) {
-                Some(DecisionId::Permission(id)) => self.load_permission_review(index, &id),
-                Some(DecisionId::Question(id)) => self.load_question(&thread, &id),
-                None => {}
-            }
-            return;
-        }
-        if self.attention_follows(&thread) {
-            let ids = self
-                .shell
-                .attention
-                .visible_keys()
-                .filter(|key| key.thread == thread)
-                .map(|key| key.permission.clone())
-                .collect::<Vec<_>>();
-            for id in ids {
-                self.load_permission_review(index, &id);
-            }
+        match selected_decision(&self.tabs[index]) {
+            Some(DecisionId::Permission(id)) => self.load_permission_review(index, &id),
+            Some(DecisionId::Question(id)) => self.load_question(&thread, &id),
+            None => {}
         }
     }
 
-    fn load_permission_review(&mut self, index: usize, id: &PermissionId) {
+    pub(in crate::view) fn load_permission_review(&mut self, index: usize, id: &PermissionId) {
+        if self.decision_read_in_flight() {
+            return;
+        }
         if let Some(seq) = self.tabs[index].permission_read_needed(id) {
             let request = self.request_id();
             let thread = self.tabs[index].info.id.clone();
-            if self.send_command(Command::ReadPermissionReview {
-                thread,
-                id: id.clone(),
-                seq,
+            if self.send_decision_read(
+                &thread,
                 request,
-            }) {
+                Command::ReadPermissionReview {
+                    thread: thread.clone(),
+                    id: id.clone(),
+                    seq,
+                    request,
+                },
+            ) {
                 self.tabs[index].begin_permission_read(id, request);
             }
+            return;
         }
         self.load_permission_input(index, id);
     }
 
     fn load_permission_input(&mut self, index: usize, id: &PermissionId) {
         let tab = &self.tabs[index];
-        let saved = tab.permission_evidence(id).and_then(Saved::of);
-        let Some(saved) = saved.filter(|saved| {
-            !tab.permission_inputs
-                .get(id)
-                .is_some_and(|input| input.reads(*saved))
-        }) else {
+        let Some(saved) = tab.saved_permission_input(id) else {
+            return;
+        };
+        if !tab
+            .permission_inputs
+            .get(id)
+            .is_some_and(|input| input.reads(saved))
+        {
+            let requests = saved
+                .entries()
+                .into_iter()
+                .map(|seq| (self.request_id(), seq))
+                .collect();
+            self.tabs[index]
+                .permission_inputs
+                .insert(id.clone(), FullInput::new(saved, requests));
+        }
+        self.load_next_original(index, id);
+    }
+
+    fn load_next_original(&mut self, index: usize, id: &PermissionId) {
+        let tab = &self.tabs[index];
+        let Some((request, seq)) = tab.permission_inputs.get(id).and_then(FullInput::next_read)
+        else {
             return;
         };
         let thread = tab.info.id.clone();
-        let requests: Vec<_> = saved
-            .entries()
-            .into_iter()
-            .map(|seq| (self.request_id(), seq))
-            .collect();
-        self.tabs[index]
-            .permission_inputs
-            .insert(id.clone(), FullInput::new(saved, requests.clone()));
-        for (request, seq) in requests {
-            if !self.send_command(Command::ReadToolContent {
+        self.send_decision_read(
+            &thread,
+            request,
+            Command::ReadToolContent {
                 thread: thread.clone(),
                 seq,
                 request,
-            }) {
-                if let Some(input) = self.tabs[index].permission_inputs.get_mut(id) {
-                    input.interrupted();
-                }
-                return;
-            }
+            },
+        );
+    }
+
+    pub(crate) fn permission_retry_button(
+        thread: &ThreadId,
+        id: &PermissionId,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        use crate::surface::texture_button::{self, Tone};
+        use gpui_kit::{
+            IntoElement,
+            component::{Sizable as _, button::Button},
+        };
+        let thread = thread.clone();
+        let id = id.clone();
+        texture_button::adopt(
+            "permission-retry-review",
+            Button::new("permission-retry-review")
+                .small()
+                .label("Retry review")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.retry_permission_details(&thread, &id, cx);
+                })),
+            Tone::Ghost,
+            crate::theme::scale::radius::SM,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    pub(crate) fn retry_permission_details(
+        &mut self,
+        thread: &ThreadId,
+        id: &PermissionId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.tab_index(thread) {
+            self.tabs[index].retry_permission_read(id);
+            self.continue_decision_reads(cx);
+            cx.notify();
         }
     }
 
@@ -105,7 +220,11 @@ impl WorkspaceView {
         };
         if let Some(call) = tab.permission_evidence(&id) {
             input.receive(answer, call);
-            tab.permission_inputs.insert(id, input);
+            if input.unavailable() {
+                tab.reject_permission_original(&id);
+            } else {
+                tab.permission_inputs.insert(id, input);
+            }
         }
         Ok(())
     }
@@ -129,5 +248,24 @@ impl WorkspaceView {
                     )
                     .is_ok()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lag_cannot_accumulate_more_than_one_evidence_reply() {
+        let thread = ThreadId::new("waiting");
+        let mut gate = ReadGate::default();
+        let admitted = (1..=64)
+            .filter(|request| gate.begin(&thread, RequestId(*request)))
+            .count();
+        let bytes = admitted * avcode_events::MAX_DECISION_REPLY_BYTES;
+        assert_eq!(bytes, 9_437_184);
+        assert!(!gate.finish(&thread, RequestId(2)));
+        assert!(gate.finish(&thread, RequestId(1)));
+        assert!(gate.begin(&thread, RequestId(65)));
     }
 }

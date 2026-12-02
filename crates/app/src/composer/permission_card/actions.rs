@@ -21,6 +21,8 @@ use crate::surface::texture_button::{self, Dress, Scale, Tone, texture};
 use crate::surface::{KeyCap, settling};
 use crate::theme::scale::{border, control, dock, radius, request_card, space, typography};
 use crate::theme::tokens::Palette;
+use crate::thread::Item;
+use crate::thread_tab::ThreadTab;
 use crate::view::WorkspaceView;
 use crate::view::permissions::{Availability, SETTLING_TIME};
 
@@ -133,13 +135,21 @@ fn only_allow_note(roomy: bool, cx: &App) -> impl IntoElement {
 }
 
 pub(super) fn show_call(
-    thread: &ThreadId,
+    tab: &ThreadTab,
     id: &PermissionId,
-    subagent: Option<&str>,
-    item: Option<usize>,
+    delegated: Option<usize>,
     cx: &Context<WorkspaceView>,
 ) -> Option<Press<Button>> {
-    let thread = thread.clone();
+    let copy = tab.copy.borrow();
+    let (position, subagent) = match copy.pending_permission(id) {
+        Some(Item::Permission {
+            tool_call,
+            subagent,
+            ..
+        }) => (*tool_call, subagent.as_deref()),
+        _ => (None, tab.decisions.permission(id)?.subagent.as_deref()),
+    };
+    let thread = tab.info.id.clone();
     if let Some(owner) = subagent {
         let owner = owner.to_owned();
         let id = id.clone();
@@ -156,7 +166,7 @@ pub(super) fn show_call(
             cx,
         ));
     }
-    let item = item?;
+    let item = delegated.or(position)?;
     let button = Button::new("permission-show-call")
         .small()
         .label("Show call")

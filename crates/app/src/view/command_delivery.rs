@@ -1,17 +1,49 @@
 //! Settle outstanding app controls when the engine connection closes.
 
-use avcode_events::Command;
+use avcode_events::{Command, ThreadId};
 
 use super::WorkspaceView;
 use crate::new_thread::Edit;
 
+mod queue;
+pub(super) use queue::Queue;
+
 impl WorkspaceView {
     pub(super) fn send_command(&mut self, command: Command) -> bool {
-        if !self.conversation.disconnected && self.engine.send(command).is_ok() {
-            return true;
+        self.send_with_start_id(command, None)
+    }
+
+    pub(super) fn send_with_start_id(
+        &mut self,
+        command: Command,
+        start_id: Option<ThreadId>,
+    ) -> bool {
+        if self.conversation.disconnected {
+            return false;
         }
-        self.engine_stopped();
-        false
+        let shown_page = matches!(&command, Command::ReplayThread { thread, page: Some(_), .. }
+            if self.visible_thread_index().is_some_and(|index| self.tabs[index].info.id == *thread));
+        let request = command.request_id().unwrap_or_else(|| self.request_id());
+        self.commands.push(command, start_id, request);
+        if shown_page && let Some(thread) = &self.active {
+            self.commands.shown_first(thread);
+        }
+        self.flush_commands()
+    }
+
+    pub(super) fn flush_commands(&mut self) -> bool {
+        if self
+            .commands
+            .flush(|command, start_id| {
+                self.engine
+                    .send_with_start_id(command.clone(), start_id.cloned())
+            })
+            .is_err()
+        {
+            self.engine_stopped();
+            return false;
+        }
+        true
     }
 
     pub(super) fn check_engine_connection(&mut self) -> bool {
@@ -23,6 +55,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn engine_stopped(&mut self) {
+        self.commands = Queue::default();
         self.conversation.disconnected = true;
         self.dock.model_picks.clear();
         self.pending_list = None;

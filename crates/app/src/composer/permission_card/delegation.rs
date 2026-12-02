@@ -28,28 +28,30 @@ pub(super) fn review(
         },
     ));
     let colors = Palette::of(cx);
+    let scroll = &layout.scroll;
+    let source = scroll.source(details);
     let opened = layout.expanded;
     let width = (layout.width - space::XS * 2.).max(typography::CODE_SMALL.size);
     let line_height = layout.line_height();
     let form = if opened {
         Fit::Full
     } else {
-        let height = super::target::wrapped_height(&details.target, width, line_height, room, cx);
+        let height =
+            super::target::wrapped_height(&source.target.label, width, line_height, room, cx);
         fit::fit(height, room, false)
     };
-    let parts = &[details.target.as_str()];
     let assignment = match form {
         Fit::Line => div().child(super::target::one_line(
             "permission-assignment",
-            parts,
+            &source.target,
             &layout.paint,
             cx,
         )),
         _ => div().child(super::target::block(
             "permission-assignment",
-            parts,
-            line_height,
-            &layout.paint,
+            &source.target,
+            &layout,
+            scroll,
             cx,
         )),
     };
@@ -75,13 +77,14 @@ pub(super) fn review(
                 .as_ref()
                 .map(|context| super::target::launch_context(context, cx)),
         )
-        .child(assignment)
         .children(
             details
                 .scope
                 .as_ref()
                 .map(|scope| super::target::grant_scope(scope, cx)),
-        );
+        )
+        .children(super::review_tools::notes(&source, form, scroll, cx))
+        .child(assignment);
     let toggle = (form != Fit::Whole).then(|| {
         let disclosure = disclosure
             .xsmall()
@@ -99,5 +102,6 @@ pub(super) fn review(
         texture_button::link("delegation-assignment-preview", disclosure, radius::SM, cx)
             .into_any_element()
     });
+    let toggle = super::review_tools::controls(toggle, details, form, scroll, cx);
     super::target::Drawn::new(content, form, toggle, layout, room)
 }

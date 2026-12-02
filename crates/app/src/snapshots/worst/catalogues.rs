@@ -146,6 +146,7 @@ fn discovery(data: Data) -> Vec<HarnessDiscovery> {
             version: version.into(),
         },
         login,
+        readiness: crate::snapshots::thread_setup::prepared_readiness(login),
     };
     let signed_in = || LoginState::SignedIn {
         kind: Default::default(),
@@ -158,6 +159,7 @@ fn discovery(data: Data) -> Vec<HarnessDiscovery> {
                 "2.1.14-nightly.20261130+sha.9f8e7d6c5b4a",
                 signed_in(),
             )],
+            ..HarnessDiscovery::default()
         },
         HarnessDiscovery {
             harness: Harness::Codex,
@@ -165,6 +167,7 @@ fn discovery(data: Data) -> Vec<HarnessDiscovery> {
                 found("/usr/local/bin/codex", "0.1.0", signed_in()),
                 found("/opt/homebrew/bin/codex", "0.48.0", signed_in()),
             ],
+            ..HarnessDiscovery::default()
         },
         HarnessDiscovery {
             harness: Harness::Antigravity,
@@ -173,6 +176,7 @@ fn discovery(data: Data) -> Vec<HarnessDiscovery> {
                 "1.8.2",
                 LoginState::NotSignedIn,
             )],
+            ..HarnessDiscovery::default()
         },
     ]
 }
@@ -191,7 +195,10 @@ pub(super) fn apply(data: Data, fixture: &mut Fixture) -> Result<()> {
         }
         view.apply_batch(
             vec![EngineEvent::DiscoveryFinished {
-                result: DiscoveryResult::Completed { harnesses },
+                result: DiscoveryResult::Completed {
+                    harnesses,
+                    warning: None,
+                },
             }],
             window,
             cx,

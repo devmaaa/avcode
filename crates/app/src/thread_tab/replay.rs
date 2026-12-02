@@ -11,6 +11,7 @@ use crate::thread::{
 
 mod position;
 mod prepared;
+mod search;
 mod window;
 pub(crate) use prepared::{Preparation, Prepared};
 use window::HistoryWindow;

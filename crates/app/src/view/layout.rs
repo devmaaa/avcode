@@ -199,7 +199,7 @@ impl WorkspaceView {
             .children(composer::search_bar::render(
                 &tab.conversation.search,
                 &self.conversation.search,
-                tab.history.partial(),
+                tab.history.unsearched(),
                 cx,
             ))
             // The thread scrolls at full height; the dock floats over its

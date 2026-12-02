@@ -1,216 +1,68 @@
-//! The text a Markdown source draws, read from the same parser and options
-//! the view's text view draws with (the `markdown` crate through gpui-kit),
-//! and joined the way the view lays its rendered text out: each block's
-//! text ends with a line break, table cells are joined with a space, soft
-//! line breaks and runs of spaces fold to one space. Find counts and finds
-//! occurrences in this text, so it counts only what is drawn: a link's
-//! destination is not, and code, tags, comments and character references
-//! are drawn as written (`syntax`). The off-screen checks compare it with
-//! the view's own rendered text over generated documents.
+//! Text from the same parsed blocks that the Markdown view renders.
 
-use markdown::mdast::Node;
+use std::sync::Arc;
 
-use super::{literal, syntax};
+use gpui_kit::base::text::editor_host::{BlockNode, Paragraph, parse_markdown};
 
-/// The rendered text of `source`, as the view draws it whole.
-pub(crate) fn text(source: &str) -> String {
-    let source = literal::source(source);
-    let source = source.as_ref();
+/// The text a settled Markdown part draws, including custom chart nodes.
+pub(crate) fn text(written: &str) -> String {
+    let source = super::literal::source(written);
+    let extensions = Arc::new(crate::chart::extensions(false).raw_html(false));
+    let Ok(blocks) = parse_markdown(&source, extensions) else {
+        return String::new();
+    };
     let mut out = String::new();
-    match syntax::parse(source) {
-        Some(Node::Root(root)) => {
-            for block in &root.children {
-                push_block(source, block, &mut out);
-            }
-        }
-        _ => plain(source, &mut out),
-    }
+    push_blocks(&blocks, &mut out);
     out
 }
 
-/// Each line as its own line of text, as the view draws a source the
-/// parser could not read.
-fn plain(source: &str, out: &mut String) {
-    let mut runs = Vec::new();
-    for (index, line) in source.split('\n').enumerate() {
-        if index > 0 {
-            runs.push(Run::Break);
-        }
-        if !line.is_empty() {
-            runs.push(Run::Text(fold(line)));
-        }
-    }
-    let start = out.len();
-    out.push_str(&normalize(&runs));
-    if out.len() > start {
-        out.push('\n');
-    }
-}
-
-fn push_block(source: &str, node: &Node, out: &mut String) {
-    let start = out.len();
-    match node {
-        Node::Root(root) => push_blocks(source, &root.children, out),
-        Node::Blockquote(quote) => push_blocks(source, &quote.children, out),
-        Node::List(list) => return push_blocks(source, &list.children, out),
-        Node::ListItem(item) => return push_blocks(source, &item.children, out),
-        Node::Paragraph(paragraph) => out.push_str(&inline_text(source, &paragraph.children)),
-        Node::Heading(heading) => out.push_str(&inline_text(source, &heading.children)),
-        Node::Table(table) => push_table(source, table, out),
-        Node::Code(code) => out.push_str(&code_text(source, node, code)),
-        Node::Math(math) => out.push_str(&math.value),
-        Node::FootnoteDefinition(definition) => {
-            out.push_str(&format!("[{}]: ", definition.identifier));
-            out.push_str(&inline_text(source, &definition.children));
-        }
-        _ => {}
-    }
-    if out.len() > start {
-        out.push('\n');
-    }
-}
-
-fn push_blocks(source: &str, nodes: &[Node], out: &mut String) {
-    for node in nodes {
-        push_block(source, node, out);
-    }
-}
-
-fn push_table(source: &str, table: &markdown::mdast::Table, out: &mut String) {
-    for row in &table.children {
-        let Node::TableRow(row) = row else {
-            continue;
-        };
-        if row.children.is_empty() {
-            continue;
-        }
-        let cells = row.children.iter().take(table.align.len());
-        for (index, cell) in cells.enumerate() {
-            if index > 0 {
-                out.push(' ');
+fn push_blocks(blocks: &[BlockNode], out: &mut String) {
+    for block in blocks {
+        let start = out.len();
+        match block {
+            BlockNode::Root { children, .. } | BlockNode::Blockquote { children, .. } => {
+                push_blocks(children, out);
             }
-            if let Node::TableCell(cell) = cell {
-                out.push_str(&inline_text(source, &cell.children));
+            BlockNode::Surface { children, .. }
+            | BlockNode::List { children, .. }
+            | BlockNode::ListItem { children, .. } => {
+                push_blocks(children, out);
+                continue;
             }
-        }
-        out.push('\n');
-    }
-}
-
-/// A code block's text: its code, or for a `chart` block what the chart
-/// draws in its place.
-fn code_text(source: &str, node: &Node, code: &markdown::mdast::Code) -> String {
-    if code
-        .lang
-        .as_deref()
-        .is_some_and(|lang| lang.eq_ignore_ascii_case("chart"))
-    {
-        let block = node
-            .position()
-            .and_then(|at| source.get(at.start.offset..at.end.offset))
-            .unwrap_or_default();
-        return crate::chart::drawn_text(&code.value, block);
-    }
-    code.value.clone()
-}
-
-/// One piece of a paragraph's text before white space is settled.
-#[derive(Debug)]
-enum Run {
-    Text(String),
-    /// Inline code keeps its white space.
-    Code(String),
-    /// A hard line break.
-    Break,
-    /// An image: drawn as an object, no text.
-    Object,
-}
-
-fn inline_text(source: &str, nodes: &[Node]) -> String {
-    let mut runs = Vec::new();
-    push_inline(source, nodes, &mut runs);
-    normalize(&runs)
-}
-
-fn push_inline(source: &str, nodes: &[Node], runs: &mut Vec<Run>) {
-    for node in nodes {
-        match node {
-            Node::Paragraph(paragraph) => push_inline(source, &paragraph.children, runs),
-            Node::Text(text) => runs.push(Run::Text(fold(&text.value))),
-            Node::Emphasis(node) => push_inline(source, &node.children, runs),
-            Node::Strong(node) => push_inline(source, &node.children, runs),
-            Node::Delete(node) => push_inline(source, &node.children, runs),
-            Node::Link(node) => push_inline(source, &node.children, runs),
-            Node::LinkReference(node) => push_inline(source, &node.children, runs),
-            Node::InlineCode(code) => runs.push(Run::Code(code.value.clone())),
-            Node::Break(_) => runs.push(Run::Break),
-            Node::InlineMath(math) => runs.push(Run::Text(
-                node.position()
-                    .and_then(|at| source.get(at.start.offset..at.end.offset))
-                    .map_or_else(|| math.value.clone(), str::to_owned),
-            )),
-            Node::FootnoteReference(note) => runs.push(Run::Text(format!("[{}]", note.identifier))),
-            Node::Image(_) | Node::ImageReference(_) => runs.push(Run::Object),
+            BlockNode::Paragraph(paragraph)
+            | BlockNode::Heading {
+                children: paragraph,
+                ..
+            } => push_paragraph(paragraph, out),
+            BlockNode::CodeBlock(block) => out.push_str(&block.code()),
+            BlockNode::Custom { node, .. } => out.push_str(node.as_text()),
+            BlockNode::Table(table) => {
+                for row in table.rows() {
+                    let mut row = row.peekable();
+                    if row.peek().is_none() {
+                        continue;
+                    }
+                    for (index, cell) in row.enumerate() {
+                        if index > 0 {
+                            out.push(' ');
+                        }
+                        push_paragraph(cell, out);
+                    }
+                    out.push('\n');
+                }
+            }
             _ => {}
         }
+        if out.len() > start {
+            out.push('\n');
+        }
     }
 }
 
-/// Soft line breaks become spaces and each run of spaces and tabs one space.
-fn fold(text: &str) -> String {
-    let text = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
-    let mut folded = String::with_capacity(text.len());
-    let mut in_space = false;
-    for character in text.chars() {
-        if matches!(character, ' ' | '\t') {
-            if !in_space {
-                folded.push(' ');
-            }
-            in_space = true;
-        } else {
-            folded.push(character);
-            in_space = false;
-        }
+fn push_paragraph(paragraph: &Paragraph, out: &mut String) {
+    for child in paragraph.children() {
+        out.push_str(child.text());
     }
-    folded
-}
-
-/// A piece's leading white space is dropped at the start of a line or
-/// after white space, so one space stays one space across a dropped
-/// comment or tag; inline code keeps its own.
-fn normalize(runs: &[Run]) -> String {
-    let mut text = String::new();
-    let mut line_start = true;
-    let mut after_space = false;
-    for run in runs {
-        let (piece, code) = match run {
-            Run::Break => {
-                text.push('\n');
-                line_start = true;
-                after_space = false;
-                continue;
-            }
-            Run::Object => {
-                line_start = false;
-                after_space = false;
-                continue;
-            }
-            Run::Text(piece) => (piece.as_str(), false),
-            Run::Code(piece) => (piece.as_str(), true),
-        };
-        let piece = if !code && (line_start || after_space) {
-            piece.trim_start_matches([' ', '\t'])
-        } else {
-            piece
-        };
-        if piece.is_empty() {
-            continue;
-        }
-        line_start = false;
-        after_space = piece.ends_with([' ', '\t']);
-        text.push_str(piece);
-    }
-    text
 }
 
 #[cfg(test)]

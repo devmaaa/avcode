@@ -427,9 +427,7 @@ impl WorkspaceView {
         }
         self.persist_first_editor(window, cx);
         self.park_draft_preview(window, cx);
-        if !self.flush_drafts(window, cx) {
-            return;
-        }
+        self.try_save_drafts(window, cx);
         self.leave_new_thread();
         self.shell.actions = None;
         self.shell.apply(Change::Page(page));

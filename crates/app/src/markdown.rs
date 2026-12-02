@@ -177,14 +177,13 @@ pub(crate) fn message(message: Message<'_>, window: &mut Window, cx: &mut App) -
         root: message.root.map(str::to_owned),
     };
     let streamed = window.with_element_namespace(("message-part-view", part), |window| {
-        window.use_keyed_state(("streamed-message", message.revision), cx, |_, _| {
-            Streamed::new()
-        })
+        window.use_keyed_state("streamed-message", cx, |_, _| Streamed::new())
     });
     streamed.update(cx, |streamed, cx| {
+        streamed.revision(message.revision, cx);
         streamed.update(&text, &presentation, cx);
     });
-    let whole = hit.and_then(|_| streamed.read(cx).whole(cx).map(str::to_owned));
+    let whole = hit.and_then(|_| streamed.read(cx).for_find(cx).map(str::to_owned));
     let body = match (hit, whole) {
         (Some(hit), Some(whole)) => {
             let document = source::needs_document(&whole);
@@ -240,7 +239,7 @@ fn decorate(
         code = code.max_h(column::OUTPUT_MAX);
         code.overflow.y = Some(Overflow::Scroll);
     }
-    let style = TextViewStyle::default()
+    let mut style = TextViewStyle::default()
         .with_dark(colors.mode.is_dark())
         .with_foreground(foreground)
         .with_muted_foreground(colors.muted_foreground)
@@ -262,6 +261,9 @@ fn decorate(
                 .px(space::INLINE_CODE),
         )
         .with_code_block(code);
+    if kind == Kind::TableRows {
+        style = style.with_table_head(StyleRefinement::default().hidden());
+    }
     let root = root.map(str::to_owned);
     let link_root = root.clone();
     let view = view

@@ -3,7 +3,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use avcode_engine::{Engine, EngineEvents};
+use avcode_engine::{Engine, EngineEvents, StorageUpgradeNotice};
+use avcode_events::HarnessSet;
 use gpui_kit::*;
 
 use crate::data;
@@ -75,10 +76,19 @@ struct Started {
     drafts: crate::composer::drafts::DraftFile,
 }
 
-fn open(directory: &Path, harnesses: bool) -> Result<Started, Failure> {
+#[cfg(test)]
+fn open(directory: &Path, harnesses: HarnessSet) -> Result<Started, Failure> {
+    open_with_upgrade_notice(directory, harnesses, None)
+}
+
+fn open_with_upgrade_notice(
+    directory: &Path,
+    harnesses: HarnessSet,
+    upgrade: Option<StorageUpgradeNotice>,
+) -> Result<Started, Failure> {
     let open = || {
         let data = data::local_config(directory, harnesses)?;
-        let (mut engine, events) = avcode_engine::start(data.engine)?;
+        let (mut engine, events) = avcode_engine::start_with_upgrade_notice(data.engine, upgrade)?;
         let lease = engine
             .take_data_folder_lease()
             .ok_or_else(|| io::Error::other("the data folder has no owner lock"))?;
@@ -97,20 +107,21 @@ fn open(directory: &Path, harnesses: bool) -> Result<Started, Failure> {
 }
 
 enum State {
-    Opening,
+    Opening { upgrading: bool },
     Failed(Failure),
     Ready(Entity<WorkspaceView>),
 }
 
 pub(crate) struct StartupView {
     directory: Option<PathBuf>,
-    harnesses: bool,
+    harnesses: HarnessSet,
     state: State,
     attempt: Option<Task<()>>,
+    upgrade_notice: Option<Task<()>>,
 }
 
 impl StartupView {
-    pub(crate) fn mount(harnesses: bool, window: &mut Window, cx: &mut App) -> Entity<Self> {
+    pub(crate) fn mount(harnesses: HarnessSet, window: &mut Window, cx: &mut App) -> Entity<Self> {
         let directory = data::application_directory()
             .inspect_err(|error| log::error!("could not locate application data: {error}"))
             .ok();
@@ -120,7 +131,7 @@ impl StartupView {
 
     pub(crate) fn mount_at(
         directory: Option<PathBuf>,
-        harnesses: bool,
+        harnesses: HarnessSet,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -162,18 +173,19 @@ impl StartupView {
         false
     }
 
-    fn new(directory: Option<PathBuf>, harnesses: bool) -> Self {
+    fn new(directory: Option<PathBuf>, harnesses: HarnessSet) -> Self {
         Self {
             directory,
             harnesses,
-            state: State::Opening,
+            state: State::Opening { upgrading: false },
             attempt: None,
+            upgrade_notice: None,
         }
     }
 
     #[cfg(feature = "snapshots")]
     pub(crate) fn failure_scene(failure: Failure, directory: PathBuf) -> Self {
-        let mut view = Self::new(Some(directory), false);
+        let mut view = Self::new(Some(directory), HarnessSet::NONE);
         view.state = State::Failed(failure);
         view
     }
@@ -182,13 +194,24 @@ impl StartupView {
         if self.attempt.is_some() {
             return;
         }
-        self.state = State::Opening;
+        self.state = State::Opening { upgrading: false };
         let directory = self.directory.clone();
         let harnesses = self.harnesses;
+        let (notice, upgrading) = StorageUpgradeNotice::channel();
         let opening = cx.background_spawn(async move {
             let directory = directory.ok_or(Failure::Unavailable)?;
-            open(&directory, harnesses)
+            open_with_upgrade_notice(&directory, harnesses, Some(notice))
         });
+        self.upgrade_notice = Some(cx.spawn(async move |this, cx| {
+            if upgrading.await {
+                let _ = this.update(cx, |view, cx| {
+                    if let State::Opening { upgrading } = &mut view.state {
+                        *upgrading = true;
+                        cx.notify();
+                    }
+                });
+            }
+        }));
         self.attempt = Some(cx.spawn_in(window, async move |this, cx| {
             let result = opening.await;
             let _ = cx
@@ -204,6 +227,7 @@ impl StartupView {
         cx: &mut Context<Self>,
     ) {
         self.attempt = None;
+        self.upgrade_notice = None;
         self.state = match result {
             Ok(started) => {
                 theme::apply_appearance(started.preferences.value.appearance, window, cx);

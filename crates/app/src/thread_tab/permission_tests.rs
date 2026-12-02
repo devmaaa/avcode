@@ -85,7 +85,12 @@ fn a_new_input_invalidates_the_old_receipt_and_requires_a_new_presentation() {
     let mut entries = evidence(&id, &tool);
     let now = Instant::now();
     tab.begin_permission_read(&id, RequestId(1));
-    assert!(tab.accept_permission_read((&id, Seq(400), RequestId(1)), Some(Seq(400)), 0, &entries));
+    assert!(tab.accept_permission_read(
+        (&id, Seq(400), RequestId(1), Seq::FIRST),
+        Some(Seq(400)),
+        0,
+        &entries
+    ));
     let review = tab.permission_review(&id).unwrap();
     let shown = review.present(None, Presentation::new(true, true), now);
     assert_eq!(review.blocked(shown, now + SETTLING_TIME), None);
@@ -96,19 +101,19 @@ fn a_new_input_invalidates_the_old_receipt_and_requires_a_new_presentation() {
     assert!(tab.observe_permission_changes(&entries[2..]));
     tab.begin_permission_read(&id, RequestId(2));
     assert!(!tab.accept_permission_read(
-        (&id, Seq(400), RequestId(1)),
+        (&id, Seq(400), RequestId(1), Seq::FIRST),
         Some(Seq(400)),
         0,
         &entries
     ));
     assert!(!tab.accept_permission_read(
-        (&id, Seq(401), RequestId(2)),
+        (&id, Seq(401), RequestId(2), Seq::FIRST),
         Some(Seq(5000)),
         0,
         &entries
     ));
     assert!(tab.accept_permission_read(
-        (&id, Seq(400), RequestId(2)),
+        (&id, Seq(400), RequestId(2), Seq::FIRST),
         Some(Seq(5000)),
         0,
         &entries
@@ -129,7 +134,7 @@ fn evidence_without_an_engine_version_never_allows() {
     let (mut tab, id, tool) = tab();
     tab.begin_permission_read(&id, RequestId(1));
     assert!(tab.accept_permission_read(
-        (&id, Seq(400), RequestId(1)),
+        (&id, Seq(400), RequestId(1), Seq::FIRST),
         None,
         0,
         &evidence(&id, &tool)

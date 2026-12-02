@@ -89,6 +89,21 @@ pub(super) fn mend(block: &str) -> Mended {
     }
 }
 
+/// Reuse the block tree already read by the stream when no edit changes it.
+pub(super) fn from_parsed(text: &str, root: &Node) -> Mended {
+    if lines::held(text, root) < text.len() || !inline::edits(text, root).is_empty() {
+        return mend(text);
+    }
+    Mended {
+        text: literal::text(text, root).into_owned(),
+        parsed: 0,
+        last: root
+            .children()
+            .and_then(|children| children.last())
+            .map(kind),
+    }
+}
+
 fn apply(text: &str, edits: &[Edit]) -> String {
     let mut hidden = vec![false; text.len()];
     let mut literal = vec![false; text.len()];

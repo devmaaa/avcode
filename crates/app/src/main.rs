@@ -88,10 +88,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    gpui_kit::application()
+    let platform = gpui_kit::platform::current_platform(false);
+    let review_font = composer::permission_card::ReviewFontSystem(platform.text_system());
+    gpui_kit::Application::with_platform(platform)
         .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_global(review_font);
             theme::motion::follow_system(cx);
             dock_icon::show_development(cx);
             cx.on_window_closed(|cx, _| {

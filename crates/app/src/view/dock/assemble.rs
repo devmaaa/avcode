@@ -83,18 +83,17 @@ impl WorkspaceView {
                     enabled: !in_thread || place.is_some_and(|place| place.own == harness),
                     warn: self
                         .harness_status(harness)
-                        .is_some_and(|status| !status.ready()),
+                        .is_some_and(|status| !status.status.ready()),
                 },
             })
             .collect()
     }
 
-    fn harness_status(&self, tab: HarnessTab) -> Option<discovery::Availability> {
+    fn harness_status(&self, tab: HarnessTab) -> Option<discovery::HarnessChoice<'_>> {
         tab.driver().and_then(|driver| {
             self.discovery
                 .choices()
                 .find(|choice| choice.driver == driver)
-                .map(|choice| choice.status)
         })
     }
 
@@ -146,6 +145,13 @@ impl WorkspaceView {
                 true,
             ));
         }
+        if self.catalogues.stale(&place.own.catalogue()) && !place.choice.is_harness_default() {
+            return Some((
+                "Saved model choice may be stale. The harness will confirm it when it next runs."
+                    .into(),
+                false,
+            ));
+        }
         let pending = choice::unconfirmed(
             &place.choice,
             (
@@ -160,17 +166,14 @@ impl WorkspaceView {
     /// The footer names the harness whose levels the meter shows.
     fn shelf_footer(&self, tab: HarnessTab) -> ShelfFooter {
         let status = self.harness_status(tab);
-        let (text, state) = match (tab.driver(), &status) {
+        let (mut text, state) = match (tab.driver(), &status) {
             (None, _) => (
                 "Plays a prepared script. No harness runs.".into(),
                 StateKind::Neutral,
             ),
-            (Some(_), Some(discovery::Availability::Ready(_))) => {
-                ("Signed in".into(), StateKind::Success)
-            }
             (Some(_), Some(status)) => (
                 status.detail(),
-                if status.ready() {
+                if status.status.ready() {
                     StateKind::Success
                 } else {
                     StateKind::Attention
@@ -183,18 +186,16 @@ impl WorkspaceView {
                 StateKind::Neutral,
             ),
         };
+        if self.catalogues.stale(&tab.catalogue()) {
+            text.push_str(" · Saved model choices may be stale.");
+        }
         ShelfFooter {
             name: tab
                 .driver()
                 .map_or("Demos", |driver| discovery::label(&driver))
                 .into(),
             provider: tab.provider(),
-            version: match status {
-                Some(discovery::Availability::Ready(version)) if tab.driver().is_some() => {
-                    Some(format!("v{}", version.trim_start_matches('v')).into())
-                }
-                _ => None,
-            },
+            version: status.and_then(|choice| choice.version()).map(Into::into),
             status: text.into(),
             state,
             help: (state == StateKind::Attention)

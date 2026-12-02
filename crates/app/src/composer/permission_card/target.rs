@@ -19,6 +19,7 @@ use gpui_kit::*;
 use crate::composer::deck::fit::{self, Fit};
 use crate::permission::allow_rule::{Blocked, Presented};
 use crate::permission::scroll::{OpenReview, ReviewPaint};
+use crate::permission::selection::{Section, Source};
 use crate::permission::{LaunchContext, ReviewDetails};
 use crate::surface::texture_button::{self, Tone};
 use crate::surface::{Edge, EdgeOf as _};
@@ -29,16 +30,23 @@ use crate::view::WorkspaceView;
 
 pub(crate) struct Layout {
     pub(crate) expanded: bool,
-    pub(crate) scroll: Option<OpenReview>,
-    pub(crate) deck: bool,
+    pub(crate) scroll: OpenReview,
+    pub(crate) place: Place,
     pub(crate) paint: ReviewPaint,
     /// The well's width after the surrounding card and column insets.
     pub(crate) width: Pixels,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    Deck,
+    Native,
+    NeedsYou,
+}
+
 impl Layout {
     pub(super) fn line_height(&self) -> Pixels {
-        if self.deck {
+        if self.place == Place::Deck {
             typography::BODY.line_height
         } else {
             typography::CODE_SMALL.line_height
@@ -62,7 +70,9 @@ impl Drawn {
     ) -> Self {
         let body = v_flex().w_full().child(WellBody {
             body,
-            scroll: layout.scroll.filter(|_| !layout.deck),
+            scroll: layout.scroll,
+            place: layout.place,
+            expanded: layout.expanded,
             room,
             paint: layout.paint,
         });
@@ -96,59 +106,33 @@ pub(crate) fn review_in(
     room: Pixels,
     cx: &Context<WorkspaceView>,
 ) -> Drawn {
+    let scroll = layout.scroll.clone();
+    let source = scroll.source(details);
     let width = (layout.width - request_card::WELL_X * 2.).max(typography::CODE_SMALL.size);
     let line_height = layout.line_height();
     let form = if layout.expanded {
         Fit::Full
     } else {
         fit::fit(
-            content_height(details, width, line_height, room, cx),
+            content_height(&source, width, line_height, room, cx),
             room,
             false,
         )
     };
-    let has_input = !details.input.is_empty();
-    let body = match form {
-        Fit::Line => v_flex()
-            .px(request_card::WELL_X)
-            .py(request_card::WELL_Y)
-            .child(one_line(
-                "permission-details",
-                &[details.target.as_str()],
-                &layout.paint,
-                cx,
-            ))
-            .when(has_input, |body| {
-                let input: Vec<_> = details.input.iter().map(String::as_str).collect();
-                body.child(input_label(cx)).child(one_line(
-                    "permission-full-input",
-                    &input,
-                    &layout.paint,
-                    cx,
-                ))
-            }),
-        Fit::Whole | Fit::Full => v_flex()
-            .px(request_card::WELL_X)
-            .py(request_card::WELL_Y)
-            .child(block(
-                "permission-details",
-                &[details.target.as_str()],
-                line_height,
-                &layout.paint,
-                cx,
-            ))
-            .when(has_input, |body| {
-                let input: Vec<_> = details.input.iter().map(String::as_str).collect();
-                body.child(input_label(cx)).child(block(
-                    "permission-full-input",
-                    &input,
-                    line_height,
-                    &layout.paint,
-                    cx,
-                ))
-            }),
+    let section = |id, text| match form {
+        Fit::Line => one_line(id, text, &layout.paint, cx).into_any_element(),
+        Fit::Whole | Fit::Full => block(id, text, &layout, &scroll, cx),
     };
+    let body = v_flex()
+        .px(request_card::WELL_X)
+        .py(request_card::WELL_Y)
+        .child(section("permission-details", &source.target))
+        .when_some(source.input.as_ref(), |body, input| {
+            body.child(input_label(cx))
+                .child(section("permission-full-input", input))
+        });
     let toggle = (form != Fit::Whole).then(|| toggle((thread, id), layout.expanded, cx));
+    let toggle = super::review_tools::controls(toggle, details, form, &scroll, cx);
     let well = v_flex().w_full().child(
         div()
             .id(SharedString::from(format!(
@@ -174,6 +158,14 @@ pub(crate) fn review_in(
                 .as_ref()
                 .map(|context| launch_context(context, cx)),
         )
+        .children(
+            details
+                .folder
+                .as_ref()
+                .map(|folder| detail_line(folder.clone(), cx)),
+        )
+        .children(details.scope.as_ref().map(|scope| grant_scope(scope, cx)))
+        .children(super::review_tools::notes(&source, form, &scroll, cx))
         .child(
             div()
                 .w_full()
@@ -182,37 +174,28 @@ pub(crate) fn review_in(
                 .shadow(shadow::sunken(palette.dark))
                 .overflow_hidden()
                 .child(well),
-        )
-        .children(
-            details
-                .folder
-                .as_ref()
-                .map(|folder| detail_line(folder.clone(), cx)),
-        )
-        .children(details.scope.as_ref().map(|scope| grant_scope(scope, cx)));
+        );
     Drawn::new(review, form, toggle, layout, room)
 }
 
 /// The height the input takes drawn whole: its wrapped lines at the well's
 /// width, the label over the harness's input, and the well's padding.
 fn content_height(
-    details: &ReviewDetails,
+    source: &Source,
     width: Pixels,
     line_height: Pixels,
     room: Pixels,
     cx: &App,
 ) -> Pixels {
-    let target = wrapped_height(&details.target, width, line_height, room, cx);
+    let target = wrapped_height(&source.target.label, width, line_height, room, cx);
     if target > room {
         return target;
     }
-    let input = if details.input.is_empty() {
-        Pixels::ZERO
-    } else {
-        wrapped_height(&details.input.join("\n"), width, line_height, room, cx)
+    let input = source.input.as_ref().map_or(Pixels::ZERO, |input| {
+        wrapped_height(&input.label, width, line_height, room, cx)
             + space::XS
             + typography::SMALL.line_height
-    };
+    });
     request_card::WELL_Y * 2. + target + input
 }
 
@@ -249,22 +232,28 @@ pub(super) fn wrapped_height(
 /// shown. Assistive technology hears all of it.
 pub(super) fn one_line(
     id: &'static str,
-    parts: &[&str],
+    section: &Section,
     paint: &ReviewPaint,
     cx: &App,
 ) -> impl IntoElement {
     paint.cut_text();
-    let text = parts.join("\n");
+    let text = &section.label;
     // Only a prefix can reach the preview. Keep a very long input line out
     // of the text shaper until the person opens its full review.
     const PREVIEW_BYTES: usize = 4096;
     let line = text.lines().next().unwrap_or_default();
     let first = line[..line.floor_char_boundary(PREVIEW_BYTES)].to_owned();
-    let hidden = text.chars().count() - first.chars().count();
-    let label = if hidden == 0 {
-        text
+    let label = if first.len() == text.len() {
+        text.clone()
     } else {
-        format!("{text}\n({hidden} characters hidden here; open the full input to see them)")
+        SharedString::from(format!(
+            "{text}\n(Some characters hidden here; open the full input to see them)"
+        ))
+    };
+    let first = if section.notes.right_to_left || section.notes.marked_count > 0 {
+        "Open the full input to review this text.".to_owned()
+    } else {
+        first
     };
     div()
         .id(id)
@@ -313,18 +302,29 @@ pub(crate) fn changed_line(presented: Option<Presented>, cx: &App) -> Option<imp
 /// Every part in the code face, whole and wrapped.
 pub(super) fn block(
     id: &'static str,
-    parts: &[&str],
-    line_height: Pixels,
-    paint: &ReviewPaint,
+    section: &Section,
+    layout: &Layout,
+    scroll: &OpenReview,
     cx: &App,
 ) -> AnyElement {
-    let text = parts.join("\n");
     div()
         .id(id)
-        .child(code(id, text.clone(), line_height, paint.clone(), cx))
+        .w_full()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(typography::CODE_SMALL.size)
+        .line_height(layout.line_height())
+        .text_color(Palette::of(cx).text.primary)
+        .child(super::rows::Review {
+            id,
+            section: section.clone(),
+            line_height: layout.line_height(),
+            paint: layout.paint.clone(),
+            scroll: scroll.clone(),
+            selection_color: Palette::of(cx).accent.selection,
+        })
         .test_support()
         .role(Role::Group)
-        .aria_label(text)
+        .aria_label(section.label.clone())
         .into_any_element()
 }
 
@@ -333,7 +333,9 @@ pub(super) fn block(
 #[derive(IntoElement)]
 pub(super) struct WellBody {
     pub(super) body: Div,
-    pub(super) scroll: Option<OpenReview>,
+    pub(super) scroll: OpenReview,
+    pub(super) place: Place,
+    pub(super) expanded: bool,
     pub(super) room: Pixels,
     pub(super) paint: ReviewPaint,
 }
@@ -341,11 +343,20 @@ pub(super) struct WellBody {
 impl RenderOnce for WellBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let area = div().id("permission-review-body");
-        let Some(scroll) = self.scroll else {
+        if self.place == Place::Deck {
             return area.child(self.body).into_any_element();
-        };
+        }
+        let scroll = self.scroll;
+        let keyboard = scroll.clone();
+        let area = area
+            .track_focus(&scroll.focus(cx))
+            .role(Role::Group)
+            .aria_label("Permission input")
+            .on_key_down(move |event, window, cx| scroll_input(event, &keyboard, window, cx));
+        if self.place == Place::Native && !self.expanded {
+            return area.child(self.body).into_any_element();
+        }
         let handle = scroll.handle.clone();
-        let keyboard = handle.clone();
         let focus = Palette::of(cx).control.selected;
         let cap = self
             .room
@@ -355,15 +366,10 @@ impl RenderOnce for WellBody {
             .max_h(cap)
             .pr(space::SM)
             .overflow_y_scroll()
-            .tab_index(0)
-            .role(Role::Group)
-            .aria_label("Permission input. Use arrow keys or Page Up and Page Down to scroll.")
+            .aria_label("Permission input. Use arrow keys or Page Up and Page Down to scroll. Use End to jump to the end.")
             // Its focus fill meets the well's rounded top.
             .edge_of(Edge::Top, request_card::WELL_RADIUS)
-            .focus_visible(move |area| area.bg(focus))
-            .on_key_down(move |event, window, cx| {
-                scroll_input(event, &keyboard, window, cx);
-            });
+            .focus_visible(move |area| area.bg(focus));
         let scrollbar = crate::surface::vertical_scrollbar(&handle, cx);
         div()
             .relative()
@@ -390,18 +396,31 @@ pub(crate) fn reason(why: Blocked, scroll_pending: bool) -> &'static str {
 
 pub(super) fn scroll_input(
     event: &KeyDownEvent,
-    handle: &ScrollHandle,
+    scroll: &OpenReview,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let modified = event.keystroke.modifiers;
+    if event.keystroke.key == "c"
+        && modified.secondary(cx)
+        && !modified.alt
+        && !modified.shift
+        && scroll.copy(false, window, cx)
+    {
+        cx.stop_propagation();
+        return;
+    }
     if event.keystroke.modifiers.modified() {
         return;
     }
+    let handle = &scroll.handle;
     let delta = match event.keystroke.key.as_str() {
         "up" => typography::CODE.line_height,
         "down" => -typography::CODE.line_height,
         "pageup" => handle.bounds().size.height,
         "pagedown" => -handle.bounds().size.height,
+        "home" => handle.max_offset().y,
+        "end" => -handle.max_offset().y,
         _ => return,
     };
     let before = handle.offset();
@@ -411,22 +430,6 @@ pub(super) fn scroll_input(
         window.refresh();
         cx.stop_propagation();
     }
-}
-
-/// The input in the code face, drawn by rows in a window.
-fn code(id: &'static str, text: String, line_height: Pixels, paint: ReviewPaint, cx: &App) -> Div {
-    div()
-        .w_full()
-        .font_family(cx.theme().mono_font_family.clone())
-        .text_size(typography::CODE_SMALL.size)
-        .line_height(line_height)
-        .text_color(Palette::of(cx).text.primary)
-        .child(super::rows::Review {
-            id,
-            text: text.into(),
-            line_height,
-            paint,
-        })
 }
 
 /// Pinned outside the scroll viewport, so the review can be folded from anywhere.

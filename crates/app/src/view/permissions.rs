@@ -31,6 +31,7 @@ pub(super) use state::{DecisionKey, Key};
 #[derive(Default)]
 pub(super) struct Permissions {
     answers: Answers,
+    read: input::ReadGate,
     pub(super) thread: ThreadCard,
     expanded: HashSet<Key>,
     review_scroll: RefCell<HashMap<Key, crate::permission::scroll::ReviewScroll>>,
@@ -57,6 +58,7 @@ impl WorkspaceView {
             .visible_thread_index()
             .filter(|&index| self.decision_exposed(&self.tabs[index]));
         if let Some(index) = active {
+            self.load_waiting_decisions(index);
             let tab = &mut self.tabs[index];
             let next = selected_decision(tab);
             if next.is_some() {

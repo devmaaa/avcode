@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use avcode_engine::{Engine, EngineEvents};
-use avcode_events::{Command, DriverSpec, RequestId, ThreadId};
+use avcode_events::{Command, DriverSpec, HarnessSet, RequestId, ThreadId};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::*;
 
@@ -16,6 +16,7 @@ mod composer_editors;
 mod conversation_controls;
 mod conversation_events;
 mod delegations;
+mod discovery;
 mod dock;
 mod events;
 mod keyboard;
@@ -41,6 +42,7 @@ mod thread_setup;
 
 pub(crate) struct WorkspaceView {
     engine: Engine,
+    commands: command_delivery::Queue,
     tabs: Vec<ThreadTab>,
     tab_indices: HashMap<ThreadId, usize>,
     loaded_threads: loaded_threads::Loaded,
@@ -56,9 +58,10 @@ pub(crate) struct WorkspaceView {
     new_thread_submit_focus: FocusHandle,
     new_thread_return_focus: Option<FocusHandle>,
     discovery: Discovery,
+    discovery_recheck: crate::discovery::Recheck,
     catalogues: crate::catalogues::Catalogues,
     menu: Option<thread_setup::Menu>,
-    harnesses_enabled: bool,
+    checked_harnesses: HarnessSet,
     input: Entity<TextareaState>,
     conversation: conversation_controls::ConversationControls,
     permissions: permissions::Permissions,
@@ -78,7 +81,7 @@ impl WorkspaceView {
     pub(crate) fn new(
         engine: Engine,
         mut events: EngineEvents,
-        harnesses_enabled: bool,
+        checked_harnesses: HarnessSet,
         preferences: PreferenceFile,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -130,8 +133,13 @@ impl WorkspaceView {
             });
         });
 
+        let mut discovery_recheck = crate::discovery::Recheck::default();
+        if !checked_harnesses.is_empty() {
+            discovery_recheck.started(std::time::Instant::now());
+        }
         let mut view = Self {
             engine,
+            commands: command_delivery::Queue::default(),
             input,
             conversation: conversation_controls::ConversationControls::new(window, cx),
             permissions: permissions::Permissions::default(),
@@ -152,14 +160,15 @@ impl WorkspaceView {
             new_thread_cancel_focus: cx.focus_handle(),
             new_thread_submit_focus: cx.focus_handle(),
             new_thread_return_focus: None,
-            discovery: if harnesses_enabled {
+            discovery: if !checked_harnesses.is_empty() {
                 Discovery::Checking
             } else {
                 Discovery::Disabled
             },
+            discovery_recheck,
             catalogues: crate::catalogues::Catalogues::default(),
             menu: None,
-            harnesses_enabled,
+            checked_harnesses,
             panel: false,
             paint_queued: false,
             quit_prompt: None,
@@ -174,6 +183,7 @@ impl WorkspaceView {
         view.start_sidebar_clock(shell::now_ms, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             crate::theme::caret_policy(window.is_window_active(), cx);
+            this.discovery_window_activation(window.is_window_active(), cx);
             let was_connected = !this.conversation.disconnected;
             this.mark_active_read(window);
             if was_connected && this.conversation.disconnected {
@@ -201,7 +211,9 @@ impl WorkspaceView {
     }
 
     fn can_use(&self, driver: &DriverSpec) -> bool {
-        self.harnesses_enabled || matches!(driver, DriverSpec::Scripted { .. })
+        matches!(driver, DriverSpec::Scripted { .. })
+            || crate::discovery::harness_for(driver)
+                .is_some_and(|kind| self.checked_harnesses.contains(kind))
     }
 
     pub(crate) fn select_thread(
@@ -220,9 +232,7 @@ impl WorkspaceView {
         }
         self.persist_first_editor(window, cx);
         self.park_draft_preview(window, cx);
-        if !self.flush_drafts(window, cx) {
-            return;
-        }
+        self.try_save_drafts(window, cx);
         self.leave_new_thread();
         self.dismiss_cancel_delegation(cx);
         let index = match self.tab_index(id) {
@@ -398,9 +408,7 @@ impl WorkspaceView {
             return;
         }
         self.changed_draft(window, cx);
-        if !self.flush_drafts(window, cx) {
-            return;
-        }
+        self.try_save_drafts(window, cx);
         let tab = &self.tabs[index];
         let preview = tab.recall.showing(&text);
         let request = self.request_id();

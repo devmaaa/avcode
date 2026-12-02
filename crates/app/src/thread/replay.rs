@@ -181,20 +181,20 @@ impl Thread {
     }
 
     fn history_notice(&mut self, seq: Seq, notice: HistoryNotice) {
-        self.answers.settle();
+        self.reset_at_history_notice();
         if let Applied::Changed(index) = self.push(Item::HistoryNotice(notice)) {
-            self.item_sequences.push(seq);
+            self.note_openings(seq);
             self.timeline.update(index, &self.items, &self.native);
         }
     }
 
     pub(crate) fn item_seq(&self, item: usize) -> Option<Seq> {
-        self.item_sequences.get(item).copied()
+        self.item_openings.get(item).map(|&(seq, _)| seq)
     }
 
     pub(crate) fn item_at_seq(&self, seq: Seq) -> Option<usize> {
-        self.item_sequences
-            .partition_point(|&item| item <= seq)
+        self.item_openings
+            .partition_point(|&(opening, _)| opening <= seq)
             .checked_sub(1)
     }
 }

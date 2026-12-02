@@ -4,6 +4,9 @@ mod question;
 mod request;
 mod reviews;
 
+use std::rc::Rc;
+
+use avcode_events::{PendingQuestionSummary, ThreadSummary};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +18,8 @@ use crate::surface::texture_button::{self, Tone};
 use crate::theme;
 use crate::theme::scale::{border, control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
+use crate::thread::questions::DecisionId;
+use crate::view::permissions::DecisionKey;
 
 use self::{question::question_card, request::request_card};
 
@@ -46,6 +51,9 @@ impl WorkspaceView {
         questions.sort_by_key(|(thread, question)| {
             (thread.created_at_ms, &thread.info.id, question.seq)
         });
+        let decisions = viewport_keys(items, &questions);
+        let observe =
+            reviews::observe_viewport(self.shell.attention.viewport.clone(), decisions, cx);
         let count = items.iter().filter(|entry| !entry.resolved).count() + questions.len();
         v_flex().flex_1().h_full().min_w_0().child(
             div()
@@ -56,6 +64,7 @@ impl WorkspaceView {
                 .overflow_y_scroll()
                 .child(
                     v_flex()
+                        .on_children_prepainted(observe)
                         .w_full()
                         .max_w(theme::COLUMN)
                         .mx_auto()
@@ -114,4 +123,25 @@ impl WorkspaceView {
                 ),
         )
     }
+}
+
+fn viewport_keys(
+    permissions: &[Entry],
+    questions: &[(&Rc<ThreadSummary>, &PendingQuestionSummary)],
+) -> Vec<Option<DecisionKey>> {
+    permissions
+        .iter()
+        .map(|entry| {
+            (!entry.resolved).then(|| DecisionKey {
+                thread: entry.key.thread.clone(),
+                id: DecisionId::Permission(entry.key.permission.clone()),
+            })
+        })
+        .chain(questions.iter().map(|(thread, question)| {
+            Some(DecisionKey {
+                thread: thread.info.id.clone(),
+                id: DecisionId::Question(question.id.clone()),
+            })
+        }))
+        .collect()
 }

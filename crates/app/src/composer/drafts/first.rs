@@ -6,7 +6,7 @@ use avcode_events::{DriverSpec, ModelChoice, PermissionMode, ThreadId};
 use gpui_kit::SharedString;
 use serde::{Deserialize, Serialize};
 
-use super::{DraftFile, MAX_DRAFT_BYTES, legacy};
+use super::{DraftFile, MAX_DRAFT_BYTES, recovery};
 
 const PREFIX: &str = "\0first:";
 
@@ -20,6 +20,11 @@ impl Place {
         let parent = parent.map_or("", |id| id.0.as_str());
         let folder = folder.unwrap_or_default();
         Self(format!("{PREFIX}{}:{folder}{parent}", folder.len()))
+    }
+
+    pub(super) fn split(key: &str) -> Option<(&str, &str)> {
+        let (length, place) = key.strip_prefix(PREFIX)?.split_once(':')?;
+        place.split_at_checked(length.parse().ok()?)
     }
 }
 
@@ -73,10 +78,8 @@ impl DraftFile {
     }
 
     pub(crate) fn first_locked(&self, place: &Place) -> bool {
-        self.unreadable()
-            || self
-                .first(place)
-                .is_some_and(|first| matches!(first.start, Start::Starting(_)))
+        self.first(place)
+            .is_some_and(|first| matches!(first.start, Start::Starting(_)))
     }
 
     pub(crate) fn move_first(&mut self, from: &Place, to: &Place) -> bool {
@@ -95,7 +98,7 @@ impl DraftFile {
 
     /// The engine must not receive the command until this revision is durable.
     pub(crate) fn record_start(&mut self, place: &Place, thread: ThreadId) -> io::Result<()> {
-        if self.first_locked(place) {
+        if self.unreadable() || self.first_locked(place) {
             return Err(io::Error::other("the first draft is not ready"));
         }
         let Some(first) = self.first(place) else {
@@ -135,6 +138,9 @@ impl DraftFile {
             .drafts
             .range(PREFIX.to_owned()..)
             .take_while(|(key, _)| key.starts_with(PREFIX))
+            .chain(recovery::rows(&self.drafts).filter(|(key, _)| {
+                recovery::source_key(key).is_some_and(|source| source.starts_with(PREFIX))
+            }))
             .filter_map(|(key, row)| {
                 let first = decode(row)?;
                 let Start::Starting(thread) = &first.start else {
@@ -159,22 +165,18 @@ impl DraftFile {
         }
     }
 
-    pub(crate) fn unplaced_first(&self) -> &str {
-        self.read(legacy::FIRST_MESSAGE)
-    }
-
-    pub(crate) fn recover_first(&mut self, place: &Place, settings: Settings) -> bool {
-        let text = self.unplaced_first();
-        if text.is_empty() || !self.read(&place.0).is_empty() {
+    pub(crate) fn recover_first(&mut self, key: &str, place: &Place, settings: Settings) -> bool {
+        if !self.read(&place.0).is_empty() {
             return false;
         }
-        let Some(record) = encode(text, settings, Start::Ready) else {
+        let Some(draft) = self.recovery(key) else {
             return false;
         };
-        self.write([
-            (legacy::FIRST_MESSAGE.into(), "".into()),
-            (place.0.clone(), record),
-        ]);
+        let Some(record) = encode(draft.text, draft.settings.unwrap_or(settings), Start::Ready)
+        else {
+            return false;
+        };
+        self.write([(key.into(), "".into()), (place.0.clone(), record)]);
         true
     }
 }
@@ -189,7 +191,7 @@ fn settled(first: First<'_>, created: bool) -> Option<SharedString> {
     }
 }
 
-fn decode(row: &str) -> Option<First<'_>> {
+pub(super) fn decode(row: &str) -> Option<First<'_>> {
     let (record, text) = row.split_once('\n')?;
     let Record { settings, start } = serde_json::from_str(record).ok()?;
     Some(First {

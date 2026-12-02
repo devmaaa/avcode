@@ -11,6 +11,7 @@ use crate::composer::drafts::first::Place;
 use crate::new_thread::{Draft, Edit, StartState};
 
 mod first_message;
+mod recovery;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
@@ -156,9 +157,7 @@ impl WorkspaceView {
         }
         self.persist_first_editor(window, cx);
         self.park_draft_preview(window, cx);
-        if !self.flush_drafts(window, cx) {
-            return;
-        }
+        self.try_save_drafts(window, cx);
         let return_focus = if self.new_thread.draft.is_none() {
             window.focused(cx)
         } else {
@@ -181,6 +180,9 @@ impl WorkspaceView {
         self.new_thread
             .apply(Edit::Defaults(folder.map(PathBuf::from), driver));
         self.new_thread_return_focus = return_focus;
+        if let Some(draft) = &mut self.new_thread.draft {
+            draft.awaits_discovery = self.discovery_recheck.first_check(&self.discovery);
+        }
         self.load_first_message(&place, limit, window, cx);
         self.focus_draft(window, cx);
         cx.notify();
@@ -219,9 +221,7 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
-        if !self.flush_drafts(window, cx) {
-            return;
-        }
+        self.try_save_drafts(window, cx);
         let return_focus = self.new_thread_return_focus.take();
         self.leave_new_thread();
         return_focus
@@ -278,9 +278,7 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
-        if !self.flush_drafts(window, cx) {
-            return;
-        }
+        self.try_save_drafts(window, cx);
         self.change_draft(Edit::ChooseFolder, cx);
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -314,21 +312,6 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// "Check again" on a turn that failed on the harness's sign-in or on
-    /// discovery: the same check the Refresh button in Settings runs.
-    pub(crate) fn check_harnesses_again(&mut self, cx: &mut Context<Self>) {
-        self.refresh_discovery(cx);
-    }
-
-    pub(super) fn refresh_discovery(&mut self, cx: &mut Context<Self>) {
-        if self.discovery.refresh() {
-            if !self.send_command(Command::DiscoverHarnesses) {
-                self.discovery = crate::discovery::Discovery::Disabled;
-            }
-            cx.notify();
-        }
-    }
-
     pub(super) fn submit_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.conversation.disconnected || self.first_draft_locked() {
             return;
@@ -357,6 +340,9 @@ impl WorkspaceView {
             return;
         }
         self.persist_first_editor(window, cx);
+        if self.conversation.drafts.unreadable() {
+            self.try_save_drafts(window, cx);
+        }
         self.send_start(Some(value.to_string()), cx);
     }
 
@@ -407,12 +393,11 @@ impl WorkspaceView {
             None
         };
         self.new_thread.apply(Edit::Submitted(request, prompt));
-        if self.engine.send_with_start_id(command, start_id).is_err() {
-            if let Some(place) = self.first_place() {
-                self.conversation.drafts.reject_start(&place);
-                self.watch_draft_save(cx);
-            }
-            self.engine_stopped();
+        if !self.send_with_start_id(command, start_id)
+            && let Some(place) = self.first_place()
+        {
+            self.conversation.drafts.reject_start(&place);
+            self.watch_draft_save(cx);
         }
         cx.notify();
     }

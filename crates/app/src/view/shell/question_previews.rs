@@ -1,6 +1,6 @@
 //! Read the exact waiting question for the Decision Deck and Needs you.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use avcode_events::{
     Command, QuestionId, QuestionRequest, ReplayPage, RequestId, Seq, ThreadEvent, ThreadId,
@@ -22,27 +22,6 @@ enum Preview {
 }
 
 impl WorkspaceView {
-    pub(super) fn load_question_previews(&mut self) {
-        let active = self
-            .shell
-            .summaries
-            .values()
-            .flat_map(|thread| {
-                thread
-                    .pending_questions
-                    .iter()
-                    .map(|question| (thread.info.id.clone(), question.id.clone(), question.seq))
-            })
-            .collect::<HashSet<_>>();
-        self.shell
-            .question_previews
-            .0
-            .retain(|key, _| active.contains(key));
-        for (thread, id, _) in active {
-            self.load_question(&thread, &id);
-        }
-    }
-
     pub(in crate::view) fn load_question(&mut self, thread: &ThreadId, id: &QuestionId) {
         let Some(seq) = self.question_sequence(thread, id) else {
             return;
@@ -62,7 +41,7 @@ impl WorkspaceView {
             }),
             request: Some(request),
         };
-        if self.send_command(command) {
+        if self.send_decision_read(thread, request, command) {
             self.shell
                 .question_previews
                 .0

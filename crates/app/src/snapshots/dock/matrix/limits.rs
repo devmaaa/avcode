@@ -20,7 +20,7 @@ use crate::theme::scale::typography;
 use crate::thread::questions::DecisionId;
 
 pub(in crate::snapshots::dock) mod grant;
-mod review_rows;
+pub(in crate::snapshots) mod review_rows;
 
 const SCRIPT: &str = "deck-limit";
 const FOLDER: &str = "/prepared/replay/calibration reports and deployment notes";
@@ -72,6 +72,9 @@ pub(super) fn exercise(scene: &str, dimensions: Size<Pixels>) -> Result<()> {
             let opening = review_rows::open(&mut fixture)?;
             super::stable(&mut fixture)?;
             review_rows::responsive(&mut fixture, scene, opening)?;
+            if scene == "limit-input-line" && dimensions.width == px(670.) {
+                review_rows::review_contract(scene, dimensions)?;
+            }
         } else {
             open_folded(&mut fixture)?;
             super::stable(&mut fixture)?;

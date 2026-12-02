@@ -11,6 +11,7 @@ use gpui_kit::{App, AppContext as _, SharedString, Task};
 mod database;
 pub(crate) mod first;
 mod legacy;
+pub(crate) mod recovery;
 mod writer;
 
 use writer::{Changes, Writer};
@@ -89,6 +90,11 @@ impl DraftFile {
 
     pub(crate) fn unreadable(&self) -> bool {
         self.unreadable
+    }
+
+    /// Attempts a pending save. True says previously unreadable rows were loaded.
+    pub(crate) fn save_pending(&mut self) -> bool {
+        self.dirty() && matches!(self.flush(), Ok(true))
     }
 
     /// Returns whether reopening made previously unreadable rows available.

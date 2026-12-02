@@ -33,6 +33,11 @@ fn look(streaming: bool) -> Look {
 }
 
 impl Probe {
+    pub(crate) fn revise(&self, revision: usize, cx: &mut App) {
+        self.streamed
+            .update(cx, |streamed, cx| streamed.revision(revision, cx));
+    }
+
     pub(crate) fn update(&mut self, text: &str, streaming: bool, cx: &mut App) {
         self.streaming = streaming;
         let presentation = self.presentation();
@@ -61,6 +66,10 @@ impl Probe {
 
     pub(crate) fn current(&self, cx: &App) -> bool {
         self.streamed.read(cx).current(cx)
+    }
+
+    pub(crate) fn final_is_visible(&self, cx: &App) -> bool {
+        self.streamed.read(cx).whole(cx).is_some()
     }
 
     pub(crate) fn rendered(&self, cx: &App) -> String {
@@ -131,5 +140,21 @@ pub(super) fn note_layout(cx: &App, bytes: usize) {
 pub(super) fn note_link(cx: &App, url: &str) {
     if let Some(observed) = cx.try_global::<Observed>() {
         observed.links.borrow_mut().insert(url.to_owned());
+    }
+}
+
+impl Probe {
+    pub(crate) fn select_preview(&self, cx: &mut App) {
+        self.streamed
+            .update(cx, |streamed, cx| streamed.select_preview(cx));
+    }
+
+    pub(crate) fn selected(&self, cx: &App) -> String {
+        self.streamed.read(cx).selected(cx)
+    }
+
+    pub(crate) fn clear_preview_selection(&self, cx: &mut App) {
+        self.streamed
+            .update(cx, |streamed, cx| streamed.clear_preview_selection(cx));
     }
 }

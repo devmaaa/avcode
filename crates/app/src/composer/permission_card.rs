@@ -16,7 +16,6 @@ use crate::permission::scroll::Exposure;
 use crate::surface::{EtchedSeparator, IconButton, StatusPill, appear, attention_dot};
 use crate::theme::scale::{border, control, icon, radius, request_card, space, typography};
 use crate::theme::tokens::{Palette, StateKind};
-use crate::thread::Item;
 use crate::thread::questions::DecisionId;
 use crate::thread_tab::ThreadTab;
 use crate::view::WorkspaceView;
@@ -25,9 +24,11 @@ use crate::view::permissions::Availability;
 pub(super) mod actions;
 mod delegation;
 mod note;
+mod review_tools;
 mod rows;
+pub(crate) use rows::ReviewFontSystem;
 #[cfg(feature = "snapshots")]
-pub(crate) use rows::take_shaped;
+pub(crate) use rows::{record_permission_text, take_permission_text, take_visited_rows};
 pub(crate) mod target;
 
 pub(crate) fn render(
@@ -44,14 +45,6 @@ pub(crate) fn render(
     }
     let thread = tab.copy.borrow();
     let pending = tab.decisions.permission(id)?;
-    let (position, owner) = match thread.pending_permission(id) {
-        Some(Item::Permission {
-            tool_call,
-            subagent,
-            ..
-        }) => (*tool_call, subagent.as_deref()),
-        _ => (None, pending.subagent.as_deref()),
-    };
     let review = tab.permission_review(id)?;
     let delegated = thread.delegations.for_tool(&pending.tool_call);
     let delegated_item = delegated.and_then(|card| card.item);
@@ -59,9 +52,8 @@ pub(crate) fn render(
         tab.conversation.delegation_preview == Some(item)
     });
     let frame = tab.conversation.deck_frame.borrow().clone();
-    let scroller = (opened || frame.deck).then(|| scroll.open(review.version()));
-    let item = delegated_item.or(position);
-    let link = actions::show_call(&tab.info.id, id, owner, item, cx);
+    let scroller = scroll.open(review.source_version());
+    let link = actions::show_call(tab, id, delegated_item, cx);
     let heading = Heading {
         title: question(review.kind, review.kind == Some(ToolKind::Delegate)),
         count: tab.decisions.order().len(),
@@ -70,16 +62,18 @@ pub(crate) fn render(
             .position(&DecisionId::Permission(id.clone()))?,
         availability,
     };
-    let exposure = scroller
-        .as_ref()
-        .map(permission::scroll::OpenReview::exposure);
+    let exposure = (opened || frame.deck).then(|| scroller.exposure());
     let scroll_pending = exposure.is_some_and(|view| !view.shown);
     let paint = permission::scroll::ReviewPaint::default();
     let layout = target::Layout {
         expanded: opened,
         scroll: scroller.clone(),
         width,
-        deck: frame.deck,
+        place: if frame.deck {
+            target::Place::Deck
+        } else {
+            target::Place::Native
+        },
         paint: paint.clone(),
     };
     let target::Drawn { body, form, toggle } = if let Some(item) = delegated_item {
@@ -87,7 +81,7 @@ pub(crate) fn render(
     } else {
         target::review_in(&review.details, (&tab.info.id, id), layout, frame.room, cx)
     };
-    let subject = (id, &review);
+    let subject = (id, review.as_ref());
     let panel = (form, &frame, exposure);
     let cut = paint.shortened();
     let (presented, blocked) = review_status(tab, subject, panel, cut, availability, cx);
@@ -105,8 +99,9 @@ pub(crate) fn render(
         cx,
     );
     let key = SharedString::from(format!("permission-appear-{}-{}", tab.info.id, id.0));
-    if let Some(scroll) = scroller.filter(|_| frame.deck) {
-        let measured = review_viewport(tab, id.clone(), &frame, scroll, paint);
+    let measured = review_viewport(tab, id.clone(), &frame, scroller, paint);
+    let retry = retry_button(tab, id, cx);
+    if frame.deck {
         let body = deck_view_body(body, measured, cx);
         let choice_zone = v_flex()
             .child(note::render(
@@ -117,6 +112,7 @@ pub(crate) fn render(
                 scroll_pending,
                 cx,
             ))
+            .children(retry)
             .child(choices);
         Some(deck_card(
             focus,
@@ -127,15 +123,41 @@ pub(crate) fn render(
     } else {
         let measuring = fit::measuring(form, &frame, &DecisionId::Permission(id.clone()));
         let reason = reasons(blocked, presented, (scroll_pending, measuring), cx);
-        Some(card(
-            focus,
-            key,
-            heading,
-            body.children(toggle).child(reason),
-            choices,
-            cx,
-        ))
+        let body = body.children(toggle).child(reason).children(retry);
+        let body = native_body(body, measured, form, opened);
+        Some(card(focus, key, heading, body, choices, cx))
     }
+}
+
+fn retry_button(
+    tab: &ThreadTab,
+    id: &PermissionId,
+    cx: &Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    tab.permission_read_failed(id)
+        .then(|| WorkspaceView::permission_retry_button(&tab.info.id, id, cx))
+}
+
+fn native_body(
+    body: Div,
+    measured: crate::composer::deck_view::ReviewViewport,
+    form: Fit,
+    opened: bool,
+) -> Div {
+    div()
+        .on_children_prepainted(move |_, _, cx| {
+            let mut exposure = if opened {
+                measured.scroll.exposure()
+            } else {
+                Exposure {
+                    shown: form == Fit::Whole,
+                    ..Exposure::default()
+                }
+            };
+            exposure.shortened |= measured.paint.shortened();
+            (measured.observed)(exposure, false, cx);
+        })
+        .child(body)
 }
 
 fn review_status(
@@ -181,15 +203,15 @@ fn deck_view_body(
     cx: &App,
 ) -> AnyElement {
     let scroll = measured.scroll.handle.clone();
-    let keyboard = scroll.clone();
+    let keyboard = measured.scroll.clone();
     let area = div()
         .id("deck-permission-body")
         .w_full()
         .px(request_card::TOP_X)
         .pr(request_card::TOP_X + space::XS)
-        .tab_index(0)
+        .track_focus(&keyboard.focus(cx))
         .role(Role::Group)
-        .aria_label("Permission input. Use arrow keys or Page Up and Page Down to scroll.")
+        .aria_label("Permission input. Use arrow keys or Page Up and Page Down to scroll. Use End to jump to the end.")
         .on_key_down(move |event, window, cx| target::scroll_input(event, &keyboard, window, cx))
         .child(body);
     crate::composer::deck_view::body(

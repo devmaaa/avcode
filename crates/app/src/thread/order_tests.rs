@@ -220,7 +220,7 @@ fn one_fenced_answer_spans_a_tool_while_preserving_timeline_order() {
             Some(complete.as_str())
         );
     }
-    let copied = crate::thread_markdown::thread("Tool between chunks", thread.items());
+    let copied = crate::thread_markdown::thread("Tool between chunks", &thread);
     assert!(copied.contains(&complete));
     assert_eq!(copied.matches("## Harness").count(), 1);
 }

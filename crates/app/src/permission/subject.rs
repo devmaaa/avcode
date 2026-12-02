@@ -9,7 +9,7 @@ use crate::thread::{Item, Thread};
 use super::allow_rule::{Blocked, Call, Facts, Input, Presentation, Presented, Shown, may_allow};
 use super::full_input::{FullInput, Saved};
 use super::review::{ReviewDetails, delegation_details, review_details};
-use super::version::Version;
+use super::version::{SourceVersion, Version};
 
 #[cfg(test)]
 mod tests;
@@ -43,6 +43,15 @@ impl Review {
 
     pub(crate) fn version(&self) -> Option<Version> {
         self.version
+    }
+
+    /// Reading the saved original replaces the text without changing the
+    /// immutable input that the harness asked the person to review.
+    pub(crate) fn source_version(&self) -> Option<SourceVersion> {
+        Some(SourceVersion {
+            request: self.version()?,
+            read_back: self.input == Input::ReadBack,
+        })
     }
 
     pub(crate) fn blocked(&self, shown: Option<Presented>, now: Instant) -> Option<Blocked> {
@@ -145,7 +154,7 @@ pub(crate) fn review_evidence(
     details.requester = requester.map(|title| super::visible_label(title).into_owned());
     let assignment = delegation.and_then(|card| card.request.as_ref());
     // The source digest includes immutable saved-entry references. Formatting
-    // can make distinct inputs look the same, such as a spelled-out control code.
+    // can make distinct inputs look the same, such as equivalent JSON strings.
     let version = Version::of(&(
         authority,
         tool.map(|(position, call)| {

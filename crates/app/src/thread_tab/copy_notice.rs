@@ -8,6 +8,7 @@ pub(crate) const UNREAD: &str =
     "The thread was not copied: its history could not be read. Copy thread again.";
 pub(crate) const SUPERSEDED: &str =
     "The thread was not copied: the clipboard changed while it was read. Copy thread again.";
+const TOO_LARGE: &str = "This thread is too large to copy whole.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyNotice {
@@ -18,6 +19,8 @@ pub(crate) enum CopyNotice {
     Superseded,
     /// The thread's history could not be read.
     Unread,
+    /// The finished Markdown would exceed the clipboard budget.
+    TooLarge,
 }
 
 impl CopyNotice {
@@ -27,6 +30,7 @@ impl CopyNotice {
             Self::Copied(_) => COPIED,
             Self::Superseded => SUPERSEDED,
             Self::Unread => UNREAD,
+            Self::TooLarge => TOO_LARGE,
         }
     }
 
@@ -59,6 +63,7 @@ mod tests {
             (copied, None),
             (CopyNotice::Superseded, None),
             (CopyNotice::Unread, None),
+            (CopyNotice::TooLarge, None),
         ] {
             assert_eq!(notice.after_prompt(), prompt, "{notice:?}");
         }

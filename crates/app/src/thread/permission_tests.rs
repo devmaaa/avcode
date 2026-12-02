@@ -44,7 +44,7 @@ fn the_first_mode_fallback_is_visible_in_the_thread_and_its_copy() {
     assert_eq!(thread.items(), [Item::PermissionMode(thread.mode())]);
     assert_eq!(thread.mode().requested, PermissionMode::AutoReview);
     assert!(
-        thread_markdown::thread("Review", thread.items())
+        thread_markdown::thread("Review", &thread)
             .contains("Permission mode: Ask · you chose Auto review")
     );
 }
@@ -142,7 +142,7 @@ fn automatic_answers_keep_the_mode_at_resolution_and_copy_as_compact_lines() {
         grant: Some(grant),
         ..
     } if grant == "npm test"));
-    let markdown = thread_markdown::thread("Review", thread.items());
+    let markdown = thread_markdown::thread("Review", &thread);
     assert!(markdown.contains("Allowed by Accept edits\n\nPermission mode: Read only · you chose"));
     assert!(markdown.contains("Refused by Read only"));
     assert!(markdown.contains("Allowed: you allowed `npm test` for the rest of this thread"));
@@ -250,7 +250,7 @@ fn a_replay_and_live_gap_rebuild_mode_and_permission_answers_the_same_way() {
         matches!(&live.items()[2], Item::Permission { options, automatic: Some(AutomaticPermission::ByMode { mode: AcceptEdits, allowed: Some(true) }), .. }
         if options == &[option])
     );
-    let markdown = thread_markdown::thread("Review", live.items());
+    let markdown = thread_markdown::thread("Review", &live);
     assert!(markdown.contains("Allowed by Accept edits · Edit notes"));
 
     live.apply(&entries[7]);
@@ -357,7 +357,7 @@ fn requests_declined_at_the_waiting_limit_read_as_one_line_per_turn() {
         "2 permission requests were declined because 64 were waiting."
     );
     assert!(
-        thread_markdown::thread("Review", thread.items())
+        thread_markdown::thread("Review", &thread)
             .contains("2 permission requests were declined because 64 were waiting.")
     );
     apply(&mut thread, user());

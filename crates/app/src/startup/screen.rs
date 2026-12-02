@@ -133,11 +133,15 @@ impl Render for StartupView {
         let palette = Palette::of(cx);
         let content = match &self.state {
             State::Ready(view) => return view.clone().into_any_element(),
-            State::Opening => div()
+            State::Opening { upgrading } => div()
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .text_color(palette.text.muted)
-                .child("Opening threads…")
+                .child(if *upgrading {
+                    "Upgrading saved threads…"
+                } else {
+                    "Opening threads…"
+                })
                 .into_any_element(),
             State::Failed(failure) => self.failure(*failure, cx).into_any_element(),
         };

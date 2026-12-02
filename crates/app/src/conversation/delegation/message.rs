@@ -92,7 +92,7 @@ fn wake_state(row: &Row<'_>, source: &EngineMessageSource) -> Option<&'static st
 }
 
 // The engine frames the saved wake as one prose line and bounded JSON data.
-fn results(text: &str) -> Option<String> {
+pub(in crate::conversation) fn results(text: &str) -> Option<String> {
     let (_, payload) = text.split_once('\n')?;
     let rows: Vec<serde_json::Value> = serde_json::from_str(payload).ok()?;
     rows.iter()

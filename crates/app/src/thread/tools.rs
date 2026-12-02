@@ -61,7 +61,7 @@ impl Thread {
         if let Some(Item::Tool(call)) = self.items.get_mut(index) {
             apply_update(call, update);
         }
-        if update.content.is_some() {
+        if update.content.is_some() || update.terminal_patch.is_some() {
             // Views keyed by the revision (a prepared diff) start over
             // instead of comparing the content at every paint.
             *self.revisions.entry(index).or_default() += 1;
@@ -98,8 +98,18 @@ fn merge(previous: &mut ToolCallUpdate, update: &ToolCallUpdate) {
     previous.title = update.title.clone().or(previous.title.take());
     previous.kind = update.kind.or(previous.kind);
     if update.content.is_some() {
+        if update.terminal_patch.is_none() {
+            previous.terminal_patch = None;
+        }
         previous.content.clone_from(&update.content);
         previous.payload.content_at = update.payload.content_at;
+    }
+    if let Some(patch) = &update.terminal_patch {
+        if let Some(earlier) = &mut previous.terminal_patch {
+            earlier.follow(patch);
+        } else {
+            previous.terminal_patch = Some(patch.clone());
+        }
     }
     previous.locations = update.locations.clone().or(previous.locations.take());
     if update.raw_input.is_some() || update.payload.raw_input_bytes.is_some() {

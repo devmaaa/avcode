@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use avcode_engine::{DiscoveryEnvironment, EngineConfig};
+use avcode_events::{Harness, HarnessSet};
 
 use crate::preferences::Preferences;
 
@@ -16,14 +17,24 @@ pub(crate) struct LocalData {
     pub(crate) preferences: PreferenceFile,
 }
 
-pub(crate) fn local_config(directory: &Path, harnesses: bool) -> io::Result<LocalData> {
+pub(crate) fn local_config(directory: &Path, harnesses: HarnessSet) -> io::Result<LocalData> {
     let mut engine = config_at(directory)?;
-    if harnesses {
-        engine = engine.discovery(DiscoveryEnvironment::from_process()?);
+    let preferences = PreferenceFile::open(directory.join("preferences"));
+    if !harnesses.is_empty() {
+        let mut inputs = DiscoveryEnvironment::from_process().checking(harnesses);
+        for (harness, path) in Harness::KNOWN
+            .into_iter()
+            .zip(&preferences.value.harness_pins)
+        {
+            if let Some(path) = path {
+                inputs = inputs.with_pin(harness, path.clone());
+            }
+        }
+        engine = engine.discovery(inputs);
     }
     Ok(LocalData {
         engine,
-        preferences: PreferenceFile::open(directory.join("preferences")),
+        preferences,
     })
 }
 

@@ -112,7 +112,8 @@ pub(crate) struct Thread {
     last_seq: Option<Seq>,
     permission_gap: Option<Seq>,
     items: Vec<Item>,
-    item_sequences: Vec<Seq>,
+    /// Opening sequence and zero-based slot among this entry's new rows.
+    item_openings: Vec<(Seq, usize)>,
     model: Option<String>,
     models: model_choice::ModelState,
     has_saved_mode: bool,
@@ -159,7 +160,7 @@ impl Thread {
             last_seq: None,
             permission_gap: None,
             items: Vec::new(),
-            item_sequences: Vec::new(),
+            item_openings: Vec::new(),
             model: None,
             models: model_choice::ModelState::default(),
             has_saved_mode: false,
@@ -320,9 +321,22 @@ impl Thread {
             self.permission_gap = Some(entry.seq);
         }
         let changed = self.apply_timed(&entry.event, entry.time_ms);
-        self.item_sequences.resize(self.items.len(), entry.seq);
+        self.note_openings(entry.seq);
         self.update_native_placement(&entry.event);
         changed
+    }
+
+    fn note_openings(&mut self, seq: Seq) {
+        let count = self.items.len() - self.item_openings.len();
+        if count > 0 {
+            let first = self
+                .item_openings
+                .last()
+                .filter(|(opening, _)| *opening == seq)
+                .map_or(0, |&(_, slot)| slot + 1);
+            self.item_openings
+                .extend((first..first + count).map(|slot| (seq, slot)));
+        }
     }
 
     fn apply_timed(&mut self, event: &ThreadEvent, time: u64) -> Applied {
@@ -333,9 +347,9 @@ impl Thread {
             } else {
                 self.timeline.start_engine(time);
             }
-            self.answers.settle();
-            self.message_items = text_items::TextItems::default();
-            self.thought_items = text_items::TextItems::default();
+            self.answers.reset_at(self.items.len());
+            self.message_items = text_items::TextItems::new_scope();
+            self.thought_items = text_items::TextItems::new_scope();
             self.models.turn_opened();
         }
         if matches!(event, ThreadEvent::ModelChoiceChanged { .. }) {
@@ -367,9 +381,9 @@ impl Thread {
         self.end_native_turn(reason, detail, time);
         self.timeline.settle(time, &self.items, &self.native);
         self.early_updates.clear();
-        self.answers.settle();
-        self.message_items = text_items::TextItems::default();
-        self.thought_items = text_items::TextItems::default();
+        self.answers.reset_at(self.items.len());
+        self.message_items = text_items::TextItems::new_scope();
+        self.thought_items = text_items::TextItems::new_scope();
     }
 
     fn apply_event(&mut self, event: &ThreadEvent) -> Applied {
@@ -417,11 +431,11 @@ impl Thread {
                 .context(working_directory.as_deref(), model.as_deref())
                 .map_or(Applied::Other, Applied::Changed),
             ThreadEvent::LogEntryUnreadable => {
-                self.answers.settle();
+                self.reset_at_history_notice();
                 self.push(Item::HistoryNotice(replay::HistoryNotice::Unreadable))
             }
             ThreadEvent::LogEntryTooLarge { original_bytes } => {
-                self.answers.settle();
+                self.reset_at_history_notice();
                 self.push(Item::HistoryNotice(replay::HistoryNotice::Oversized(
                     *original_bytes,
                 )))
@@ -530,6 +544,8 @@ impl Thread {
 mod order_tests;
 #[cfg(test)]
 mod permission_tests;
+#[cfg(test)]
+mod projection_tests;
 #[cfg(test)]
 mod retained_output_tests;
 #[cfg(test)]

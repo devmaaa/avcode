@@ -2,8 +2,9 @@
 //! person's pinned models.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
-use avcode_events::{DriverSpec, ThreadId};
+use avcode_events::{DriverSpec, Harness, ThreadId};
 
 use crate::composer::dock::models::Pins;
 
@@ -49,6 +50,7 @@ pub(crate) struct Preferences {
     pub(crate) last_thread: Option<ThreadId>,
     /// Models pinned on the harness shelf: a tab's key and a model id.
     pub(crate) pinned_models: Pins,
+    pub(crate) harness_pins: [Option<PathBuf>; 3],
 }
 
 #[derive(Clone)]
@@ -65,6 +67,7 @@ pub(crate) enum Change {
     Selected(Option<ThreadId>),
     /// Pin or unpin a model: a tab's key and the model's id.
     TogglePin(String, String),
+    HarnessPin(Harness, Option<PathBuf>),
 }
 
 impl Default for Preferences {
@@ -81,6 +84,7 @@ impl Default for Preferences {
             last_driver: BTreeMap::new(),
             last_thread: None,
             pinned_models: Pins::new(),
+            harness_pins: Default::default(),
         }
     }
 }
@@ -114,6 +118,10 @@ impl Preferences {
             Change::Appearance(value) => replace(&mut self.appearance, value),
             Change::Selected(value) => replace(&mut self.last_thread, value),
             Change::Started(folder, driver) => self.remember(folder, driver),
+            Change::HarnessPin(harness, path) => harness.index().is_some_and(|index| {
+                path.as_ref().is_none_or(|path| path.is_absolute())
+                    && replace(&mut self.harness_pins[index], path)
+            }),
             Change::TogglePin(tab, model) => {
                 let pin = (tab, model);
                 if !self.pinned_models.remove(&pin) {
