@@ -35,6 +35,7 @@ The workspace from `architecture.md`, with a command travelling from the app to 
 - Discovery and a signed-in check for each.
 - One thread at a time on screen: streamed markdown, tool call cards, permission requests, permission modes.
 - Choosing the model and the reasoning level of a thread, from what each harness reports about itself (approved by the owner with the design of the harness and model shelf on 2026-11-30).
+- Mentioning a file or folder with `@` in the composer (asked by the owner on 2026-12-02). Its cost does not depend on the length of the session, and typing never waits for it.
 - Threads are saved and resumed.
 
 It is built in this order, and no step needs a subscription until the last:
