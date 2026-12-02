@@ -31,6 +31,7 @@ pub(super) struct MemoryThreads {
     pub(super) threads: HashMap<ThreadId, MemoryThread>,
     used_ids: HashSet<ThreadId>,
     pub(super) activity_order: u64,
+    pub(super) catalogues: Vec<avcode_events::HarnessCatalogue>,
 }
 
 pub(super) struct MemoryThread {
@@ -45,6 +46,7 @@ impl MemoryThreads {
             threads: HashMap::new(),
             used_ids: HashSet::new(),
             activity_order: 0,
+            catalogues: Vec::new(),
         }
     }
 
@@ -197,6 +199,22 @@ impl Backend {
         }
     }
 
+    pub(super) fn read_tool_content(
+        &self,
+        id: &ThreadId,
+        seq: Seq,
+    ) -> Result<avcode_storage::ToolReview, LogError> {
+        match &self.tables {
+            Tables::Disk(store) => Ok(retry_locked(|| store.read_tool_review(id, seq))?),
+            Tables::Memory(memory) => Ok(memory
+                .get(id)?
+                .log
+                .read_entry(seq)?
+                .map(|entry| avcode_storage::bounded_tool_review(entry.event))
+                .unwrap_or_default()),
+        }
+    }
+
     pub(super) fn read_after(
         &self,
         id: &ThreadId,
@@ -204,7 +222,16 @@ impl Backend {
     ) -> Result<Vec<ThreadLogEntry>, LogError> {
         match &self.tables {
             Tables::Disk(store) => Ok(retry_locked(|| store.read_after(id, after))?),
-            Tables::Memory(memory) => memory.get(id)?.log.read_after(after),
+            Tables::Memory(memory) => Ok(memory
+                .get(id)?
+                .log
+                .read_after(after)?
+                .into_iter()
+                .map(|entry| match avcode_storage::preview_tool_entry(&entry) {
+                    std::borrow::Cow::Owned(preview) => preview,
+                    std::borrow::Cow::Borrowed(_) => entry,
+                })
+                .collect()),
         }
     }
 }

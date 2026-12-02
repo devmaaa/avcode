@@ -16,6 +16,10 @@ pub(super) enum Error {
     TimedOut(&'static str),
     ProtocolVersion(u64),
     ToolServerUnsupported,
+    Authentication,
+    ContextLimit,
+    MissingSession,
+    LoadSuggested,
     Rpc { method: &'static str, code: i64 },
     OutputBudget,
     ReplayBudget,
@@ -23,9 +27,9 @@ pub(super) enum Error {
     NoPermissionMode,
     NoSavedPermissionModes,
     ModeMismatch,
+    ModeUnverified,
     PromptFailed,
     UnreadableHistory,
-    NativeQuestion(String),
     Engine(DriverError),
 }
 
@@ -45,7 +49,7 @@ impl Error {
         {
             Self::UnreadableHistory
         } else {
-            Self::Rpc { method, code }
+            classify_rpc(method, code, &message["error"])
         }
     }
 
@@ -70,6 +74,11 @@ impl Error {
     }
 
     pub(super) fn into_driver_error(self, name: &str) -> DriverError {
+        let failure = match &self {
+            Self::Authentication => Some(avcode_events::TurnFailure::SignIn),
+            Self::Process(error) => process_failure(error),
+            _ => None,
+        };
         let message = match self {
             Self::Process(error) => process_detail(&error, name),
             Self::PromptUnsent(error) => return error.into_driver_error(name),
@@ -82,10 +91,13 @@ impl Error {
             Self::ToolServerUnsupported => {
                 format!("{name} rejected the local tool server registration")
             }
-            Self::Rpc {
-                code: protocol::AUTH_REQUIRED,
-                ..
-            } => sign_in(name),
+            Self::Authentication => sign_in(name),
+            Self::ContextLimit => {
+                format!("{name}'s conversation context is full. Start a new thread to continue.")
+            }
+            Self::MissingSession | Self::LoadSuggested => {
+                format!("{name} could not reopen the saved harness session.")
+            }
             Self::Rpc { method, code } => format!("{name} rejected ACP {method} (error {code})"),
             Self::CancelTimeout => {
                 format!("{name} did not finish the ACP prompt after cancellation")
@@ -103,18 +115,18 @@ impl Error {
             Self::ModeMismatch => {
                 format!("{name} did not confirm the ACP permission mode avcode requested")
             }
+            Self::ModeUnverified => format!(
+                "{name} sent more queued updates than avcode could check before sending the prompt. Resend your message to try again."
+            ),
             Self::PromptFailed => format!(
                 "{name} reported a prompt failure. Retry the prompt or check the {name} CLI."
             ),
             Self::UnreadableHistory => format!(
                 "{name} could not read the saved harness session. Start a new thread to continue."
             ),
-            Self::NativeQuestion(question) => {
-                format!("{name} asked “{question}”. avcode cannot answer this question yet.")
-            }
             Self::Engine(error) => return error,
         };
-        DriverError::new(message)
+        DriverError::classified(message, failure)
     }
 }
 
@@ -130,6 +142,74 @@ impl From<DriverError> for Error {
     }
 }
 
+fn classify_rpc(method: &'static str, code: i64, error: &Value) -> Error {
+    let data = &error["data"];
+    let text = [
+        &error["message"],
+        data,
+        &data["message"],
+        &data["details"],
+        &data["error"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::to_ascii_lowercase)
+    .collect::<Vec<_>>();
+    let contains = |phrases: &[&str]| {
+        text.iter()
+            .any(|line| phrases.iter().any(|phrase| line.contains(phrase)))
+    };
+    if code == protocol::AUTH_REQUIRED {
+        if contains(&[
+            "authentication required",
+            "not authenticated",
+            "not signed in",
+            "not logged in",
+            "login required",
+            "please sign in",
+            "please log in",
+            "credentials not found",
+            "unauthenticated",
+            "unauthorized",
+        ]) {
+            return Error::Authentication;
+        }
+        if contains(&["context window", "context length exceeded", "context limit"]) {
+            return Error::ContextLimit;
+        }
+    }
+    if matches!(method, protocol::RESUME | protocol::LOAD) {
+        if matches!(code, protocol::AUTH_REQUIRED | protocol::INTERNAL_ERROR)
+            && contains(&["or load it with session/load"])
+            && method == protocol::RESUME
+        {
+            return Error::LoadSuggested;
+        }
+        if code == protocol::RESOURCE_NOT_FOUND
+            || matches!(code, protocol::AUTH_REQUIRED | protocol::INTERNAL_ERROR)
+                && contains(&[
+                    "session not found",
+                    "no such session",
+                    "unknown session",
+                    "session does not exist",
+                    "could not find session",
+                ])
+        {
+            return Error::MissingSession;
+        }
+    }
+    Error::Rpc { method, code }
+}
+
+fn process_failure(error: &ProcessError) -> Option<avcode_events::TurnFailure> {
+    match error {
+        ProcessError::Exit { stderr, .. } if is_signed_out(&stderr.text()) => {
+            Some(avcode_events::TurnFailure::SignIn)
+        }
+        _ => error.launch_failure(),
+    }
+}
+
 fn process_detail(error: &ProcessError, name: &str) -> String {
     match error {
         ProcessError::Launch(reason) => reason.to_string(),
@@ -139,6 +219,7 @@ fn process_detail(error: &ProcessError, name: &str) -> String {
         ProcessError::MissingPipes => format!("Could not open {name}'s standard streams"),
         ProcessError::Read(_) => format!("Could not read {name} stdout"),
         ProcessError::Wait(_) => format!("Could not wait for {name}"),
+        ProcessError::SetupBudget => format!("{name} exceeded the stdout budget during setup"),
         ProcessError::LineLimit => format!("{name} stdout line exceeded 1 MiB"),
         ProcessError::Exit { status, stderr } => exit_detail(name, *status, &stderr.text()),
         ProcessError::Encode(_) => format!("Could not encode a {name} ACP message"),
@@ -151,29 +232,84 @@ fn sign_in(name: &str) -> String {
     format!("{name} requires authentication. Sign in using the {name} CLI, then retry.")
 }
 
-fn exit_detail(name: &str, status: Option<std::process::ExitStatus>, stderr: &str) -> String {
+fn is_signed_out(stderr: &str) -> bool {
     let text = stderr.to_ascii_lowercase();
-    let contains = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
-    if contains(&[
+    [
         "not signed in",
         "not logged in",
         "authentication required",
         "login required",
         "please sign in",
         "please log in",
-    ]) {
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+fn exit_detail(name: &str, status: Option<std::process::ExitStatus>, stderr: &str) -> String {
+    let text = stderr.to_ascii_lowercase();
+    if is_signed_out(stderr) {
         sign_in(name)
-    } else if contains(&[
+    } else if [
         "usage limit",
         "rate limit",
         "quota exceeded",
         "too many requests",
-    ]) {
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+    {
         format!("{name} reached a usage or rate limit. Try again when the limit resets.")
     } else {
         status.map_or_else(
             || format!("{name} closed stdout before its ACP response"),
             |status| format!("{name} exited before its ACP response ({status})"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_reused_acp_code_requires_evidence_for_its_meaning() {
+        // Antigravity compatibility shapes inside a v1 JSON-RPC error.
+        for (method, message, data, expected) in [
+            (
+                protocol::RESUME,
+                "Session not found: saved-sess",
+                Value::Null,
+                "MissingSession",
+            ),
+            (
+                protocol::RESUME,
+                "Session not found: saved-sess",
+                json!({"details":"Credentials not found"}),
+                "Authentication",
+            ),
+            (
+                protocol::RESUME,
+                "Failed to read session; retry, or load it with session/load",
+                Value::Null,
+                "LoadSuggested",
+            ),
+            (
+                protocol::PROMPT,
+                "Unknown failure",
+                json!({"details":"Context length exceeded"}),
+                "ContextLimit",
+            ),
+        ] {
+            let error = Error::rpc(
+                method,
+                protocol::AUTH_REQUIRED,
+                &json!({
+                    "error":{"message":message,"data":data}
+                }),
+            );
+            assert_eq!(format!("{error:?}"), expected);
+        }
     }
 }

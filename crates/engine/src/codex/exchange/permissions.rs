@@ -26,6 +26,14 @@ struct Pending {
 }
 
 impl Permissions {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn contains(&self, id: &RequestId) -> bool {
+        self.pending.contains_key(id)
+    }
+
     pub(super) fn is_full(&self) -> bool {
         self.pending.len() >= MAX_PERMISSIONS
     }

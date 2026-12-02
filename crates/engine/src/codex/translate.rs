@@ -13,7 +13,7 @@ mod tools;
 
 use avcode_events::{
     PlanEntry, PlanEntryPriority, PlanEntryStatus, StopReason, ThreadEvent, ToolCall, ToolCallId,
-    ToolKind, Usage,
+    ToolKind, ToolStatus, Usage, UsageLimits,
 };
 use serde_json::Value;
 
@@ -58,8 +58,7 @@ struct Activity {
     failure: Option<Failure>,
     retrying: Option<Failure>,
     startup_failures: u64,
-    rate_limits: Value,
-    limit_reports: u64,
+    rate_limits: UsageLimits,
 }
 
 impl Translator {
@@ -82,10 +81,6 @@ impl Translator {
         }
     }
 
-    pub(super) fn closed(&mut self) -> Translation {
-        self.root.tools.finish()
-    }
-
     pub(super) fn retire(mut self) -> Self {
         self.root = Activity::new(self.root.thread, self.root.turn);
         self
@@ -102,8 +97,7 @@ impl Activity {
             failure: None,
             retrying: None,
             startup_failures: 0,
-            rate_limits: Value::Null,
-            limit_reports: 0,
+            rate_limits: UsageLimits::default(),
         }
     }
 
@@ -235,7 +229,7 @@ impl Activity {
             title,
             ToolKind::Other,
         );
-        call.status = avcode_events::ToolStatus::Completed;
+        call.status = ToolStatus::Completed;
         Translation::with(ThreadEvent::ToolCall(call))
     }
 
@@ -249,20 +243,21 @@ impl Activity {
     }
 
     fn rate_limits(&mut self, params: &Value) -> Translation {
-        let windows = presentation::limit_windows(&params["rateLimits"]);
-        if windows.is_null() || windows == self.rate_limits {
+        let mut windows = presentation::limit_windows(&params["rateLimits"]);
+        if windows == UsageLimits::default() {
             return Translation::default();
         }
-        self.rate_limits = windows;
-        self.limit_reports += 1;
-        let mut notice = self.notice_call(
-            &format!("usage-limits-{}", self.limit_reports),
-            "Codex updated its usage limits",
-        );
-        if let Some(ThreadEvent::ToolCall(call)) = notice.events.first_mut() {
-            call.raw_output = Some(self.rate_limits.to_string());
+        if windows.primary.is_none() {
+            windows.primary.clone_from(&self.rate_limits.primary);
         }
-        notice
+        if windows.secondary.is_none() {
+            windows.secondary.clone_from(&self.rate_limits.secondary);
+        }
+        if windows == self.rate_limits {
+            return Translation::default();
+        }
+        self.rate_limits = windows.clone();
+        Translation::with(ThreadEvent::UsageLimits(windows))
     }
 
     fn error(&mut self, params: &Value) -> Translation {
@@ -316,10 +311,10 @@ impl Activity {
             }
         }
         result.append(self.text.finish());
-        if reason != StopReason::Completed {
-            result.append(self.tools.finish());
-        }
-        if matches!(reason, StopReason::MaxTokens | StopReason::Refusal) {
+        if matches!(
+            reason,
+            StopReason::ContextWindowExceeded | StopReason::Refusal
+        ) {
             result.append(self.notice_call("terminal-error", failure.message()));
         }
         result

@@ -8,6 +8,7 @@ use serde_json::json;
 use tokio::time::advance;
 
 use super::*;
+use crate::acp::choice::Choices;
 use crate::acp::config::ANTIGRAVITY;
 use crate::acp::exchange::Exchange;
 use crate::acp::mode::Offer;
@@ -51,13 +52,15 @@ async fn a_prompt_stays_open_past_two_minutes_without_output() {
     let (output, mut events) = mpsc::unbounded_channel();
     let turn = Turn::new(output, cancelled, mode);
     let mut offer = Offer::parse(&json!({}));
+    let mut choices = Choices::default();
     let mut subagents = crate::acp::translate::native::Subagents::default();
     let mut exchange = Exchange::new(
         "acp-thread",
         ANTIGRAVITY.modes,
-        &mut offer,
+        (&mut offer, &mut choices),
         &mut subagents,
         &turn,
+        None,
     );
     let mut run =
         std::pin::pin!(exchange.run(&mut connection, &mut inbox, "Work.", Duration::from_secs(1)));
@@ -78,9 +81,13 @@ async fn a_prompt_stays_open_past_two_minutes_without_output() {
     }
     advance(Duration::from_secs(121)).await;
     tokio::select! {
-        biased;
         result = &mut run => panic!("a quiet tool ended the prompt: {result:?}"),
-        () = tokio::task::yield_now() => {}
+        event = events.recv() => assert!(matches!(event, Some(TurnOutput::Event(ThreadEvent::TurnProgress { stalled: true })))),
+    }
+    sender.send(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Work resumed."}}}}"#.to_vec()).await.unwrap();
+    tokio::select! {
+        result = &mut run => panic!("resumed work ended the prompt: {result:?}"),
+        event = events.recv() => assert!(matches!(event, Some(TurnOutput::Event(ThreadEvent::TurnProgress { stalled: false })))),
     }
     sender.send(recording.next().unwrap()).await.unwrap();
     assert_eq!(run.await.unwrap(), StopReason::Completed);
@@ -106,13 +113,15 @@ async fn cancel_at_deadline(reply: bool) -> Result<Result<StopReason, Error>, St
     let (output, mut events) = mpsc::unbounded_channel();
     let turn = Turn::new(output, cancelled, mode);
     let mut offer = Offer::parse(&json!({}));
+    let mut choices = Choices::default();
     let mut subagents = crate::acp::translate::native::Subagents::default();
     let mut exchange = Exchange::new(
         "acp-thread",
         ANTIGRAVITY.modes,
-        &mut offer,
+        (&mut offer, &mut choices),
         &mut subagents,
         &turn,
+        None,
     );
     let grace = Duration::from_secs(2).saturating_sub(crate::acp::STOP_RESERVE);
     let mut run = std::pin::pin!(exchange.run(&mut connection, &mut inbox, "Work.", grace));
@@ -159,7 +168,11 @@ async fn pending(mut future: Pin<&mut impl Future>) -> bool {
 async fn each_replay_line_renews_the_load_deadline() {
     let _clock = manually_advance_clock();
     let (mut connection, mut inbox, sender) = transport().unwrap();
-    let mut run = std::pin::pin!(inbox.control(&mut connection, "session/load", json!({})));
+    let mut run = std::pin::pin!(inbox.control(
+        &mut connection,
+        "session/load",
+        json!({"sessionId":"acp-thread"})
+    ));
     let mut recording = lines(LOAD);
     for _ in 0..2 {
         sender.send(recording.next().unwrap()).await.unwrap();
@@ -188,7 +201,11 @@ async fn each_replay_line_renews_the_load_deadline() {
 async fn a_stalled_load_has_a_control_deadline() {
     let _clock = manually_advance_clock();
     let (mut connection, mut inbox, sender) = transport().unwrap();
-    let mut run = std::pin::pin!(inbox.control(&mut connection, protocol::LOAD, json!({})));
+    let mut run = std::pin::pin!(inbox.control(
+        &mut connection,
+        protocol::LOAD,
+        json!({"sessionId":"acp-thread"})
+    ));
     sender.send(lines(LOAD).next().unwrap()).await.unwrap();
     tokio::select! {
         result = &mut run => panic!("load ended before the replay stalled: {result:?}"),
@@ -200,4 +217,23 @@ async fn a_stalled_load_has_a_control_deadline() {
         result = &mut run => assert!(matches!(result, Err(Error::TimedOut(protocol::LOAD)))),
         () = tokio::task::yield_now() => panic!("a stalled load did not time out"),
     }
+}
+
+#[tokio::test]
+async fn a_full_pre_prompt_drain_requires_an_empty_open_inbox() {
+    let (connection, _, _) = transport().unwrap();
+    let (send, lines) = mpsc::channel(QUEUE + 1);
+    let mut inbox = Inbox::new(lines);
+    for _ in 0..QUEUE {
+        send.try_send(b"{}".to_vec()).unwrap();
+    }
+    send.try_send(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}"#.to_vec()).unwrap();
+    assert!(matches!(
+        inbox.ready_updates(&connection).await,
+        Err(Error::ModeUnverified)
+    ));
+    inbox.ready_updates(&connection).await.unwrap();
+
+    drop(send);
+    assert!(inbox.ready_updates(&connection).await.is_err());
 }

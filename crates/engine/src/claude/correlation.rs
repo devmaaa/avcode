@@ -76,7 +76,7 @@ impl Correlation {
             Some("system")
                 if matches!(
                     string(frame, "subtype"),
-                    Some("api_retry" | "compact_boundary")
+                    Some("api_retry" | "compact_boundary" | "model_refusal_fallback")
                 ) || frame["status"] == "compacting" =>
             {
                 return self.attributed(frame);

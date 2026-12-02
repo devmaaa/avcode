@@ -35,7 +35,12 @@ fn replay(translator: &mut Translator, file: &str) -> RecordedTurn {
         match out.action {
             Some(Action::Permission(permission)) => trace.permissions.push(permission),
             Some(Action::End { reason, detail }) => {
-                assert!(trace.ended.replace((reason, detail)).is_none());
+                assert!(
+                    trace
+                        .ended
+                        .replace((reason, detail.map(|error| error.to_string())))
+                        .is_none()
+                );
             }
             None => {}
             other => panic!("unexpected action: {other:?}"),
@@ -246,6 +251,12 @@ fn a_follow_up_result_without_init_is_translated() {
 fn model_stop_reasons_remain_distinct() {
     for (subtype, stop_reason, is_error, expected) in [
         ("success", "max_tokens", false, StopReason::MaxTokens),
+        (
+            "success",
+            "model_context_window_exceeded",
+            false,
+            StopReason::ContextWindowExceeded,
+        ),
         ("success", "refusal", false, StopReason::Refusal),
         ("error_max_turns", "", true, StopReason::MaxTurnRequests),
     ] {
@@ -337,3 +348,29 @@ fn native_timelines_keep_interleaved_items_and_lifecycle_separate() {
 }
 
 mod edge;
+
+#[test]
+fn a_reannounced_native_claude_tool_replaces_its_input() {
+    use avcode_events::NativeSubagentItem;
+
+    let trace = replay(&mut Translator::default(), "reused-tool.ndjson");
+    let calls: Vec<_> = trace
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            ThreadEvent::NativeSubagentEntry {
+                id,
+                item: NativeSubagentItem::ToolCall(call),
+                ..
+            } if id == "parent" => call.raw_input.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            r#"{"command":"printf old"}"#,
+            r#"{"command":"printf replacement"}"#
+        ]
+    );
+}

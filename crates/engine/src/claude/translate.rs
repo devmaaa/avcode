@@ -1,9 +1,11 @@
 //! One Claude Code stdout message in, zero or more thread events out.
 
+mod answer;
 mod late;
 mod permission;
 mod plan;
 pub(super) mod result;
+mod retracted;
 mod schema;
 mod status;
 mod stream;
@@ -13,8 +15,9 @@ mod tools;
 
 use std::collections::{BTreeMap, HashSet};
 
-use avcode_events::{NativeSubagentItem, StopReason, ThreadEvent, ToolCallId};
+use avcode_events::{NativeSubagentItem, StopReason, ThreadEvent, ToolCallId, ToolStatus};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use self::result::UsageState;
 use self::schema::{ENVELOPE_FIELDS, MESSAGE_FIELDS, inspect_fields};
@@ -25,12 +28,13 @@ use self::tools::ToolCalls;
 #[derive(Debug, Default)]
 pub(super) struct Translator {
     root: Conversation,
-    answer: String,
+    answer: answer::Answer,
     provider: result::ProviderStatus,
     children: BTreeMap<String, Conversation>,
     permission_requests: HashSet<String>,
     subagents: Subagents,
     status: status::StatusCards,
+    retracted: retracted::Messages,
 }
 
 #[derive(Debug, Default)]
@@ -57,19 +61,21 @@ struct Conversation {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-enum AssistantFrame {
-    Uuid(String),
-    Content { message_id: String, blocks: String },
+struct AssistantFrame {
+    envelope_id: String,
+    blocks: [u8; 32],
 }
 
 impl AssistantFrame {
     fn identity(frame: &Value, message: &Value) -> Option<Self> {
-        if let Some(uuid) = string(frame, "uuid") {
-            return Some(Self::Uuid(uuid.to_owned()));
+        let id = string(frame, "uuid").or_else(|| string(message, "id"))?;
+        if !crate::thread_log::bounded_harness_id(id) {
+            return None;
         }
-        Some(Self::Content {
-            message_id: string(message, "id")?.to_owned(),
-            blocks: message.get("content")?.to_string(),
+        let blocks = Sha256::digest(message.get("content")?.to_string()).into();
+        Some(Self {
+            envelope_id: id.to_owned(),
+            blocks,
         })
     }
 }
@@ -124,7 +130,7 @@ pub(super) enum Action {
     PermissionWithdrawn(String),
     End {
         reason: StopReason,
-        detail: Option<String>,
+        detail: Option<crate::driver::DriverError>,
     },
 }
 
@@ -210,12 +216,16 @@ impl Translator {
     }
 
     fn conversation(&mut self, frame: &Value, out: &mut Translation) {
+        if string(frame, "parent_tool_use_id")
+            .is_some_and(|id| !id.is_empty() && !crate::thread_log::bounded_harness_id(id))
+        {
+            return;
+        }
         let Some(parent) = parent_tool(frame) else {
+            self.retracted.remember(frame);
             self.root.translate(frame, None, &mut self.subagents, out);
             for event in &out.events {
-                if let ThreadEvent::MessageChunk { text } = event {
-                    self.answer.push_str(text);
-                }
+                self.answer.observe(event);
             }
             return;
         };
@@ -330,12 +340,17 @@ impl Conversation {
         self.observe_model(message, parent, out);
         let content = message["content"].as_array().map_or(&[][..], Vec::as_slice);
         let mut matched = HashSet::new();
-        for block in content {
+        let positioned = self.stream.positions_match(message, content);
+        for (position, block) in content.iter().enumerate() {
             if self.tools.hosted_result(block, out) {
                 continue;
             }
-            self.stream
-                .complete_text(message, block, &mut matched, content.len() == 1, out);
+            self.stream.complete_text(
+                message,
+                (block, position as u64, content.len() == 1, positioned),
+                &mut matched,
+                out,
+            );
             if matches!(string(block, "type"), Some("tool_use" | "server_tool_use"))
                 && let Some((id, name)) = self.tools.complete(block, out)
                 && tools::is_subagent(&name)
@@ -380,6 +395,18 @@ impl Translator {
                 self.status.compacting(out);
             }
             Some("compact_boundary") if root => self.status.compacted(frame, out),
+            Some("model_refusal_fallback") if root => {
+                let retracted = self.retracted.apply(frame, &mut self.root.tools, out);
+                let retracted = self.root.stream.retract_answers(&retracted);
+                if !retracted.is_empty() {
+                    self.answer.retract(&retracted);
+                    self.root.assistant_error = None;
+                    out.events.push(ThreadEvent::ModelRefusalRetried {
+                        retracted,
+                        continued: false,
+                    });
+                }
+            }
             Some("init" | "hook_started" | "hook_response" | "status") => {}
             Some("api_retry") if root => {
                 if let Some(retry) = self.provider.retry(frame) {
@@ -395,34 +422,48 @@ impl Translator {
         }
     }
 
-    pub(super) fn finish_permission(
+    pub(super) fn decline_tool(
         &mut self,
         tool: &ToolCallId,
         subagent: Option<&str>,
     ) -> Option<ThreadEvent> {
-        if let Some(id) = subagent {
-            let event = self.children.get_mut(id)?.tools.finish_permission(tool)?;
-            Some(child_entry(id, event))
-        } else {
-            self.root.tools.finish_permission(tool)
+        match subagent {
+            Some(id) => self
+                .children
+                .get_mut(id)?
+                .tools
+                .decline(tool)
+                .map(|event| child_entry(id, event)),
+            None => self.root.tools.decline(tool),
         }
     }
 
-    pub(super) fn finish(&mut self) -> Vec<ThreadEvent> {
-        let mut out = Translation::default();
-        self.status.settle(StopReason::Failed, &mut out);
-        let mut events = out.events;
-        events.extend(self.root.tools.finish_unreported());
-        for (id, child) in &mut self.children {
-            events.extend(
-                child
-                    .tools
-                    .finish_unreported()
-                    .into_iter()
-                    .map(|event| child_entry(id, event)),
-            );
+    pub(super) fn finish_permission(
+        &mut self,
+        tool: &ToolCallId,
+        subagent: Option<&str>,
+        status: ToolStatus,
+    ) -> Option<ThreadEvent> {
+        if let Some(id) = subagent {
+            let event = self
+                .children
+                .get_mut(id)?
+                .tools
+                .finish_permission(tool, status)?;
+            Some(child_entry(id, event))
+        } else {
+            self.root.tools.finish_permission(tool, status)
         }
-        events
+    }
+
+    pub(super) fn unfinished_background(&self) -> Vec<String> {
+        self.subagents.unfinished_background()
+    }
+
+    pub(super) fn finish(&mut self, reason: StopReason) -> Vec<ThreadEvent> {
+        let mut out = Translation::default();
+        self.status.settle(reason, &mut out);
+        out.events
     }
 
     fn result(&mut self, frame: &Value, out: &mut Translation) {
@@ -432,10 +473,8 @@ impl Translator {
         let (reason, detail) = result::stop(frame, self.root.assistant_error, &self.provider, out);
         self.status.settle(reason, out);
         if reason == StopReason::Completed
-            && !self.answer.is_empty()
-            && let Some(suffix) = string(frame, "result")
-                .and_then(|answer| answer.strip_prefix(&self.answer))
-                .filter(|suffix| !suffix.is_empty())
+            && let Some(suffix) =
+                string(frame, "result").and_then(|answer| self.answer.suffix(answer))
         {
             out.events.push(ThreadEvent::MessageChunk {
                 text: suffix.to_owned(),
@@ -457,7 +496,7 @@ fn child_entry(id: &str, event: ThreadEvent) -> ThreadEvent {
 }
 
 fn parent_tool(frame: &Value) -> Option<&str> {
-    string(frame, "parent_tool_use_id").filter(|id| !id.trim().is_empty())
+    string(frame, "parent_tool_use_id").filter(|id| crate::thread_log::bounded_harness_id(id))
 }
 
 fn blocks(message: &Value) -> impl Iterator<Item = &Value> {

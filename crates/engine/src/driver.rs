@@ -30,15 +30,17 @@
 //! [`ThreadEvent::TurnEnd`]; the thread task writes those, so every turn in a
 //! thread log has the same frame whatever the driver does.
 
+pub(crate) mod progress;
+
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use avcode_events::{
-    DelegationCall, DelegationErrorCode, DelegationReply, EngineMessageSource, PermissionMode,
-    PermissionOption, PermissionOutcome, QuestionOutcome, QuestionRequest, StopReason, ThreadEvent,
-    ToolCallId, ToolKind,
+    DelegationCall, DelegationErrorCode, DelegationReply, EngineMessageSource, ModelChoice,
+    PermissionMode, PermissionOption, PermissionOutcome, QuestionOutcome, QuestionRequest,
+    StopReason, ThreadEvent, ToolCallId, ToolKind, TurnFailure,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -136,12 +138,18 @@ impl Prompt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverError {
     message: String,
+    pub(crate) failure: Option<TurnFailure>,
 }
 
 impl DriverError {
     pub fn new(message: impl Into<String>) -> Self {
+        Self::classified(message, None)
+    }
+
+    pub(crate) fn classified(message: impl Into<String>, failure: Option<TurnFailure>) -> Self {
         Self {
             message: message.into(),
+            failure,
         }
     }
 
@@ -167,6 +175,7 @@ pub struct Turn {
     cancel: watch::Receiver<bool>,
     mode: watch::Receiver<PermissionMode>,
     wake_receipt: bool,
+    choice: ModelChoice,
 }
 
 /// What a tool call would do and what a thread grant would cover.
@@ -205,6 +214,7 @@ pub(crate) struct AskedQuestion {
 #[derive(Debug)]
 pub(crate) enum TurnOutput {
     Event(ThreadEvent),
+    NativeToolsContinue(Vec<String>),
     Delegation(Invocation),
     PromptDispatched,
     PromptAccepted,
@@ -236,7 +246,21 @@ impl Turn {
             cancel,
             mode,
             wake_receipt: false,
+            choice: ModelChoice::default(),
         }
+    }
+
+    pub(crate) fn with_model_choice(mut self, choice: ModelChoice) -> Self {
+        self.choice = choice;
+        self
+    }
+
+    /// The person's model choice for this turn. A driver passes what is set
+    /// to its harness before the prompt and leaves the rest to the harness.
+    /// When the harness refuses a value, the driver emits
+    /// [`ThreadEvent::ModelChoiceRefused`] and runs the turn without it.
+    pub fn model_choice(&self) -> &ModelChoice {
+        &self.choice
     }
 
     pub(crate) fn with_wake_receipt(mut self, requested: bool) -> Self {
@@ -318,6 +342,12 @@ impl Turn {
         // The receiver lives as long as the turn; an error means the engine is
         // shutting down and nobody is left to tell.
         let _ = self.output.send(TurnOutput::Event(event));
+    }
+
+    pub(crate) fn keep_native_tools_open(&self, ids: Vec<String>) {
+        if !ids.is_empty() {
+            let _ = self.output.send(TurnOutput::NativeToolsContinue(ids));
+        }
     }
 
     /// Saves the harness session id before processing more output.

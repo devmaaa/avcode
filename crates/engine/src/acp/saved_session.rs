@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 use super::connection::{Connection, Inbox};
 use super::error::Error;
 use super::mode::Offer;
-use super::protocol::{LOAD, METHOD_NOT_FOUND, RESOURCE_NOT_FOUND, RESUME};
+use super::protocol::{LOAD, METHOD_NOT_FOUND, RESUME};
 use super::translate::native::Subagents;
 
 pub(super) struct Restored {
     pub modes: Offer,
+    pub choices: super::choice::Choices,
     pub subagents: Subagents,
     pub announcements: Vec<ThreadEvent>,
 }
@@ -24,29 +25,30 @@ pub(super) async fn reopen(
     servers: &[Value],
 ) -> Result<Option<Restored>, Error> {
     let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": servers});
-    if capabilities["sessionCapabilities"]["resume"].is_object() {
-        let reply = restore(connection, inbox, RESUME, params.clone(), id).await;
-        if !matches!(
-            reply,
+    let can_load = capabilities["loadSession"] == true || advertised(capabilities, "load");
+    if advertised(capabilities, "resume") {
+        match restore(connection, inbox, RESUME, params.clone(), id).await {
+            Err(Error::MissingSession) if !can_load => return Ok(None),
+            Err(Error::LoadSuggested | Error::MissingSession) if can_load => {}
             Err(Error::Rpc {
                 code: METHOD_NOT_FOUND,
                 ..
-            })
-        ) {
-            return reply;
+            }) if can_load => {}
+            reply => return reply.map(Some),
         }
     }
-    if capabilities["loadSession"] == true {
-        match restore(connection, inbox, LOAD, params, id).await {
-            Err(Error::Rpc {
-                code: METHOD_NOT_FOUND,
-                ..
-            }) => Ok(None),
-            reply => reply,
-        }
-    } else {
-        Ok(None)
+    if !can_load {
+        return Ok(None);
     }
+    match restore(connection, inbox, LOAD, params, id).await {
+        Err(Error::MissingSession) => Ok(None),
+        reply => reply.map(Some),
+    }
+}
+
+fn advertised(capabilities: &Value, method: &str) -> bool {
+    let declared = &capabilities["sessionCapabilities"][method];
+    declared.is_object() || *declared == true
 }
 
 async fn restore(
@@ -55,39 +57,73 @@ async fn restore(
     method: &'static str,
     params: Value,
     root: &str,
-) -> Result<Option<Restored>, Error> {
+) -> Result<Restored, Error> {
     let mut subagents = Subagents::default();
     let mut announcements = Vec::new();
-    let reply = inbox
+    let mut configuration = Configuration::default();
+    let result = inbox
         .control_observing(connection, method, params, |params| {
-            if params["update"]["sessionUpdate"] != "subagent_update" {
-                return;
-            }
-            if method == LOAD {
-                subagents.remember_history(root, params);
-            } else {
-                announcements.extend(subagents.update(root, params).events);
+            let update = &params["update"];
+            if update["sessionUpdate"] == "subagent_update" {
+                if method == LOAD {
+                    subagents.remember_history(root, params);
+                } else {
+                    announcements.extend(subagents.update(root, params).events);
+                }
+            } else if params["sessionId"] == root
+                && update["sessionUpdate"] == "config_option_update"
+            {
+                configuration.observe(update);
             }
         })
-        .await;
-    match reply {
-        Ok(result) if result.is_object() => {
-            let modes = Offer::parse(&result);
-            if modes.has_modes() {
-                Ok(Some(Restored {
-                    modes,
-                    subagents,
-                    announcements,
-                }))
-            } else {
-                Err(Error::NoSavedPermissionModes)
-            }
+        .await?;
+    if !result.is_object() {
+        return Err(Error::InvalidReply(method));
+    }
+    let from_reply = Offer::parse(&result);
+    let modes = match configuration.modes {
+        _ if configuration.conflict => return Err(Error::ModeMismatch),
+        Some(mode) if from_reply.current.is_some() && mode.current != from_reply.current => {
+            return Err(Error::ModeMismatch);
         }
-        Ok(_) => Err(Error::InvalidReply(method)),
-        Err(Error::Rpc {
-            code: RESOURCE_NOT_FOUND,
-            ..
-        }) => Ok(None),
-        Err(error) => Err(error),
+        Some(mode) if !from_reply.is_verified() => mode,
+        _ => from_reply,
+    };
+    if !modes.is_verified() {
+        return Err(Error::NoSavedPermissionModes);
+    }
+    let mut choices = super::choice::Choices::restored(&result);
+    if let Some(update) = configuration.latest {
+        choices.update(&update);
+    }
+    Ok(Restored {
+        modes,
+        choices,
+        subagents,
+        announcements,
+    })
+}
+
+#[derive(Default)]
+struct Configuration {
+    modes: Option<Offer>,
+    latest: Option<Value>,
+    conflict: bool,
+}
+
+impl Configuration {
+    fn observe(&mut self, update: &Value) {
+        let modes = Offer::parse(update);
+        if !modes.is_verified()
+            || self
+                .modes
+                .as_ref()
+                .is_some_and(|seen| !seen.agrees_with(&modes))
+        {
+            self.conflict = true;
+            return;
+        }
+        self.modes = Some(modes);
+        self.latest = Some(update.clone());
     }
 }

@@ -27,6 +27,7 @@ async fn an_old_claude_is_reported_as_needing_an_update_and_never_launches() {
     );
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             initial_prompt: Some("Hello".into()),
             request: START,
             driver: DriverSpec::Claude,

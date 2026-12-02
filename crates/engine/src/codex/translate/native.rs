@@ -481,9 +481,16 @@ impl ChildTurn {
                     out.append(self.complete_item(item));
                 }
                 out.append(self.activity.text.finish());
-                if params["turn"]["status"] != "completed" {
-                    out.append(self.activity.tools.finish());
-                }
+                let reason = if params["turn"]["status"] == "interrupted" {
+                    avcode_events::StopReason::Cancelled
+                } else {
+                    avcode_events::StopReason::Completed
+                };
+                out.append(
+                    self.activity
+                        .tools
+                        .finish(crate::tool_settlement::status_on_end(reason)),
+                );
                 out
             }
             _ => self.activity.notification(method, params),

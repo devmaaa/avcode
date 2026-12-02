@@ -45,6 +45,10 @@ impl Translator {
         }
         if let Some((thread, turn)) = self.permission_turn(method, params)
             && let Some(kind) = kind
+            && (!matches!(kind, Kind::Command(_))
+                || params["command"]
+                    .as_str()
+                    .is_some_and(|command| !command.trim().is_empty()))
         {
             let synthetic_id = format!("permission:{}", id.key());
             let item = identity(params, "itemId")
@@ -53,9 +57,8 @@ impl Translator {
                 let turn = turn
                     .map(str::to_owned)
                     .unwrap_or_else(|| self.root.turn.clone());
-                let scoped = matches!(kind, Kind::Command(_))
-                    && presentation::command_has_scope(params)
-                    || matches!(kind, Kind::FileChange) && identity(params, "grantRoot").is_some();
+                let scoped =
+                    matches!(kind, Kind::Command(_)) && presentation::command_has_scope(params);
                 let tool = if scoped {
                     tool_id(thread, &turn, &synthetic_id)
                 } else {
@@ -68,8 +71,10 @@ impl Translator {
                 } else {
                     Some(&mut self.root)
                 };
-                if let Some(activity) = activity {
-                    let (mut update, mut details) = activity.tools.approval(&tool, params, &kind);
+                if let Some(activity) = activity
+                    && let Some((mut update, mut details)) =
+                        activity.tools.approval(&tool, params, &kind)
+                {
                     if child {
                         details.subagent = Some(thread.to_owned());
                         update.tag(thread);

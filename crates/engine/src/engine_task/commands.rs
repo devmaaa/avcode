@@ -1,6 +1,8 @@
 //! Routes the app's commands and applies changes to the thread tree.
 
-use avcode_events::{Command, DiscoveryResult, EngineEvent, RejectionKind, RequestId, ThreadId};
+use avcode_events::{
+    Command, DiscoveryResult, EngineEvent, RejectionKind, ReplayPage, RequestId, Seq, ThreadId,
+};
 use avcode_storage::ThreadChange;
 use tokio::sync::oneshot;
 
@@ -84,6 +86,14 @@ impl EngineTask {
                 }
                 return;
             }
+            Command::SetModelChoice {
+                thread,
+                choice,
+                request,
+            } => return self.set_model_choice(thread, choice, request).await,
+            Command::ListHarnessCatalogues { request } => {
+                return self.list_catalogues(request).await;
+            }
             command => return self.dispatch_app_command(command, turn, stop_answer).await,
         };
         if let Err(error) = self.change_thread(&thread, change).await {
@@ -96,17 +106,23 @@ impl EngineTask {
         thread: &ThreadId,
         change: ThreadChange,
     ) -> Result<(), Rejection> {
-        let restored = if matches!(change, ThreadChange::Archive(false)) {
-            self.store.subtree(thread).await?
-        } else {
-            Vec::new()
+        let archive = match &change {
+            ThreadChange::Archive(archived) => Some(*archived),
+            _ => None,
         };
-        self.store.change(thread, change, now_ms()).await?;
-        self.delegation.ready.extend(
-            restored
-                .into_iter()
-                .filter(|id| self.delegation.roots.contains_key(id)),
-        );
+        let changed = self.store.change(thread, change, now_ms()).await?;
+        match archive {
+            Some(true) => self.archived.extend(changed),
+            Some(false) => {
+                for id in changed {
+                    self.archived.remove(&id);
+                    if self.delegation.roots.contains_key(&id) {
+                        self.delegation.ready.insert(id);
+                    }
+                }
+            }
+            None => {}
+        }
         Ok(())
     }
 
@@ -124,6 +140,7 @@ impl EngineTask {
                 working_directory,
                 permission_mode,
                 initial_prompt,
+                choice,
             } => {
                 let start = ThreadStart {
                     request,
@@ -132,6 +149,7 @@ impl EngineTask {
                     working_directory,
                     permission_mode,
                     initial_prompt,
+                    choice,
                     stop: turn,
                 };
                 self.start_or_reject(start).await;
@@ -153,12 +171,17 @@ impl EngineTask {
                 thread,
                 id,
                 outcome,
+                reviewed_through,
                 request,
             } => {
                 self.forward(
                     thread,
                     request,
-                    ThreadAction::AnswerPermission { id, outcome },
+                    ThreadAction::AnswerPermission {
+                        id,
+                        outcome,
+                        reviewed_through,
+                    },
                 )
                 .await;
             }
@@ -174,22 +197,14 @@ impl EngineTask {
             Command::ReplayThread {
                 thread,
                 after,
-                page: Some(range),
+                page,
                 request,
-            } => {
-                if let Err(error) = self.store.replay_page(&thread, after, range, request).await {
-                    self.reject(Some(thread), request, error.into()).await;
-                }
-            }
-            Command::ReplayThread {
+            } => self.replay_thread(thread, after, page, request).await,
+            Command::ReadToolContent {
                 thread,
-                after,
+                seq,
                 request,
-                page: None,
-            } => {
-                self.forward(thread, request, ThreadAction::Replay { after })
-                    .await;
-            }
+            } => self.read_tool_content(thread, seq, request).await,
             Command::SetPermissionMode {
                 thread,
                 mode,
@@ -210,6 +225,29 @@ impl EngineTask {
         }
     }
 
+    async fn replay_thread(
+        &mut self,
+        thread: ThreadId,
+        after: Option<Seq>,
+        range: Option<ReplayPage>,
+        request: Option<RequestId>,
+    ) {
+        let Some(range) = range else {
+            self.forward(thread, request, ThreadAction::Replay { after })
+                .await;
+            return;
+        };
+        if let Err(error) = self.store.replay_page(&thread, after, range, request).await {
+            self.reject(Some(thread), request, error.into()).await;
+        }
+    }
+
+    async fn read_tool_content(&self, thread: ThreadId, seq: Seq, request: RequestId) {
+        if let Err(error) = self.store.read_tool_content(&thread, seq, request).await {
+            self.reject(Some(thread), Some(request), error.into()).await;
+        }
+    }
+
     async fn prompt_or_reject(
         &mut self,
         thread: ThreadId,
@@ -217,6 +255,18 @@ impl EngineTask {
         text: String,
         turn: Option<TurnStop>,
     ) {
+        if self.archived.contains(&thread) {
+            self.reject(
+                Some(thread),
+                request,
+                Rejection(
+                    RejectionKind::ThreadArchived,
+                    "Restore this thread from Archive to send another message.".into(),
+                ),
+            )
+            .await;
+            return;
+        }
         if turn.is_none() && self.threads.contains_key(&thread) {
             self.reject(
                 Some(thread),
@@ -320,7 +370,7 @@ impl EngineTask {
         }
     }
 
-    async fn forward(
+    pub(super) async fn forward(
         &mut self,
         thread: ThreadId,
         request: Option<RequestId>,
@@ -355,6 +405,7 @@ impl EngineTask {
         self.fence(&subtree).await;
         for deleted in self.store.delete(thread).await? {
             self.threads.remove(&deleted);
+            self.archived.remove(&deleted);
             self.modes.remove(&deleted);
             self.delegation.roots.remove(&deleted);
             self.delegation.active.remove(&deleted);

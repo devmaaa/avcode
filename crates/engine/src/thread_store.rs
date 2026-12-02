@@ -1,11 +1,13 @@
 //! Asynchronous access to thread records and logs on the storage thread.
 
 mod backend;
+mod catalogues;
 mod delegation;
 pub(crate) mod opening;
 mod updates;
 mod writer;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +37,12 @@ pub(crate) struct ThreadStore {
     durable: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct SavedThreads {
+    pub(crate) ids: Vec<ThreadId>,
+    pub(crate) archived: HashSet<ThreadId>,
+}
+
 enum Work {
     Operation(Box<dyn FnOnce(&mut Backend) + Send>),
     Append(Append),
@@ -53,7 +61,7 @@ impl ThreadStore {
     pub(crate) fn start(
         config: StorageConfig,
         events: EventSender,
-    ) -> std::io::Result<(Self, Vec<ThreadId>, Option<StorageThread>)> {
+    ) -> std::io::Result<(Self, SavedThreads, Option<StorageThread>)> {
         let (sender, inbox) = mpsc::channel(QUEUE_CAPACITY);
         let durable = matches!(config, StorageConfig::Disk(_));
         let (worker, ids) = StorageThread::start(config, sender.clone(), inbox, events)?;
@@ -136,7 +144,7 @@ impl ThreadStore {
         thread: &ThreadId,
         change: ThreadChange,
         time_ms: u64,
-    ) -> Result<(), LogError> {
+    ) -> Result<Vec<ThreadId>, LogError> {
         let thread = thread.clone();
         self.ask(move |store| store.change(&thread, &change, time_ms))
             .await
@@ -265,6 +273,29 @@ impl ThreadStore {
                     thread,
                     request,
                     page,
+                });
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn read_tool_content(
+        &self,
+        thread: &ThreadId,
+        seq: Seq,
+        request: RequestId,
+    ) -> Result<(), LogError> {
+        let thread = thread.clone();
+        self.ask(move |backend| {
+            let review = backend.read_tool_content(&thread, seq)?;
+            backend
+                .events
+                .publish_from_writer(EngineEvent::ToolContent {
+                    thread,
+                    seq,
+                    request,
+                    content: review.content,
+                    raw_input: review.raw_input,
                 });
             Ok(())
         })

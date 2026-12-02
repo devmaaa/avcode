@@ -1,6 +1,6 @@
 use avcode_events::{
-    DriverSpec, EngineEvent, PermissionMode, PermissionModeCause, Seq, ThreadEvent, ThreadInfo,
-    ThreadLogEntry,
+    DriverSpec, EngineEvent, PermissionMode, PermissionModeCause, Seq, ThreadEvent, ThreadId,
+    ThreadInfo, ThreadLogEntry,
 };
 use avcode_storage::ThreadRecord;
 use tokio::sync::oneshot;
@@ -117,4 +117,31 @@ fn mode_changes_check_only_the_subtree_and_update_an_unopened_child() {
         })
         .collect();
     assert_eq!(updates, [root, child].into());
+}
+
+#[test]
+fn disk_append_publishes_the_committed_preview_without_rebuilding_it() {
+    use super::super::updates::PREVIEW_REBUILDS;
+    use avcode_events::{ToolCall, ToolCallId, ToolKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("threads.sqlite")).unwrap();
+    let id = ThreadId::new("preview");
+    store.create_thread(&record(&id)).unwrap();
+    let (events, mut published) = crate::event_delivery::channel();
+    let mut backend = Backend::new(Tables::Disk(store), events);
+    let (mut input, mut reply) = work(id, Seq::FIRST);
+    let mut tool = ToolCall::new(ToolCallId::new("edit"), "Edit", ToolKind::Edit);
+    tool.raw_input = Some("x".repeat(80_000));
+    input.entries[0].event = ThreadEvent::ToolCall(tool);
+    PREVIEW_REBUILDS.with(|count| count.set(0));
+
+    commit(&mut backend, vec![input]);
+
+    assert!(reply.try_recv().unwrap().is_ok());
+    assert!(
+        matches!(published.try_recv(), Some(EngineEvent::Thread { entry, .. })
+        if matches!(&entry.event, ThreadEvent::ToolCall(call) if call.payload.raw_input_at == Some(Seq::FIRST)))
+    );
+    assert_eq!(PREVIEW_REBUILDS.with(std::cell::Cell::get), 0);
 }

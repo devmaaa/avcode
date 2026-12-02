@@ -36,6 +36,13 @@ pub trait ThreadLog: Send + fmt::Debug {
     /// The entries after `after`, in order, or all of them for `None`.
     fn read_after(&self, after: Option<Seq>) -> Result<Vec<ThreadLogEntry>, LogError>;
 
+    fn read_entry(&self, seq: Seq) -> Result<Option<ThreadLogEntry>, LogError> {
+        Ok(self
+            .read_after(Some(Seq(seq.0.saturating_sub(1))))?
+            .into_iter()
+            .find(|entry| entry.seq == seq))
+    }
+
     fn read_page(&self, after: Option<Seq>, range: ReplayPage) -> Result<ThreadLogPage, LogError> {
         Ok(avcode_storage::page_from_entries(
             &self.read_after(None)?,
@@ -105,6 +112,15 @@ pub struct MemoryLog {
 }
 
 impl ThreadLog for MemoryLog {
+    fn read_entry(&self, seq: Seq) -> Result<Option<ThreadLogEntry>, LogError> {
+        Ok(seq
+            .0
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.entries.get(index))
+            .cloned())
+    }
+
     fn read_page(&self, after: Option<Seq>, range: ReplayPage) -> Result<ThreadLogPage, LogError> {
         Ok(avcode_storage::page_from_entries(
             &self.entries,
@@ -141,6 +157,15 @@ impl ThreadLog for MemoryLog {
         let start = after.map_or(0, |seq| usize::try_from(seq.0).unwrap_or(usize::MAX));
         Ok(self.entries.get(start..).unwrap_or_default().to_vec())
     }
+}
+
+pub(crate) fn bounded_harness_id(id: &str) -> bool {
+    const MAX_BYTES: usize = 1024;
+    if id.len() > MAX_BYTES {
+        log::warn!("discarded an oversized harness identifier");
+        return false;
+    }
+    !id.trim().is_empty()
 }
 
 #[cfg(test)]

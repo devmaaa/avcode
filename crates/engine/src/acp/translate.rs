@@ -21,6 +21,8 @@ pub(super) struct Translator {
     checklists: HashSet<String>,
 }
 
+// The event is moved directly to the turn, avoiding a heap allocation for each chunk.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Update {
     Event(ThreadEvent),
     Mode(String),

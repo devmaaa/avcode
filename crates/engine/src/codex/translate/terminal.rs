@@ -5,6 +5,8 @@ const TAIL_BYTES: usize = 16 * 1024;
 #[derive(Default)]
 pub(super) struct Terminal {
     text: String,
+    omitted: usize,
+    omitted_from_line: usize,
     carriage_return: bool,
     escape: Escape,
 }
@@ -40,11 +42,22 @@ impl Terminal {
         }
         let start = self.text.len().saturating_sub(TAIL_BYTES);
         let start = self.text.ceil_char_boundary(start);
+        if start > 0 {
+            self.omitted = self.omitted.saturating_add(start);
+            self.omitted_from_line = self.text[..start].rsplit_once('\n').map_or_else(
+                || self.omitted_from_line.saturating_add(start),
+                |(_, last)| last.len(),
+            );
+        }
         self.text.drain(..start);
     }
 
     pub(super) fn text(&self) -> &str {
         &self.text
+    }
+
+    pub(super) fn omitted_bytes(&self) -> usize {
+        self.omitted
     }
 
     fn normal(&mut self, char: char) -> Escape {
@@ -53,12 +66,17 @@ impl Terminal {
             '\r' => self.carriage_return = true,
             '\n' => {
                 self.carriage_return = false;
+                self.omitted_from_line = 0;
                 self.text.push('\n');
             }
             char if !char.is_control() || char == '\t' => {
                 if std::mem::take(&mut self.carriage_return) {
                     let line_start = self.text.rfind('\n').map_or(0, |index| index + 1);
                     self.text.truncate(line_start);
+                    if line_start == 0 {
+                        self.omitted = self.omitted.saturating_sub(self.omitted_from_line);
+                        self.omitted_from_line = 0;
+                    }
                 }
                 self.text.push(char);
             }

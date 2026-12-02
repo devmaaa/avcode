@@ -1,21 +1,20 @@
 //! Selects work for the engine task.
 
-use avcode_events::EngineEvent;
+use avcode_events::{DiscoveryResult, EngineEvent, HarnessCatalogue};
+use tokio::sync::mpsc;
 
+use crate::discovery::Discovery;
 use crate::tool_server::Server;
 
 use super::EngineTask;
 
 impl EngineTask {
     pub(crate) async fn run(mut self) {
-        self.recover_delegations().await;
-        self.discovery.start();
+        self.prepare().await;
         loop {
             tokio::select! {
                 biased;
-                Some(result) = self.discovery.finished() => {
-                    self.publish(EngineEvent::DiscoveryFinished { result }).await;
-                }
+                Some(news) = news(&mut self.discovery, &mut self.catalogue_reports.1) => self.harness_news(news).await,
                 command = self.commands.recv() => {
                     let Some(command) = command else { break };
                     self.handle(command).await;
@@ -28,5 +27,42 @@ impl EngineTask {
             }
         }
         log::debug!("engine stopped");
+    }
+
+    /// Repairs saved delegation state, loads saved catalogues and starts
+    /// discovery, in that order.
+    async fn prepare(&mut self) {
+        self.recover_delegations().await;
+        self.load_catalogues().await;
+        self.discovery.start();
+    }
+
+    async fn harness_news(&mut self, news: HarnessNews) {
+        match news {
+            HarnessNews::Discovered(result) => {
+                self.catalogues_discovered(&result).await;
+                self.publish(EngineEvent::DiscoveryFinished { result })
+                    .await;
+            }
+            HarnessNews::Catalogue(report) => self.catalogue_report(report).await,
+        }
+    }
+}
+
+/// What the engine learns about harnesses: a discovery result or a catalogue.
+enum HarnessNews {
+    Discovered(DiscoveryResult),
+    Catalogue(HarnessCatalogue),
+}
+
+async fn news(
+    discovery: &mut Discovery,
+    reports: &mut mpsc::UnboundedReceiver<HarnessCatalogue>,
+) -> Option<HarnessNews> {
+    tokio::select! {
+        biased;
+        Some(result) = discovery.finished() => Some(HarnessNews::Discovered(result)),
+        Some(report) = reports.recv() => Some(HarnessNews::Catalogue(report)),
+        else => None,
     }
 }

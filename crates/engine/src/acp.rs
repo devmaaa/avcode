@@ -1,5 +1,6 @@
 //! A native ACP v1 harness connection, owned by a single thread.
 
+mod choice;
 mod config;
 mod connection;
 mod error;
@@ -37,6 +38,7 @@ pub(crate) struct AcpSession {
     tool_server: Option<crate::tool_server::Registration>,
     saved: Option<String>,
     cancel_grace: Duration,
+    reporter: Option<crate::catalogue::Reporter>,
 }
 
 #[derive(Debug)]
@@ -44,6 +46,7 @@ struct Live {
     connection: connection::Connection,
     session: String,
     modes: mode::Offer,
+    choices: choice::Choices,
     subagents: translate::native::Subagents,
     announcements: Vec<ThreadEvent>,
 }
@@ -82,7 +85,14 @@ impl AcpSession {
             saved,
             // Reserve time for the shared process-group shutdown.
             cancel_grace: cancel_grace.saturating_sub(STOP_RESERVE),
+            reporter: None,
         })
+    }
+
+    /// Reports the models and levels a fresh session offers.
+    pub(crate) fn with_catalogue(mut self, reporter: crate::catalogue::Reporter) -> Self {
+        self.reporter = Some(reporter);
+        self
     }
 
     pub(crate) fn with_tool_server(
@@ -128,11 +138,13 @@ impl AcpSession {
             )
             .await?
         {
+            restored.choices.publish(self.reporter.as_ref());
             return Ok((
                 Live {
                     connection,
                     session: id.clone(),
                     modes: restored.modes,
+                    choices: restored.choices,
                     subagents: restored.subagents,
                     announcements: restored.announcements,
                 },
@@ -153,11 +165,14 @@ impl AcpSession {
             .ok_or(Error::InvalidReply("session/new"))?
             .to_owned();
         let modes = mode::Offer::parse(&result);
+        let choices = choice::Choices::parse(&result);
+        choices.publish(self.reporter.as_ref());
         Ok((
             Live {
                 connection,
                 session,
                 modes,
+                choices,
                 subagents: translate::native::Subagents::default(),
                 announcements: Vec::new(),
             },
@@ -166,10 +181,11 @@ impl AcpSession {
         ))
     }
 
-    async fn open_compatible(&mut self) -> Result<(Live, Inbox, bool), Error> {
+    async fn open_compatible(&mut self, turn: &Turn) -> Result<(Live, Inbox, bool), Error> {
         let result = self.open().await;
         if self.tool_server.is_some() && matches!(result, Err(Error::ToolServerUnsupported)) {
             self.tool_server = None;
+            turn.emit(ThreadEvent::ToolServerUnavailable);
             return self.open().await;
         }
         result
@@ -177,19 +193,19 @@ impl AcpSession {
 
     async fn run(&mut self, prompt: &str, turn: &Turn) -> Result<StopReason, Error> {
         if let Some(mut live) = self.live.take() {
-            live.drain_late(turn);
+            live.drain_late(turn, self.reporter.as_ref());
             if !live.connection.is_closed()
                 && let Some((result, keep)) = self.on_cached(&mut live, prompt, turn).await
             {
                 return self.finish(live, result, keep).await;
             }
             live.connection.stop().await;
-            live.drain_late(turn);
+            live.drain_late(turn, self.reporter.as_ref());
         }
         let (mut live, mut inbox, created) = tokio::select! {
             biased;
             () = turn.cancelled() => return Ok(StopReason::Cancelled),
-            opened = self.open_compatible() => opened?,
+            opened = self.open_compatible(turn) => opened?,
         };
         // Once creation succeeds, finish saving the link before honouring a
         // cancellation. The engine could otherwise save an id this driver lost.
@@ -296,7 +312,28 @@ impl AcpSession {
                 .select(self.config.harness.modes, turn.permission_mode())
                 .is_some_and(|selection| selection.mode == actual)
             {
-                return Ok(());
+                live.verify_pre_prompt_updates(inbox, self.config.harness.modes, actual)?;
+                let events = live
+                    .choices
+                    .apply(
+                        &mut live.connection,
+                        inbox,
+                        &live.session,
+                        turn.model_choice(),
+                    )
+                    .await?;
+                for event in events {
+                    turn.emit(event);
+                }
+                inbox.ready_updates(&live.connection).await?;
+                live.verify_pre_prompt_updates(inbox, self.config.harness.modes, actual)?;
+                live.choices.publish(self.reporter.as_ref());
+                for event in live.choices.reports() {
+                    turn.emit(event);
+                }
+                if turn.permission_mode() >= actual {
+                    return Ok(());
+                }
             }
         }
     }
@@ -326,9 +363,10 @@ impl AcpSession {
         let mut exchange = Exchange::new(
             &live.session,
             self.config.harness.modes,
-            &mut live.modes,
+            (&mut live.modes, &mut live.choices),
             &mut live.subagents,
             turn,
+            self.reporter.as_ref(),
         );
         let result = exchange
             .run(&mut live.connection, inbox, prompt, self.cancel_grace)
@@ -336,7 +374,7 @@ impl AcpSession {
         let questions_settled = exchange.close_questions(&live.connection).await.is_ok();
         exchange.emit_usage();
         let keep = questions_settled
-            && matches!(result, Ok(_) | Err(Error::NativeQuestion(_)))
+            && result.is_ok()
             && inbox
                 .finish_observing(&live.connection, |params| {
                     for event in live.subagents.update(&live.session, params).events {
@@ -385,7 +423,7 @@ impl DriverSession for AcpSession {
             }
             let frame = live.connection.late.next().await;
             let disconnected = matches!(frame, crate::late_frames::Frame::Disconnected);
-            let events = live.apply_late(frame);
+            let events = live.apply_late(frame, self.reporter.as_ref());
             if disconnected {
                 self.live = None;
             }
@@ -454,9 +492,10 @@ impl DriverSession for AcpSession {
         turn: Turn,
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
         Box::pin(async move {
-            self.run(&prompt.framed_text(), &turn)
-                .await
-                .map_err(|error| error.into_driver_error(self.config.harness.name))
+            match self.run(&prompt.framed_text(), &turn).await {
+                Err(Error::ContextLimit) => Ok(StopReason::ContextWindowExceeded),
+                result => result.map_err(|error| error.into_driver_error(self.config.harness.name)),
+            }
         })
     }
 }

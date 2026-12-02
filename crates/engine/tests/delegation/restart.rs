@@ -101,6 +101,7 @@ async fn restart_between_child_end_and_settlement_recovers_the_completed_result_
             &mut store,
             &link.child,
             ThreadEvent::TurnEnd {
+                failure: None,
                 stop_origin: None,
                 reason: StopReason::Completed,
                 detail: None,

@@ -12,6 +12,7 @@
 //! then publishes it.
 
 mod acp;
+mod catalogue;
 mod claude;
 mod codex;
 mod delegation;
@@ -33,6 +34,8 @@ mod question_notice;
 mod question_replies;
 mod questions;
 mod scripted;
+#[cfg(test)]
+mod test_log;
 mod thread_folder;
 mod thread_log;
 mod thread_mode;
@@ -41,6 +44,7 @@ mod thread_store;
 mod thread_task;
 mod thread_turn;
 mod tool_server;
+mod tool_settlement;
 mod turn_stop;
 
 use std::fmt;
@@ -57,6 +61,8 @@ use crate::turn_stop::{Incoming, TurnStops};
 
 pub use crate::acp::AcpConfig;
 pub use crate::claude::ClaudeConfig;
+#[cfg(feature = "snapshots")]
+pub use crate::claude::measure as session_measure;
 pub use crate::codex::CodexConfig;
 pub use crate::discovery_environment::DiscoveryEnvironment;
 pub use crate::driver::{
@@ -82,7 +88,7 @@ pub struct EngineConfig {
 
 struct DriverConfig {
     scripts: scripted::Scripts,
-    delegation_catalogue: delegation::catalogue::Catalogue,
+    delegation_routes: delegation::routes::Routes,
     script_delay_factor: f64,
     cancel_grace: Duration,
     groups: ProcessGroups,
@@ -106,7 +112,7 @@ impl Default for EngineConfig {
             tool_server_base: None,
             drivers: DriverConfig {
                 scripts: scripted::Scripts::default(),
-                delegation_catalogue: delegation::catalogue::Catalogue::default(),
+                delegation_routes: delegation::routes::Routes::default(),
                 script_delay_factor: 1.0,
                 cancel_grace: Duration::from_secs(5),
                 groups: ProcessGroups::default(),
@@ -181,7 +187,7 @@ impl EngineConfig {
         let name = format!("delegation:{harness:?}:{model}");
         self.drivers.scripts.insert(name.clone(), script);
         self.drivers
-            .delegation_catalogue
+            .delegation_routes
             .register(harness, model, name);
         self
     }

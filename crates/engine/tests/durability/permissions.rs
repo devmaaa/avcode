@@ -1,6 +1,6 @@
 use super::*;
 use avcode_engine::PermissionDetails;
-use avcode_events::ToolKind;
+use avcode_events::{NativeSubagentItem, ToolKind};
 
 fn change(engine: &Engine, thread: &ThreadId, mode: PermissionMode) {
     let _ = engine.send(Command::SetPermissionMode {
@@ -135,6 +135,7 @@ fn grant_options() -> Vec<PermissionOption> {
 
 fn answer(engine: &Engine, thread: &ThreadId, id: PermissionId, choice: &str) {
     let _ = engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: thread.clone(),
         id,
@@ -211,6 +212,7 @@ async fn replay_creates_grants_only_from_a_person_selecting_an_offered_grant() {
         };
         let resolved = ThreadEvent::PermissionResolved { id, outcome, by };
         let ended = ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,
@@ -444,4 +446,126 @@ async fn reopening_after_a_failed_narrowing_drops_the_older_waiting_widening() {
             other => panic!("unexpected event {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_driver_input_omission_survives_a_preview_of_large_output() {
+    for owner in [None, Some("child")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.sqlite");
+        let script = omitted_permission(owner);
+        let (engine, mut events) = start(config(&path).script("omitted", script)).unwrap();
+        let (thread, _) = create(&engine, &mut events, 1, "omitted", None).await;
+        prompt(&engine, &thread, "Edit this file.");
+        let mut observed = Vec::new();
+        let permission = loop {
+            let entry = live(&mut events, &thread).await;
+            let permission = match &entry.event {
+                ThreadEvent::PermissionRequest {
+                    id,
+                    tool_call,
+                    subagent,
+                    ..
+                } => {
+                    assert_eq!(tool_call.0, "edit");
+                    assert_eq!(subagent.as_deref(), owner);
+                    Some(id.clone())
+                }
+                ThreadEvent::TurnEnd { .. } => panic!("the permission did not wait"),
+                _ => None,
+            };
+            observed.push(entry);
+            if let Some(id) = permission {
+                break id;
+            }
+        };
+        for entries in [
+            &observed,
+            &pages(&engine, &mut events, &thread, Some(Seq(1))).await,
+        ] {
+            let payload = entries
+                .iter()
+                .find_map(|entry| match &entry.event {
+                    ThreadEvent::ToolCallUpdate(update)
+                    | ThreadEvent::NativeSubagentEntry {
+                        item: NativeSubagentItem::ToolCallUpdate(update),
+                        ..
+                    } => Some(update.payload),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                payload.raw_input_bytes,
+                Some(90_000),
+                "preview preserves the driver's omission"
+            );
+            assert_eq!(
+                payload.raw_input_at, None,
+                "unknown input has no saved original"
+            );
+            assert!(payload.raw_output_bytes.is_some());
+        }
+        engine
+            .send(Command::AnswerPermission {
+                reviewed_through: None,
+                request: None,
+                thread: thread.clone(),
+                id: permission.clone(),
+                outcome: PermissionOutcome::Selected {
+                    option: PermissionOptionId::new("refuse"),
+                },
+            })
+            .unwrap();
+        assert!(
+            turn(&mut events, &thread)
+                .await
+                .iter()
+                .any(|entry| matches!(
+                    &entry.event, ThreadEvent::PermissionResolved { id, .. } if id == &permission
+                ))
+        );
+    }
+}
+
+fn omitted_permission(owner: Option<&str>) -> Script {
+    use avcode_events::{PermissionTarget, ToolCall, ToolCallUpdate, ToolStatus};
+
+    let id = ToolCallId::new("edit");
+    let mut update = ToolCallUpdate::new(id.clone());
+    update.raw_output = Some("x".repeat(80_000));
+    // A driver may retain only a partial copy of an already omitted input.
+    update.raw_input = owner.map(|_| "partial".repeat(12_000));
+    // The driver knows part of the input was withheld but cannot supply it.
+    update.payload.raw_input_bytes = Some(90_000);
+    let entry = |event: ThreadEvent| match owner {
+        Some(owner) => ThreadEvent::NativeSubagentEntry {
+            id: owner.into(),
+            item: NativeSubagentItem::from_event(event).unwrap(),
+            owning_turn_start: None,
+        },
+        None => event,
+    };
+    let call = ToolCall::new(id.clone(), "Edit a file", ToolKind::Edit);
+    let status = ToolCallUpdate::new(id.clone()).status(ToolStatus::Pending);
+    Script::new()
+        .emit(Duration::ZERO, entry(ThreadEvent::ToolCall(call)))
+        .emit(Duration::ZERO, entry(ThreadEvent::ToolCallUpdate(update)))
+        .emit(Duration::ZERO, entry(ThreadEvent::ToolCallUpdate(status)))
+        .ask_permission_with_details(
+            Duration::ZERO,
+            id,
+            vec![PermissionOption {
+                id: PermissionOptionId::new("refuse"),
+                label: "Refuse".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            }],
+            PermissionDetails {
+                kind: ToolKind::Edit,
+                subagent: owner.map(str::to_owned),
+                target: Some(PermissionTarget::Path {
+                    path: "/project/file".into(),
+                }),
+                ..PermissionDetails::default()
+            },
+        )
 }

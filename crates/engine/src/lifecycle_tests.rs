@@ -31,6 +31,7 @@ fn make_engine_config() -> EngineConfig {
 fn create(engine: &Engine, request: u64, initial_prompt: Option<&str>) {
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(request),
             driver: DriverSpec::Scripted {
                 script: "lifecycle-test".into(),

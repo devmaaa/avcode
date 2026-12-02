@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
-use crate::driver::Turn;
+use crate::driver::{Turn, progress::Progress};
 use crate::question_replies::QuestionReplies;
 
 use super::approval::{self, Approval};
@@ -17,81 +17,17 @@ use super::protocol::{self, Message, RequestId, identity};
 use super::question;
 use super::settings::Settings;
 use super::startup;
-use super::translate::{self, Action, Translator};
+use super::translate::{self, Action, Translation, Translator};
 
 mod permissions;
 mod questions;
+mod start;
 use self::permissions::Permissions;
+use self::start::{Early, start};
+pub(super) use start::request;
 
 const INTERRUPT_RETRY_DELAY: Duration = Duration::from_millis(25);
 const MAX_INTERRUPT_ATTEMPTS: u8 = 4;
-
-pub(super) async fn request(
-    connection: &mut Connection,
-    frames: &mut Frames,
-    turn: &Turn,
-    method: &'static str,
-    params: Value,
-) -> Result<Value, Error> {
-    let (id, message) = connection.request(method, params);
-    connection.send(message).await?;
-    tokio::time::timeout(
-        RPC_WAIT,
-        wait_response(connection, frames, id, method, None, turn),
-    )
-    .await
-    .map_err(|_| Error::Timeout(method))?
-}
-
-async fn wait_response(
-    connection: &mut Connection,
-    frames: &mut Frames,
-    id: u64,
-    method: &'static str,
-    mut early: Option<Early<'_>>,
-    turn: &Turn,
-) -> Result<Value, Error> {
-    let mut notices = Notices::default();
-    loop {
-        let message = connection.next(frames).await?;
-        match message {
-            Message::Response { id: reply, result } if reply == id => {
-                return result.map_err(|error| Error::rpc(method, &error));
-            }
-            message => {
-                if let Some(early) = &mut early
-                    && translate::can_arrive_before_reply(&message, early.thread)
-                {
-                    early.messages.push(message);
-                } else {
-                    match message {
-                        Message::Request { id, method, params } => {
-                            notices.log("declined a server request before a turn was confirmed");
-                            if let Some(event) = super::late::outside_notice(&method) {
-                                turn.emit(event);
-                            }
-                            connection
-                                .send(approval::outside_reply(&id, &method, &params))
-                                .await?;
-                        }
-                        Message::Notification { method, params } if method == startup::METHOD => {
-                            connection.startup.pending.push(&params);
-                        }
-                        Message::Notification { .. } => {
-                            notices.log("ignored a notification during setup");
-                        }
-                        Message::Response { .. } => {}
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct Early<'a> {
-    thread: &'a str,
-    messages: &'a mut Vec<Message>,
-}
 
 pub(super) struct Outcome {
     pub(super) result: Result<StopReason, Error>,
@@ -160,49 +96,9 @@ pub(super) async fn run(
         retry_interrupt: None,
         limits,
         cancel_deadline,
+        progress: Progress::new(),
     };
     exchange.run(early).await
-}
-
-async fn start(
-    connection: &mut Connection,
-    turn: &Turn,
-    frames: &mut Frames,
-    params: Value,
-    early: Early<'_>,
-    limits: TurnLimits<'_>,
-) -> Result<(String, Option<Instant>), Error> {
-    let mut cancel_deadline = None;
-    let root = identity(&params, "rootTurnId")
-        .ok_or(Error::Protocol("turn/start"))?
-        .to_owned();
-    let (id, message) = connection.request("turn/start", params);
-    let reply = async {
-        connection.send_turn(message).await?;
-        wait_response(connection, frames, id, "turn/start", Some(early), turn).await
-    };
-    let reply = tokio::time::timeout(RPC_WAIT, reply);
-    tokio::pin!(reply);
-    let mut modes = turn.permission_mode_updates();
-    let result = tokio::select! {
-        biased;
-        result = &mut reply => result,
-        () = stop_requested(turn, &mut modes, limits.mode) => {
-            let deadline = Instant::now() + limits.interrupt_grace;
-            cancel_deadline = Some(deadline);
-            timeout_at(deadline, reply).await.map_err(|_| Error::Timeout("turn/start"))?
-        }
-    }
-    .map_err(|_| Error::Timeout("turn/start"))??;
-    let id = identity(&result["turn"], "id").ok_or(Error::Protocol("turn/start"))?;
-    // A steer ignores our root id and returns the active turn's root id.
-    match identity(&result["turn"], "rootTurnId") {
-        Some(returned) if returned == root => {}
-        Some(_) => return Err(Error::AlreadyRunning),
-        None => return Err(Error::Protocol("turn/start")),
-    }
-    turn.acknowledge_prompt();
-    Ok((id.to_owned(), cancel_deadline))
 }
 
 struct Exchange<'a> {
@@ -219,6 +115,7 @@ struct Exchange<'a> {
     retry_interrupt: Option<Instant>,
     cancel_deadline: Option<Instant>,
     limits: TurnLimits<'a>,
+    progress: Progress,
 }
 
 impl Exchange<'_> {
@@ -229,11 +126,6 @@ impl Exchange<'_> {
         let questions_settled = tokio::time::timeout(RPC_WAIT, self.close_questions())
             .await
             .is_ok_and(|result| result.is_ok());
-        if !confirmed {
-            for event in self.translator.closed().events {
-                self.turn.emit(event);
-            }
-        }
         // Root completion cannot confirm that descendants or queued work stopped.
         let keep_connection = confirmed
             && questions_settled
@@ -311,6 +203,10 @@ impl Exchange<'_> {
         let limits = self.limits;
         let mut modes = self.turn.permission_mode_updates();
         loop {
+            let quiet_at = self.progress.deadline(
+                self.turn,
+                !self.permissions.is_empty() || !self.questions.is_empty(),
+            );
             tokio::select! {
                 biased;
                 () = stop_requested(self.turn, &mut modes, limits.mode), if self.interrupt.is_none() => {
@@ -326,6 +222,7 @@ impl Exchange<'_> {
                         return Ok(reason);
                     }
                 }
+                () = until(quiet_at), if self.cancel_deadline.is_none() => self.progress.stalled(self.turn),
                 Some((id, answer)) = self.permissions.next_answer() => self.answer(&id, &answer).await?,
                 (id, reply, outcome) = self.questions.next() => self.send_question(&id, reply, outcome).await?,
             }
@@ -380,7 +277,15 @@ impl Exchange<'_> {
             && method == "thread/settings/updated"
             && identity(params, "threadId") == Some(self.thread)
         {
-            self.check_settings(&params["threadSettings"]).await?;
+            let settings = &params["threadSettings"];
+            for event in self
+                .connection
+                .reported
+                .observe(&settings["model"], &settings["effort"])
+            {
+                self.turn.emit(event);
+            }
+            self.check_settings(settings).await?;
             return Ok(None);
         }
         if let Message::Notification { method, params } = &message
@@ -393,6 +298,12 @@ impl Exchange<'_> {
             for event in events {
                 self.turn.emit(event);
             }
+            return Ok(None);
+        }
+        if let Message::Request { id, .. } = &message
+            && (self.permissions.contains(id) || self.questions.context(id).is_some())
+        {
+            self.notices.log("ignored a duplicate pending callback id");
             return Ok(None);
         }
         if self.cancel_deadline.is_none()
@@ -412,13 +323,7 @@ impl Exchange<'_> {
             return Ok(None);
         }
         let update = self.translator.translate(message);
-        if let Some(notice) = update.notice {
-            self.notices.log(notice);
-        }
-        for event in update.events {
-            self.turn.emit(event);
-        }
-        match update.action {
+        match self.publish(update) {
             Some(Action::Approve(approval)) => self.approve(approval).await?,
             Some(Action::Question(ask)) => self.ask_question(ask).await?,
             Some(Action::Withdraw { id, thread }) => {
@@ -440,6 +345,27 @@ impl Exchange<'_> {
             None => {}
         }
         Ok(None)
+    }
+
+    fn publish(&mut self, update: Translation) -> Option<Action> {
+        if update
+            .events
+            .iter()
+            .any(|event| !matches!(event, avcode_events::ThreadEvent::UsageLimits(_)))
+            || matches!(
+                update.action,
+                Some(Action::Approve(_) | Action::Question(_))
+            )
+        {
+            self.progress.received(self.turn);
+        }
+        if let Some(notice) = update.notice {
+            self.notices.log(notice);
+        }
+        for event in update.events {
+            self.turn.emit(event);
+        }
+        update.action
     }
 
     async fn check_settings(&self, reported: &Value) -> Result<(), Error> {

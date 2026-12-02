@@ -1,0 +1,200 @@
+//! The engine's harness catalogues: one owner for what each harness reported
+//! about its models and reasoning levels.
+//!
+//! Drivers report through a [`Reporter`] handed to them when their session
+//! opens; the engine task applies each report here, saves catalogues of
+//! installed harnesses and publishes changes. A catalogue for an installed
+//! harness holds only what that harness reported. It is dropped when
+//! discovery finds a different release of the harness.
+
+mod bounds;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+
+use avcode_events::{
+    CatalogueKey, DiscoveryResult, DriverSpec, Harness, HarnessCatalogue, VersionState,
+};
+use tokio::sync::mpsc;
+
+use crate::thread_log::recording::now_ms;
+
+pub(crate) use bounds::{level_label, valid_id};
+
+/// Every catalogue the engine knows, and the releases discovery last found.
+#[derive(Debug, Default)]
+pub(crate) struct Catalogues {
+    entries: HashMap<CatalogueKey, HarnessCatalogue>,
+    versions: HashMap<Harness, String>,
+}
+
+impl Catalogues {
+    /// Starts from saved catalogues and the prepared ones, which are never saved.
+    pub(crate) fn new(saved: Vec<HarnessCatalogue>, prepared: Vec<HarnessCatalogue>) -> Self {
+        let mut catalogues = Self::default();
+        for catalogue in saved.into_iter().chain(prepared) {
+            catalogues
+                .entries
+                .insert(catalogue.key, bounds::bound(catalogue));
+        }
+        catalogues
+    }
+
+    pub(crate) fn get(&self, key: &CatalogueKey) -> Option<&HarnessCatalogue> {
+        self.entries.get(key)
+    }
+
+    /// Every catalogue, in a stable order.
+    pub(crate) fn list(&self) -> Vec<HarnessCatalogue> {
+        let mut list: Vec<_> = self.entries.values().cloned().collect();
+        list.sort_by_key(|catalogue| order(&catalogue.key));
+        list
+    }
+
+    /// Applies a report and returns the catalogue to save and publish when
+    /// it changed anything but its time.
+    pub(crate) fn apply(&mut self, report: HarnessCatalogue) -> Option<HarnessCatalogue> {
+        if report.key == CatalogueKey::Unknown {
+            return None;
+        }
+        let report = bounds::bound(report);
+        let unchanged = self.entries.get(&report.key).is_some_and(|known| {
+            HarnessCatalogue {
+                reported_at_ms: report.reported_at_ms,
+                ..known.clone()
+            } == report
+        });
+        if unchanged {
+            return None;
+        }
+        self.entries.insert(report.key, report.clone());
+        Some(report)
+    }
+
+    /// Records the releases a discovery run found and drops each saved
+    /// catalogue that a different release reported. Returns the emptied
+    /// catalogues to publish.
+    pub(crate) fn discovered(&mut self, result: &DiscoveryResult) -> Vec<HarnessCatalogue> {
+        let DiscoveryResult::Completed { harnesses } = result else {
+            return Vec::new();
+        };
+        let mut emptied = Vec::new();
+        for found in harnesses {
+            let version = found
+                .preferred()
+                .and_then(|installation| match &installation.version {
+                    VersionState::Known { version }
+                    | VersionState::UpdateNeeded { version, .. } => Some(version.clone()),
+                    _ => None,
+                });
+            let Some(version) = version else {
+                self.versions.remove(&found.harness);
+                continue;
+            };
+            let key = CatalogueKey::Harness {
+                harness: found.harness,
+            };
+            let stale = self
+                .entries
+                .get(&key)
+                .is_some_and(|saved| saved.harness_version.as_deref() != Some(version.as_str()));
+            if stale {
+                self.entries.remove(&key);
+                emptied.push(HarnessCatalogue::empty(key));
+            }
+            self.versions.insert(found.harness, version);
+        }
+        emptied
+    }
+
+    /// The release discovery last found for a harness.
+    pub(crate) fn version(&self, harness: Harness) -> Option<&str> {
+        self.versions.get(&harness).map(String::as_str)
+    }
+
+    /// Whether a driver should ask its harness for the catalogue: the
+    /// release is known and no catalogue from that release is held.
+    pub(crate) fn wanted(&self, key: &CatalogueKey, version: Option<&str>) -> bool {
+        version.is_some()
+            && self
+                .entries
+                .get(key)
+                .is_none_or(|known| known.harness_version.as_deref() != version)
+    }
+}
+
+/// The catalogue a thread on this driver chooses from. A delegated thread on
+/// prepared data uses the prepared catalogue of the harness it stands in for.
+pub(crate) fn key_for(driver: &DriverSpec, delegated: Option<Harness>) -> CatalogueKey {
+    match (driver, delegated) {
+        (DriverSpec::Claude, _) => CatalogueKey::Harness {
+            harness: Harness::ClaudeCode,
+        },
+        (DriverSpec::Codex, _) => CatalogueKey::Harness {
+            harness: Harness::Codex,
+        },
+        (DriverSpec::Antigravity, _) => CatalogueKey::Harness {
+            harness: Harness::Antigravity,
+        },
+        (DriverSpec::Scripted { .. }, Some(harness)) => CatalogueKey::Prepared { harness },
+        (DriverSpec::Scripted { .. }, None) => CatalogueKey::Scripted,
+        (DriverSpec::Unknown, _) => CatalogueKey::Unknown,
+    }
+}
+
+fn order(key: &CatalogueKey) -> (u8, u8) {
+    let harness = |harness: &Harness| match harness {
+        Harness::ClaudeCode => 0,
+        Harness::Codex => 1,
+        Harness::Antigravity => 2,
+        Harness::Unknown => 3,
+    };
+    match key {
+        CatalogueKey::Harness { harness: which } => (0, harness(which)),
+        CatalogueKey::Prepared { harness: which } => (1, harness(which)),
+        CatalogueKey::Scripted => (2, 0),
+        CatalogueKey::Unknown => (3, 0),
+    }
+}
+
+/// A driver's way to report its harness's catalogue to the engine.
+#[derive(Clone, Debug)]
+pub(crate) struct Reporter {
+    key: CatalogueKey,
+    version: Option<String>,
+    wanted: bool,
+    sender: mpsc::UnboundedSender<HarnessCatalogue>,
+}
+
+impl Reporter {
+    pub(crate) fn new(
+        key: CatalogueKey,
+        version: Option<String>,
+        wanted: bool,
+        sender: mpsc::UnboundedSender<HarnessCatalogue>,
+    ) -> Self {
+        Self {
+            key,
+            version,
+            wanted,
+            sender,
+        }
+    }
+
+    /// Whether the engine asks the driver to request the catalogue when the
+    /// harness does not volunteer it.
+    pub(crate) fn wanted(&self) -> bool {
+        self.wanted
+    }
+
+    /// Sends what the harness reported. The key, release and time are the
+    /// engine's, whatever the driver filled in.
+    pub(crate) fn report(&self, mut catalogue: HarnessCatalogue) {
+        catalogue.key = self.key;
+        catalogue.harness_version.clone_from(&self.version);
+        catalogue.reported_at_ms = now_ms();
+        // A closed engine has nobody left to tell.
+        let _ = self.sender.send(catalogue);
+    }
+}

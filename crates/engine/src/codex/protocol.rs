@@ -115,6 +115,14 @@ pub(super) fn initialized() -> Value {
     json!({ "method": "initialized" })
 }
 
+pub(super) fn list_models(cursor: Option<&str>) -> Value {
+    let mut params = json!({ "includeHidden": false });
+    if let Some(cursor) = cursor {
+        params["cursor"] = json!(cursor);
+    }
+    params
+}
+
 pub(super) fn thread_params(cwd: &str, settings: Settings, resume: Option<&str>) -> Value {
     // Codex goals can start another turn when the thread becomes idle.
     let mut params = json!({
@@ -164,7 +172,8 @@ pub(super) fn unsupported(id: &RequestId) -> Value {
 }
 
 pub(super) fn identity<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key)?.as_str().filter(|id| !id.trim().is_empty())
+    let id = value.get(key)?.as_str()?;
+    crate::thread_log::bounded_harness_id(id).then_some(id)
 }
 
 #[cfg(test)]

@@ -64,6 +64,7 @@ impl Scenario {
         let (engine, mut events) = start(config.script("lifecycle-test", script)).unwrap();
         engine
             .send(Command::StartThread {
+                choice: Default::default(),
                 request: RequestId(1),
                 driver: DriverSpec::Scripted {
                     script: "lifecycle-test".into(),
@@ -311,6 +312,7 @@ async fn the_delegated_script_asks_in_the_child_thread() {
     let (engine, mut events) = start(EngineConfig::default().script_delay_factor(0.0)).unwrap();
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(1),
             driver: DriverSpec::Scripted {
                 script: "question-delegated".into(),

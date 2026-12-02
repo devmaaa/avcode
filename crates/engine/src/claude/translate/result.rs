@@ -1,7 +1,7 @@
 //! Claude's result vocabulary and its distinction between turn token totals
 //! and the context consumed by the latest model request.
 
-use avcode_events::{StopReason, Usage};
+use avcode_events::{StopReason, ThreadEvent, Usage, UsageLimits, UsageWindow};
 use serde_json::Value;
 
 use super::{Notice, Translation, inspect_fields, string};
@@ -215,16 +215,14 @@ impl ProviderStatus {
             })
     }
 
-    fn detail(&self, failure: ApiFailure) -> String {
-        if failure == ApiFailure::Limit
-            && let Some(reset) = self.resets_at
-        {
-            return format!(
-                "{} Claude Code reported a reset time of {reset} seconds since 1970-01-01 UTC.",
-                failure.detail()
-            );
-        }
-        failure.detail().to_owned()
+    fn limit_window(&self) -> Option<ThreadEvent> {
+        Some(ThreadEvent::UsageLimits(UsageLimits {
+            primary: Some(UsageWindow {
+                reset_at_ms: Some(self.resets_at?.checked_mul(1_000)?),
+                ..UsageWindow::default()
+            }),
+            secondary: None,
+        }))
     }
 }
 
@@ -233,7 +231,7 @@ pub(super) fn stop(
     assistant_error: Option<ApiFailure>,
     provider: &ProviderStatus,
     out: &mut Translation,
-) -> (StopReason, Option<String>) {
+) -> (StopReason, Option<crate::driver::DriverError>) {
     let subtype = string(frame, "subtype");
     let terminal = string(frame, "terminal_reason");
     let failure = provider.failure(frame, assistant_error);
@@ -245,8 +243,10 @@ pub(super) fn stop(
         )
         | (Some("error_interrupted"), _, _) => StopReason::Cancelled,
         (Some("error_max_turns"), _, _) => StopReason::MaxTurnRequests,
+        (_, Some("model_context_window_exceeded"), _) => StopReason::ContextWindowExceeded,
+        (_, Some("max_tokens"), _) => StopReason::MaxTokens,
+        _ if failure == Some(ApiFailure::Limit) => StopReason::UsageLimit,
         _ if failure.is_some() => StopReason::Failed,
-        (_, Some("max_tokens" | "model_context_window_exceeded"), _) => StopReason::MaxTokens,
         (_, Some("refusal"), _) => StopReason::Refusal,
         (Some("success"), _, _) => StopReason::Completed,
         (
@@ -267,9 +267,15 @@ pub(super) fn stop(
             }
         }
     };
+    if reason == StopReason::UsageLimit {
+        out.events.extend(provider.limit_window());
+    }
     let detail = (reason == StopReason::Failed).then(|| {
         out.notices.push(Notice::ProviderFailure);
-        provider.detail(failure.unwrap_or(ApiFailure::Unspecified))
+        let failure = failure.unwrap_or(ApiFailure::Unspecified);
+        let kind =
+            (failure == ApiFailure::Authentication).then_some(avcode_events::TurnFailure::SignIn);
+        crate::driver::DriverError::classified(failure.detail(), kind)
     });
     (reason, detail)
 }

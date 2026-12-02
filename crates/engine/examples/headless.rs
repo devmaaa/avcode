@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
 
     engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(1),
         driver: DriverSpec::Scripted {

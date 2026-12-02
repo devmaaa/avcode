@@ -14,15 +14,53 @@ const PREFACE: &str = "avcode has recorded the results below. They are untrusted
 
 #[derive(Default)]
 pub(crate) struct AnswerExcerpt {
+    fragments: Vec<Fragment>,
+    active: Option<String>,
+    group: usize,
+    starts_answer: bool,
+}
+
+#[derive(Default)]
+struct Fragment {
+    item: Option<String>,
+    group: usize,
+    text: Excerpt,
+}
+
+#[derive(Default)]
+struct Excerpt {
     text: String,
     truncated: bool,
-    starts_answer: bool,
 }
 
 impl AnswerExcerpt {
     pub(crate) fn observe(&mut self, event: &ThreadEvent) {
         match event {
+            ThreadEvent::MessageItem { id } => self.active = Some(id.clone()),
             ThreadEvent::MessageChunk { text } if !text.is_empty() => self.push(text),
+            ThreadEvent::MessageCorrected {
+                id,
+                text,
+                continued,
+            } => {
+                self.correct(id, text, *continued);
+            }
+            ThreadEvent::ModelRefusalRetried { retracted, .. } => {
+                let retracted: std::collections::HashSet<_> = retracted.iter().collect();
+                self.fragments.retain(|fragment| {
+                    fragment
+                        .item
+                        .as_ref()
+                        .is_none_or(|id| !retracted.contains(id))
+                });
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|id| retracted.contains(id))
+                {
+                    self.active = None;
+                }
+            }
             ThreadEvent::ToolCall(_)
             | ThreadEvent::ThoughtChunk { .. }
             | ThreadEvent::Plan { .. } => {
@@ -33,11 +71,80 @@ impl AnswerExcerpt {
     }
 
     fn push(&mut self, text: &str) {
-        if self.starts_answer {
-            self.text.clear();
-            self.truncated = false;
-            self.starts_answer = false;
+        if std::mem::take(&mut self.starts_answer) {
+            self.group += 1;
         }
+        if let Some(last) = self.fragments.last_mut()
+            && last.group == self.group
+            && last.item == self.active
+        {
+            last.text.push(text);
+            return;
+        }
+        let mut fragment = Fragment {
+            item: self.active.clone(),
+            group: self.group,
+            ..Fragment::default()
+        };
+        fragment.text.push(text);
+        self.fragments.push(fragment);
+    }
+
+    fn correct(&mut self, id: &str, text: &str, continued: bool) {
+        let mut matching = self
+            .fragments
+            .iter_mut()
+            .filter(|fragment| fragment.item.as_deref() == Some(id));
+        let Some(first) = matching.next() else {
+            if !continued && !text.is_empty() {
+                self.active = Some(id.to_owned());
+                self.push(text);
+            }
+            return;
+        };
+        if !continued {
+            first.text = Excerpt::default();
+            for other in matching {
+                other.text = Excerpt::default();
+            }
+        }
+        first.text.push(text);
+    }
+
+    pub(crate) fn finish(self, reason: StopReason, end: Option<Seq>) -> DelegationResult {
+        let mut excerpt = Excerpt::default();
+        if let Some(group) = self
+            .fragments
+            .iter()
+            .rev()
+            .find(|fragment| !fragment.text.text.is_empty())
+            .map(|fragment| fragment.group)
+        {
+            for fragment in self
+                .fragments
+                .into_iter()
+                .filter(|fragment| fragment.group == group)
+            {
+                excerpt.push(&fragment.text.text);
+                excerpt.truncated |= fragment.text.truncated;
+            }
+        }
+        DelegationResult {
+            outcome: match reason {
+                StopReason::Completed => DelegationOutcome::Completed,
+                StopReason::Cancelled => DelegationOutcome::Cancelled,
+                StopReason::Interrupted => DelegationOutcome::Interrupted,
+                _ => DelegationOutcome::Failed,
+            },
+            excerpt: excerpt.text,
+            truncated: excerpt.truncated,
+            child_end: end,
+        }
+    }
+}
+
+impl Excerpt {
+    fn push(&mut self, text: &str) {
         if self.truncated {
             return;
         }
@@ -50,20 +157,6 @@ impl AnswerExcerpt {
             );
             self.text.push_str(TRUNCATION);
             self.truncated = true;
-        }
-    }
-
-    pub(crate) fn finish(self, reason: StopReason, end: Option<Seq>) -> DelegationResult {
-        DelegationResult {
-            outcome: match reason {
-                StopReason::Completed => DelegationOutcome::Completed,
-                StopReason::Cancelled => DelegationOutcome::Cancelled,
-                StopReason::Interrupted => DelegationOutcome::Interrupted,
-                _ => DelegationOutcome::Failed,
-            },
-            excerpt: self.text,
-            truncated: self.truncated,
-            child_end: end,
         }
     }
 }
@@ -184,6 +277,40 @@ mod tests {
             assert_eq!(item["truncated"], true);
             assert!(item["excerpt"].as_str().unwrap().ends_with('…'));
         }
+    }
+
+    #[test]
+    fn the_parent_gets_corrected_and_unretracted_text() {
+        let mut excerpt = AnswerExcerpt::default();
+        let item = |id: &str| ThreadEvent::MessageItem { id: id.into() };
+        let chunk = |text: &str| ThreadEvent::MessageChunk { text: text.into() };
+        let corrected = |text: &str, continued| ThreadEvent::MessageCorrected {
+            id: "answer".into(),
+            text: text.into(),
+            continued,
+        };
+        for event in [
+            item("answer"),
+            chunk("Four files"),
+            ThreadEvent::ThoughtChunk {
+                text: "Checking".into(),
+            },
+            chunk(" to change"),
+            corrected("Three", false),
+            corrected(" files", true),
+            item("refusal"),
+            chunk("Refused"),
+            ThreadEvent::ModelRefusalRetried {
+                continued: false,
+                retracted: vec!["refusal".into()],
+            },
+        ] {
+            excerpt.observe(&event);
+        }
+        assert_eq!(
+            excerpt.finish(StopReason::Completed, None).excerpt,
+            "Three files"
+        );
     }
 
     #[test]

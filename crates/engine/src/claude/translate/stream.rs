@@ -14,6 +14,7 @@ use super::{MESSAGE_FIELDS, Notice, Translation, inspect_fields, string};
 pub(super) struct Stream {
     messages: HashMap<String, Message>,
     latest: String,
+    active_message: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -21,6 +22,8 @@ struct Message {
     text: BTreeMap<u64, TextBlock>,
     tools: HashMap<u64, ToolBlock>,
     synthetic: bool,
+    address: String,
+    active: [Option<u64>; 2],
 }
 
 #[derive(Debug)]
@@ -28,6 +31,7 @@ struct TextBlock {
     kind: TextKind,
     streamed: String,
     full: Option<String>,
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -43,6 +47,33 @@ enum TextKind {
 }
 
 impl Stream {
+    fn select_message(&mut self, id: &str) -> &mut Message {
+        let message = self
+            .messages
+            .entry(id.to_owned())
+            .or_insert_with(|| Message {
+                address: format!("{}:{id}", id.len()),
+                ..Message::default()
+            });
+        if self.active_message.as_deref() != Some(id) {
+            self.active_message = Some(id.to_owned());
+            message.active = [None; 2];
+        }
+        message
+    }
+
+    pub(super) fn retract_answers(&mut self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter_map(|id| self.messages.remove(id))
+            .flat_map(|message| {
+                let address = message.address;
+                message.text.into_iter().filter_map(move |(index, block)| {
+                    (block.kind == TextKind::Answer).then(|| format!("{address}:{index}"))
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn translate(
         &mut self,
         frame: &Value,
@@ -69,27 +100,47 @@ impl Stream {
             inspect_fields(&event["message"], "stream message", MESSAGE_FIELDS, out);
             self.latest = string(&event["message"], "id")
                 .or_else(|| string(frame, "api_message_id"))
+                .filter(|id| crate::thread_log::bounded_harness_id(id))
                 .unwrap_or_default()
                 .to_owned();
-            self.messages
-                .entry(self.latest.clone())
-                .or_default()
-                .synthetic = super::result::synthetic(&event["message"]);
+            let id = self.latest.clone();
+            self.select_message(&id).synthetic = super::result::synthetic(&event["message"]);
             return;
         }
-        let id = string(frame, "api_message_id").unwrap_or(&self.latest);
-        let message = self.messages.entry(id.to_owned()).or_default();
+        let id = string(frame, "api_message_id")
+            .unwrap_or(&self.latest)
+            .to_owned();
+        if !id.is_empty() && !crate::thread_log::bounded_harness_id(&id) {
+            return;
+        }
+        let message = self.select_message(&id);
         if !message.synthetic {
             message.translate(event, tools, usage, out);
         }
     }
 
+    /// A full envelope preserves the kinds and positions of the streamed blocks.
+    pub(super) fn positions_match(&self, message: &Value, blocks: &[Value]) -> bool {
+        let id = string(message, "id").unwrap_or(&self.latest);
+        blocks.len() > 1
+            && self.messages.get(id).is_some_and(|message| {
+                message.text.iter().all(|(&position, block)| {
+                    blocks.get(position as usize).is_some_and(|candidate| {
+                        matches!(
+                            (block.kind, string(candidate, "type")),
+                            (TextKind::Answer, Some("text"))
+                                | (TextKind::Thought, Some("thinking"))
+                        )
+                    })
+                })
+            })
+    }
+
     pub(super) fn complete_text(
         &mut self,
         message: &Value,
-        block: &Value,
+        (block, position, single, positioned): (&Value, u64, bool, bool),
         matched: &mut HashSet<u64>,
-        single: bool,
         out: &mut Translation,
     ) {
         inspect_block(block, out);
@@ -103,12 +154,20 @@ impl Stream {
                 return;
             }
         };
-        let Some(text) = string(block, field).filter(|text| !text.is_empty()) else {
+        let Some(text) = string(block, field) else {
             return;
         };
-        let id = string(message, "id").unwrap_or(&self.latest);
-        let message = self.messages.entry(id.to_owned()).or_default();
-        message.complete_text(kind, text, matched, single, out);
+        let id = string(message, "id").unwrap_or(&self.latest).to_owned();
+        if !id.is_empty() && !crate::thread_log::bounded_harness_id(&id) {
+            return;
+        }
+        self.select_message(&id).complete_text(
+            kind,
+            text,
+            (position, single, positioned),
+            matched,
+            out,
+        );
     }
 }
 
@@ -125,6 +184,9 @@ impl Message {
             Some("content_block_start") => self.start(index, &event["content_block"], tools, out),
             Some("content_block_delta") => self.delta(index, &event["delta"], out),
             Some("content_block_stop") => {
+                if let Some(block) = self.text.get_mut(&index) {
+                    block.closed = true;
+                }
                 if let Some(block) = self.tools.remove(&index)
                     && !block.input.is_empty()
                     && tools.needs_input(&block.id)
@@ -226,23 +288,15 @@ impl Message {
             kind,
             streamed: String::new(),
             full: None,
+            closed: false,
         });
         if block.kind != kind {
             out.notices.push(Notice::DivergingText);
             return;
         }
-        let previous_len = block.streamed.len();
         block.streamed.push_str(delta);
-        match block.full.as_deref() {
-            None => kind.emit(delta, out),
-            Some(full) if full.starts_with(&block.streamed) => {}
-            Some(full) if block.streamed.starts_with(full) => {
-                let emitted = previous_len.max(full.len());
-                if let Some(suffix) = block.streamed.get(emitted..) {
-                    kind.emit(suffix, out);
-                }
-            }
-            Some(_) => out.notices.push(Notice::DivergingText),
+        if block.full.is_none() {
+            self.emit(index, kind, delta, out);
         }
     }
 
@@ -250,75 +304,111 @@ impl Message {
         &mut self,
         kind: TextKind,
         text: &str,
+        (position, single, positioned): (u64, bool, bool),
         matched: &mut HashSet<u64>,
-        single: bool,
         out: &mut Translation,
     ) {
-        let blocks = || {
+        let index = if positioned {
+            position
+        } else {
             self.text
                 .iter()
                 .filter(|(index, block)| block.kind == kind && !matched.contains(index))
+                .filter_map(|(index, block)| {
+                    block
+                        .match_rank(text, *index == position, single)
+                        .map(|rank| (rank, *index))
+                })
+                .min()
+                .map(|(_, index)| index)
+                .unwrap_or_else(|| self.available_index(position))
         };
-        // An envelope may omit blocks. Prefer the content of an unused
-        // stream block over its array position, consuming a match only once.
-        let index = blocks()
-            .filter_map(|(index, block)| block.match_rank(text, single).map(|rank| (rank, *index)))
-            .min()
-            .map(|(_, index)| index);
-        match index.and_then(|index| self.text.get_mut(&index).map(|block| (index, block))) {
-            Some((index, block)) => {
-                matched.insert(index);
-                block.complete(text, out);
-            }
-            None => kind.emit(text, out),
+        matched.insert(index);
+        let block = self.text.entry(index).or_insert_with(|| TextBlock {
+            kind,
+            streamed: String::new(),
+            full: None,
+            closed: false,
+        });
+        let prior = block.full.as_deref().unwrap_or(&block.streamed);
+        let suffix = text.strip_prefix(prior).map(str::to_owned);
+        if suffix.is_none() {
+            let id = format!("{}:{index}", self.address);
+            out.events.push(kind.correction(id, text.to_owned()));
         }
+        block.full = Some(text.to_owned());
+        if let Some(suffix) = suffix {
+            self.emit(index, kind, &suffix, out);
+        }
+    }
+
+    fn available_index(&self, position: u64) -> u64 {
+        // An envelope may omit or shift streamed blocks. A new block must
+        // never reuse the address of a block of another kind.
+        if self.text.contains_key(&position) {
+            (0..)
+                .find(|index| !self.text.contains_key(index))
+                .unwrap_or_default()
+        } else {
+            position
+        }
+    }
+
+    fn emit(&mut self, index: u64, kind: TextKind, text: &str, out: &mut Translation) {
+        if text.is_empty() {
+            return;
+        }
+        let active = &mut self.active[kind as usize];
+        if active.replace(index) != Some(index) {
+            let id = format!("{}:{index}", self.address);
+            out.events.push(match kind {
+                TextKind::Answer => ThreadEvent::MessageItem { id },
+                TextKind::Thought => ThreadEvent::ThoughtItem { id },
+            });
+        }
+        let text = text.to_owned();
+        out.events.push(match kind {
+            TextKind::Answer => ThreadEvent::MessageChunk { text },
+            TextKind::Thought => ThreadEvent::ThoughtChunk { text },
+        });
     }
 }
 
 impl TextBlock {
-    fn match_rank(&self, text: &str, single: bool) -> Option<u8> {
+    fn match_rank(&self, text: &str, at_position: bool, single: bool) -> Option<u8> {
         match self.full.as_deref() {
-            Some(full) if full == text => Some(2),
-            Some(_) => None,
-            None if self.streamed == text => Some(0),
+            Some(full) if full == text => Some(1),
+            // Claude also emits blocks with no partial frame. A prior block
+            // already confirmed by both streams is not a candidate for a
+            // different single-block envelope in that message.
+            Some(full) if single && self.closed && full == self.streamed => None,
+            None if self.streamed == text && !text.is_empty() => Some(0),
             None if !self.streamed.is_empty()
                 && (text.starts_with(&self.streamed) || self.streamed.starts_with(text)) =>
             {
-                Some(1)
+                Some(2)
             }
-            None if self.streamed.is_empty() => Some(3),
-            None if single => Some(4),
-            None => None,
-        }
-    }
-
-    fn complete(&mut self, text: &str, out: &mut Translation) {
-        let emitted = self
-            .full
-            .as_deref()
-            .filter(|full| !self.streamed.starts_with(full))
-            .unwrap_or(&self.streamed);
-        if let Some(suffix) = text.strip_prefix(emitted) {
-            self.kind.emit(suffix, out);
-            self.full = Some(text.to_owned());
-        } else if !emitted.starts_with(text) {
-            // A divergent snapshot cannot retract chunks already published.
-            out.notices.push(Notice::DivergingText);
-            self.full = Some(emitted.to_owned());
-        } else if self.full.is_none() {
-            self.full = Some(emitted.to_owned());
+            _ if at_position => Some(3),
+            None if self.streamed.is_empty() => Some(4),
+            _ if single => Some(5),
+            _ => None,
         }
     }
 }
 
 impl TextKind {
-    fn emit(self, text: &str, out: &mut Translation) {
-        if !text.is_empty() {
-            let text = text.to_owned();
-            out.events.push(match self {
-                Self::Answer => ThreadEvent::MessageChunk { text },
-                Self::Thought => ThreadEvent::ThoughtChunk { text },
-            });
+    fn correction(self, id: String, text: String) -> ThreadEvent {
+        match self {
+            Self::Answer => ThreadEvent::MessageCorrected {
+                id,
+                text,
+                continued: false,
+            },
+            Self::Thought => ThreadEvent::ThoughtCorrected {
+                id,
+                text,
+                continued: false,
+            },
         }
     }
 }

@@ -118,6 +118,9 @@ fn request_build_check(command: ToolCallId) -> ScriptStep {
         details: PermissionDetails {
             kind: ToolKind::Execute,
             subagent: Some(BUILD.into()),
+            target: Some(avcode_events::PermissionTarget::CommandLine {
+                command: "cargo check --locked".into(),
+            }),
             ..PermissionDetails::default()
         },
         allowed: vec![failed_command(

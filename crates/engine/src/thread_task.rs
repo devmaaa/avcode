@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use avcode_events::{
-    PermissionId, PermissionMode, PermissionOutcome, QuestionAnswer, QuestionId, RejectionKind,
-    RequestId, Seq, ThreadEvent, TurnId,
+    ModelChoice, PermissionId, PermissionMode, PermissionOutcome, QuestionAnswer, QuestionId,
+    RejectionKind, RequestId, Seq, ThreadEvent, TurnId,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -65,6 +65,7 @@ pub(crate) enum ThreadAction {
     AnswerPermission {
         id: PermissionId,
         outcome: PermissionOutcome,
+        reviewed_through: Option<Seq>,
     },
     AnswerQuestion {
         id: QuestionId,
@@ -74,6 +75,7 @@ pub(crate) enum ThreadAction {
         after: Option<Seq>,
     },
     SetPermissionMode(PermissionMode),
+    SetModelChoice(ModelChoice),
     Fence(oneshot::Sender<()>),
     Retire,
 }
@@ -195,6 +197,9 @@ impl ThreadTask {
             Some(ThreadAction::CancelDelegated(_) | ThreadAction::WithdrawDelegation(_)) => {}
             Some(ThreadAction::SetPermissionMode(requested)) => {
                 self.mode.set(&mut self.log, requested, None).await?;
+            }
+            Some(ThreadAction::SetModelChoice(choice)) => {
+                self.log.choose_model(choice).await?;
             }
             #[cfg(test)]
             Some(ThreadAction::Cancel) => {

@@ -1,12 +1,14 @@
 //! Owns the delegation capability and status projections returned to callers.
 
 use avcode_events::{
-    DelegationCapabilities, DelegationError, DelegationErrorCode as Code, DelegationId,
-    DelegationState, DelegationStatus, DelegationTarget, Harness, PermissionMode, ThreadId, TurnId,
+    CatalogueKey, DelegationCapabilities, DelegationError, DelegationErrorCode as Code,
+    DelegationId, DelegationSelection, DelegationState, DelegationStatus, DelegationTarget,
+    DriverSpec, Harness, PermissionMode, ThreadId, TurnId,
 };
 use avcode_storage::{DelegationLedger, ThreadRecord};
 
 use crate::delegation::policy::{LIMITS, assignments, capacity, error, is_running};
+use crate::delegation::routes::targets;
 use crate::thread_mode::known;
 
 use super::EngineTask;
@@ -21,11 +23,16 @@ impl EngineTask {
         let empty = DelegationLedger::default();
         let root = root.unwrap_or(&empty);
         let ceiling = known(record.permission_mode);
-        let catalogue = self
-            .config
-            .delegation_catalogue
-            .targets(&record.info.driver);
-        let defaults = catalogue.first().map(|target| target.selection.clone());
+        let parent = &record.info.driver;
+        let routes = &self.config.delegation_routes;
+        let defaults = routes.usable(parent).next().and_then(|route| {
+            let harness = route.selection.harness;
+            let (_, model) = self.delegation_targets(parent, harness);
+            Some(DelegationSelection {
+                harness,
+                model: model?,
+            })
+        });
         let slots = capacity(
             root,
             self.delegation.roots.values(),
@@ -35,12 +42,8 @@ impl EngineTask {
         let targets = [Harness::Codex, Harness::ClaudeCode, Harness::Antigravity]
             .into_iter()
             .filter_map(|harness| {
-                let models: Vec<_> = catalogue
-                    .iter()
-                    .filter(|target| target.selection.harness == harness)
-                    .map(|target| target.selection.model.clone())
-                    .collect();
-                let default_model = models.first()?.clone();
+                let (models, default_model) = self.delegation_targets(parent, harness);
+                let default_model = default_model?;
                 let remaining =
                     capacity(root, self.delegation.roots.values(), cohort, harness).remaining();
                 let permission_modes = PermissionMode::ALL
@@ -75,6 +78,30 @@ impl EngineTask {
                 },
             ),
         }
+    }
+
+    /// The models a parent can delegate to on a harness, and their default:
+    /// the prepared catalogue of that harness, limited to launchable routes.
+    pub(super) fn delegation_targets(
+        &self,
+        parent: &DriverSpec,
+        harness: Harness,
+    ) -> (Vec<String>, Option<String>) {
+        let routes = &self.config.delegation_routes;
+        targets(
+            self.catalogues.get(&CatalogueKey::Prepared { harness }),
+            |model| {
+                routes
+                    .find(
+                        parent,
+                        &DelegationSelection {
+                            harness,
+                            model: model.to_owned(),
+                        },
+                    )
+                    .is_some()
+            },
+        )
     }
 
     pub(super) async fn owned_status(

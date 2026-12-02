@@ -32,6 +32,7 @@ pub struct AcpConfig {
     pub(super) executable: PathBuf,
     pub(super) harness: Harness,
     launch: Option<LaunchGuard>,
+    version: Option<String>,
 }
 
 impl std::fmt::Debug for AcpConfig {
@@ -49,7 +50,21 @@ impl AcpConfig {
             executable: executable.into(),
             harness: ANTIGRAVITY,
             launch: None,
+            version: None,
         }
+    }
+
+    /// Declares the release of this explicitly selected executable. The
+    /// engine then keeps the harness catalogue it reports under that release
+    /// and asks for one when it holds none. Discovery supplies the release
+    /// of a discovered executable.
+    pub fn harness_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    pub(crate) fn declared_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     pub(crate) fn discovered(mut self, launch: LaunchGuard) -> Self {

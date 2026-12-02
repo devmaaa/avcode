@@ -1,7 +1,7 @@
 //! Bounded descriptions of what a Codex request asks the person to authorize.
 
-use avcode_events::ToolCallContent;
-use serde_json::{Value, json};
+use avcode_events::{ToolCallContent, UsageLimits, UsageWindow};
+use serde_json::Value;
 
 use super::{field, identity};
 
@@ -28,6 +28,31 @@ pub(super) fn command_has_scope(params: &Value) -> bool {
     ]
     .iter()
     .any(|key| !params[*key].is_null())
+}
+
+/// Preserve the exact executable input and scope alongside the display summary.
+pub(super) fn approval_input(params: &Value) -> Option<String> {
+    let input: std::collections::BTreeMap<_, _> = [
+        "command",
+        "cwd",
+        "environmentId",
+        "networkApprovalContext",
+        "additionalPermissions",
+        "permissions",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        params
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| (key, value))
+    })
+    .collect();
+    if input.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&input).ok()
+    }
 }
 
 pub(super) fn permission_scope(params: &Value) -> Vec<ToolCallContent> {
@@ -219,29 +244,24 @@ pub(super) fn dynamic_result(items: &Value) -> Vec<ToolCallContent> {
         .collect()
 }
 
-pub(super) fn limit_windows(limits: &Value) -> Value {
-    let windows: serde_json::Map<String, Value> = ["primary", "secondary"]
-        .into_iter()
-        .filter_map(|key| {
-            let window = &limits[key];
-            let used = window["usedPercent"]
-                .as_f64()
-                .filter(|percent| (0.0..=100.0).contains(percent))?;
-            Some((
-                key.to_owned(),
-                json!({
-                    "usedPercent": used,
-                    "windowDurationMins": window["windowDurationMins"].as_u64(),
-                    "resetsAt": window["resetsAt"].as_u64(),
-                }),
-            ))
-        })
-        .collect();
-    if windows.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(windows)
+pub(super) fn limit_windows(limits: &Value) -> UsageLimits {
+    UsageLimits {
+        primary: window(&limits["primary"]),
+        secondary: window(&limits["secondary"]),
     }
+}
+
+fn window(value: &Value) -> Option<UsageWindow> {
+    let window = UsageWindow {
+        used_percent: value["usedPercent"]
+            .as_f64()
+            .filter(|used| (0.0..=100.0).contains(used)),
+        window_minutes: value["windowDurationMins"].as_u64(),
+        reset_at_ms: value["resetsAt"]
+            .as_u64()
+            .and_then(|seconds| seconds.checked_mul(1_000)),
+    };
+    (window != UsageWindow::default()).then_some(window)
 }
 
 pub(super) fn command_actions(actions: &Value) -> Vec<ToolCallContent> {

@@ -146,6 +146,7 @@ fn append_turn(store: &mut Store, thread: &ThreadId, stop: Option<StopReason>) {
                     seq: Seq(2),
                     time_ms: 3,
                     event: ThreadEvent::TurnEnd {
+                        failure: None,
                         stop_origin: None,
                         reason,
                         detail: None,

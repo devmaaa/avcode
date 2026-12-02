@@ -3,7 +3,8 @@
 use avcode_events::{PermissionTarget, ToolCallId};
 
 const COMMAND_BYTES: usize = 512;
-const PATH_BYTES: usize = 1024;
+const PATH_BYTES: usize = 4096;
+const TOOL_REFERENCE_BYTES: usize = 1024;
 const HOST_BYTES: usize = 253;
 
 pub(crate) fn command(value: &str) -> Option<PermissionTarget> {
@@ -40,7 +41,7 @@ pub(crate) fn path(value: &str) -> Option<PermissionTarget> {
 }
 
 pub(crate) fn diff(tool_call: &ToolCallId) -> Option<PermissionTarget> {
-    bounded(&tool_call.0, PATH_BYTES)?;
+    bounded(&tool_call.0, TOOL_REFERENCE_BYTES)?;
     Some(PermissionTarget::Diff {
         tool_call: tool_call.clone(),
     })

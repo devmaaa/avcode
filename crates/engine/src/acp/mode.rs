@@ -153,8 +153,47 @@ impl Offer {
         names.select(requested, &self.available)
     }
 
-    pub(super) fn has_modes(&self) -> bool {
-        !self.available.is_empty()
+    pub(super) fn is_verified(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|value| self.available.contains(value))
+    }
+
+    pub(super) fn agrees_with(&self, other: &Self) -> bool {
+        self.is_verified() && other.is_verified() && self.current == other.current
+    }
+
+    pub(super) fn verify_before_prompt(
+        &mut self,
+        names: Names,
+        held: PermissionMode,
+        update: &Value,
+    ) -> Result<(), Error> {
+        let id = if update["sessionUpdate"] == "current_mode_update" {
+            Some(
+                update["currentModeId"]
+                    .as_str()
+                    .ok_or(Error::ModeMismatch)?,
+            )
+        } else if config_option(update).is_some() {
+            self.apply_configuration(update)?;
+            if !self.is_verified() {
+                return Err(Error::ModeMismatch);
+            }
+            self.current.as_deref()
+        } else if update["configOptions"].is_array() && self.config.is_some() {
+            return Err(Error::ModeMismatch);
+        } else {
+            None
+        };
+        if let Some(id) = id
+            && names
+                .announced(id)
+                .is_none_or(|mode| mode > held.max(PermissionMode::Ask))
+        {
+            return Err(Error::ModeMismatch);
+        }
+        Ok(())
     }
 
     pub(super) fn apply_configuration(&mut self, update: &Value) -> Result<bool, Error> {
@@ -199,7 +238,9 @@ impl Offer {
                 }
             })
             .await?;
-        self.confirm(names, target, &result, &observation)
+        let confirmed = self.confirm(names, target, &result, &observation)?;
+        inbox.remember_configuration_reply(session, &result);
+        Ok(confirmed)
     }
 
     pub(super) async fn change(

@@ -18,6 +18,7 @@ async fn a_failed_start_save_rejects_the_original_request_as_storage() {
     let (engine, mut events) =
         start(EngineConfig::default().log_store(Arc::new(UnwritableLog))).unwrap();
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(7),
         driver: scripted(MARKDOWN_TOUR),

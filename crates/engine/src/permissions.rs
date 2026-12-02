@@ -4,7 +4,7 @@ mod grants;
 
 use avcode_events::{
     PermissionId, PermissionMode, PermissionOption, PermissionOptionKind, PermissionOutcome,
-    PermissionResolver, RejectionKind, ThreadEvent, ToolKind,
+    PermissionResolver, RejectionKind, Seq, ThreadEvent, ToolKind,
 };
 use tokio::sync::oneshot;
 
@@ -113,6 +113,7 @@ impl PendingPermissions {
         log: &mut ThreadLogRecorder,
         id: &PermissionId,
         outcome: PermissionOutcome,
+        reviewed_through: Option<Seq>,
         mode: &mut ThreadMode,
     ) -> Result<(), LogError> {
         let Some(index) = self.0.iter().position(|pending| &pending.id == id) else {
@@ -135,12 +136,23 @@ impl PendingPermissions {
                     .await;
                     return Ok(());
                 };
-                if refuses(&pending.details, mode)
-                    && offered.kind != PermissionOptionKind::RejectOnce
-                {
+                let refusal = matches!(
+                    offered.kind,
+                    PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+                );
+                if !refusal && refuses(&pending.details, mode) {
                     log.reject(
                         RejectionKind::PermissionNotWaiting,
                         "the current permission mode does not allow this option",
+                    )
+                    .await;
+                    return Ok(());
+                }
+                let granting = offered.kind == PermissionOptionKind::AllowAlways;
+                if !refusal && !log.permission_review_current(id, reviewed_through, granting) {
+                    log.reject(
+                        RejectionKind::PermissionReviewChanged,
+                        "the permission request changed after it was reviewed",
                     )
                     .await;
                     return Ok(());
@@ -260,9 +272,101 @@ impl PendingPermission {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use avcode_events::PermissionOptionId;
+    use avcode_events::{
+        DriverSpec, PermissionOptionId, ThreadId, ThreadInfo, ToolCallId, ToolCallUpdate,
+    };
+    use avcode_storage::ThreadRecord;
     use tokio::sync::watch;
+
+    use crate::thread_log::MemoryStore;
+    use crate::thread_store::{StorageConfig, ThreadStore};
+
+    #[tokio::test]
+    async fn both_refusals_work_after_the_reviewed_call_changes() {
+        for kind in [
+            PermissionOptionKind::RejectOnce,
+            PermissionOptionKind::RejectAlways,
+        ] {
+            let (events, _consumer) = crate::event_delivery::channel();
+            let (store, _, _storage) =
+                ThreadStore::start(StorageConfig::Memory(Arc::new(MemoryStore)), events.clone())
+                    .unwrap();
+            let thread = ThreadId::new("t");
+            store
+                .create(
+                    ThreadRecord {
+                        info: ThreadInfo {
+                            id: thread.clone(),
+                            driver: DriverSpec::Unknown,
+                            parent: None,
+                        },
+                        harness_session_id: None,
+                        title: "Test thread".into(),
+                        model: None,
+                        working_directory: None,
+                        permission_mode: PermissionMode::Ask,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                        projection: Default::default(),
+                    },
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut log = ThreadLogRecorder::new(thread, store, None, events);
+            let id = PermissionId::new("p1");
+            let call = ToolCallId::new("call");
+            let option = PermissionOption {
+                id: PermissionOptionId::new("deny"),
+                label: "Deny".into(),
+                kind,
+            };
+            log.record(ThreadEvent::PermissionRequest {
+                tool_call: call.clone(),
+                id: id.clone(),
+                options: vec![option.clone()],
+                target: None,
+                grant: None,
+                subagent: None,
+            })
+            .await
+            .unwrap();
+            let mut update = ToolCallUpdate::new(call);
+            update.title = Some("Changed".into());
+            log.record(ThreadEvent::ToolCallUpdate(update))
+                .await
+                .unwrap();
+            assert!(!log.permission_review_current(&id, None, false));
+            let (sender, mut received) = oneshot::channel();
+            let mut pending = PendingPermissions(vec![PendingPermission {
+                id: id.clone(),
+                options: vec![option.clone()],
+                key: None,
+                reply: sender,
+                details: PermissionDetails::default(),
+            }]);
+            let session = crate::scripted::ScriptedSession::new(crate::Script::new(), 1.);
+            let mut mode = ThreadMode::new(
+                watch::Sender::new(PermissionMode::Ask),
+                Vec::new(),
+                watch::Sender::new(()),
+                crate::thread_folder::ThreadFolder::Scripted,
+                &[],
+                crate::thread_mode::SessionModes::read(&session),
+            );
+            let refusal = PermissionOutcome::Selected { option: option.id };
+            pending
+                .answer(&mut log, &id, refusal.clone(), None, &mut mode)
+                .await
+                .unwrap();
+            assert_eq!(received.try_recv(), Ok(refusal), "{kind:?}");
+            assert!(pending.0.is_empty());
+        }
+    }
 
     #[test]
     fn accept_edits_defers_when_only_a_refusal_is_offered() {

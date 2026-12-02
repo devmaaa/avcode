@@ -14,10 +14,22 @@ use super::{Shape, Translator, block_text, command};
 pub(super) struct ToolState {
     pub(super) permission: PermissionDetails,
     status: Option<ToolStatus>,
+    announced: bool,
     command: command::Output,
 }
 
 impl Translator {
+    pub(in crate::acp) fn decline_tool(&mut self, id: ToolCallId) -> Option<ThreadEvent> {
+        let tool = self.tools.get_mut(&id)?;
+        if tool.status.is_some_and(ToolStatus::is_finished) {
+            return None;
+        }
+        tool.status = Some(ToolStatus::Declined);
+        Some(ThreadEvent::ToolCallUpdate(
+            ToolCallUpdate::new(id).status(ToolStatus::Declined),
+        ))
+    }
+
     pub(super) fn tool_update(&mut self, shape: &mut Shape, value: &Value) -> Option<ThreadEvent> {
         let update = fields(shape, value)?;
         let start = value["sessionUpdate"] == "tool_call";
@@ -31,17 +43,33 @@ impl Translator {
     ) -> Option<(ThreadEvent, ToolCallId, PermissionDetails)> {
         let update = fields(shape, value)?;
         let id = update.id.clone();
-        let event = self.record(update, value, true);
+        let finished = self
+            .tools
+            .get(&id)
+            .is_some_and(|tool| tool.status.is_some_and(ToolStatus::is_finished));
+        if finished {
+            self.tools.remove(&id);
+        }
+        let event = self.record(update, value, value["sessionUpdate"] == "tool_call");
         let mut details = self.tools.get(&id)?.permission.clone();
         details.target = permission_target(value, details.kind);
         Some((event, id, details))
     }
 
     fn record(&mut self, mut update: ToolCallUpdate, value: &Value, start: bool) -> ThreadEvent {
+        let repeated = start
+            && self
+                .tools
+                .get(&update.id)
+                .is_some_and(|tool| tool.announced);
+        if repeated {
+            self.tools.remove(&update.id);
+        }
         let new = !self.tools.contains_key(&update.id);
         let state = self.tools.entry(update.id.clone()).or_default();
-        let details = &mut state.permission;
         let late_start = start && state.status.is_some_and(ToolStatus::is_finished);
+        state.announced |= start;
+        let details = &mut state.permission;
         if let Some(kind) = update.kind {
             details.kind = kind;
         }
@@ -58,10 +86,13 @@ impl Translator {
             // Partial locations or new input without locations cannot establish scope.
             details.paths.clear();
         }
-        if late_start {
+        if late_start && !update.status.is_some_and(ToolStatus::is_finished) {
             update.status = None;
-            update.content = None;
-            update.raw_output = None;
+        }
+        if state.status == Some(ToolStatus::Declined)
+            && update.status != Some(ToolStatus::Completed)
+        {
+            update.status = None;
         }
         command::enrich(
             &mut update,
@@ -80,6 +111,7 @@ impl Translator {
                 locations: update.locations.unwrap_or_default(),
                 raw_input: update.raw_input,
                 raw_output: update.raw_output,
+                payload: update.payload,
             })
         } else {
             ThreadEvent::ToolCallUpdate(update)
@@ -114,11 +146,29 @@ fn fields(shape: &mut Shape, value: &Value) -> Option<ToolCallUpdate> {
             "rawOutput",
         ],
     );
-    let id = shape.parsed(value["toolCallId"].as_str().filter(|id| !id.is_empty()))?;
+    let id = shape.parsed(
+        value["toolCallId"]
+            .as_str()
+            .filter(|id| crate::thread_log::bounded_harness_id(id)),
+    )?;
     let kind = (!value["kind"].is_null()).then(|| tool_kind(shape, &value["kind"]));
+    let locations = shape.list(&value["locations"], location);
+    let mut content = content_parts(shape, &value["content"]);
+    if !value["locations"].is_null()
+        && value["locations"].as_array().map(Vec::len) != locations.as_ref().map(Vec::len)
+    {
+        content
+            .get_or_insert_with(Vec::new)
+            .push(ToolCallContent::Unknown);
+    }
     let status = value["status"]
         .as_str()
-        .filter(|status| matches!(*status, "pending" | "in_progress" | "completed" | "failed"))
+        .filter(|status| {
+            matches!(
+                *status,
+                "pending" | "in_progress" | "completed" | "failed" | "stopped" | "declined"
+            )
+        })
         .and_then(|_| serde_json::from_value(value["status"].clone()).ok());
     shape.drift |= !value["status"].is_null() && status.is_none();
     Some(ToolCallUpdate {
@@ -126,8 +176,8 @@ fn fields(shape: &mut Shape, value: &Value) -> Option<ToolCallUpdate> {
         title: shape.optional_text(&value["title"]),
         kind,
         status,
-        content: shape.list(&value["content"], contents),
-        locations: shape.list(&value["locations"], location),
+        content,
+        locations,
         raw_input: value
             .get("rawInput")
             .filter(|value| !value.is_null())
@@ -136,7 +186,17 @@ fn fields(shape: &mut Shape, value: &Value) -> Option<ToolCallUpdate> {
             .get("rawOutput")
             .filter(|value| !value.is_null())
             .map(Value::to_string),
+        payload: Default::default(),
     })
+}
+
+fn content_parts(shape: &mut Shape, value: &Value) -> Option<Vec<ToolCallContent>> {
+    shape
+        .list(value, |shape, part| {
+            let decoded = contents(shape, part);
+            Some(shape.parsed(decoded).unwrap_or(ToolCallContent::Unknown))
+        })
+        .or_else(|| (!value.is_null()).then(|| vec![ToolCallContent::Unknown]))
 }
 
 fn tool_kind(shape: &mut Shape, value: &Value) -> ToolKind {

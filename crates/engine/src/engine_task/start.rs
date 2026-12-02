@@ -1,8 +1,8 @@
 //! Validates and saves a new thread before opening its first turn.
 
 use avcode_events::{
-    DriverSpec, PermissionMode, PermissionModeCause, RejectionKind, RequestId, Seq, ThreadEvent,
-    ThreadId, ThreadInfo, ThreadLogEntry, TurnId,
+    DriverSpec, ModelChoice, PermissionMode, PermissionModeCause, RejectionKind, RequestId, Seq,
+    ThreadEvent, ThreadId, ThreadInfo, ThreadLogEntry, TurnId,
 };
 use avcode_storage::ThreadRecord;
 
@@ -12,6 +12,7 @@ use crate::thread_recovery::UNTITLED;
 use crate::thread_task::{ThreadAction, ThreadCommand};
 use crate::turn_stop::TurnStop;
 
+use super::catalogues::checked_choice;
 use super::{EngineTask, Rejection};
 
 pub(super) struct ThreadStart {
@@ -21,6 +22,7 @@ pub(super) struct ThreadStart {
     pub(super) working_directory: Option<String>,
     pub(super) permission_mode: PermissionMode,
     pub(super) initial_prompt: Option<String>,
+    pub(super) choice: ModelChoice,
     pub(super) stop: Option<TurnStop>,
 }
 
@@ -33,8 +35,10 @@ impl EngineTask {
             working_directory,
             permission_mode: requested,
             initial_prompt,
+            choice,
             mut stop,
         } = start;
+        let choice = checked_choice(choice)?;
         let inherited_folder = self.parent_folder(parent.as_ref()).await?;
         let working_directory = working_directory.or(inherited_folder);
         let ancestors = self.modes.ancestors(&self.store, parent.clone()).await?;
@@ -69,15 +73,23 @@ impl EngineTask {
                     unsupported(requested),
                 )
             })?;
-        let entries = initial_entries(requested, effective, time_ms, initial_prompt.as_deref());
+        let entries = initial_entries(
+            (requested, effective),
+            &choice,
+            time_ms,
+            initial_prompt.as_deref(),
+        );
         let last = entries.last().map(|entry| entry.seq);
+        let working_directory = record.working_directory.clone();
         self.store
             .create(record, entries, Some(request))
             .await
             .map_err(|error| {
                 Rejection(error.kind, format!("could not save the thread: {error}"))
             })?;
-        let log = ThreadLogRecorder::new(id, self.store.clone(), last, self.events.clone());
+        let log = ThreadLogRecorder::new(id, self.store.clone(), last, self.events.clone())
+            .with_model_choice(choice)
+            .with_working_directory(working_directory);
         let mode = ThreadMode::new(
             self.modes.channel(log.id.clone(), effective),
             ancestors,
@@ -130,27 +142,34 @@ impl EngineTask {
     }
 }
 
+/// The mode entry, the model choice when one was made, and the first message.
 fn initial_entries(
-    requested: PermissionMode,
-    effective: PermissionMode,
+    (requested, effective): (PermissionMode, PermissionMode),
+    choice: &ModelChoice,
     time_ms: u64,
     prompt: Option<&str>,
 ) -> Vec<ThreadLogEntry> {
-    let mut entries = vec![ThreadLogEntry {
-        seq: Seq::FIRST,
-        time_ms,
-        event: ThreadEvent::PermissionModeChanged {
-            requested,
-            effective,
-            cause: PermissionModeCause::Person,
-        },
-    }];
-    if let Some(text) = prompt {
-        entries.push(ThreadLogEntry {
-            seq: Seq::FIRST.next(),
-            time_ms,
-            event: ThreadEvent::UserMessage { text: text.into() },
-        });
-    }
-    entries
+    let mode = ThreadEvent::PermissionModeChanged {
+        requested,
+        effective,
+        cause: PermissionModeCause::Person,
+    };
+    let choice = (!choice.is_harness_default()).then(|| ThreadEvent::ModelChoiceChanged {
+        choice: choice.clone(),
+    });
+    let prompt = prompt.map(|text| ThreadEvent::UserMessage { text: text.into() });
+    let mut seq = Seq::FIRST;
+    [Some(mode), choice, prompt]
+        .into_iter()
+        .flatten()
+        .map(|event| {
+            let entry = ThreadLogEntry {
+                seq,
+                time_ms,
+                event,
+            };
+            seq = seq.next();
+            entry
+        })
+        .collect()
 }

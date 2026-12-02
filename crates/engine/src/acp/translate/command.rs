@@ -8,7 +8,7 @@ const TAIL_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Default)]
 pub(super) struct Output {
-    terminal: Option<String>,
+    terminal: Option<Tail>,
     exit: Option<i64>,
 }
 
@@ -65,7 +65,7 @@ impl Output {
             if let Some(bytes) = bytes {
                 self.terminal = Some(tail(bytes));
             }
-            *content = Some(self.terminal.iter().cloned().map(terminal).collect());
+            *content = Some(self.terminal.iter().flat_map(Tail::content).collect());
         }
         if let (Some(content), Some(exit)) = (content, self.exit) {
             if let Some(ToolCallContent::Terminal { exit_code, .. }) = content
@@ -88,38 +88,60 @@ impl Output {
 
     fn apply_content(&mut self, content: &mut Vec<ToolCallContent>, bytes: Option<&str>) {
         self.terminal = None;
-        for item in content.iter_mut() {
-            if let ToolCallContent::Terminal { output, .. } = item {
-                *output = tail(output);
-                self.terminal = Some(output.clone());
+        let old = std::mem::take(content);
+        for item in old {
+            match item {
+                ToolCallContent::Terminal { output, exit_code } => {
+                    let tail = tail(&output);
+                    content.extend(tail.items(exit_code));
+                    self.terminal = Some(tail);
+                }
+                item => content.push(item),
             }
         }
         if self.terminal.is_none()
             && let Some(bytes) = bytes
         {
-            let output = tail(bytes);
-            self.terminal = Some(output.clone());
+            let tail = tail(bytes);
             content.retain(
                 |item| !matches!(item, ToolCallContent::Text { text } if text == UNAVAILABLE),
             );
-            content.push(terminal(output));
+            content.extend(tail.content());
+            self.terminal = Some(tail);
         }
     }
 }
 
-fn terminal(output: String) -> ToolCallContent {
-    ToolCallContent::Terminal {
-        exit_code: None,
-        output,
+#[derive(Debug)]
+struct Tail {
+    output: String,
+    omitted_bytes: u64,
+}
+
+impl Tail {
+    fn content(&self) -> impl Iterator<Item = ToolCallContent> {
+        self.items(None)
+    }
+
+    fn items(&self, exit_code: Option<i64>) -> impl Iterator<Item = ToolCallContent> {
+        (self.omitted_bytes != 0)
+            .then_some(ToolCallContent::TerminalOmitted {
+                omitted_bytes: self.omitted_bytes,
+            })
+            .into_iter()
+            .chain([ToolCallContent::Terminal {
+                exit_code,
+                output: self.output.clone(),
+            }])
     }
 }
 
-fn tail(output: &str) -> String {
-    if output.len() <= TAIL_BYTES {
-        return output.to_owned();
+fn tail(output: &str) -> Tail {
+    let start = output.ceil_char_boundary(output.len().saturating_sub(TAIL_BYTES));
+    Tail {
+        output: output[start..].to_owned(),
+        omitted_bytes: start as u64,
     }
-    let start = output.ceil_char_boundary(output.len() - TAIL_BYTES);
-    format!("[Earlier output truncated]\n{}", &output[start..])
 }
 
 fn text<'a>(value: &'a Value, fields: &[&str]) -> Option<&'a str> {

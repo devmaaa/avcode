@@ -141,4 +141,5 @@ pub(super) const ENVELOPE_FIELDS: &[&str] = &[
     "patch",
     "model_usage_since_last_result",
     "credential_expires_at",
+    "retracted_message_uuids",
 ];

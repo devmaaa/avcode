@@ -6,6 +6,8 @@
 
 #[path = "handle/management.rs"]
 mod management;
+#[path = "handle/model_choice.rs"]
+mod model_choice;
 #[path = "handle/modes.rs"]
 mod modes;
 #[path = "handle/rejections.rs"]
@@ -52,6 +54,7 @@ async fn start_thread(
     request: u64,
 ) -> (ThreadId, ThreadLogEntry) {
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(request),
         driver: scripted(script),
@@ -161,6 +164,7 @@ async fn a_prompt_yields_events_in_order_with_gap_free_sequence_numbers() {
     let mut expected = vec![ThreadEvent::UserMessage { text: "hi".into() }];
     expected.extend(played.iter().cloned());
     expected.push(ThreadEvent::TurnEnd {
+        failure: None,
         stop_origin: None,
         reason: StopReason::Completed,
         detail: None,
@@ -243,6 +247,7 @@ async fn cancelling_a_turn_ends_it() {
     assert_eq!(
         entries.last().map(|entry| &entry.event),
         Some(&ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Cancelled,
             detail: None,
@@ -353,6 +358,8 @@ async fn a_permission_request_waits_for_its_answer() {
         },
     ];
     let tool = ToolCallId::new("t1");
+    let settle =
+        |status| ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(tool.clone()).status(status));
     let script = Script::new()
         .emit(
             TICK,
@@ -378,6 +385,7 @@ async fn a_permission_request_waits_for_its_answer() {
         }
     };
     let _ = engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: thread.clone(),
         id: id.clone(),
@@ -395,7 +403,9 @@ async fn a_permission_request_waits_for_its_answer() {
                 by: PermissionResolver::Person,
             },
             chunk("edited"),
+            settle(ToolStatus::Unresolved),
             ThreadEvent::TurnEnd {
+                failure: None,
                 stop_origin: None,
                 reason: StopReason::Completed,
                 detail: None,
@@ -429,7 +439,9 @@ async fn a_permission_request_waits_for_its_answer() {
                 outcome: PermissionOutcome::Cancelled,
                 by: PermissionResolver::Person,
             },
+            settle(ToolStatus::Stopped),
             ThreadEvent::TurnEnd {
+                failure: None,
                 stop_origin: None,
                 reason: StopReason::Cancelled,
                 detail: None,
@@ -443,6 +455,7 @@ async fn commands_that_cannot_be_carried_out_are_rejected() {
     let (engine, mut events) = start(EngineConfig::default()).unwrap();
 
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(9),
         driver: scripted("no such script"),
@@ -508,6 +521,7 @@ async fn child_threads_name_their_parent() {
     let (parent, _) = start_thread(&engine, &mut events, MARKDOWN_TOUR, 1).await;
 
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(2),
         driver: scripted(MARKDOWN_TOUR),
@@ -529,6 +543,7 @@ async fn child_threads_name_their_parent() {
     .await;
 
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(3),
         driver: scripted(MARKDOWN_TOUR),
@@ -604,6 +619,7 @@ async fn batches_limit_redraw_work_and_keep_the_turn_in_order() {
 fn events_can_be_awaited_without_a_tokio_runtime() {
     let (engine, mut events) = start(EngineConfig::default()).unwrap();
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(1),
         driver: scripted(MARKDOWN_TOUR),

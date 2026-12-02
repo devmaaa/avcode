@@ -146,6 +146,7 @@ async fn a_child_finishing_without_a_parent_task_saves_its_result_and_defers_the
                 seq: Seq(2),
                 time_ms: 1,
                 event: ThreadEvent::TurnEnd {
+                    failure: None,
                     stop_origin: None,
                     reason: StopReason::Completed,
                     detail: None,
@@ -302,6 +303,7 @@ fn seed(path: &Path, id: &str, claimed: bool) -> ThreadId {
                     seq: Seq(2),
                     time_ms: 1,
                     event: ThreadEvent::TurnEnd {
+                        failure: None,
                         stop_origin: None,
                         reason: StopReason::Completed,
                         detail: None,

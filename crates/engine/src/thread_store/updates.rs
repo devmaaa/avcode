@@ -147,6 +147,23 @@ impl Backend {
         entries: &[ThreadLogEntry],
         live: bool,
     ) {
+        self.publish_committed(
+            id,
+            entries.iter().map(|entry| {
+                #[cfg(test)]
+                PREVIEW_REBUILDS.with(|count| count.set(count.get() + 1));
+                avcode_storage::preview_tool_entry(entry).into_owned()
+            }),
+            live,
+        );
+    }
+
+    pub(super) fn publish_committed(
+        &mut self,
+        id: &ThreadId,
+        entries: impl IntoIterator<Item = ThreadLogEntry>,
+        live: bool,
+    ) {
         for entry in entries {
             if entry.event.opens_turn() {
                 self.stopped_on_save.remove(id);
@@ -154,7 +171,7 @@ impl Backend {
             if live {
                 self.events.publish_from_writer(EngineEvent::Thread {
                     thread: id.clone(),
-                    entry: entry.clone(),
+                    entry,
                 });
             }
         }
@@ -182,7 +199,7 @@ impl Backend {
         id: &ThreadId,
         change: &ThreadChange,
         time_ms: u64,
-    ) -> Result<(), LogError> {
+    ) -> Result<Vec<ThreadId>, LogError> {
         let ids = if matches!(change, ThreadChange::Archive(_)) {
             self.subtree(id)?
         } else {
@@ -198,8 +215,8 @@ impl Backend {
         match &mut self.tables {
             Tables::Disk(store) => retry_locked(|| store.change_thread(id, change, time_ms))?,
             Tables::Memory(memory) => {
-                for id in ids {
-                    let thread = memory.get_mut(&id)?;
+                for id in &ids {
+                    let thread = memory.get_mut(id)?;
                     let title = (
                         thread.record.title.clone(),
                         thread.record.projection.title_is_manual,
@@ -210,13 +227,13 @@ impl Backend {
                     {
                         memory.activity_order += 1;
                         let order = memory.activity_order;
-                        memory.get_mut(&id)?.record.projection.activity_order = order;
+                        memory.get_mut(id)?.record.projection.activity_order = order;
                     }
                 }
             }
         }
         self.publish_changes(Some(before));
-        Ok(())
+        Ok(ids)
     }
 
     pub(super) fn subtree(&self, root: &ThreadId) -> Result<Vec<ThreadId>, LogError> {
@@ -297,4 +314,9 @@ fn capped_mode(record: &ThreadRecord, index: &HashMap<&ThreadId, &ThreadRecord>)
         parent = record.info.parent.as_ref();
     }
     mode
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PREVIEW_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

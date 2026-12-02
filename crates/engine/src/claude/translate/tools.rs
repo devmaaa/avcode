@@ -24,6 +24,7 @@ struct Call {
     finished: bool,
     asked: bool,
     permission_only: bool,
+    declined: bool,
 }
 
 impl ToolCalls {
@@ -39,6 +40,7 @@ impl ToolCalls {
             finished: true,
             asked: true,
             permission_only: false,
+            declined: false,
         });
     }
 
@@ -76,6 +78,9 @@ impl ToolCalls {
         let input = block
             .get("input")
             .filter(|input| input.as_object().is_some_and(|object| !object.is_empty()));
+        self.restart_if(&id, |call| {
+            !call.permission_only || call.finished || call.name != name
+        });
         self.announce(id.clone(), name, input, out);
         if let Some(call) = self.calls.get_mut(&id) {
             call.permission_only = false;
@@ -90,11 +95,20 @@ impl ToolCalls {
     ) -> Option<(ToolCallId, String)> {
         let (id, name) = tool_identity(block, out)?;
         let input = block.get("input").filter(|input| input.is_object());
+        self.restart_if(&id, |call| {
+            call.name != name || (call.finished && input.is_some() && call.input.as_ref() != input)
+        });
         self.announce(id.clone(), name, input, out);
         if let Some(call) = self.calls.get_mut(&id) {
             call.permission_only = false;
         }
         Some((id, name.to_owned()))
+    }
+
+    fn restart_if(&mut self, id: &ToolCallId, replaces: impl FnOnce(&Call) -> bool) {
+        if self.calls.get(id).is_some_and(replaces) {
+            self.calls.remove(id);
+        }
     }
 
     fn announce(
@@ -128,6 +142,7 @@ impl ToolCalls {
                 finished: false,
                 asked: false,
                 permission_only: false,
+                declined: false,
             },
         );
         out.events.push(ThreadEvent::ToolCall(call));
@@ -143,7 +158,7 @@ impl ToolCalls {
         let Some(call) = self.calls.get_mut(id) else {
             return;
         };
-        if call.finished || call.input.as_ref() == Some(input) {
+        if call.input.as_ref() == Some(input) {
             return;
         }
         call.input = Some(input.clone());
@@ -171,6 +186,7 @@ impl ToolCalls {
             .map(ToolCallId::new)
             .or_else(|| self.matching_call(name, input))
             .unwrap_or_else(|| ToolCallId::new(format!("avcode-permission-{request_id}")));
+        self.restart_if(&id, |call| call.finished || call.name != name);
         let existing = self.calls.contains_key(&id);
         self.announce(id.clone(), name, Some(input), out);
         if let Some(call) = self.calls.get_mut(&id) {
@@ -213,22 +229,31 @@ impl ToolCalls {
             .is_some_and(|call| call.asked)
     }
 
-    pub(super) fn finish_permission(&mut self, id: &ToolCallId) -> Option<ThreadEvent> {
+    pub(super) fn finish_permission(
+        &mut self,
+        id: &ToolCallId,
+        status: ToolStatus,
+    ) -> Option<ThreadEvent> {
         let call = self.calls.get_mut(id)?;
         if !call.permission_only {
             return None;
         }
-        finish_unreported(id, call)
+        finish_unreported(id, call, status)
     }
 
-    pub(super) fn finish_unreported(&mut self) -> Vec<ThreadEvent> {
-        let mut updates: Vec<_> = self
-            .calls
-            .iter_mut()
-            .filter_map(|(id, call)| finish_unreported(id, call).map(|event| (&id.0, event)))
-            .collect();
-        updates.sort_by_key(|(id, _)| *id);
-        updates.into_iter().map(|(_, event)| event).collect()
+    pub(super) fn decline(&mut self, id: &ToolCallId) -> Option<ThreadEvent> {
+        let call = self.calls.get_mut(id)?;
+        if call.finished || std::mem::replace(&mut call.declined, true) {
+            return None;
+        }
+        Some(ThreadEvent::ToolCallUpdate(
+            ToolCallUpdate::new(id.clone()).status(ToolStatus::Declined),
+        ))
+    }
+
+    pub(super) fn retract(&mut self, id: &ToolCallId) -> Option<ThreadEvent> {
+        let call = self.calls.get_mut(id)?;
+        finish_unreported(id, call, ToolStatus::Stopped)
     }
 
     fn matching_call(&self, name: &str, input: &Value) -> Option<ToolCallId> {
@@ -272,7 +297,11 @@ impl ToolCalls {
             || kind(&call.name) == ToolKind::Execute
                 && (metadata["interrupted"] == true
                     || tool_output::exit_code(metadata).is_some_and(|code| code != 0));
-        let status = if failed {
+        let status = if call.declined && failed {
+            ToolStatus::Declined
+        } else if metadata["interrupted"] == true {
+            ToolStatus::Stopped
+        } else if failed {
             ToolStatus::Failed
         } else {
             ToolStatus::Completed
@@ -331,23 +360,22 @@ pub(super) fn permission_paths(request: &Value) -> impl Iterator<Item = &str> {
         .filter(|path| !path.trim().is_empty())
 }
 
-fn finish_unreported(id: &ToolCallId, call: &mut Call) -> Option<ThreadEvent> {
+fn finish_unreported(id: &ToolCallId, call: &mut Call, status: ToolStatus) -> Option<ThreadEvent> {
     if call.finished {
         return None;
     }
     call.finished = true;
+    if call.declined {
+        return None;
+    }
     Some(ThreadEvent::ToolCallUpdate(
-        ToolCallUpdate::new(id.clone())
-            .status(ToolStatus::Failed)
-            .content(vec![ToolCallContent::Text {
-                text: "Claude Code did not report a result for this tool.".into(),
-            }]),
+        ToolCallUpdate::new(id.clone()).status(status),
     ))
 }
 
 fn tool_identity<'a>(block: &'a Value, out: &mut Translation) -> Option<(ToolCallId, &'a str)> {
     match (string(block, "id"), string(block, "name")) {
-        (Some(id), Some(name)) if !id.is_empty() && !name.is_empty() => {
+        (Some(id), Some(name)) if crate::thread_log::bounded_harness_id(id) && !name.is_empty() => {
             Some((ToolCallId::new(id), name))
         }
         _ => {

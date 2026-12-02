@@ -81,7 +81,7 @@ async fn start_parent(
     let mut config = EngineConfig::default()
         .log_store(Arc::new(gate))
         .script("parent", parent_script());
-    config.drivers.delegation_catalogue.register(
+    config.drivers.delegation_routes.register(
         Harness::Antigravity,
         "gated".into(),
         "lifecycle-test".into(),
@@ -95,6 +95,7 @@ async fn start_parent(
     let (engine, mut events) = start(config).unwrap();
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(1),
             driver: DriverSpec::Scripted {
                 script: "parent".into(),

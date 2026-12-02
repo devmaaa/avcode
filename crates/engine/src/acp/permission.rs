@@ -6,7 +6,7 @@ use std::task::Poll;
 
 use avcode_events::{
     NativeSubagentItem, PermissionOption, PermissionOptionId, PermissionOptionKind,
-    PermissionOutcome, ThreadEvent,
+    PermissionOutcome, ThreadEvent, ToolCallId,
 };
 use serde_json::Value;
 
@@ -22,8 +22,15 @@ pub(super) struct Pending(Vec<Request>);
 
 struct Request {
     id: Id,
+    tool: ToolCallId,
+    refusal_options: Vec<PermissionOptionId>,
     reply: PermissionReply,
     subagent: Option<String>,
+}
+
+pub(super) struct Answer {
+    pub(super) message: Value,
+    pub(super) declined: Option<(ToolCallId, Option<String>)>,
 }
 
 impl Pending {
@@ -74,20 +81,28 @@ impl Pending {
         }
         let key = id.key();
         let no_options = options.is_empty();
-        let reply = turn.request_permission_with_details(tool, options, Some(key.clone()), details);
+        let refusal_options = options
+            .iter()
+            .filter(|option| option.kind == PermissionOptionKind::RejectOnce)
+            .map(|option| option.id.clone())
+            .collect();
+        let reply =
+            turn.request_permission_with_details(tool.clone(), options, Some(key.clone()), details);
         if no_options {
             turn.withdraw_permission(key);
             return (Some(cancelled(&id)), shape.drift);
         }
         self.0.push(Request {
             id,
+            tool,
+            refusal_options,
             reply,
             subagent: subagent.map(str::to_owned),
         });
         (None, shape.drift)
     }
 
-    pub(super) async fn answer(&mut self) -> Value {
+    pub(super) async fn answer(&mut self) -> Answer {
         let (index, outcome) = poll_fn(|cx| {
             for (index, request) in self.0.iter_mut().enumerate() {
                 if let Poll::Ready(outcome) = Pin::new(&mut request.reply).poll(cx) {
@@ -97,8 +112,14 @@ impl Pending {
             Poll::Pending
         })
         .await;
-        let Request { id, .. } = self.0.swap_remove(index);
-        protocol::permission_answer(&id, &outcome)
+        let request = self.0.swap_remove(index);
+        let declined = matches!(&outcome, PermissionOutcome::Selected { option }
+            if request.refusal_options.contains(option))
+        .then_some((request.tool, request.subagent));
+        Answer {
+            message: protocol::permission_answer(&request.id, &outcome),
+            declined,
+        }
     }
 
     pub(super) fn withdraw(&mut self, turn: &Turn, id: &Id) -> Option<Value> {
@@ -135,24 +156,6 @@ impl Pending {
 
 pub(super) fn cancelled(id: &Id) -> Value {
     protocol::permission_answer(id, &PermissionOutcome::Cancelled)
-}
-
-pub(super) fn native_question(params: &Value) -> Option<String> {
-    let tool = &params["toolCall"];
-    if !tool["toolCallId"].as_str()?.starts_with("interaction_") {
-        return None;
-    }
-    let title = tool["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or("Choose an answer");
-    let mut chars = title.chars();
-    let mut question: String = chars.by_ref().take(512).collect();
-    if chars.next().is_some() {
-        question.push('…');
-    }
-    Some(question)
 }
 
 fn options(choices: &[Value], drift: &mut bool) -> Vec<PermissionOption> {

@@ -14,9 +14,6 @@ impl Exchange<'_> {
         id: Id,
         params: &Value,
     ) -> Result<(), Error> {
-        if self.questions.context(&id).is_some() {
-            return Ok(());
-        }
         let scope = session_id(params)
             .filter(|_| params["requestId"].is_null())
             .filter(|id| *id == self.session || self.subagents.contains(id));
@@ -40,6 +37,40 @@ impl Exchange<'_> {
                 inbox.notice(problem.log());
                 self.turn.emit(problem.notice("Antigravity", subagent));
                 connection.send(questions::negative(&id, "decline")).await
+            }
+        }
+    }
+
+    pub(super) async fn native_choice(
+        &mut self,
+        connection: &Connection,
+        inbox: &mut Inbox,
+        id: Id,
+        params: &Value,
+    ) -> Result<(), Error> {
+        let scope = session_id(params)
+            .filter(|session| *session == self.session || self.subagents.contains(session));
+        let subagent = scope
+            .filter(|scope| *scope != self.session)
+            .map(str::to_owned);
+        let offer = match scope {
+            Some(scope) if self.cancel_at.is_none() && !self.questions.is_full() => {
+                questions::native_choice(params, scope, subagent.clone())
+            }
+            _ => Err(QuestionProblem::OutsideTurn),
+        };
+        match offer {
+            Ok(offer) => {
+                let key = id.key();
+                self.questions.ask(self.turn, id, key, offer);
+                Ok(())
+            }
+            Err(problem) => {
+                inbox.notice(problem.log());
+                self.turn.emit(problem.notice("Antigravity", subagent));
+                connection
+                    .send(super::super::permission::cancelled(&id))
+                    .await
             }
         }
     }

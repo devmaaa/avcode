@@ -47,6 +47,7 @@ impl DriverSession for Overreaching {
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
         Box::pin(async move {
             turn.emit(ThreadEvent::TurnEnd {
+                failure: None,
                 stop_origin: None,
                 reason: StopReason::Completed,
                 detail: None,
@@ -287,6 +288,7 @@ async fn reserved_events_from_a_driver_are_dropped_and_errors_fail_the_turn() {
     assert_eq!(
         next_thread_event(&mut events).await,
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Failed,
             detail: Some("harness exited".into()),

@@ -34,6 +34,10 @@ impl<K, C> Default for QuestionReplies<K, C> {
 }
 
 impl<K: Eq, C> QuestionReplies<K, C> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn is_full(&self) -> bool {
         self.0.len() >= 32
     }

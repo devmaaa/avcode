@@ -12,7 +12,9 @@ impl Translator {
         shape: &mut Shape,
         tool: &Value,
     ) -> Option<Option<ThreadEvent>> {
-        let id = tool["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+        let id = tool["toolCallId"]
+            .as_str()
+            .filter(|id| crate::thread_log::bounded_harness_id(id))?;
         if tool["title"] == "Run update_steps"
             && (tool["kind"].is_null() || tool["kind"] == "other")
             && tool["_meta"]["is_mcp_tool_call"] != true

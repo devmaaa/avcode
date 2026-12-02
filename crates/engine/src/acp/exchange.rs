@@ -7,20 +7,21 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::driver::Turn;
-use crate::question_notice::{QuestionProblem, looks_secret};
+use crate::driver::{Turn, progress::Progress};
 use crate::question_replies::QuestionReplies;
 
+use super::choice::Choices;
 use super::connection::{CONTROL_WAIT, Connection, Inbox, inactive};
 use super::error::Error;
 use super::mode::{Change, Names, Offer};
-use super::permission::{self, Pending};
+use super::permission::Pending;
 use super::protocol::{self, Frame, Id, PROMPT};
 use super::questions;
 use super::translate::native::{Subagents, session_id};
 use super::translate::{Translator, Update};
 
 mod elicitation;
+mod permissions;
 mod receipt;
 
 pub(super) struct Exchange<'a> {
@@ -30,13 +31,15 @@ pub(super) struct Exchange<'a> {
     subagents: &'a mut Subagents,
     permissions: Pending,
     questions: QuestionReplies<Id, questions::Reply>,
-    native_refusal: Option<String>,
     mode_updates: watch::Receiver<PermissionMode>,
     names: Names,
     offer: &'a mut Offer,
+    choices: &'a mut Choices,
+    reporter: Option<&'a crate::catalogue::Reporter>,
     mode_request: Option<(Change, Instant)>,
     cancel_at: Option<Instant>,
     prompt_accepted: bool,
+    progress: Progress,
     usage: Usage,
     last_usage: Usage,
 }
@@ -45,9 +48,10 @@ impl<'a> Exchange<'a> {
     pub(super) fn new(
         session: &'a str,
         names: Names,
-        offer: &'a mut Offer,
+        (offer, choices): (&'a mut Offer, &'a mut Choices),
         subagents: &'a mut Subagents,
         turn: &'a Turn,
+        reporter: Option<&'a crate::catalogue::Reporter>,
     ) -> Self {
         Self {
             session,
@@ -56,13 +60,15 @@ impl<'a> Exchange<'a> {
             subagents,
             permissions: Pending::default(),
             questions: QuestionReplies::default(),
-            native_refusal: None,
             mode_updates: turn.permission_mode_updates(),
             names,
             offer,
+            choices,
+            reporter,
             mode_request: None,
             cancel_at: None,
             prompt_accepted: false,
+            progress: Progress::new(),
             usage: Usage::default(),
             last_usage: Usage::default(),
         }
@@ -75,69 +81,74 @@ impl<'a> Exchange<'a> {
         prompt: &str,
         cancel_grace: Duration,
     ) -> Result<StopReason, Error> {
-        let prompt = connection
-            .request(PROMPT, protocol::prompt(self.session, prompt))
+        let prompt = Self::start_prompt(connection, self.session, prompt).await?;
+        self.progress.received(self.turn);
+        loop {
+            if let Some(reason) = self
+                .read_prompt(connection, inbox, &prompt, cancel_grace)
+                .await?
+            {
+                return self
+                    .finish_prompt(connection, inbox, reason, cancel_grace)
+                    .await;
+            }
+        }
+    }
+
+    async fn read_prompt(
+        &mut self,
+        connection: &mut Connection,
+        inbox: &mut Inbox,
+        prompt: &Id,
+        grace: Duration,
+    ) -> Result<Option<StopReason>, Error> {
+        let quiet_at = self.progress.deadline(
+            self.turn,
+            !self.permissions.is_empty() || !self.questions.is_empty(),
+        );
+        let mode_at = self.mode_request.as_ref().map(|(_, deadline)| *deadline);
+        tokio::select! {
+            biased;
+            () = self.turn.cancelled(), if self.cancel_at.is_none() => {
+                self.cancel(connection, grace).await?;
+            }
+            () = deadline(quiet_at), if self.cancel_at.is_none() => self.progress.stalled(self.turn),
+            () = deadline(self.cancel_at) => return Err(Error::CancelTimeout),
+            () = deadline(mode_at), if self.cancel_at.is_none() => {
+                return Err(Error::TimedOut("permission mode"));
+            }
+            changed = self.mode_updates.changed(), if self.cancel_at.is_none() => {
+                changed.map_err(|_| Error::ReaderStopped)?;
+                self.adjust_mode(connection).await?;
+            }
+            reply = self.permissions.answer(), if !self.permissions.is_empty() => {
+                self.permission_answer(connection, reply).await?;
+            }
+            (id, reply, outcome) = self.questions.next() => {
+                Self::send_question(connection, &id, reply, outcome).await?;
+            }
+            message = inbox.receive(connection) => {
+                return self.message(connection, inbox, prompt, &message?).await;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn start_prompt(
+        connection: &mut Connection,
+        session: &str,
+        prompt: &str,
+    ) -> Result<Id, Error> {
+        connection
+            .request(PROMPT, protocol::prompt(session, prompt))
             .await
+            .map(Id::Number)
             .map_err(|error| {
                 if error.prompt_unsent() {
                     Error::PromptUnsent(Box::new(error))
                 } else {
                     error
                 }
-            })?;
-        let prompt = Id::Number(prompt);
-        loop {
-            let mode_at = self.mode_request.as_ref().map(|(_, deadline)| *deadline);
-            tokio::select! {
-                biased;
-                () = self.turn.cancelled(), if self.cancel_at.is_none() => {
-                    self.cancel(connection, cancel_grace).await?;
-                }
-                () = deadline(self.cancel_at) => return Err(Error::CancelTimeout),
-                () = deadline(mode_at), if self.cancel_at.is_none() => {
-                    return Err(Error::TimedOut("permission mode"));
-                }
-                changed = self.mode_updates.changed(), if self.cancel_at.is_none() => {
-                    if changed.is_err() {
-                        return Err(Error::ReaderStopped);
-                    }
-                    self.adjust_mode(connection).await?;
-                }
-                reply = self.permissions.answer(), if !self.permissions.is_empty() => {
-                    connection.send(reply).await?;
-                }
-                (id, reply, outcome) = self.questions.next() => {
-                    Self::send_question(connection, &id, reply, outcome).await?;
-                }
-                message = inbox.receive(connection) => {
-                    let message = message?;
-                    let reason = self.message(connection, inbox, &prompt, &message).await?;
-                    if let Some(reason) = self.after_frame(connection, inbox, reason, cancel_grace).await? {
-                        return Ok(reason);
-                    }
-                }
-            }
-        }
-    }
-
-    async fn after_frame(
-        &mut self,
-        connection: &mut Connection,
-        inbox: &mut Inbox,
-        reason: Option<StopReason>,
-        grace: Duration,
-    ) -> Result<Option<StopReason>, Error> {
-        if self.native_refusal.is_some() && self.cancel_at.is_none() {
-            self.cancel(connection, grace).await?;
-        }
-        let Some(reason) = reason else {
-            return Ok(None);
-        };
-        let reason = self.finish_prompt(connection, inbox, reason, grace).await?;
-        self.native_refusal
-            .take()
-            .map_or(Ok(Some(reason)), |question| {
-                Err(Error::NativeQuestion(question))
             })
     }
 
@@ -201,6 +212,7 @@ impl<'a> Exchange<'a> {
                         connection.send(reply).await?;
                     }
                 }
+                None if let Some(error) = self.invalid_mode_reply(&message) => return Err(error),
                 None => {
                     if let Some(reply) = protocol::invalid_callback(&message) {
                         connection.send(reply).await?;
@@ -252,23 +264,21 @@ impl<'a> Exchange<'a> {
                 self.mode_response(connection, inbox, &id, result).await?;
             }
             Some(Frame::Request { id, method, params }) => {
+                if self.permissions.contains(&id) || self.questions.context(&id).is_some() {
+                    inbox.notice("ignored a duplicate pending callback id");
+                    return Ok(None);
+                }
                 if method == protocol::ELICITATION {
+                    if session_id(params)
+                        .is_some_and(|id| id == self.session || self.subagents.contains(id))
+                    {
+                        self.progress.received(self.turn);
+                    }
                     self.elicitation(connection, inbox, id, params).await?;
                     return Ok(None);
                 }
-                if let Some(question) = self.native_question(&id, method, params) {
-                    connection.send(permission::cancelled(&id)).await?;
-                    let question = if looks_secret(&question) {
-                        let subagent = session_id(params)
-                            .filter(|session| *session != self.session)
-                            .map(str::to_owned);
-                        self.turn
-                            .emit(QuestionProblem::Secret.notice("Antigravity", subagent));
-                        "a question about a secret".into()
-                    } else {
-                        question
-                    };
-                    self.native_refusal = Some(question);
+                if method == protocol::PERMISSION && questions::is_native_choice(params) {
+                    self.native_choice(connection, inbox, id, params).await?;
                     return Ok(None);
                 }
                 if let Some(reply) = self.request(inbox, id, method, params) {
@@ -286,9 +296,14 @@ impl<'a> Exchange<'a> {
                     && receipt::belongs_to_prompt(&params["update"])
                 {
                     self.acknowledge_prompt();
+                    self.progress.received(self.turn);
                 }
                 self.notification(connection, inbox, method, params).await?;
             }
+            None if protocol::addresses_response(message, prompt) => {
+                return Err(Error::InvalidReply(PROMPT));
+            }
+            None if let Some(error) = self.invalid_mode_reply(message) => return Err(error),
             None => {
                 if let Some(reply) = protocol::invalid_callback(message) {
                     connection.send(reply).await?;
@@ -296,6 +311,12 @@ impl<'a> Exchange<'a> {
             }
         }
         Ok(None)
+    }
+
+    fn invalid_mode_reply(&self, message: &Value) -> Option<Error> {
+        let (change, _) = self.mode_request.as_ref()?;
+        protocol::addresses_response(message, &Id::Number(change.id))
+            .then_some(Error::InvalidReply(change.method))
     }
 
     fn prompt_response(&mut self, inbox: &mut Inbox, result: &Value) -> Result<StopReason, Error> {
@@ -318,50 +339,6 @@ impl<'a> Exchange<'a> {
             inbox.notice("ignored unknown fields or stop reason in the prompt response");
         }
         Ok(reason)
-    }
-
-    fn native_question(&self, id: &Id, method: &str, params: &Value) -> Option<String> {
-        if method == protocol::PERMISSION
-            && self.cancel_at.is_none()
-            && !self.permissions.contains(id)
-            && session_id(params)
-                .is_some_and(|session| session == self.session || self.subagents.contains(session))
-        {
-            permission::native_question(params)
-        } else {
-            None
-        }
-    }
-
-    fn request(
-        &mut self,
-        inbox: &mut Inbox,
-        id: Id,
-        method: &str,
-        params: &Value,
-    ) -> Option<Value> {
-        if method != protocol::PERMISSION {
-            return Some(protocol::method_not_found(&id));
-        }
-        let Some(session) = session_id(params) else {
-            return Some(permission::cancelled(&id));
-        };
-        let translator = if session == self.session {
-            &mut self.translator
-        } else if let Some(translator) = self.subagents.permission_translator(session) {
-            translator
-        } else {
-            return Some(permission::cancelled(&id));
-        };
-        let cancelling = self.cancel_at.is_some();
-        let child = (session != self.session).then_some(session);
-        let (reply, drift) =
-            self.permissions
-                .request(self.turn, translator, id, (params, child), cancelling);
-        if drift || protocol::has_extra(params, &["sessionId", "toolCall", "options"]) {
-            inbox.notice("ignored unknown or invalid permission fields");
-        }
-        reply
     }
 
     async fn notification(
@@ -387,6 +364,9 @@ impl<'a> Exchange<'a> {
                 let activity = self.subagents.update(self.session, params);
                 if activity.drift {
                     inbox.notice("ignored unknown or invalid native subagent fields");
+                }
+                if !activity.events.is_empty() {
+                    self.progress.received(self.turn);
                 }
                 for event in activity.events {
                     self.turn.emit(event);
@@ -440,7 +420,14 @@ impl<'a> Exchange<'a> {
                 if let Some((change, _)) = &mut self.mode_request {
                     change.observe(self.offer, self.names, value)?;
                 }
-                self.offer.apply_configuration(value)?
+                let changed = self.offer.apply_configuration(value)?;
+                if self.choices.update(value) {
+                    self.choices.publish(self.reporter);
+                    for event in self.choices.reports() {
+                        self.turn.emit(event);
+                    }
+                }
+                changed
             }
             _ => false,
         };

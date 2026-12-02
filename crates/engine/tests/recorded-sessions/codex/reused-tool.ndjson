@@ -1,0 +1,4 @@
+# Prepared app-server session with two announcements for the same item.
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn","item":{"type":"commandExecution","id":"same","command":"printf old","status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn","item":{"type":"commandExecution","id":"same","command":"printf old","status":"completed"}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"turn","item":{"type":"commandExecution","id":"same","command":"printf replacement","status":"inProgress"}}}

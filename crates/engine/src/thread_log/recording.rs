@@ -3,7 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use avcode_events::{
-    EngineEvent, RejectionKind, RequestId, Seq, ThreadEvent, ThreadId, ThreadLogEntry,
+    EngineEvent, ModelChoice, PermissionId, RejectionKind, RequestId, Seq, ThreadEvent, ThreadId,
+    ThreadLogEntry,
 };
 use avcode_storage::ThreadRecord;
 
@@ -13,8 +14,12 @@ use crate::thread_recovery::close_interrupted;
 use crate::thread_store::ThreadStore;
 use crate::turn_stop::TurnEndCommit;
 
+#[path = "chunks.rs"]
+mod chunks;
 #[path = "native.rs"]
 mod native;
+#[path = "permission_review.rs"]
+mod permission_review;
 
 pub(crate) struct ThreadLogRecorder {
     pub(crate) id: ThreadId,
@@ -23,6 +28,10 @@ pub(crate) struct ThreadLogRecorder {
     pub(crate) request: Option<RequestId>,
     events: EventSender,
     native: native::Ownership,
+    reviews: permission_review::Reviews,
+    model_choice: ModelChoice,
+    working_directory: Option<String>,
+    reported_model: Option<String>,
 }
 
 impl ThreadLogRecorder {
@@ -39,7 +48,38 @@ impl ThreadLogRecorder {
             request: None,
             events,
             native: native::Ownership::default(),
+            reviews: permission_review::Reviews::default(),
+            model_choice: ModelChoice::default(),
+            working_directory: None,
+            reported_model: None,
         }
+    }
+
+    pub(crate) fn with_model_choice(mut self, choice: ModelChoice) -> Self {
+        self.model_choice = choice;
+        self
+    }
+
+    pub(crate) fn with_working_directory(mut self, working_directory: Option<String>) -> Self {
+        self.working_directory = working_directory;
+        self
+    }
+
+    /// The last model choice in the log, which the next turn runs with.
+    pub(crate) fn model_choice(&self) -> &ModelChoice {
+        &self.model_choice
+    }
+
+    /// Records a different model choice. The same choice again writes nothing.
+    pub(crate) async fn choose_model(&mut self, choice: ModelChoice) -> Result<(), LogError> {
+        if choice != self.model_choice {
+            self.record(ThreadEvent::ModelChoiceChanged {
+                choice: choice.clone(),
+            })
+            .await?;
+            self.model_choice = choice;
+        }
+        Ok(())
     }
 
     /// Opens a saved log on demand and repairs an interrupted turn.
@@ -57,6 +97,9 @@ impl ThreadLogRecorder {
             events,
         );
         log.native = native::Ownership::from_log(&entries);
+        log.model_choice = record.projection.model_choice.clone();
+        log.working_directory.clone_from(&record.working_directory);
+        log.reported_model = last_reported_model(entries.iter().rev()).flatten();
         let repaired = if log.store.is_durable() {
             Vec::new()
         } else {
@@ -69,8 +112,26 @@ impl ThreadLogRecorder {
         self.next_seq
     }
 
-    pub(crate) fn begin_native_turn(&mut self, start: Seq) {
+    pub(crate) fn permission_review_current(
+        &self,
+        id: &PermissionId,
+        reviewed_through: Option<Seq>,
+        granting: bool,
+    ) -> bool {
+        reviewed_through.is_none_or(|seq| seq < self.next_seq)
+            && self.reviews.current(id, reviewed_through, granting)
+    }
+
+    pub(crate) async fn record_turn_context(&mut self, start: Seq) -> Result<(), LogError> {
         self.native.turn = Some(start);
+        if self.working_directory.is_some() || self.reported_model.is_some() {
+            self.record(ThreadEvent::TurnContext {
+                working_directory: self.working_directory.clone(),
+                model: self.reported_model.clone(),
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn begin(&mut self, text: String) -> Result<(), LogError> {
@@ -99,7 +160,7 @@ impl ThreadLogRecorder {
     ) -> Result<(), LogError> {
         let time_ms = now_ms();
         let mut seq = self.next_seq;
-        let entries = events
+        let entries: Vec<_> = events
             .into_iter()
             .map(|event| {
                 let entry = ThreadLogEntry {
@@ -112,8 +173,9 @@ impl ThreadLogRecorder {
             })
             .collect();
         self.store
-            .write_delegation(self.id.clone(), entries, write)
+            .write_delegation(self.id.clone(), entries.clone(), write)
             .await?;
+        self.reviews.observe_entries(&entries);
         self.next_seq = seq;
         Ok(())
     }
@@ -133,24 +195,26 @@ impl ThreadLogRecorder {
     ) -> Result<Vec<ThreadLogEntry>, LogError> {
         let mut seq = self.next_seq;
         let time_ms = now_ms();
-        let entries: Vec<_> = events
+        let mut entries = Vec::with_capacity(events.len());
+        for event in events
             .into_iter()
             .flat_map(|event| self.native.attribute(event))
-            .map(|event| {
-                let event = match avcode_storage::bound_tool_payload(&event) {
-                    std::borrow::Cow::Owned(bounded) => bounded,
-                    std::borrow::Cow::Borrowed(_) => event,
-                };
+        {
+            chunks::split(event, |event| {
                 let entry = ThreadLogEntry {
                     seq,
                     time_ms,
                     event,
                 };
                 seq = seq.next();
-                entry
-            })
-            .collect();
+                entries.push(entry);
+            });
+        }
         self.store.append_batch(&self.id, &entries, live).await?;
+        self.reviews.observe_entries(&entries);
+        if let Some(model) = last_reported_model(entries.iter().rev()) {
+            self.reported_model = model;
+        }
         self.next_seq = seq;
         Ok(entries)
     }
@@ -165,6 +229,7 @@ impl ThreadLogRecorder {
         self.store
             .append_batch(&self.id, std::slice::from_ref(&entry), false)
             .await?;
+        self.reviews.observe(&entry);
         self.next_seq = seq.next();
         Ok(entry)
     }
@@ -182,6 +247,7 @@ impl ThreadLogRecorder {
         };
         self.store.append_end(&self.id, &entry, live, end).await?;
         self.native.turn = None;
+        self.reviews.observe(&entry);
         self.next_seq = self.next_seq.next();
         Ok(entry)
     }
@@ -197,19 +263,17 @@ impl ThreadLogRecorder {
                 .set_harness_session_id(&self.id, id, now_ms())
                 .await;
         }
-        let event = ThreadEvent::HarnessSessionReset;
+        let entry = ThreadLogEntry {
+            seq: self.next_seq,
+            time_ms: now_ms(),
+            event: ThreadEvent::HarnessSessionReset,
+        };
         self.store
-            .replace_harness_session(
-                self.id.clone(),
-                id,
-                ThreadLogEntry {
-                    seq: self.next_seq,
-                    time_ms: now_ms(),
-                    event: event.clone(),
-                },
-            )
+            .replace_harness_session(self.id.clone(), id, entry.clone())
             .await?;
-        drop(self.native.attribute(event));
+        self.reviews.observe(&entry);
+        drop(self.native.attribute(entry.event));
+        self.reported_model = None;
         self.next_seq = self.next_seq.next();
         Ok(())
     }
@@ -289,6 +353,18 @@ impl ThreadLogRecorder {
         // An error means the app has gone; there is nobody left to tell.
         self.events.publish(event).await;
     }
+}
+
+fn last_reported_model<'a>(
+    mut newest: impl Iterator<Item = &'a ThreadLogEntry>,
+) -> Option<Option<String>> {
+    newest.find_map(|entry| match &entry.event {
+        ThreadEvent::ThreadModelReported { model } => {
+            Some((!model.is_empty()).then(|| model.clone()))
+        }
+        ThreadEvent::HarnessSessionReset | ThreadEvent::ModelChoiceChanged { .. } => Some(None),
+        _ => None,
+    })
 }
 
 pub(crate) fn now_ms() -> u64 {

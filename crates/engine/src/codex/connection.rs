@@ -36,6 +36,8 @@ pub(super) struct Connection {
     pub(super) startup: Startup,
     pub(super) late: crate::late_frames::Receiver<Activity>,
     pub(super) retired: super::late::Retired,
+    pub(super) reported: super::choice::Reported,
+    pub(super) choices: super::choice::Applied,
 }
 
 pub(super) type Frames = mpsc::Receiver<Frame>;
@@ -80,6 +82,8 @@ impl Connection {
             startup: Startup::default(),
             late,
             retired: super::late::Retired::default(),
+            reported: super::choice::Reported::default(),
+            choices: super::choice::Applied::default(),
         })
     }
 
@@ -351,7 +355,6 @@ async fn write(input: &Input, value: Value) -> Result<(), ProcessError> {
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
-    use std::sync::Mutex;
 
     use super::*;
 
@@ -379,16 +382,12 @@ mod tests {
 
     #[test]
     fn keeps_bounded_counts_after_individual_notices_stop() {
-        static LOG: Capture = Capture(Mutex::new(Vec::new()));
-        log::set_logger(&LOG).unwrap();
-        log::set_max_level(log::LevelFilter::Debug);
-        {
+        let entries = crate::test_log::capture(|| {
             let mut notices = Notices::default();
             for _ in 0..34 {
                 notices.log("notice budget test");
             }
-        }
-        let entries = LOG.0.lock().unwrap();
+        });
         assert_eq!(
             entries
                 .iter()
@@ -402,26 +401,6 @@ mod tests {
                 .any(|entry| entry.contains("additional protocol notices"))
         );
         assert!(entries.len() <= 14);
-    }
-
-    struct Capture(Mutex<Vec<String>>);
-
-    impl log::Log for Capture {
-        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn log(&self, record: &log::Record<'_>) {
-            let text = record.args().to_string();
-            if text.contains("notice budget test")
-                || (text.contains("additional protocol notices")
-                    && record.target().ends_with("codex::connection"))
-            {
-                self.0.lock().unwrap().push(text);
-            }
-        }
-
-        fn flush(&self) {}
     }
 
     #[test]

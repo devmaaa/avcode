@@ -47,6 +47,7 @@ pub(super) fn is_chunk(event: &ThreadEvent) -> bool {
         event,
         ThreadEvent::MessageChunk { .. }
             | ThreadEvent::ThoughtChunk { .. }
+            | ThreadEvent::ProposedPlanChunk { .. }
             | ThreadEvent::NativeSubagentEntry {
                 item: avcode_events::NativeSubagentItem::MessageChunk { .. }
                     | avcode_events::NativeSubagentItem::ThoughtChunk { .. },

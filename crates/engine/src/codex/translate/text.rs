@@ -14,6 +14,7 @@ pub(super) struct Text {
     reasoning: HashMap<String, Reasoning>,
     reasoning_order: Vec<String>,
     has_thought: bool,
+    last_thought: Option<String>,
 }
 
 #[derive(Default)]
@@ -61,7 +62,7 @@ impl Text {
                 let part = &mut reasoning.first_summary;
                 let starts_part = part.emitted.is_empty();
                 part.emitted.push_str(text);
-                self.thought(text, starts_part)
+                self.thought(id, text, starts_part)
             }
             TextKind::Reasoning => {
                 let index = params["contentIndex"].as_u64().unwrap_or_default();
@@ -77,17 +78,28 @@ impl Text {
 
     pub(super) fn answer(&mut self, id: &str, text: &str, finished: bool) -> Translation {
         let stream = self.answers.entry(id.to_owned()).or_default();
-        let Some(text) = stream.append(text, finished) else {
-            return Translation::notice("ignored a text snapshot that changed the streamed prefix");
+        let Some(suffix) = stream.append(text, finished) else {
+            return Translation::with(ThreadEvent::MessageCorrected {
+                continued: false,
+                id: id.into(),
+                text: text.into(),
+            });
         };
-        if text.is_empty() {
+        if suffix.is_empty() {
             return Translation::default();
+        }
+        let mut result = Translation::default();
+        if self.last_answer.as_deref() != Some(id) {
+            result
+                .events
+                .push(ThreadEvent::MessageItem { id: id.into() });
         }
         let separated = self.last_answer.as_deref().is_some_and(|last| last != id);
         self.last_answer = Some(id.to_owned());
-        Translation::with(ThreadEvent::MessageChunk {
-            text: separated_text(text, separated),
-        })
+        result.events.push(ThreadEvent::MessageChunk {
+            text: separated_text(suffix, separated),
+        });
+        result
     }
 
     pub(super) fn finish_answer(&mut self, id: &str) -> bool {
@@ -102,9 +114,13 @@ impl Text {
         }
         let first = reasoning.first_summary.emitted.is_empty();
         let mut first_suffix = None;
+        let mut correction = None;
         for (index, text) in sections(&item["summary"]) {
             if index == 0 {
                 first_suffix = reasoning.first_summary.append(text, true);
+                if first_suffix.is_none() {
+                    correction = Some(text);
+                }
             } else {
                 reconcile_section(&mut reasoning.summary, index, text);
             }
@@ -115,15 +131,22 @@ impl Text {
         let summary = std::mem::take(&mut reasoning.summary);
         let raw = std::mem::take(&mut reasoning.raw);
         let mut result = Translation::default();
+        if let Some(text) = correction {
+            result.events.push(ThreadEvent::ThoughtCorrected {
+                continued: false,
+                id: id.into(),
+                text: text.into(),
+            });
+        }
         if let Some(text) = first_suffix.filter(|text| !text.is_empty()) {
-            result.append(self.thought(text, first));
+            result.append(self.thought(id, text, first));
         }
         for text in summary
             .values()
             .chain(raw.values())
             .filter(|text| !text.is_empty())
         {
-            result.append(self.thought(text, true));
+            result.append(self.thought(id, text, true));
         }
         result
     }
@@ -143,11 +166,19 @@ impl Text {
         })
     }
 
-    fn thought(&mut self, text: &str, starts_part: bool) -> Translation {
+    fn thought(&mut self, id: &str, text: &str, starts_part: bool) -> Translation {
         let separated = std::mem::replace(&mut self.has_thought, true) && starts_part;
-        Translation::with(ThreadEvent::ThoughtChunk {
+        let mut result = Translation::default();
+        if self.last_thought.as_deref() != Some(id) {
+            self.last_thought = Some(id.into());
+            result
+                .events
+                .push(ThreadEvent::ThoughtItem { id: id.into() });
+        }
+        result.events.push(ThreadEvent::ThoughtChunk {
             text: separated_text(text, separated),
-        })
+        });
+        result
     }
 }
 
@@ -176,9 +207,8 @@ fn separated_text(text: &str, separated: bool) -> String {
 
 fn reconcile_section(parts: &mut BTreeMap<u64, String>, index: u64, text: &str) {
     let part = parts.entry(index).or_default();
-    if let Some(suffix) = text.strip_prefix(part.as_str()) {
-        part.push_str(suffix);
-    }
+    part.clear();
+    part.push_str(text);
 }
 
 fn sections(value: &Value) -> impl Iterator<Item = (u64, &str)> {

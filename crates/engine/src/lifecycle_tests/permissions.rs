@@ -1,6 +1,7 @@
 use avcode_events::{PermissionId, PermissionOptionId, PermissionOutcome};
 
 use super::*;
+use scripted::permission_review::Boundary;
 
 async fn pending(events: &mut EngineEvents) -> PermissionId {
     let event = observe(events, |event| {
@@ -33,6 +34,7 @@ async fn pending(events: &mut EngineEvents) -> PermissionId {
 fn answer(engine: &Engine, thread: &ThreadId, id: PermissionId, request: u64) {
     engine
         .send(Command::AnswerPermission {
+            reviewed_through: None,
             thread: thread.clone(),
             id,
             request: Some(RequestId(request)),
@@ -50,11 +52,26 @@ async fn a_late_tool_title_updates_the_pending_permission_summary() {
     let thread = started(&mut events, 1).await;
     prompt(&engine, &thread, "late tool title", 2);
     let id = pending(&mut events).await;
-    for title in ["Tool call", "Read notes"] {
-        observe(&mut events, |event| matches!(event, EngineEvent::ThreadSummaryChanged { summary } if summary.info.id == thread && summary.pending_permissions.iter().any(|pending| pending.id == id && pending.title == title))).await;
-    }
-    answer(&engine, &thread, id, 3);
+    observe_title(&mut events, &thread, &id, "Tool call").await;
+    let EngineEvent::Thread { entry, .. } = observe(&mut events, |event| matches!(event,
+        EngineEvent::Thread { thread: owner, entry: ThreadLogEntry { event: ThreadEvent::ToolCall(_), .. } }
+            if owner == &thread
+    )).await else { unreachable!() };
+    observe_title(&mut events, &thread, &id, "Read notes").await;
+    answer_review(&engine, &thread, &id, 3, Some(entry.seq), "allow");
     let _ = through_end(&mut events, &thread).await;
+}
+
+async fn observe_title(
+    events: &mut EngineEvents,
+    thread: &ThreadId,
+    id: &PermissionId,
+    title: &str,
+) {
+    observe(events, |event| matches!(event,
+        EngineEvent::ThreadSummaryChanged { summary } if &summary.info.id == thread
+            && summary.pending_permissions.iter().any(|pending| &pending.id == id && pending.title == title)
+    )).await;
 }
 
 #[tokio::test]
@@ -102,4 +119,217 @@ async fn a_failed_turn_settles_a_pending_permission_after_an_unknown_entry() {
         ThreadLogEntry { event: ThreadEvent::PermissionResolved { id: resolved, outcome: PermissionOutcome::Cancelled, .. }, .. },
         ThreadLogEntry { event: ThreadEvent::TurnEnd { reason: StopReason::Failed, .. }, .. },
     ] if resolved == &id));
+}
+
+#[tokio::test]
+async fn permitting_requires_the_recorded_update_to_have_been_reviewed() {
+    for owner in [None, Some("native")] {
+        let config = EngineConfig::default().script("review-race", Boundary::script(owner));
+        let (engine, mut events, thread) = start_review(config, PermissionMode::Ask).await;
+        check_review(&engine, &mut events, &thread, owner.is_none()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_delegated_child_checks_the_sequence_of_its_own_review() {
+    use crate::{Script, ScriptDelegation, ScriptTool};
+    use avcode_events::{Delegate, DelegationCall, Harness};
+
+    let parent = Script::new()
+        .delegation(ScriptDelegation::Submit {
+            bind: "child".into(),
+            tool: ScriptTool::Call(DelegationCall::Delegate(Delegate {
+                client_request_id: "review-race".into(),
+                task: "Review the code".into(),
+                title: None,
+                harness: Some(Harness::Antigravity),
+                model: Some("review-race".into()),
+                permission_mode: Some(PermissionMode::Ask),
+            })),
+        })
+        .delegation(ScriptDelegation::Report {
+            bind: "child".into(),
+        })
+        .on_wake(Script::new());
+    let config = EngineConfig::default()
+        .script("review-race", parent)
+        .delegation_script(Harness::Antigravity, "review-race", Boundary::script(None));
+    let (engine, mut events, parent) = start_review(config, PermissionMode::FullAccess).await;
+    let launch = pending(&mut events).await;
+    answer(&engine, &parent, launch, 10);
+    let EngineEvent::Thread {
+        entry:
+            ThreadLogEntry {
+                event: ThreadEvent::DelegatedThreadLinked(link),
+                ..
+            },
+        ..
+    } = observe(&mut events, |event| {
+        matches!(
+            event,
+            EngineEvent::Thread {
+                entry: ThreadLogEntry {
+                    event: ThreadEvent::DelegatedThreadLinked(_),
+                    ..
+                },
+                ..
+            }
+        )
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    check_review(&engine, &mut events, &link.child, true).await;
+}
+
+async fn start_review(
+    config: EngineConfig,
+    permission_mode: PermissionMode,
+) -> (Engine, EngineEvents, ThreadId) {
+    let (engine, mut events) = start(config).unwrap();
+    engine
+        .send(Command::StartThread {
+            choice: Default::default(),
+            request: RequestId(1),
+            driver: DriverSpec::Scripted {
+                script: "review-race".into(),
+            },
+            parent: None,
+            working_directory: None,
+            permission_mode,
+            initial_prompt: Some("Review".into()),
+        })
+        .unwrap();
+    let thread = started(&mut events, 1).await;
+    (engine, events, thread)
+}
+
+async fn check_review(
+    engine: &Engine,
+    events: &mut EngineEvents,
+    thread: &ThreadId,
+    allow_current: bool,
+) {
+    use avcode_events::{NativeSubagentItem, ToolCallUpdate};
+
+    let id = pending(events).await;
+    let EngineEvent::Thread { entry: update, .. } = observe(events, |event| {
+        matches!(event, EngineEvent::Thread { thread: owner, entry: ThreadLogEntry {
+            event: ThreadEvent::ToolCallUpdate(ToolCallUpdate { raw_input: Some(_), .. })
+                | ThreadEvent::NativeSubagentEntry {
+                    item: NativeSubagentItem::ToolCallUpdate(ToolCallUpdate { raw_input: Some(_), .. }), ..
+                }, ..
+        }, .. } if owner == thread)
+    }).await else { unreachable!() };
+    for (request, review) in [(2, None), (3, Some(Seq(update.seq.0 - 1)))] {
+        answer_review(engine, thread, &id, request, review, "allow");
+        let result = observe(events, |event| {
+            matches!(event, EngineEvent::CommandRejected { request: Some(id), .. } if *id == RequestId(request))
+                || matches!(event, EngineEvent::Thread {
+                    thread: owner, entry: ThreadLogEntry { event: ThreadEvent::PermissionResolved { .. }, .. },
+                } if owner == thread)
+        }).await;
+        assert!(
+            matches!(
+                &result,
+                EngineEvent::CommandRejected {
+                    kind: RejectionKind::PermissionReviewChanged,
+                    ..
+                }
+            ),
+            "unreviewed update must reject Allow: {result:?}"
+        );
+    }
+    let (review, option) = if allow_current {
+        (Some(update.seq), "allow")
+    } else {
+        (None, "reject")
+    };
+    answer_review(engine, thread, &id, 4, review, option);
+    assert!(through_end(events, thread).await.iter().any(|entry| matches!(&entry.event,
+        ThreadEvent::PermissionResolved { outcome: PermissionOutcome::Selected { option: selected }, .. } if selected.0 == option)));
+}
+
+fn answer_review(
+    engine: &Engine,
+    thread: &ThreadId,
+    id: &PermissionId,
+    request: u64,
+    reviewed: Option<Seq>,
+    option: &str,
+) {
+    engine
+        .send(Command::AnswerPermission {
+            thread: thread.clone(),
+            id: id.clone(),
+            request: Some(RequestId(request)),
+            reviewed_through: reviewed,
+            outcome: PermissionOutcome::Selected {
+                option: PermissionOptionId::new(option),
+            },
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn thread_grant_covers_waiting_matches_after_their_count_was_reviewed() {
+    use avcode_events::PermissionResolver;
+
+    let config = EngineConfig::default().script("review-race", Boundary::grant_script());
+    let (engine, mut events, thread) = start_review(config, PermissionMode::Ask).await;
+    let id = pending(&mut events).await;
+    let EngineEvent::Thread { entry, .. } = observe(&mut events, |event| {
+        matches!(
+            event,
+            EngineEvent::Thread {
+                entry: ThreadLogEntry {
+                    event: ThreadEvent::PermissionRequest { .. },
+                    ..
+                },
+                ..
+            }
+        )
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    answer_review(&engine, &thread, &id, 2, None, "always");
+    let result = observe(&mut events, |event| {
+        matches!(
+            event,
+            EngineEvent::CommandRejected {
+                request: Some(RequestId(2)),
+                ..
+            } | EngineEvent::Thread {
+                entry: ThreadLogEntry {
+                    event: ThreadEvent::PermissionResolved { .. },
+                    ..
+                },
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(matches!(
+        result,
+        EngineEvent::CommandRejected {
+            kind: RejectionKind::PermissionReviewChanged,
+            ..
+        }
+    ));
+    answer_review(&engine, &thread, &id, 3, Some(entry.seq), "always");
+    let entries = through_end(&mut events, &thread).await;
+    let answers: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            ThreadEvent::PermissionResolved { by, .. } => Some(*by),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [PermissionResolver::Person, PermissionResolver::Grant]
+    );
 }

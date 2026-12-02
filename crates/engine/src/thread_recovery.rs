@@ -5,6 +5,7 @@ use avcode_events::{
     PermissionResolver, QuestionId, QuestionOutcome, Seq, StopReason, ThreadEvent, ThreadLogEntry,
 };
 
+use crate::tool_settlement::OpenTools;
 pub(crate) use avcode_storage::UNTITLED;
 
 /// Resolves unanswered requests and closes the open turn, in log order.
@@ -18,7 +19,9 @@ pub(crate) fn close_interrupted(entries: &[ThreadLogEntry]) -> Vec<ThreadEvent> 
         return Vec::new();
     }
     let mut pending = Vec::new();
+    let mut tools = OpenTools::default();
     for entry in &entries[boundary + 1..] {
+        tools.observe(&entry.event);
         match &entry.event {
             ThreadEvent::PermissionRequest { id, .. } => {
                 pending.push(interrupt_permission(id.clone()));
@@ -35,6 +38,7 @@ pub(crate) fn close_interrupted(entries: &[ThreadLogEntry]) -> Vec<ThreadEvent> 
             _ => {}
         }
     }
+    pending.extend(tools.settle(StopReason::Interrupted));
     pending.push(interrupted_end());
     pending
 }
@@ -42,6 +46,7 @@ pub(crate) fn close_interrupted(entries: &[ThreadLogEntry]) -> Vec<ThreadEvent> 
 pub(crate) fn interrupted_entries(
     permissions: Vec<PendingPermissionSummary>,
     questions: Vec<PendingQuestionSummary>,
+    open: &[ThreadLogEntry],
     last: Option<Seq>,
     time_ms: u64,
 ) -> Vec<ThreadLogEntry> {
@@ -56,9 +61,14 @@ pub(crate) fn interrupted_entries(
         )
         .collect();
     pending.sort_unstable_by_key(|(seq, _)| seq.0);
+    let mut tools = OpenTools::default();
+    for entry in open {
+        tools.observe(&entry.event);
+    }
     pending
         .into_iter()
         .map(|(_, event)| event)
+        .chain(tools.settle(StopReason::Interrupted))
         .chain([interrupted_end()])
         .map(|event| {
             let entry = ThreadLogEntry {
@@ -89,6 +99,7 @@ fn interrupt_question(id: QuestionId) -> ThreadEvent {
 
 fn interrupted_end() -> ThreadEvent {
     ThreadEvent::TurnEnd {
+        failure: None,
         stop_origin: None,
         reason: StopReason::Interrupted,
         detail: Some("The previous turn was interrupted before it could finish.".into()),

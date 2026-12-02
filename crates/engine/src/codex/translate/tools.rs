@@ -23,12 +23,13 @@ const MAX_GRANT_COMMAND_BYTES: usize = 4096;
 #[derive(Default)]
 pub(super) struct Tools {
     announced: HashSet<ToolCallId>,
+    started: HashSet<ToolCallId>,
     settled: HashSet<ToolCallId>,
     active: HashMap<ToolCallId, usize>,
     next_order: usize,
     commands: HashMap<ToolCallId, CommandOutput>,
     pending_edits: HashMap<ToolCallId, Vec<String>>,
-    plans: HashMap<ToolCallId, String>,
+    plans: HashSet<ToolCallId>,
     denied: HashMap<ToolCallId, String>,
 }
 
@@ -40,8 +41,8 @@ struct CommandOutput {
 
 impl Tools {
     pub(super) fn item(&mut self, id: ToolCallId, item: &Value, finished: bool) -> Translation {
-        if self.settled.contains(&id) {
-            return Translation::default();
+        if !finished && (!self.started.insert(id.clone()) || self.settled.contains(&id)) {
+            self.restart(&id);
         }
         let Some(mut call) = describe(id.clone(), item) else {
             return Translation::notice("ignored an unrecognized thread item type");
@@ -59,7 +60,7 @@ impl Tools {
             _ => generic_content(item),
         };
         if let Some(reason) = self.denied.get(&id) {
-            call.status = ToolStatus::Failed;
+            call.status = ToolStatus::Declined;
             call.content.push(ToolCallContent::Text {
                 text: reason.clone(),
             });
@@ -79,6 +80,16 @@ impl Tools {
             ThreadEvent::ToolCallUpdate(update(call))
         };
         Translation::with(event)
+    }
+
+    fn restart(&mut self, id: &ToolCallId) {
+        self.announced.remove(id);
+        self.settled.remove(id);
+        self.active.remove(id);
+        self.commands.remove(id);
+        self.pending_edits.remove(id);
+        self.plans.remove(id);
+        self.denied.remove(id);
     }
 
     pub(super) fn output(&mut self, id: ToolCallId, delta: &str) -> Translation {
@@ -122,9 +133,6 @@ impl Tools {
     }
 
     pub(super) fn patch(&mut self, id: ToolCallId, changes: &Value) -> Translation {
-        if self.settled.contains(&id) {
-            return Translation::default();
-        }
         self.track_edits(&id, changes, false);
         let (content, locations) = diffs::changes(changes);
         let mut result = Translation::default();
@@ -138,31 +146,28 @@ impl Tools {
 
     pub(super) fn plan(&mut self, id: ToolCallId, text: &str, finished: bool) -> Translation {
         if self.settled.contains(&id)
-            || (text.is_empty() && (!finished || !self.plans.contains_key(&id)))
+            || (text.is_empty() && (!finished || !self.plans.contains(&id)))
         {
             return Translation::default();
         }
         let mut result = Translation::default();
         self.ensure(&id, "Proposed plan", ToolKind::Think, &mut result);
-        let draft = self.plans.entry(id.clone()).or_default();
-        if finished && !text.is_empty() {
-            draft.clear();
-        }
-        const DRAFT_BYTES: usize = 16 * 1024;
-        let available = DRAFT_BYTES.saturating_sub(draft.len()).min(text.len());
-        draft.push_str(&text[..text.floor_char_boundary(available)]);
-        let mut update = ToolCallUpdate::new(id.clone()).content(vec![ToolCallContent::Text {
-            text: draft.clone(),
-        }]);
         if finished {
-            update.status = Some(ToolStatus::Completed);
+            let mut update = ToolCallUpdate::new(id.clone()).status(ToolStatus::Completed);
+            if !text.is_empty() {
+                update.content = Some(vec![ToolCallContent::Text { text: text.into() }]);
+            }
+            result.events.push(ThreadEvent::ToolCallUpdate(update));
             self.active.remove(&id);
             self.plans.remove(&id);
             self.settled.insert(id);
         } else {
-            update.status = Some(ToolStatus::InProgress);
+            self.plans.insert(id.clone());
+            result.events.push(ThreadEvent::ProposedPlanChunk {
+                id,
+                text: text.into(),
+            });
         }
-        result.events.push(ThreadEvent::ToolCallUpdate(update));
         result
     }
 
@@ -185,7 +190,7 @@ impl Tools {
         self.active.remove(&id);
         result.events.push(ThreadEvent::ToolCallUpdate(
             ToolCallUpdate::new(id)
-                .status(ToolStatus::Failed)
+                .status(ToolStatus::Declined)
                 .content(vec![ToolCallContent::Text { text: rationale }]),
         ));
         result
@@ -196,85 +201,11 @@ impl Tools {
         id: &ToolCallId,
         params: &Value,
         kind: &Kind,
-    ) -> (Translation, PermissionDetails) {
+    ) -> Option<(Translation, PermissionDetails)> {
         let mut result = Translation::default();
         let details = match kind {
-            Kind::Command(_) => {
-                let title = identity(params, "command").unwrap_or("Run command");
-                if presentation::command_has_scope(params) {
-                    let mut call = ToolCall::new(id.clone(), title, ToolKind::Execute);
-                    if let Some(host) = identity(&params["networkApprovalContext"], "host") {
-                        call.title = format!(
-                            "{title} · network access to {}",
-                            presentation::bounded(host)
-                        );
-                    }
-                    call.status = ToolStatus::Completed;
-                    call.content = presentation::permission_scope(params);
-                    // The typed target may be only a host: the person must
-                    // still be shown the command that asks for it.
-                    call.raw_input = identity(params, "command")
-                        .map(|command| serde_json::json!({ "command": command }).to_string());
-                    if self.announced.insert(id.clone()) {
-                        result.events.push(ThreadEvent::ToolCall(call));
-                    } else {
-                        let mut update = ToolCallUpdate::new(id.clone())
-                            .status(call.status)
-                            .content(call.content);
-                        update.title = Some(call.title);
-                        update.raw_input = call.raw_input;
-                        result.events.push(ThreadEvent::ToolCallUpdate(update));
-                    }
-                } else {
-                    self.ensure(id, title, ToolKind::Execute, &mut result);
-                }
-                PermissionDetails {
-                    kind: ToolKind::Execute,
-                    grant: command_grant(params),
-                    paths: Vec::new(),
-                    engine_decides: false,
-                    subagent: None,
-                    target: if let Some(host) = identity(&params["networkApprovalContext"], "host")
-                    {
-                        target::host(host)
-                    } else {
-                        identity(params, "command").and_then(target::command)
-                    },
-                }
-            }
-            Kind::FileChange => {
-                if let Some(path) = identity(params, "grantRoot") {
-                    let mut call =
-                        ToolCall::new(id.clone(), "Request access to edit files", ToolKind::Edit);
-                    call.locations = vec![location(path)];
-                    call.content = presentation::permission_scope(params);
-                    call.status = ToolStatus::Completed;
-                    result.events.push(ThreadEvent::ToolCall(call));
-                } else {
-                    self.ensure(id, "Edit files", ToolKind::Edit, &mut result);
-                }
-                // A grantRoot request can cover a broader scope than the patch.
-                let paths = if params["grantRoot"].is_null() {
-                    self.pending_edits.get(id).cloned().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                PermissionDetails {
-                    kind: ToolKind::Edit,
-                    paths,
-                    grant: None,
-                    engine_decides: true,
-                    subagent: None,
-                    target: identity(params, "grantRoot")
-                        .and_then(target::path)
-                        .or_else(|| {
-                            self.pending_edits
-                                .contains_key(id)
-                                .then(|| target::diff(id))
-                                .flatten()
-                        }),
-                }
-            }
+            Kind::Command(_) => self.command_approval(id, params, &mut result),
+            Kind::FileChange => self.file_approval(id, params)?,
             Kind::AdditionalPermissions => {
                 self.ensure(
                     id,
@@ -286,9 +217,9 @@ impl Tools {
                 content.push(ToolCallContent::Text {
                     text: "Allow once continues within the current permission mode.".into(),
                 });
-                result.events.push(ThreadEvent::ToolCallUpdate(
-                    ToolCallUpdate::new(id.clone()).content(content),
-                ));
+                let mut update = ToolCallUpdate::new(id.clone()).content(content);
+                update.raw_input = presentation::approval_input(params);
+                result.events.push(ThreadEvent::ToolCallUpdate(update));
                 PermissionDetails::default()
             }
             Kind::McpElicitation | Kind::McpQuestion(_) => {
@@ -297,7 +228,76 @@ impl Tools {
                 PermissionDetails::default()
             }
         };
-        (result, details)
+        Some((result, details))
+    }
+
+    fn file_approval(&self, id: &ToolCallId, params: &Value) -> Option<PermissionDetails> {
+        let paths = self.pending_edits.get(id)?;
+        // The permission still names the exact patch. The target carries an
+        // additional folder grant, if any, independently of later patch updates.
+        let (paths, target) = if params["grantRoot"].is_null() {
+            (paths.clone(), target::diff(id))
+        } else {
+            let target = target::path(params["grantRoot"].as_str()?)?;
+            (Vec::new(), Some(target))
+        };
+        Some(PermissionDetails {
+            kind: ToolKind::Edit,
+            paths,
+            engine_decides: true,
+            target,
+            ..PermissionDetails::default()
+        })
+    }
+
+    fn command_approval(
+        &mut self,
+        id: &ToolCallId,
+        params: &Value,
+        result: &mut Translation,
+    ) -> PermissionDetails {
+        if self.settled.contains(id) {
+            self.restart(id);
+            self.started.remove(id);
+        }
+        let command = params["command"].as_str();
+        let host = params["networkApprovalContext"]["host"].as_str();
+        let title = command.map_or_else(|| "Run command".into(), presentation::bounded);
+        let mut call = ToolCall::new(id.clone(), title, ToolKind::Execute);
+        call.raw_input = presentation::approval_input(params);
+        let scoped = presentation::command_has_scope(params);
+        if scoped {
+            if let Some(host) = host {
+                call.title = format!(
+                    "{} · network access to {}",
+                    call.title,
+                    presentation::bounded(host)
+                );
+            }
+            call.status = ToolStatus::Completed;
+            call.content = presentation::permission_scope(params);
+        } else {
+            self.track_open(id);
+        }
+        if self.announced.insert(id.clone()) {
+            result.events.push(ThreadEvent::ToolCall(call));
+        } else {
+            let mut update = update(call);
+            if !scoped {
+                update.status = None;
+            }
+            result.events.push(ThreadEvent::ToolCallUpdate(update));
+        }
+        PermissionDetails {
+            kind: ToolKind::Execute,
+            grant: command_grant(params),
+            target: if let Some(host) = host {
+                target::host(host)
+            } else {
+                command.and_then(target::command)
+            },
+            ..PermissionDetails::default()
+        }
     }
 
     fn track_edits(&mut self, id: &ToolCallId, changes: &Value, finished: bool) {
@@ -328,14 +328,14 @@ impl Tools {
         });
     }
 
-    pub(super) fn finish(&mut self) -> Translation {
+    pub(super) fn finish(&mut self, status: ToolStatus) -> Translation {
         let mut active: Vec<_> = self.active.drain().collect();
         active.sort_unstable_by_key(|(_, order)| *order);
         let events = active
             .into_iter()
             .map(|(id, _)| {
                 self.settled.insert(id.clone());
-                ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(id).status(ToolStatus::Failed))
+                ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(id).status(status))
             })
             .collect();
         Translation {
@@ -348,7 +348,7 @@ impl Tools {
 fn describe(id: ToolCallId, item: &Value) -> Option<ToolCall> {
     let (title, kind) = match field(item, "type") {
         "commandExecution" => (
-            identity(item, "command").unwrap_or("Run command"),
+            item["command"].as_str().unwrap_or("Run command"),
             ToolKind::Execute,
         ),
         "fileChange" => ("Edit files", ToolKind::Edit),
@@ -374,18 +374,20 @@ fn describe(id: ToolCallId, item: &Value) -> Option<ToolCall> {
         "sleep" => ("Wait", ToolKind::Other),
         _ => return None,
     };
-    let title =
-        if let Some(server) = identity(item, "server").or_else(|| identity(item, "namespace")) {
-            format!("{server}: {title}")
-        } else {
-            title.to_owned()
-        };
+    let title = if kind == ToolKind::Execute {
+        presentation::bounded(title)
+    } else if let Some(server) = identity(item, "server").or_else(|| identity(item, "namespace")) {
+        format!("{server}: {title}")
+    } else {
+        title.to_owned()
+    };
     let mut call = ToolCall::new(id, title, kind);
     call.locations = locations(item);
-    call.raw_input = if item["type"] == "fileChange" {
-        diffs::raw_patch(&item["changes"])
-    } else {
-        present(item, "arguments").map(Value::to_string)
+    call.raw_input = match field(item, "type") {
+        "fileChange" => diffs::raw_patch(&item["changes"]),
+        "commandExecution" => presentation::approval_input(item)
+            .or_else(|| present(item, "arguments").map(Value::to_string)),
+        _ => present(item, "arguments").map(Value::to_string),
     };
     if !matches!(
         item["type"].as_str(),
@@ -444,7 +446,9 @@ pub(super) fn location(path: &str) -> Location {
 
 fn status(item: &Value, finished: bool) -> ToolStatus {
     match field(item, "status") {
-        "failed" | "declined" | "interrupted" => ToolStatus::Failed,
+        "failed" => ToolStatus::Failed,
+        "declined" => ToolStatus::Declined,
+        "interrupted" => ToolStatus::Stopped,
         "completed" => ToolStatus::Completed,
         "inProgress" => ToolStatus::InProgress,
         _ if item["success"].as_bool() == Some(false) => ToolStatus::Failed,
@@ -457,6 +461,12 @@ impl CommandOutput {
     fn content(&self, exit_code: Option<i64>) -> Vec<ToolCallContent> {
         let mut content = self.actions.clone();
         let output = self.terminal.text();
+        let omitted = self.terminal.omitted_bytes();
+        if omitted > 0 {
+            content.push(ToolCallContent::TerminalOmitted {
+                omitted_bytes: omitted as u64,
+            });
+        }
         if !output.is_empty() || exit_code.is_some() {
             content.push(ToolCallContent::Terminal {
                 exit_code,
@@ -515,8 +525,8 @@ fn command_grant(params: &Value) -> Option<String> {
     {
         return None;
     }
-    let command = identity(params, "command")?;
-    let cwd = identity(params, "cwd")?;
+    let command = params["command"].as_str()?;
+    let cwd = params["cwd"].as_str()?;
     if command.len() > MAX_GRANT_COMMAND_BYTES
         || cwd.len() > MAX_GRANT_COMMAND_BYTES
         || !Path::new(cwd).is_absolute()

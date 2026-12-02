@@ -14,8 +14,8 @@ mod persistence;
 use avcode_events::{
     Command, DriverSpec, EngineEvent, PermissionId, PermissionMode, PermissionModeCause,
     PermissionOption, PermissionOptionId, PermissionOptionKind, PermissionOutcome,
-    PermissionResolver, RequestId, Seq, StopReason, ThreadEvent, ThreadId, ThreadLogEntry,
-    ThreadSummary, ToolCallId,
+    PermissionResolver, ReplayPage, RequestId, Seq, StopReason, ThreadEvent, ThreadId,
+    ThreadLogEntry, ThreadLogPage, ThreadSummary, ToolCallId,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -70,6 +70,7 @@ async fn create(
 ) -> (ThreadId, ThreadLogEntry) {
     let request = RequestId(request);
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request,
         driver: DriverSpec::Scripted {
@@ -142,6 +143,48 @@ async fn replay(
     };
     assert_eq!(&from, thread);
     entries
+}
+
+async fn pages(
+    engine: &Engine,
+    events: &mut EngineEvents,
+    thread: &ThreadId,
+    after: Option<Seq>,
+) -> Vec<ThreadLogEntry> {
+    let mut before = None;
+    let mut entries = Vec::new();
+    loop {
+        engine
+            .send(Command::ReplayThread {
+                thread: thread.clone(),
+                after,
+                request: Some(RequestId(2)),
+                page: Some(ReplayPage { before, limit: 2 }),
+            })
+            .unwrap();
+        let EngineEvent::ThreadReplayPage {
+            thread: from,
+            page:
+                ThreadLogPage {
+                    entries: page,
+                    older_before,
+                    gaps,
+                    ..
+                },
+            ..
+        } = next(events).await
+        else {
+            panic!("expected a replay page");
+        };
+        assert_eq!(&from, thread);
+        assert!(gaps.is_empty());
+        entries.extend(page.into_iter().rev());
+        before = older_before;
+        if before.is_none() {
+            entries.reverse();
+            return entries;
+        }
+    }
 }
 
 async fn live(events: &mut EngineEvents, thread: &ThreadId) -> ThreadLogEntry {
@@ -342,6 +385,7 @@ async fn a_locked_append_stops_the_turn_without_publishing_unsaved_entries() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     let _ = engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: thread.clone(),
         id: id.clone(),
@@ -394,6 +438,7 @@ async fn a_saved_thread_rebuilds_grants_and_resumes_its_effective_mode() {
         } = entry.event
         {
             let _ = engine.send(Command::AnswerPermission {
+                reviewed_through: None,
                 request: None,
                 thread: thread.clone(),
                 id,

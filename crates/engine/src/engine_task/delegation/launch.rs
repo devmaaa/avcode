@@ -2,9 +2,9 @@
 
 use avcode_events::{
     Delegate, DelegationError, DelegationErrorCode as Code, DelegationId, DelegationRequest,
-    DelegationState, DelegationStatus, PermissionModeCause, PermissionOption, PermissionOptionId,
-    PermissionOptionKind, PermissionOutcome, ThreadEvent, ThreadId, ToolCall, ToolCallContent,
-    ToolCallId, ToolCallUpdate, ToolKind, ToolStatus, TurnId,
+    DelegationSelection, DelegationState, DelegationStatus, PermissionModeCause, PermissionOption,
+    PermissionOptionId, PermissionOptionKind, PermissionOutcome, ThreadEvent, ThreadId, ToolCall,
+    ToolCallContent, ToolCallId, ToolCallUpdate, ToolKind, ToolStatus, TurnId,
 };
 use avcode_storage::{DelegationAssignment, DelegationLedger, DelegationReceipt, ThreadRecord};
 use tokio::sync::oneshot;
@@ -110,28 +110,24 @@ impl EngineTask {
         args: &Delegate,
         ledger: &DelegationLedger,
     ) -> Result<DelegationAssignment, DelegationError> {
-        let targets = self
-            .config
-            .delegation_catalogue
-            .targets(&parent.info.driver);
+        let driver = &parent.info.driver;
         let harness = args
             .harness
-            .or_else(|| targets.first().map(|target| target.selection.harness))
-            .ok_or_else(|| error(Code::HarnessUnavailable))?;
-        let mut targets = targets
-            .iter()
-            .filter(|target| target.selection.harness == harness)
-            .peekable();
-        if targets.peek().is_none() {
-            return Err(error(Code::HarnessUnavailable));
-        }
-        let target = targets
-            .find(|target| {
-                args.model
-                    .as_ref()
-                    .is_none_or(|model| target.selection.model == *model)
+            .or_else(|| {
+                self.config
+                    .delegation_routes
+                    .usable(driver)
+                    .next()
+                    .map(|route| route.selection.harness)
             })
-            .ok_or_else(|| error(Code::ModelUnsupported))?;
+            .ok_or_else(|| error(Code::HarnessUnavailable))?;
+        let (models, default_model) = self.delegation_targets(driver, harness);
+        let default_model = default_model.ok_or_else(|| error(Code::HarnessUnavailable))?;
+        let model = args.model.clone().unwrap_or(default_model);
+        if !models.contains(&model) {
+            return Err(error(Code::ModelUnsupported));
+        }
+        let target = DelegationSelection { harness, model };
         let parent_mode = known(parent.permission_mode);
         let requested_mode = args.permission_mode.unwrap_or(parent_mode);
         let effective_mode = requested_mode.min(parent_mode);
@@ -144,7 +140,7 @@ impl EngineTask {
             .filter(|title| !title.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| task_title(&args.task));
-        let selection = target.selection.clone();
+        let selection = target;
         let request = DelegationRequest {
             id: id.clone(),
             turn,

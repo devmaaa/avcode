@@ -19,6 +19,7 @@ use crate::thread_log::LogError;
 use crate::thread_log::recording::ThreadLogRecorder;
 use crate::thread_mode::{ThreadMode, unsupported};
 use crate::thread_task::{ThreadAction, ThreadCommand, record_subtree_stop};
+use crate::tool_settlement::OpenTools;
 use crate::turn_stop::TurnStop;
 
 mod driver_lifetime;
@@ -42,6 +43,7 @@ struct RunningTurn<'a> {
     port: Option<TurnPort>,
     origin: Option<EngineMessageSource>,
     excerpt: AnswerExcerpt,
+    open_tools: OpenTools,
 }
 
 pub(crate) async fn run(
@@ -59,9 +61,12 @@ pub(crate) async fn run(
     };
     let TurnStart { prompt, port } = start;
     let origin = prompt.origin.clone();
-    let driver_turn = Turn::new(output_tx, stop.driver_signal(), mode.updates()).with_wake_receipt(
-        matches!(origin, Some(EngineMessageSource::DelegationResults { .. })),
-    );
+    let driver_turn = Turn::new(output_tx, stop.driver_signal(), mode.updates())
+        .with_wake_receipt(matches!(
+            origin,
+            Some(EngineMessageSource::DelegationResults { .. })
+        ))
+        .with_model_choice(log.model_choice().clone());
     let mut active = RunningTurn {
         log,
         mode,
@@ -72,6 +77,7 @@ pub(crate) async fn run(
         port,
         origin,
         excerpt: AnswerExcerpt::default(),
+        open_tools: OpenTools::default(),
     };
     let exit = {
         let (ended, completion) = oneshot::channel();
@@ -191,10 +197,14 @@ impl RunningTurn<'_> {
                     .ack
                     .send(Err(error(DelegationErrorCode::NoActiveTurn)));
             }
-            ThreadAction::AnswerPermission { id, outcome } => {
+            ThreadAction::AnswerPermission {
+                id,
+                outcome,
+                reviewed_through,
+            } => {
                 self.apply_policy().await?;
                 self.permissions
-                    .answer(self.log, &id, outcome, self.mode)
+                    .answer(self.log, &id, outcome, reviewed_through, self.mode)
                     .await?;
                 self.apply_policy().await?;
             }
@@ -207,6 +217,7 @@ impl RunningTurn<'_> {
                     .set(self.log, requested, Some(&mut self.permissions))
                     .await?;
             }
+            ThreadAction::SetModelChoice(choice) => self.log.choose_model(choice).await?,
             ThreadAction::Fence(done) => {
                 let _ = done.send(());
             }
@@ -271,6 +282,7 @@ impl RunningTurn<'_> {
             TurnOutput::Event(
                 ThreadEvent::UserMessage { .. }
                 | ThreadEvent::EngineMessage { .. }
+                | ThreadEvent::TurnContext { .. }
                 | ThreadEvent::DelegationChanged { .. }
                 | ThreadEvent::DelegationRequested(..)
                 | ThreadEvent::DelegatedThreadLinked(..)
@@ -282,6 +294,7 @@ impl RunningTurn<'_> {
                 | ThreadEvent::QuestionResolved { .. }
                 | ThreadEvent::PermissionModeChanged { .. }
                 | ThreadEvent::PermissionModeWaiting { .. }
+                | ThreadEvent::ModelChoiceChanged { .. }
                 | ThreadEvent::TurnEnd { .. },
             ) => log::warn!(
                 "thread {}: a driver tried to write a reserved thread event",
@@ -298,6 +311,7 @@ impl RunningTurn<'_> {
                 self.capture(&event);
                 self.log.record(event).await?;
             }
+            TurnOutput::NativeToolsContinue(ids) => self.open_tools.keep_native_open(&ids),
             TurnOutput::Delegation(invoke) => {
                 if let Some(port) = &self.port
                     && self.stop.running()
@@ -365,6 +379,7 @@ impl RunningTurn<'_> {
     }
 
     fn capture(&mut self, event: &ThreadEvent) {
+        self.open_tools.observe(event);
         if matches!(
             self.origin,
             Some(EngineMessageSource::DelegatedAssignment { .. })
@@ -386,12 +401,16 @@ impl RunningTurn<'_> {
 
     async fn finish(mut self, exit: TurnExit, retiring: bool) -> Result<(), LogError> {
         self.end_pending().await?;
-        let (mut reason, detail) = match exit {
-            TurnExit::Returned(Ok(reason)) => (reason, None),
-            TurnExit::Returned(Err(error)) => (StopReason::Failed, Some(error.to_string())),
-            TurnExit::UnsupportedMode => {
-                (StopReason::Failed, Some(unsupported(self.mode.effective())))
+        let (mut reason, detail, mut failure) = match exit {
+            TurnExit::Returned(Ok(reason)) => (reason, None, None),
+            TurnExit::Returned(Err(error)) => {
+                (StopReason::Failed, Some(error.to_string()), error.failure)
             }
+            TurnExit::UnsupportedMode => (
+                StopReason::Failed,
+                Some(unsupported(self.mode.effective())),
+                None,
+            ),
             TurnExit::ForcedStop => {
                 log::warn!(
                     "thread {}: the driver did not stop within {:?} of a cancel",
@@ -401,15 +420,21 @@ impl RunningTurn<'_> {
                 (
                     StopReason::Cancelled,
                     Some("the driver did not stop in time and was stopped by the engine".into()),
+                    None,
                 )
             }
         };
         if self.stop.cancelled() {
             reason = StopReason::Cancelled;
+            failure = None;
         }
+        self.log
+            .record_batch(self.open_tools.settle(reason).collect())
+            .await?;
         let end = self.log.next_seq();
         let stop_origin = self.mode.has_parent().then(|| self.stop.origin()).flatten();
         let event = ThreadEvent::TurnEnd {
+            failure,
             stop_origin,
             reason,
             detail,

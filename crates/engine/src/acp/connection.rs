@@ -125,15 +125,16 @@ impl Inbox {
     async fn receive_message(
         &mut self,
         connection: &Connection,
-        mut replay_at: Option<&mut Instant>,
+        replay_at: Option<Instant>,
     ) -> Result<Value, Error> {
         loop {
-            let line = if let Some(at) = replay_at.as_deref_mut() {
-                let line = timeout_at(*at, self.lines.recv())
+            let line = if let Some(at) = replay_at {
+                if Instant::now() >= at {
+                    return Err(Error::TimedOut(protocol::LOAD));
+                }
+                timeout_at(at, self.lines.recv())
                     .await
-                    .map_err(|_| Error::TimedOut(protocol::LOAD))?;
-                *at = Instant::now() + CONTROL_WAIT;
-                line
+                    .map_err(|_| Error::TimedOut(protocol::LOAD))?
             } else {
                 self.lines.recv().await
             }
@@ -170,9 +171,12 @@ impl Inbox {
         params: Value,
         mut observe: impl FnMut(&Value) + Send,
     ) -> Result<Value, Error> {
+        let root = (method == protocol::LOAD)
+            .then(|| params["sessionId"].as_str().map(str::to_owned))
+            .flatten();
         let id = Id::Number(connection.request(method, params).await?);
         self.bytes = 0;
-        let reply = self.control_reply(connection, &id, method, &mut observe);
+        let reply = self.control_reply(connection, &id, (method, root.as_deref()), &mut observe);
         let result = if method == protocol::LOAD {
             // Replay may take a long time, but there must be progress.
             reply.await
@@ -189,12 +193,12 @@ impl Inbox {
         &mut self,
         connection: &Connection,
         expected: &Id,
-        method: &'static str,
+        (method, root): (&'static str, Option<&str>),
         observe: &mut impl FnMut(&Value),
     ) -> Result<Value, Error> {
         let mut replay_at = (method == protocol::LOAD).then(|| Instant::now() + CONTROL_WAIT);
         loop {
-            let message = self.receive_message(connection, replay_at.as_mut()).await?;
+            let message = self.receive_message(connection, replay_at).await?;
             match self.frame(&message) {
                 Some(Frame::Response { id, result }) if id == *expected => {
                     return result
@@ -206,9 +210,52 @@ impl Inbox {
                     params,
                 }) => {
                     observe(params);
+                    if let Some(at) = &mut replay_at
+                        && root.is_some_and(|root| replay_progress(root, params))
+                    {
+                        *at = Instant::now() + CONTROL_WAIT;
+                    }
                     if matches!(method, "session/set_mode" | "session/set_config_option") {
                         self.remember_mode_update(params);
                     }
+                }
+                Some(frame) => {
+                    if let Some(reply) = inactive(frame, self) {
+                        connection.send(reply).await?;
+                    }
+                }
+                None if protocol::addresses_response(&message, expected) => {
+                    return Err(Error::InvalidReply(method));
+                }
+                None => {
+                    if let Some(reply) = protocol::invalid_callback(&message) {
+                        connection.send(reply).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Processes frames already queued at the final pre-prompt boundary.
+    pub(super) async fn ready_updates(&mut self, connection: &Connection) -> Result<(), Error> {
+        for _ in 0..QUEUE {
+            let line = match self.lines.try_recv() {
+                Ok(line) => line,
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(connection.reader_error());
+                }
+            };
+            let Ok(message) = serde_json::from_slice(&line) else {
+                self.notice("discarded pre-prompt stdout that was not JSON");
+                continue;
+            };
+            match self.frame(&message) {
+                Some(Frame::Notification {
+                    method: protocol::UPDATE,
+                    params,
+                }) => {
+                    self.remember_mode_update(params);
                 }
                 Some(frame) => {
                     if let Some(reply) = inactive(frame, self) {
@@ -221,6 +268,21 @@ impl Inbox {
                     }
                 }
             }
+        }
+        // A full inbox can have another frame waiting for room in the
+        // reader task. Running out of drain slots gives no clean boundary.
+        if self.lines.is_closed() {
+            Err(connection.reader_error())
+        } else {
+            Err(Error::ModeUnverified)
+        }
+    }
+
+    pub(super) fn remember_configuration_reply(&mut self, session: &str, result: &Value) {
+        if result["configOptions"].is_array() {
+            let mut update = result.clone();
+            update["sessionUpdate"] = Value::from("config_option_update");
+            self.remember_mode_update(&serde_json::json!({"sessionId":session,"update":update}));
         }
     }
 
@@ -295,6 +357,24 @@ impl Inbox {
             log::debug!("ACP: {description}");
         }
     }
+}
+
+fn replay_progress(root: &str, params: &Value) -> bool {
+    params["sessionId"] == root
+        && matches!(
+            params["update"]["sessionUpdate"].as_str(),
+            Some(
+                "user_message_chunk"
+                    | "agent_message_chunk"
+                    | "agent_thought_chunk"
+                    | "tool_call"
+                    | "tool_call_update"
+                    | "plan"
+                    | "config_option_update"
+                    | "current_mode_update"
+                    | "subagent_update"
+            )
+        )
 }
 
 async fn read(

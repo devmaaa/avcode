@@ -45,6 +45,14 @@ impl Subagents {
             .is_some_and(|agent| agent.announced)
     }
 
+    pub(super) fn unfinished_background(&self) -> Vec<String> {
+        self.agents
+            .iter()
+            .filter(|(_, agent)| agent.background && !agent.work_finished())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub(super) fn unfinished(&self) -> impl Iterator<Item = &str> {
         self.agents
             .iter()

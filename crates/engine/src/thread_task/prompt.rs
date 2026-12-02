@@ -74,7 +74,10 @@ impl ThreadTask {
             self.close_opening(id, StopReason::Cancelled, &stop).await?;
             return Ok(true);
         }
-        self.log.begin_native_turn(id.0);
+        if let Err(error) = self.log.record_turn_context(id.0).await {
+            self.notify_end(id, StopReason::Failed, None);
+            return Err(error);
+        }
         let port = self.port(id);
         if let Some(port) = &port {
             let _ = port
@@ -114,6 +117,7 @@ impl ThreadTask {
         self.log
             .end(
                 ThreadEvent::TurnEnd {
+                    failure: None,
                     stop_origin,
                     reason,
                     detail,

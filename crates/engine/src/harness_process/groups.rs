@@ -14,6 +14,8 @@ use super::{LaunchPlan, ProcessError};
 
 const TERM_GRACE: Duration = Duration::from_millis(120);
 const POLL: Duration = Duration::from_millis(10);
+#[cfg(target_os = "macos")]
+pub(super) const OBSERVATION_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProcessGroups(Arc<Mutex<Registry>>);
@@ -35,6 +37,8 @@ struct Termination {
     deadline: Option<Instant>,
     #[cfg(target_os = "linux")]
     detached: super::detached::Detached,
+    #[cfg(target_os = "macos")]
+    detached: super::macos::Detached,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,6 +159,17 @@ impl Group {
         self.stop_step();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn observe_descendants(&self) {
+        let mut registry = lock(&self.registry.0);
+        if let Some(registration) = registry.groups.get_mut(&self.pid)
+            && Arc::ptr_eq(&registration.token, &self.token)
+            && registration.stop.deadline.is_none()
+        {
+            registration.stop.detached.capture(self.pid);
+        }
+    }
+
     fn stop_step(&self) -> bool {
         let mut registry = lock(&self.registry.0);
         let Some(registration) = registry
@@ -196,11 +211,20 @@ impl Termination {
             }
             live || !self.detached.is_empty()
         };
+        #[cfg(target_os = "macos")]
+        let live = {
+            if self.deadline.is_none() {
+                self.detached.capture_for_stop(pid);
+            }
+            live || !self.detached.is_empty(pid)
+        };
         match self.action(Instant::now(), live) {
             Action::Term => {
                 signal(pid, false);
                 #[cfg(target_os = "linux")]
                 self.detached.signal(rustix::process::Signal::TERM);
+                #[cfg(target_os = "macos")]
+                self.detached.signal(pid, rustix::process::Signal::TERM);
             }
             Action::Wait => {}
             Action::Kill => {
@@ -208,6 +232,11 @@ impl Termination {
                 {
                     self.detached.capture(pid);
                     self.detached.signal(rustix::process::Signal::KILL);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    self.detached.capture_for_stop(pid);
+                    self.detached.signal(pid, rustix::process::Signal::KILL);
                 }
                 signal(pid, true);
                 return true;

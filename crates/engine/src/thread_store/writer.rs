@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use avcode_events::ThreadId;
 use avcode_storage::{StorageError, Store};
 use tokio::sync::mpsc;
 
@@ -17,7 +16,7 @@ use crate::thread_recovery::interrupted_entries;
 
 use super::backend::{Backend, MemoryThreads, Tables};
 use super::opening::{DatabaseOpenError, OwnerLock, lock_database};
-use super::{Append, MAX_APPEND_BATCH, StorageConfig, Work};
+use super::{Append, MAX_APPEND_BATCH, SavedThreads, StorageConfig, Work};
 
 #[derive(Debug)]
 pub(crate) struct StorageThread {
@@ -32,7 +31,7 @@ impl StorageThread {
         sender: mpsc::Sender<Work>,
         inbox: mpsc::Receiver<Work>,
         events: EventSender,
-    ) -> std::io::Result<(Self, Vec<ThreadId>)> {
+    ) -> std::io::Result<(Self, SavedThreads)> {
         let (ready, startup) = std::sync::mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
@@ -81,12 +80,12 @@ impl Drop for StorageThread {
 fn open(
     config: StorageConfig,
     events: EventSender,
-) -> Result<(Backend, Vec<ThreadId>, Option<OwnerLock>), DatabaseOpenError> {
+) -> Result<(Backend, SavedThreads, Option<OwnerLock>), DatabaseOpenError> {
     let path = match config {
         StorageConfig::Disk(path) => path,
         StorageConfig::Memory(logs) => {
             let backend = Backend::new(Tables::Memory(MemoryThreads::new(logs)), events);
-            return Ok((backend, Vec::new(), None));
+            return Ok((backend, SavedThreads::default(), None));
         }
     };
     let (resolved, lock) = lock_database(&path)?;
@@ -95,20 +94,26 @@ fn open(
     Ok((backend, ids, Some(lock)))
 }
 
-fn load(path: &Path, events: EventSender) -> Result<(Backend, Vec<ThreadId>), StorageError> {
+fn load(path: &Path, events: EventSender) -> Result<(Backend, SavedThreads), StorageError> {
     let mut store = retry_locked(|| Store::open(path))?;
     let records = retry_locked(|| store.list_threads())?;
     let mut repairs = Vec::new();
     let mut ids = Vec::with_capacity(records.len());
+    let mut archived = std::collections::HashSet::new();
     for record in records {
         let id = record.info.id;
+        if record.projection.archived {
+            archived.insert(id.clone());
+        }
         if record.projection.has_live_turn() {
             let last = retry_locked(|| store.last_seq(&id))?;
+            let open = retry_locked(|| store.read_after(&id, record.projection.turn_started_seq))?;
             repairs.push((
                 id.clone(),
                 interrupted_entries(
                     record.projection.pending_permissions,
                     record.projection.pending_questions,
+                    &open,
                     last,
                     now_ms(),
                 ),
@@ -121,7 +126,10 @@ fn load(path: &Path, events: EventSender) -> Result<(Backend, Vec<ThreadId>), St
         .flat_map(|(id, entries)| entries.iter().map(move |entry| (id, entry)))
         .collect();
     retry_locked(|| store.append_batch(&batch))?;
-    Ok((Backend::new(Tables::Disk(store), events), ids))
+    Ok((
+        Backend::new(Tables::Disk(store), events),
+        SavedThreads { ids, archived },
+    ))
 }
 
 fn run(mut backend: Backend, mut inbox: mpsc::Receiver<Work>, stopping: &AtomicBool) {
@@ -197,14 +205,20 @@ fn append(backend: &mut Backend, batch: &[Append]) -> Result<(), StorageError> {
         .flat_map(|item| item.entries.iter().map(|entry| (&item.thread, entry)))
         .collect();
     let before = backend.before_append(entries.iter().copied());
-    if let Tables::Disk(store) = &mut backend.tables {
-        retry_locked(|| store.append_batch(&entries))?;
+    let mut previews = match &mut backend.tables {
+        Tables::Disk(store) => retry_locked(|| store.append_batch_with_previews(&entries))?,
+        Tables::Memory(_) => Vec::new(),
     }
+    .into_iter();
     for item in batch {
         if let Some(end) = &item.end {
             end.saved();
         }
-        backend.publish_entries(&item.thread, &item.entries, item.live);
+        let entries = item
+            .entries
+            .iter()
+            .map(|entry| previews.next().flatten().unwrap_or_else(|| entry.clone()));
+        backend.publish_committed(&item.thread, entries, item.live);
     }
     backend.publish_changes(before);
     Ok(())

@@ -10,6 +10,8 @@ mod input;
 mod launch;
 mod leader;
 mod lines;
+#[cfg(target_os = "macos")]
+mod macos;
 mod stderr;
 mod utf8;
 
@@ -51,6 +53,8 @@ pub(crate) struct Reader {
     stderr: Stderr,
     drain: ExitDrain,
     utf8_notices: Utf8Notices,
+    #[cfg(target_os = "macos")]
+    observe_at: Instant,
 }
 
 #[derive(Debug)]
@@ -68,6 +72,7 @@ pub(crate) enum ProcessError {
     Read(io::Error),
     Wait(io::Error),
     LineLimit,
+    SetupBudget,
     Exit {
         status: Option<ExitStatus>,
         stderr: ErrorTail,
@@ -75,6 +80,20 @@ pub(crate) enum ProcessError {
     Encode(io::Error),
     Write(WriteError),
     WriteTimeout,
+}
+
+impl ProcessError {
+    pub(crate) fn launch_failure(&self) -> Option<avcode_events::TurnFailure> {
+        use avcode_events::TurnFailure;
+        match self {
+            Self::Launch(LaunchFailure::DiscoveryRequired | LaunchFailure::ExecutableChanged) => {
+                Some(TurnFailure::DiscoveryStale)
+            }
+            Self::Launch(LaunchFailure::SelectionChanged) => Some(TurnFailure::SelectionChanged),
+            Self::Launch(LaunchFailure::UpdateNeeded) => Some(TurnFailure::UpdateNeeded),
+            _ => None,
+        }
+    }
 }
 
 impl Process {
@@ -128,6 +147,8 @@ impl Process {
             stderr: Stderr::new(stderr),
             drain: ExitDrain::Running,
             utf8_notices: Utf8Notices::default(),
+            #[cfg(target_os = "macos")]
+            observe_at: Instant::now() + groups::OBSERVATION_INTERVAL,
         };
         Ok((
             Self {
@@ -155,14 +176,27 @@ impl Drop for Process {
     }
 }
 
+async fn observe_at_deadline(at: Option<Instant>) {
+    if let Some(at) = at {
+        tokio::time::sleep_until(at).await;
+    }
+}
+
 impl Reader {
     pub(crate) async fn receive(&mut self) -> Result<Vec<u8>, ProcessError> {
         loop {
             if !matches!(self.drain, ExitDrain::Running) {
                 return self.drain_stdout().await;
             }
+            #[cfg(target_os = "macos")]
+            let observe_at = Some(self.observe_at);
+            #[cfg(not(target_os = "macos"))]
+            let observe_at = None;
             tokio::select! {
                 biased;
+                () = observe_at_deadline(observe_at), if observe_at.is_some() => {
+                    self.observe_descendants();
+                }
                 // Check the leader even if a descendant continuously writes.
                 result = leader::wait_for_exit(self.group.pid()) => {
                     result.map_err(ProcessError::Wait)?;
@@ -177,6 +211,14 @@ impl Reader {
                     Err(error) => Err(error),
                 },
             }
+        }
+    }
+
+    fn observe_descendants(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.observe_at = Instant::now() + groups::OBSERVATION_INTERVAL;
+            self.group.observe_descendants();
         }
     }
 

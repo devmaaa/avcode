@@ -3,7 +3,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use avcode_events::{PermissionMode, PermissionOutcome, StopReason, ThreadEvent, ToolCallId};
+use avcode_events::{
+    PermissionMode, PermissionOutcome, StopReason, ThreadEvent, ToolCallId, ToolStatus,
+};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -15,7 +17,10 @@ use super::mode::StartupMode;
 use super::protocol;
 use super::question;
 use super::translate::{Action, History, Permission, Translation, Translator};
-use crate::driver::Turn;
+use crate::driver::{
+    Turn,
+    progress::{self, Progress},
+};
 use crate::question_replies::QuestionReplies;
 
 mod questions;
@@ -38,6 +43,7 @@ pub(super) struct Exchange<'a> {
     notices: usize,
     started: bool,
     mode_change_pending: bool,
+    progress: Progress,
 }
 
 impl<'a> Exchange<'a> {
@@ -65,6 +71,7 @@ impl<'a> Exchange<'a> {
             notices: 0,
             started: false,
             mode_change_pending: false,
+            progress: Progress::new(),
         }
     }
 
@@ -76,7 +83,12 @@ impl<'a> Exchange<'a> {
     pub(super) async fn run(&mut self, prompt: Value, startup: bool) -> Result<StopReason, Error> {
         self.before_prompt(startup).await?;
         self.connection.send_prompt(prompt).await?;
+        self.progress.received(self.turn);
         loop {
+            let quiet_at = self.progress.deadline(
+                self.turn,
+                !self.permissions.is_empty() || !self.questions.is_empty(),
+            );
             tokio::select! {
                 biased;
                 Ok(()) = self.updates.changed() => self.sync_mode(false).await?,
@@ -85,6 +97,7 @@ impl<'a> Exchange<'a> {
                         return Ok(reason);
                     }
                 }
+                () = progress::until(quiet_at) => self.progress.stalled(self.turn),
                 Some(Ok((request, outcome))) = self.replies.join_next() => {
                     self.answer_permission(&request, &outcome).await?;
                 }
@@ -101,9 +114,9 @@ impl<'a> Exchange<'a> {
             Some(Frame::Output(line)) => {
                 if let Some((reason, detail)) = self.output(&line, false).await? {
                     if reason == StopReason::Failed {
-                        return Err(Error::TurnFailed(
-                            detail.unwrap_or_else(|| "Claude Code reported a turn error".into()),
-                        ));
+                        return Err(Error::TurnFailed(detail.unwrap_or_else(|| {
+                            crate::driver::DriverError::new("Claude Code reported a turn error")
+                        })));
                     }
                     return Ok(Some(reason));
                 }
@@ -129,6 +142,13 @@ impl<'a> Exchange<'a> {
             self.connection
                 .send(protocol::permission_answer(request, outcome))
                 .await?;
+            if matches!(outcome, PermissionOutcome::Selected { option } if option.0 == protocol::REJECT)
+                && let Some(event) = self
+                    .translator
+                    .decline_tool(&request.tool_call, request.subagent.as_deref())
+            {
+                self.turn.emit(event);
+            }
         }
         Ok(())
     }
@@ -352,9 +372,13 @@ impl<'a> Exchange<'a> {
         }
     }
 
-    pub(super) fn finish(mut self) -> History {
-        for event in self.translator.finish() {
+    pub(super) fn finish(mut self, reason: StopReason) -> History {
+        for event in self.translator.finish(reason) {
             self.turn.emit(event);
+        }
+        if reason == StopReason::Completed {
+            self.turn
+                .keep_native_tools_open(self.translator.unfinished_background());
         }
         self.translator.into_history()
     }
@@ -363,7 +387,7 @@ impl<'a> Exchange<'a> {
         &mut self,
         line: &[u8],
         cancelling: bool,
-    ) -> Result<Option<(StopReason, Option<String>)>, Error> {
+    ) -> Result<Option<(StopReason, Option<crate::driver::DriverError>)>, Error> {
         self.mark_started();
         let Ok(value) = serde_json::from_slice(line) else {
             self.notice(format_args!("invalid JSON"));
@@ -375,6 +399,10 @@ impl<'a> Exchange<'a> {
             action,
             ..
         } = self.translator.translate(&value);
+        if !events.is_empty() || matches!(action, Some(Action::Permission(_) | Action::Question(_)))
+        {
+            self.progress.received(self.turn);
+        }
         for notice in notices {
             self.notice(format_args!("{notice}"));
         }
@@ -394,7 +422,16 @@ impl<'a> Exchange<'a> {
                     self.connection
                         .send(protocol::deny_permission(&request.request_id))
                         .await?;
-                    self.finish_permission_tool(&request.tool_call, request.subagent.as_deref());
+                    let status = if cancelling {
+                        ToolStatus::Stopped
+                    } else {
+                        ToolStatus::Declined
+                    };
+                    self.finish_permission_tool(
+                        &request.tool_call,
+                        request.subagent.as_deref(),
+                        status,
+                    );
                 } else {
                     self.request_permission(request);
                 }
@@ -442,12 +479,21 @@ impl<'a> Exchange<'a> {
         if let Some(pending) = self.permissions.remove(id) {
             pending.handle.abort();
             self.turn.withdraw_permission(id.to_owned());
-            self.finish_permission_tool(&pending.tool, pending.subagent.as_deref());
+            self.finish_permission_tool(
+                &pending.tool,
+                pending.subagent.as_deref(),
+                ToolStatus::Stopped,
+            );
         }
     }
 
-    fn finish_permission_tool(&mut self, tool: &ToolCallId, subagent: Option<&str>) {
-        if let Some(update) = self.translator.finish_permission(tool, subagent) {
+    fn finish_permission_tool(
+        &mut self,
+        tool: &ToolCallId,
+        subagent: Option<&str>,
+        status: ToolStatus,
+    ) {
+        if let Some(update) = self.translator.finish_permission(tool, subagent, status) {
             self.turn.emit(update);
         }
     }

@@ -240,10 +240,15 @@ fn native_command_output_keeps_a_utf8_tail_when_the_exit_arrives_separately() {
     else {
         panic!("expected a command and its completion");
     };
-    let [ToolCallContent::Terminal { output, .. }] = command.content.as_slice() else {
-        panic!("expected one terminal output");
+    let [
+        ToolCallContent::TerminalOmitted { omitted_bytes },
+        ToolCallContent::Terminal { output, .. },
+    ] = command.content.as_slice()
+    else {
+        panic!("expected a typed omission and a terminal output");
     };
-    assert!(output.starts_with("[Earlier output truncated]\n"));
+    let omitted = ("🦀".repeat(20_000) + "\nFinal line.\n").len() - output.len();
+    assert_eq!(*omitted_bytes, omitted as u64);
     assert!(output.ends_with("\nFinal line.\n"));
     assert!(output.len() < 9_000);
 
@@ -251,6 +256,9 @@ fn native_command_output_keeps_a_utf8_tail_when_the_exit_arrives_separately() {
     assert_eq!(
         update.content.as_deref().unwrap(),
         &[
+            ToolCallContent::TerminalOmitted {
+                omitted_bytes: omitted as u64
+            },
             ToolCallContent::Terminal {
                 exit_code: Some(3),
                 output: output.clone()
@@ -323,4 +331,74 @@ fn terminal_references_get_a_visible_fallback_and_inline_output_stays_readable()
         };
         assert_eq!(call.content, [expected], "{name}");
     }
+}
+
+#[test]
+fn an_unreadable_acp_diff_is_visible_as_unknown_on_the_permission_tool() {
+    // Schema-built ToolCallUpdate with one readable part and one malformed diff.
+    let call = serde_json::json!({
+        "toolCallId":"edit",
+        "kind":"edit",
+        "locations":[{"path":"/project/edit"}],
+        "content":[
+            {"type":"diff","path":"/project/edit","oldText":"old","newText":"new"},
+            {"type":"diff","path":"/project/other","oldText":"old","newText":17}
+        ]
+    });
+    let mut translator = Translator::default();
+    let mut shape = Shape::default();
+    let (event, _, _) = translator.permission_tool(&mut shape, &call).unwrap();
+    let ThreadEvent::ToolCall(tool) = event else {
+        panic!("expected the permission's named tool");
+    };
+    assert!(shape.drift);
+    assert!(
+        matches!(tool.content.as_slice(),
+            [ToolCallContent::Diff(diff), ToolCallContent::Unknown]
+            if diff.path == "/project/edit"
+        ),
+        "permission review must retain the unreadable part's presence"
+    );
+}
+
+#[test]
+fn permission_for_a_reannounced_acp_call_keeps_the_new_diff() {
+    let mut translator = Translator::default();
+    let mut shape = Shape::default();
+    let call = |status, new_text| {
+        serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "reused", "kind": "edit",
+            "status": status, "content": [{
+                "type": "diff", "path": "notes.txt", "oldText": "", "newText": new_text
+            }]
+        })
+    };
+    translator.tool_update(&mut shape, &call("completed", "old"));
+    let (event, _, _) = translator
+        .permission_tool(&mut shape, &call("pending", "replacement"))
+        .unwrap();
+    assert!(matches!(event, ThreadEvent::ToolCall(call)
+        if matches!(&call.content[..], [ToolCallContent::Diff(diff)] if diff.new_text == "replacement")));
+}
+
+#[test]
+fn a_second_announcement_replaces_even_an_unfinished_acp_call() {
+    let mut translator = Translator::default();
+    let mut shape = Shape::default();
+    let first = serde_json::json!({
+        "sessionUpdate": "tool_call", "toolCallId": "reused", "kind": "edit",
+        "status": "in_progress", "locations": [{"path": "old.txt"}]
+    });
+    let second = serde_json::json!({
+        "sessionUpdate": "tool_call", "toolCallId": "reused", "status": "pending",
+        "title": "Read the replacement"
+    });
+    assert!(matches!(
+        translator.tool_update(&mut shape, &first),
+        Some(ThreadEvent::ToolCall(_))
+    ));
+    let (event, _, details) = translator.permission_tool(&mut shape, &second).unwrap();
+    assert!(matches!(event, ThreadEvent::ToolCall(call)
+        if call.title == "Read the replacement" && call.locations.is_empty()));
+    assert!(details.paths.is_empty());
 }

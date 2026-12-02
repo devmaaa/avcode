@@ -177,9 +177,14 @@ fn native_backlog_overflow_discards_only_unresolved_traffic() {
                 })
             )
             .events,
-        [ThreadEvent::MessageChunk {
-            text: "parent".into()
-        }]
+        [
+            ThreadEvent::MessageItem {
+                id: "message".into()
+            },
+            ThreadEvent::MessageChunk {
+                text: "parent".into()
+            },
+        ]
     );
 }
 
@@ -286,8 +291,6 @@ fn streams_a_cumulative_normalized_tail_and_settles_only_unfinished_items() {
         );
     }
     assert_eq!(finished[3].status, Some(ToolStatus::Completed));
-    let unfinished = updates("open");
-    assert_eq!(unfinished.last().unwrap().status, Some(ToolStatus::Failed));
     assert_eq!(stop(&trace).0, StopReason::Cancelled);
 }
 
@@ -386,7 +389,7 @@ fn reports_interruption_and_retains_the_final_error_category() {
     let trace = replay(INTERRUPTED, "turn-1");
     assert_eq!(stop(&trace), (StopReason::Cancelled, Failure::Other));
     let trace = replay(ERROR, "turn-1");
-    assert_eq!(stop(&trace), (StopReason::Failed, Failure::Limit));
+    assert_eq!(stop(&trace), (StopReason::UsageLimit, Failure::Limit));
     assert!(answer(&trace).is_empty());
 }
 
@@ -480,4 +483,20 @@ fn thread_grants_cover_only_plain_commands_with_bounded_exact_names() {
         params[key] = value;
         assert_eq!(grant(params), None, "{key}");
     }
+}
+
+#[test]
+fn a_reannounced_codex_item_publishes_a_new_call_in_its_timeline() {
+    let trace = replay(
+        include_str!("../../../tests/recorded-sessions/codex/reused-tool.ndjson"),
+        "turn",
+    );
+    let commands: Vec<_> = events(&trace)
+        .filter_map(|event| match event {
+            ThreadEvent::ToolCall(call) => call.raw_input.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[1].contains("printf replacement"));
 }

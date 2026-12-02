@@ -3,7 +3,7 @@
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
-use super::{Frame, Mode, ModeReply, Route, send};
+use super::{ControlReply, Frame, Mode, Route, send};
 use crate::claude::correlation::Ownership;
 use crate::claude::mode::StartupMode;
 use crate::claude::task_completion::TaskCompletion;
@@ -14,15 +14,16 @@ const MAX_NOTICES: usize = 10;
 
 pub(super) struct Router {
     input: Input,
-    initialize: Option<oneshot::Sender<bool>>,
+    initialize: Option<oneshot::Sender<Option<Value>>>,
     route: Option<Route>,
-    mode_replies: watch::Sender<Option<ModeReply>>,
+    replies: watch::Sender<Option<ControlReply>>,
     session_id: String,
     pending_session_id: Option<String>,
     notices: usize,
     first_init: bool,
     attached: bool,
     startup_modes: Vec<StartupMode>,
+    startup_bytes: usize,
     late: crate::late_frames::Sender<Value>,
     expected_mode: watch::Receiver<Mode>,
 }
@@ -35,8 +36,8 @@ pub(super) enum RouteStatus {
 impl Router {
     pub(super) fn new(
         input: Input,
-        initialize: oneshot::Sender<bool>,
-        mode_replies: watch::Sender<Option<ModeReply>>,
+        initialize: oneshot::Sender<Option<Value>>,
+        replies: watch::Sender<Option<ControlReply>>,
         session_id: String,
         expected_mode: watch::Receiver<Mode>,
         late: crate::late_frames::Sender<Value>,
@@ -45,13 +46,14 @@ impl Router {
             input,
             initialize: Some(initialize),
             route: None,
-            mode_replies,
+            replies,
             session_id,
             pending_session_id: None,
             notices: 0,
             first_init: true,
             attached: false,
             startup_modes: Vec::new(),
+            startup_bytes: 0,
             late,
             expected_mode,
         }
@@ -69,6 +71,12 @@ impl Router {
     }
 
     pub(super) async fn line(&mut self, line: &[u8]) -> Result<RouteStatus, ProcessError> {
+        if !self.attached {
+            self.startup_bytes += line.len() + 1;
+            if self.startup_bytes > MAX_TURN_BYTES {
+                return Err(ProcessError::SetupBudget);
+            }
+        }
         let value = serde_json::from_slice::<Value>(line).ok();
         let ownership = self.classify(value.as_ref(), line.len() + 1).await;
         if let Some(value) = &value
@@ -124,14 +132,19 @@ impl Router {
                     let mode = StartupMode::reported(reported.as_str().unwrap_or_default());
                     self.startup_modes.push(mode);
                 }
-                let _ = initialize.send(succeeded);
+                let _ = initialize.send(succeeded.then(|| payload.clone()));
             }
-        } else if let Some(id) = id.filter(|id| id.starts_with(protocol::MODE_ID_PREFIX)) {
-            self.mode_replies.send_replace(Some(ModeReply {
+        } else if let Some(id) = id.filter(|id| {
+            id.starts_with(protocol::MODE_ID_PREFIX) || id.starts_with(protocol::CHOICE_ID_PREFIX)
+        }) {
+            self.replies.send_replace(Some(ControlReply {
                 id: id.to_owned(),
                 accepted: succeeded,
                 mode: reported_mode(&response["response"])
                     .map(|mode| mode.as_str().unwrap_or_default().to_owned()),
+                error_code: string(response, "error_code")
+                    .or_else(|| string(&response["response"], "error_code"))
+                    .map(str::to_owned),
             }));
         } else if self
             .route

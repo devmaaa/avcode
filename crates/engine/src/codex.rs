@@ -1,6 +1,8 @@
 //! Codex app-server driver. Each thread owns a process and a saved Codex id.
 
 mod approval;
+mod catalogue;
+mod choice;
 mod connection;
 mod error;
 mod exchange;
@@ -30,6 +32,7 @@ pub struct CodexConfig {
     executable: PathBuf,
     environment: Option<Vec<(OsString, OsString)>>,
     launch: Option<LaunchGuard>,
+    version: Option<String>,
 }
 
 impl std::fmt::Debug for CodexConfig {
@@ -47,7 +50,21 @@ impl CodexConfig {
             executable: executable.into(),
             environment: None,
             launch: None,
+            version: None,
         }
+    }
+
+    /// Declares the release of this explicitly selected executable. The
+    /// engine then keeps the harness catalogue it reports under that release
+    /// and asks for one when it holds none. Discovery supplies the release
+    /// of a discovered executable.
+    pub fn harness_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    pub(crate) fn declared_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     #[cfg(test)]
@@ -70,6 +87,7 @@ pub(crate) struct CodexSession {
     tool_server: Option<crate::tool_server::Registration>,
     harness_session_id: Option<String>,
     interrupt_grace: Duration,
+    reporter: Option<crate::catalogue::Reporter>,
 }
 
 impl CodexSession {
@@ -94,7 +112,44 @@ impl CodexSession {
             tool_server: None,
             harness_session_id,
             interrupt_grace: (cancel_grace / 2).min(Duration::from_secs(2)),
+            reporter: None,
         })
+    }
+
+    /// Lists the models through `model/list` when the engine wants the
+    /// catalogue, and reports them.
+    pub(crate) fn with_catalogue(mut self, reporter: crate::catalogue::Reporter) -> Self {
+        self.reporter = Some(reporter);
+        self
+    }
+
+    async fn list_models(&self, connection: &mut Connection, frames: &mut Frames, turn: &Turn) {
+        let Some(reporter) = self.reporter.as_ref().filter(|reporter| reporter.wanted()) else {
+            return;
+        };
+        let mut pages = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while pages.len() < catalogue::MAX_PAGES {
+            let params = protocol::list_models(cursor.as_deref());
+            let request = exchange::request(connection, frames, turn, "model/list", params);
+            let Ok(Ok(page)) = tokio::time::timeout_at(deadline, request).await else {
+                log::debug!("Codex model catalogue ended before the next page");
+                break;
+            };
+            cursor = catalogue::next_cursor(&page).map(str::to_owned);
+            pages.push(page);
+            if cursor
+                .as_ref()
+                .is_none_or(|cursor| !seen.insert(cursor.clone()))
+            {
+                break;
+            }
+        }
+        if let Some(catalogue) = catalogue::from_pages(&pages) {
+            reporter.report(catalogue);
+        }
     }
 
     pub(crate) fn with_tool_server(
@@ -125,6 +180,7 @@ impl CodexSession {
         .await?;
         protocol::require_turn_identity(&initialized)?;
         connection.send(protocol::initialized()).await?;
+        self.list_models(&mut connection, &mut frames, turn).await;
         let (id, reset) = self
             .open_compatible(&mut connection, &mut frames, settings, turn)
             .await?;
@@ -148,6 +204,7 @@ impl CodexSession {
         let result = self.open_thread(connection, frames, settings, turn).await;
         if self.tool_server.is_some() && matches!(result, Err(Error::ToolServerUnsupported)) {
             self.tool_server = None;
+            turn.emit(ThreadEvent::ToolServerUnavailable);
             return self.open_thread(connection, frames, settings, turn).await;
         }
         result
@@ -165,6 +222,7 @@ impl CodexSession {
             match exchange::request(connection, frames, turn, "thread/resume", params).await {
                 Ok(result) => {
                     let id = settings.thread_id(&result, "thread/resume", &self.cwd)?;
+                    report_open(connection, &result, turn);
                     return if id == saved {
                         Ok((id, false))
                     } else {
@@ -178,6 +236,8 @@ impl CodexSession {
         let params = self.thread_params(settings, None);
         let result = exchange::request(connection, frames, turn, "thread/start", params).await?;
         let id = settings.thread_id(&result, "thread/start", &self.cwd)?;
+        connection.choices.fresh(&result);
+        report_open(connection, &result, turn);
         Ok((id, self.harness_session_id.is_some()))
     }
 
@@ -285,13 +345,16 @@ impl CodexSession {
         }
         let mode = turn.permission_mode();
         let root = uuid::Uuid::new_v4().to_string();
-        let params = protocol::start_turn(
+        let mut params = protocol::start_turn(
             thread,
             &root,
             &prompt.framed_text(),
             &self.cwd,
             Settings::for_mode(mode),
         );
+        if let Some(refusal) = connection.choices.prepare(&mut params, turn.model_choice()) {
+            turn.emit(refusal);
+        }
         let outcome = exchange::run(
             &mut connection,
             turn,
@@ -312,6 +375,16 @@ impl CodexSession {
             connection.stop().await;
         }
         outcome.result
+    }
+}
+
+/// Records the model and effort Codex reports for an opened thread.
+fn report_open(connection: &mut Connection, result: &serde_json::Value, turn: &Turn) {
+    for event in connection
+        .reported
+        .observe(&result["model"], &result["reasoningEffort"])
+    {
+        turn.emit(event);
     }
 }
 
@@ -386,9 +459,12 @@ impl DriverSession for CodexSession {
         turn: Turn,
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
         Box::pin(async move {
-            self.run(prompt, turn)
-                .await
-                .map_err(Error::into_driver_error)
+            match self.run(prompt, turn).await {
+                Err(Error::Rpc { failure, .. }) if failure.stop_reason() != StopReason::Failed => {
+                    Ok(failure.stop_reason())
+                }
+                result => result.map_err(Error::into_driver_error),
+            }
         })
     }
 }

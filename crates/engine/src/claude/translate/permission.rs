@@ -23,6 +23,17 @@ impl Translator {
             return;
         }
         let request = &frame["request"];
+        if [
+            string(frame, "parent_tool_use_id"),
+            string(request, "tool_use_id"),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| !id.is_empty() && !crate::thread_log::bounded_harness_id(id))
+        {
+            out.action = Some(Action::UnsupportedControl(request_id.to_owned()));
+            return;
+        }
         inspect_fields(
             request,
             "control request",

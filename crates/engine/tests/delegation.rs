@@ -89,6 +89,7 @@ impl App {
     async fn root(&mut self, script: &str, mode: PermissionMode) -> ThreadId {
         let request = self.request();
         let _ = self.engine.send(Command::StartThread {
+            choice: Default::default(),
             request,
             driver: DriverSpec::Scripted {
                 script: script.into(),
@@ -153,6 +154,7 @@ impl App {
 
     fn answer(&self, thread: &ThreadId, id: PermissionId, option: &str) {
         let _ = self.engine.send(Command::AnswerPermission {
+            reviewed_through: None,
             thread: thread.clone(),
             id,
             request: None,

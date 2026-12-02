@@ -76,6 +76,7 @@ async fn a_child_is_clamped_at_start_and_when_its_parent_narrows() {
     let (engine, mut events) = start(EngineConfig::default().script_delay_factor(0.)).unwrap();
     let (parent, _) = start_thread(&engine, &mut events, "permission", 1).await;
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(2),
         driver: scripted("permission"),
@@ -255,6 +256,7 @@ fn answer(
     option: &str,
 ) {
     let _ = engine.send(Command::AnswerPermission {
+        reviewed_through: None,
         request: None,
         thread: thread.clone(),
         id,

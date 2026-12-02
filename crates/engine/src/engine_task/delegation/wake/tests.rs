@@ -26,6 +26,7 @@ async fn restoring_a_parent_wakes_once_for_results_that_settled_during_archive()
         start(crate::EngineConfig::default().script_delay_factor(0.)).unwrap();
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(1),
             driver: DriverSpec::Scripted {
                 script: "delegation-wait".into(),
@@ -65,6 +66,7 @@ async fn restoring_a_parent_wakes_once_for_results_that_settled_during_archive()
     .await;
     engine
         .send(Command::AnswerPermission {
+            reviewed_through: None,
             thread: child,
             id: permission,
             request: None,

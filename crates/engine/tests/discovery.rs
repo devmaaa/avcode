@@ -288,6 +288,7 @@ async fn completed(events: &mut EngineEvents) -> Vec<HarnessDiscovery> {
 
 fn request_claude(engine: &Engine, folder: &Path) {
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: START,
         driver: DriverSpec::Claude,

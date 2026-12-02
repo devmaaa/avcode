@@ -6,12 +6,16 @@ mod catalogue;
 mod charts;
 mod delegation;
 mod delegation_examples;
+mod model_choice;
 mod native;
+#[cfg(test)]
+pub(crate) mod permission_review;
 #[cfg(test)]
 mod playback;
 pub(crate) mod questions;
 mod tools;
 mod tour;
+mod worst_case;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -24,6 +28,7 @@ use avcode_events::{
 use crate::driver::{BoxFuture, DriverError, DriverSession, PermissionDetails, Prompt, Turn};
 
 pub use delegation::{ScriptDelegation, ScriptDelegationMatch, ScriptTool};
+pub(crate) use model_choice::demo_catalogue;
 
 /// The name of the built-in script that shows a streamed markdown answer and a
 /// tool call.
@@ -88,6 +93,8 @@ pub enum ScriptStep {
     },
     #[cfg(test)]
     QuestionBoundary(questions::testing::Boundary),
+    #[cfg(test)]
+    PermissionBoundary(permission_review::Boundary),
     /// Return a driver error, which the thread task records as a failed turn.
     Fail {
         after: Duration,
@@ -256,6 +263,9 @@ pub(crate) struct ScriptedSession {
     script: Script,
     /// Multiplies every delay; 0 plays the script at once.
     delay_factor: f64,
+    catalogue: avcode_events::HarnessCatalogue,
+    reporter: Option<crate::catalogue::Reporter>,
+    honoured: avcode_events::ModelChoice,
 }
 
 impl ScriptedSession {
@@ -263,6 +273,39 @@ impl ScriptedSession {
         Self {
             script,
             delay_factor,
+            catalogue: demo_catalogue(),
+            reporter: None,
+            honoured: avcode_events::ModelChoice::default(),
+        }
+    }
+
+    /// Chooses from this catalogue and reports it at the start of each turn.
+    pub(crate) fn with_catalogue(
+        mut self,
+        catalogue: avcode_events::HarnessCatalogue,
+        reporter: crate::catalogue::Reporter,
+    ) -> Self {
+        self.catalogue = catalogue;
+        self.reporter = Some(reporter);
+        self
+    }
+
+    /// Reports the catalogue, then what this turn runs on when the choice
+    /// changed since the last turn.
+    fn honour(&mut self, turn: &Turn) {
+        if let Some(reporter) = self
+            .reporter
+            .as_ref()
+            .filter(|_| !self.catalogue.is_empty())
+        {
+            reporter.report(self.catalogue.clone());
+        }
+        let choice = turn.model_choice();
+        if *choice != self.honoured {
+            for event in model_choice::honour(&self.catalogue, choice) {
+                turn.emit(event);
+            }
+            self.honoured = choice.clone();
         }
     }
 
@@ -305,7 +348,9 @@ impl ScriptedSession {
                 | ScriptStep::Fail { after, .. } => *after,
                 ScriptStep::Delegation(_) => Duration::ZERO,
                 #[cfg(test)]
-                ScriptStep::QuestionBoundary(_) => Duration::ZERO,
+                ScriptStep::QuestionBoundary(_) | ScriptStep::PermissionBoundary(_) => {
+                    Duration::ZERO
+                }
             };
             let delay = after.mul_f64(self.delay_factor);
             if !delay.is_zero() {
@@ -352,6 +397,8 @@ async fn play_step(
         }
         #[cfg(test)]
         ScriptStep::QuestionBoundary(boundary) => return boundary.play(turn).await,
+        #[cfg(test)]
+        ScriptStep::PermissionBoundary(boundary) => return Ok(boundary.play(turn).await),
         ScriptStep::AskPermissions { requests, .. } => return Ok(permissions(turn, requests).await),
         ScriptStep::AskPermission {
             tool_call, options, ..
@@ -455,6 +502,7 @@ impl DriverSession for ScriptedSession {
         prompt: Prompt,
         turn: Turn,
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
+        self.honour(&turn);
         Box::pin(self.play(prompt, turn))
     }
 }

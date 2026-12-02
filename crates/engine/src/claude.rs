@@ -1,10 +1,14 @@
 //! The Claude driver keeps one stream-json process for a thread. If it must
 //! stop that process, a later turn can resume the same harness session.
 
+mod catalogue;
+mod choice;
 mod connection;
 mod correlation;
 mod error;
 mod exchange;
+#[cfg(feature = "snapshots")]
+pub mod measure;
 mod mode;
 mod process;
 mod protocol;
@@ -34,6 +38,7 @@ pub struct ClaudeConfig {
     current_dir: Option<PathBuf>,
     environment: Option<Vec<(OsString, OsString)>>,
     launch: Option<LaunchGuard>,
+    version: Option<String>,
 }
 
 impl std::fmt::Debug for ClaudeConfig {
@@ -53,7 +58,21 @@ impl ClaudeConfig {
             current_dir: None,
             environment: None,
             launch: None,
+            version: None,
         }
+    }
+
+    /// Declares the release of this explicitly selected executable. The
+    /// engine then keeps the harness catalogue it reports under that release
+    /// and asks for one when it holds none. Discovery supplies the release
+    /// of a discovered executable.
+    pub fn harness_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    pub(crate) fn declared_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     /// Records a configured folder for callers migrating to per-thread folders.
@@ -84,6 +103,7 @@ pub(crate) struct ClaudeSession {
     tool_server: Option<(crate::tool_server::Registration, tempfile::NamedTempFile)>,
     session: HarnessSession,
     interrupt_grace: Duration,
+    reporter: Option<crate::catalogue::Reporter>,
 }
 
 #[derive(Debug)]
@@ -128,7 +148,14 @@ impl ClaudeSession {
             session: HarnessSession::new(session_id),
             // Reserve the rest of the engine deadline for TERM and KILL.
             interrupt_grace: (cancel_grace / 2).min(Duration::from_secs(2)),
+            reporter: None,
         })
+    }
+
+    /// Reports the models Claude Code lists when it initializes.
+    pub(crate) fn with_catalogue(mut self, reporter: crate::catalogue::Reporter) -> Self {
+        self.reporter = Some(reporter);
+        self
     }
 
     pub(crate) fn with_tool_server(
@@ -157,7 +184,12 @@ impl ClaudeSession {
             registration.attach_process(&process);
         }
         let mut connection = Connection::new(process, reader, mode, self.session.id.clone());
-        connection.initialize().await?;
+        let reply = connection.initialize().await?;
+        if let Some(reporter) = &self.reporter
+            && let Some(catalogue) = catalogue::from_initialize(&reply)
+        {
+            reporter.report(catalogue);
+        }
         Ok(connection)
     }
 
@@ -165,7 +197,7 @@ impl ClaudeSession {
         let connection = tokio::select! {
             biased;
             () = turn.cancelled() => return Ok(None),
-            opened = self.open_compatible(Mode(turn.permission_mode())) => opened.map_err(Error::classify_startup)?,
+            opened = self.open_compatible(Mode(turn.permission_mode()), turn) => opened.map_err(Error::classify_startup)?,
         };
         if self.session.reset_pending {
             // Record the loss of history before replacing the durable id.
@@ -181,7 +213,7 @@ impl ClaudeSession {
         Ok(Some(connection))
     }
 
-    async fn open_compatible(&mut self, mode: Mode) -> Result<Connection, Error> {
+    async fn open_compatible(&mut self, mode: Mode, turn: &Turn) -> Result<Connection, Error> {
         let result = self.open(mode).await;
         if self.tool_server.is_some()
             && result
@@ -189,6 +221,7 @@ impl ClaudeSession {
                 .is_err_and(|error| error.tool_server_unsupported())
         {
             self.tool_server = None;
+            turn.emit(ThreadEvent::ToolServerUnavailable);
             return self.open(mode).await;
         }
         result
@@ -251,7 +284,7 @@ impl ClaudeSession {
         startup: bool,
     ) -> Result<StopReason, Error> {
         let id = Uuid::new_v4().to_string();
-        let Some(frames) = route_prompt(&connection, turn, &id, startup).await? else {
+        let Some(frames) = prepare_prompt(&mut connection, turn, &id, startup).await? else {
             connection.stop().await;
             return Ok(StopReason::Cancelled);
         };
@@ -288,7 +321,8 @@ impl ClaudeSession {
             }
         };
         let started = exchange.started();
-        self.session.history = exchange.finish();
+        self.session.history =
+            exchange.finish(result.as_ref().copied().unwrap_or(StopReason::Failed));
         if keep {
             self.connection = Some(connection);
         } else {
@@ -303,6 +337,41 @@ impl ClaudeSession {
             result
         }
     }
+}
+
+/// Passes the turn's model choice before the prompt. A process that cannot
+/// take the request is stopped; one that refuses a value keeps running.
+async fn apply_choice(
+    connection: &mut Connection,
+    turn: &Turn,
+    startup: bool,
+) -> Result<(), Error> {
+    match connection.apply_choice(turn.model_choice()).await {
+        Ok(events) => {
+            for event in events {
+                turn.emit(event);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            connection.stop().await;
+            Err(if startup {
+                error.classify_startup()
+            } else {
+                Error::PromptNotSent(Box::new(error))
+            })
+        }
+    }
+}
+
+async fn prepare_prompt(
+    connection: &mut Connection,
+    turn: &Turn,
+    id: &str,
+    startup: bool,
+) -> Result<Option<tokio::sync::mpsc::Receiver<Frame>>, Error> {
+    apply_choice(connection, turn, startup).await?;
+    route_prompt(connection, turn, id, startup).await
 }
 
 async fn route_prompt(

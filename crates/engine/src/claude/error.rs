@@ -19,7 +19,7 @@ pub(super) enum Error {
     PromptNotStarted,
     PromptNotSent(Box<Self>),
     TurnBudget,
-    TurnFailed(String),
+    TurnFailed(DriverError),
     Saving(DriverError),
 }
 
@@ -64,6 +64,10 @@ impl Error {
     }
 
     pub(super) fn into_driver_error(self) -> DriverError {
+        let failure = match &self {
+            Self::Process(error) => process_failure(error),
+            _ => None,
+        };
         let message = match self {
             Self::Process(error) => process_detail(&error),
             Self::ReaderStopped => "Claude Code's stream reader stopped".into(),
@@ -82,16 +86,30 @@ impl Error {
                 "Claude Code acknowledged the prompt without starting a turn".into()
             }
             Self::TurnBudget => "Claude Code exceeded the stdout budget for one turn".into(),
-            Self::TurnFailed(message) => message,
+            Self::TurnFailed(error) => return error,
             Self::Saving(error) => return error,
         };
-        DriverError::new(message)
+        DriverError::classified(message, failure)
     }
 }
 
 impl From<ProcessError> for Error {
     fn from(error: ProcessError) -> Self {
         Self::Process(Arc::new(error))
+    }
+}
+
+fn process_failure(error: &ProcessError) -> Option<avcode_events::TurnFailure> {
+    match error {
+        ProcessError::Exit { stderr, .. }
+            if stderr
+                .text()
+                .lines()
+                .any(super::translate::result::signed_out_diagnostic) =>
+        {
+            Some(avcode_events::TurnFailure::SignIn)
+        }
+        _ => error.launch_failure(),
     }
 }
 
@@ -102,6 +120,9 @@ fn process_detail(error: &ProcessError) -> String {
         ProcessError::MissingPipes => "Could not open Claude Code's standard streams".into(),
         ProcessError::Read(error) => format!("Could not read Claude Code stdout: {error}"),
         ProcessError::Wait(error) => format!("Could not wait for Claude Code: {error}"),
+        ProcessError::SetupBudget => {
+            "Claude Code exceeded the 32 MiB stdout budget during setup".into()
+        }
         ProcessError::LineLimit => "Claude Code stdout line exceeded 1 MiB".into(),
         ProcessError::Exit { stderr, .. }
             if stderr

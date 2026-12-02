@@ -19,7 +19,7 @@ use super::protocol;
 use crate::harness_process::{Input, Process, ProcessError, Reader};
 use routing::{RouteStatus, Router};
 
-const CONTROL_WAIT: Duration = Duration::from_secs(5);
+pub(super) const CONTROL_WAIT: Duration = Duration::from_secs(5);
 const QUEUE: usize = 16;
 
 #[derive(Debug)]
@@ -29,16 +29,20 @@ pub(super) struct Connection {
     task: JoinHandle<()>,
     attach: mpsc::Sender<(Route, oneshot::Sender<()>)>,
     terminal: watch::Receiver<Option<Arc<ProcessError>>>,
-    initialized: oneshot::Receiver<bool>,
-    mode_reply: watch::Receiver<Option<ModeReply>>,
+    initialized: oneshot::Receiver<Option<Value>>,
+    replies: watch::Receiver<Option<ControlReply>>,
+    /// The model choice last sent to this process, accepted or not.
+    pub(super) attempted: avcode_events::ModelChoice,
     pub(super) late: crate::late_frames::Receiver<Value>,
 }
 
+/// The answer to a control request avcode sent: a mode or a model choice.
 #[derive(Clone, Debug)]
-struct ModeReply {
-    id: String,
-    accepted: bool,
+pub(super) struct ControlReply {
+    pub(super) id: String,
+    pub(super) accepted: bool,
     mode: Option<String>,
+    pub(super) error_code: Option<String>,
 }
 
 #[derive(Debug)]
@@ -70,13 +74,13 @@ impl Connection {
         let (attach, mut attachments) = mpsc::channel::<(Route, oneshot::Sender<()>)>(1);
         let (failed, terminal) = watch::channel(None);
         let (initialize, initialized) = oneshot::channel();
-        let (mode_replies, mode_reply) = watch::channel(None);
+        let (reply_sender, replies) = watch::channel(None);
         let (mode, expected_mode) = watch::channel(mode);
         let (late_sender, late) = crate::late_frames::channel();
         let mut router = Router::new(
             process.input.clone(),
             initialize,
-            mode_replies,
+            reply_sender,
             session_id,
             expected_mode,
             late_sender,
@@ -124,19 +128,25 @@ impl Connection {
             attach,
             terminal,
             initialized,
-            mode_reply,
+            replies,
+            attempted: avcode_events::ModelChoice::default(),
             late,
         }
     }
 
-    pub(super) async fn initialize(&mut self) -> Result<(), Error> {
+    /// Returns the initialize reply, which can list the harness's models.
+    pub(super) async fn initialize(&mut self) -> Result<Value, Error> {
         self.send(protocol::initialize()).await?;
         match tokio::time::timeout(CONTROL_WAIT, &mut self.initialized).await {
-            Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => Err(Error::InitializeRejected),
+            Ok(Ok(Some(reply))) => Ok(reply),
+            Ok(Ok(None)) => Err(Error::InitializeRejected),
             Ok(Err(_)) => Err(self.reader_error()),
             Err(_) => Err(Error::InitializeTimeout),
         }
+    }
+
+    pub(super) fn replies(&self) -> watch::Receiver<Option<ControlReply>> {
+        self.replies.clone()
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -171,7 +181,7 @@ impl Connection {
 
     async fn confirm_mode(&self, mode: Mode) -> Result<(), Error> {
         let id = format!("{}{}", protocol::MODE_ID_PREFIX, Uuid::new_v4());
-        let mut replies = self.mode_reply.clone();
+        let mut replies = self.replies.clone();
         self.send(protocol::set_permission_mode(&id, mode)).await?;
         let reply = tokio::time::timeout(
             CONTROL_WAIT,
@@ -326,6 +336,14 @@ mod tests {
                 .await
                 .unwrap(),
             Some(TurnOutput::PromptAccepted)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(TEST_TIMEOUT, events.recv())
+                .await
+                .unwrap(),
+            Some(TurnOutput::Event(
+                avcode_events::ThreadEvent::MessageItem { .. }
+            ))
         ));
         assert!(matches!(
             tokio::time::timeout(TEST_TIMEOUT, events.recv())

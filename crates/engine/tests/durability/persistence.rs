@@ -7,6 +7,9 @@ use rusqlite::Connection;
 
 use super::*;
 
+#[path = "retained_output.rs"]
+mod retained_output;
+
 #[path = "persistence/opening.rs"]
 mod opening;
 #[path = "persistence/projection_rows.rs"]
@@ -97,6 +100,7 @@ async fn reads_a_large_saved_turn_in_bounded_pages() {
         seq: Seq(LAST),
         time_ms: LAST,
         event: ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,
@@ -211,13 +215,23 @@ async fn tool_content_budget_applies_before_live_publication_and_replay() {
     let path = dir.path().join("threads.sqlite");
     let output = "🦀".repeat(20_000);
     let mut call = ToolCall::new(ToolCallId::new("large"), "Edit", ToolKind::Edit);
-    call.content = vec![ToolCallContent::Diff(avcode_events::Diff {
-        operation: None,
-        unified_patch: None,
-        path: "file.rs".into(),
-        old_text: Some(output.clone()),
-        new_text: output.clone(),
-    })];
+    let content = vec![
+        ToolCallContent::Diff(avcode_events::Diff {
+            operation: None,
+            unified_patch: None,
+            path: "file.rs".into(),
+            old_text: Some(output.clone()),
+            new_text: output.clone(),
+        }),
+        ToolCallContent::BinaryDiff {
+            path: "asset.png".into(),
+            operation: None,
+            old_size_bytes: Some(31),
+            new_size_bytes: Some(47),
+        },
+    ];
+    call.status = avcode_events::ToolStatus::Failed;
+    call.content.clone_from(&content);
     call.raw_output = Some(output);
     let (engine, mut events) = start(config(&path).script(
         "large",
@@ -236,6 +250,7 @@ async fn tool_content_budget_applies_before_live_publication_and_replay() {
         })
         .unwrap();
     assert_eq!(bounded.id, ToolCallId::new("large"));
+    assert_eq!(bounded.status, avcode_events::ToolStatus::Failed);
     let original_payload = serde_json::to_value(&bounded.content[0]).unwrap();
     assert_eq!(
         original_payload["omitted_bytes"].as_u64(),
@@ -258,6 +273,24 @@ async fn tool_content_budget_applies_before_live_publication_and_replay() {
     drop(engine);
     let (engine, mut events) = start(config(&path)).unwrap();
     assert_eq!(replay(&engine, &mut events, &id, None).await, live);
+    assert_eq!(bounded.payload.content_at, Some(Seq(3)));
+    engine
+        .send(Command::ReadToolContent {
+            thread: id.clone(),
+            seq: Seq(3),
+            request: RequestId(92),
+        })
+        .unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        EngineEvent::ToolContent {
+            thread: id,
+            seq: Seq(3),
+            request: RequestId(92),
+            content: Some(content),
+            raw_input: None,
+        }
+    );
 }
 
 #[tokio::test]
@@ -273,6 +306,7 @@ async fn first_prompt_and_title_commit_or_roll_back_together() {
     )
     .unwrap();
     let start_prompt = |request| Command::StartThread {
+        choice: Default::default(),
         request: RequestId(request),
         driver: DriverSpec::Scripted {
             script: "reply".into(),
@@ -415,6 +449,7 @@ async fn activity_order_survives_a_clock_correction_and_restart() {
                     seq: Seq(2),
                     time_ms: time_ms - 1000,
                     event: ThreadEvent::TurnEnd {
+                        failure: None,
                         stop_origin: None,
                         reason: StopReason::Completed,
                         detail: None,
