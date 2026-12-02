@@ -19,9 +19,13 @@ avcode-storage = { path = "crates/storage" }
 # GPUI and gpui-component arrive through gpui-kit, which pins one snapshot of
 # Zed's GPUI. Pinned exactly and moved on purpose, in its own change.
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+# The Markdown parser gpui-kit's text view draws with, at the same version, so
+# Find reads a message from the same parse the view draws.
+markdown = "=1.0.0"
 # Match GPUI Component's Tree-sitter dependency for incremental edit positions.
 tree-sitter = "=0.26.13"
 unicode-segmentation = "1"
+icu_properties = "2.4"
 
 # The 1.53 line is a Tokio LTS release (fixes backported until September 2027).
 tokio = { version = "~1.53", default-features = false }
