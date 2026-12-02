@@ -36,12 +36,22 @@ quit without saving; the choice names an unsaved preference. Text accepted
 while it waits is saved before the app ends. Quitting without saving never
 waits on the writer. The menu, ⌘Q and closing the last window all take
 this path. The platform's own termination (the Dock's Quit, logout or
-restart) cannot be refused by avcode in this GPUI build: it waits for the
-store at most 350 ms, then writes the unsaved drafts once, atomically and
-readable only by the person, to `drafts.unsaved` beside the store. The next
-start puts its rows the store does not hold into the recovery slot, with
-their sources, and removes the file once they are committed; the recovery
-slot then offers them until the person restores or copies them.
+restart) cannot be refused by avcode in this GPUI build. There the unsaved
+drafts are written at once, before and alongside the store's own save, to
+new recovery files beside the store (`drafts.unsaved-…`, synced, readable
+only by the person, linked into place so an existing file is never
+replaced); both get at most 350 ms, and if the store's save succeeds in
+time the files are removed. Every successful open of the store (startup,
+Retry, a reopen after a lock) imports every recovery file present, each in
+one transaction that also records the file's name, so a file is read
+exactly once even if its removal fails. The rows become recovery rows
+naming their source and are never matched to a live thread, so a file from
+another store is still offered as the person's text. A file that cannot be
+read or is over the 64 MiB limit both sides use is kept untouched as
+`….damaged`, and the window says where it is. "Quit without saving" cancels
+the writer's queued edits, and the writer checks again before any
+transaction, so nothing is written after the choice; a save that had
+already committed stays.
 
 Deleting a thread saves the drafts first within the same bound. From
 confirmation until the thread list shows the outcome, the composers of the
