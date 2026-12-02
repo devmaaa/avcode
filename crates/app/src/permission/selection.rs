@@ -24,9 +24,10 @@ pub(crate) struct Section {
 }
 
 impl Section {
-    fn new(text: SharedString, start: usize) -> Self {
+    /// `prose` comes from `ReviewDetails`; all other text is executed.
+    fn new(text: SharedString, start: usize, prose: &[Range<usize>]) -> Self {
         let plan = Rc::new(rows::Text::new(&text));
-        let notes = Rc::new(rows::Notes::new(&text));
+        let notes = Rc::new(rows::Notes::with_prose(&text, prose));
         let label = match plan.display(&text) {
             std::borrow::Cow::Borrowed(_) => text.clone(),
             std::borrow::Cow::Owned(label) => label.into(),
@@ -48,9 +49,22 @@ pub(crate) struct Source {
 
 impl Source {
     pub(crate) fn new(details: &ReviewDetails) -> Self {
-        let target = Section::new(details.target.clone().into(), 0);
-        let input = (!details.input.is_empty())
-            .then(|| Section::new(details.input.join("\n").into(), target.text.len() + 1));
+        let target = Section::new(details.target.clone().into(), 0, &details.target_prose);
+        let input = (!details.input.is_empty()).then(|| {
+            let mut prose = Vec::new();
+            let mut offset = 0;
+            for (index, part) in details.input.iter().enumerate() {
+                if let Some(ranges) = details.input_prose.get(index) {
+                    prose.extend(ranges.iter().map(|r| r.start + offset..r.end + offset));
+                }
+                offset += part.len() + 1;
+            }
+            Section::new(
+                details.input.join("\n").into(),
+                target.text.len() + 1,
+                &prose,
+            )
+        });
         Self { target, input }
     }
 
@@ -175,8 +189,8 @@ mod tests {
     #[test]
     fn the_clipboard_uses_source_offsets_and_keeps_all_newlines() {
         let source = Source {
-            target: Section::new("abc\t\u{202e}\r\nbc".into(), 0),
-            input: Some(Section::new("\nend".into(), 12)),
+            target: Section::new("abc\t\u{202e}\r\nbc".into(), 0, &[]),
+            input: Some(Section::new("\nend".into(), 12, &[])),
         };
         assert_eq!(
             source.slice(3..source.len()).unwrap(),
@@ -188,7 +202,7 @@ mod tests {
     #[test]
     fn an_over_budget_copy_is_rejected_before_preparing_output() {
         let source = Source {
-            target: Section::new("a".repeat(MAX_COPY_BYTES + 1).into(), 0),
+            target: Section::new("a".repeat(MAX_COPY_BYTES + 1).into(), 0, &[]),
             input: None,
         };
         assert!(source.slice(0..source.len()).is_none());

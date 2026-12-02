@@ -1,12 +1,13 @@
 //! Unsent prompts stored separately from preferences and the thread log.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::path::Path;
 
 use avcode_engine::DataFolderLease;
 use avcode_events::ThreadId;
-use gpui_kit::{App, AppContext as _, SharedString, Task};
+use gpui_kit::SharedString;
 
 mod database;
 pub(crate) mod first;
@@ -104,14 +105,30 @@ impl DraftFile {
         self.unreadable
     }
 
-    /// Starts saving every edit so far off the window's thread; a failed
-    /// store is reopened. Hand the result to [`Self::end_flush`].
-    pub(crate) fn begin_flush(&mut self, cx: &App) -> Task<io::Result<Option<Drafts>>> {
-        let Some(writer) = self.writer.clone() else {
-            return Task::ready(Ok(None));
-        };
-        self.flushing.get_or_insert_default();
-        cx.background_spawn(async move { writer.flush() })
+    /// Asks the writer to save every edit so far; a failed store is
+    /// reopened. The answer is awaited without holding any thread, so a
+    /// stuck disk leaves it pending and a bounded wait can still end.
+    /// Hand the result to [`Self::end_flush`].
+    pub(crate) fn begin_flush(&mut self) -> impl Future<Output = writer::Flushed> + 'static {
+        let asked = self.writer.as_ref().map(Writer::ask_flush);
+        if asked.is_some() {
+            self.flushing.get_or_insert_default();
+        }
+        async move {
+            match asked {
+                None => Ok(None),
+                Some(Err(error)) => Err(error),
+                Some(Ok(answer)) => answer.await.unwrap_or_else(|| Err(writer::unavailable())),
+            }
+        }
+    }
+
+    /// Drops the store without waiting for its writer, which may be stuck
+    /// on the disk: for a quit the person chose without saving.
+    pub(crate) fn abandon(&mut self) {
+        if let Some(writer) = std::mem::take(self).writer {
+            writer.abandon();
+        }
     }
 
     /// Takes a background flush's result. Returns whether reopening made
@@ -144,16 +161,6 @@ impl DraftFile {
         self.drafts = rows;
         self.unreadable = false;
         Ok(true)
-    }
-
-    pub(crate) fn flush_in_background(&self, cx: &App) -> Task<io::Result<()>> {
-        match &self.writer {
-            Some(writer) if self.dirty() => {
-                let writer = writer.clone();
-                cx.background_spawn(async move { writer.flush().map(drop) })
-            }
-            _ => Task::ready(Ok(())),
-        }
     }
 }
 

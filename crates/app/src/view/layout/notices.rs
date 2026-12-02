@@ -28,7 +28,7 @@ impl WorkspaceView {
                 .small()
                 .label("Retry")
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.retry_draft_store(None, window, cx);
+                    this.retry_draft_store(window, cx);
                 }));
             (
                 "draft-store-failure",

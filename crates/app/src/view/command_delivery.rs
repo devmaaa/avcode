@@ -56,6 +56,7 @@ impl WorkspaceView {
 
     pub(super) fn engine_stopped(&mut self) {
         self.commands = Queue::default();
+        self.shell.deletions.clear();
         self.conversation.disconnected = true;
         self.dock.model_picks.clear();
         self.pending_list = None;

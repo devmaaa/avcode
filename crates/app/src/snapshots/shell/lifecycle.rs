@@ -109,6 +109,8 @@ fn resize_and_reopen() -> Result<()> {
         let id = start_with_prompt(&mut first, "Verify preferences restart")?;
         resize(&mut first)?;
         press(&mut first, &["cmd-b"])?;
+        // As at quit: the preferences writer finishes before the app goes.
+        first.read(crate::view::WorkspaceView::snapshot_flush_preferences)?;
         drop(first);
 
         let mut reopened = Fixture::workspace_with_preferences(
@@ -151,7 +153,7 @@ fn stale_preferences(
         .apply(crate::preferences::Change::Selected(Some(
             avcode_events::ThreadId::new("deleted"),
         )));
-    preferences.save();
+    preferences.save_and_wait()?;
     let mut fixture = Fixture::workspace_with_preferences(
         config,
         dimensions,
@@ -163,6 +165,7 @@ fn stale_preferences(
         "the reopened thread list",
         crate::view::WorkspaceView::sidebar_idle,
     )?;
+    fixture.read(crate::view::WorkspaceView::snapshot_flush_preferences)?;
     if fixture.read(|view| view.active_tab().is_some())
         || PreferenceFile::open(path.to_owned())
             .value

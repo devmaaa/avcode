@@ -20,6 +20,7 @@ mod loaded;
 mod regressions;
 mod scroll;
 mod sidebar_controls;
+pub(super) mod writer_waits;
 
 pub(super) use sidebar_controls::check as sidebar_controls;
 

@@ -283,6 +283,8 @@ fn pins_across_restart() -> Result<()> {
         {
             return Err("the star did not pin Quick".into());
         }
+        // As at quit: the preferences writer finishes before the app goes.
+        first.read(crate::view::WorkspaceView::snapshot_flush_preferences)?;
         drop(first);
         let mut reopened = open()?;
         reopened.click("harness-tab-Pinned")?;

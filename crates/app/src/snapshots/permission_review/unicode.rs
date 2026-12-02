@@ -4,8 +4,8 @@ use std::{path::Path, time::Duration};
 
 use avcode_engine::{EngineConfig, Script};
 use avcode_events::{
-    PermissionOption, PermissionOptionId, PermissionOptionKind, ThreadEvent, ToolCall, ToolCallId,
-    ToolKind,
+    Diff, PermissionOption, PermissionOptionId, PermissionOptionKind, ThreadEvent, ToolCall,
+    ToolCallContent, ToolCallId, ToolKind,
 };
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::TestWindowExt as _;
@@ -21,12 +21,21 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
         0,
         false,
     ),
-    // «с» is a one-letter word inside a Russian sentence.
+    // «с» is a one-letter word inside a Russian sentence, but a command
+    // is executed text: it is marked (the prose case is `check_edit`).
     (
         "cyrillic-sentence",
         "git commit -m 'Исправить поиск с кэшем'",
         "git commit -m 'Исправить поиск с кэшем'",
-        0,
+        1,
+        false,
+    ),
+    // The checker's case: a Cyrillic а as the last file name.
+    (
+        "one-letter-argument",
+        "stat поиск \u{430};",
+        "stat поиск \u{430};",
+        1,
         false,
     ),
     (
@@ -73,6 +82,17 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
         0,
         false,
     ),
+    // At the fixture's face and size, nine marks above a letter need a
+    // vertical scale of 0.78 and are drawn; ten need 0.67 and become code
+    // points. Bengali «মা» is fitted to its one cell by width at 0.49: the
+    // limit is only for height, so ordinary words are not escaped.
+    (
+        "scale-boundary",
+        "printf '%s' a\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a} a\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a}\u{30b} মা",
+        "printf '%s' a\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a} ⟨U+0061⟩⟨U+0301⟩⟨U+0300⟩⟨U+0302⟩⟨U+0303⟩⟨U+0304⟩⟨U+0306⟩⟨U+0307⟩⟨U+0308⟩⟨U+030A⟩⟨U+030B⟩ মা",
+        0,
+        false,
+    ),
     // Twelve marks on one letter would shrink it below a readable size.
     (
         "stacked-marks",
@@ -84,13 +104,17 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
 ];
 
 pub(super) fn fixture(source: &str, dimensions: Size<Pixels>, mode: ThemeMode) -> Result<Fixture> {
-    let tool = ToolCallId::new("unicode-review");
     let mut call = ToolCall::new(
-        tool.clone(),
+        ToolCallId::new("unicode-review"),
         "Review the prepared command",
         ToolKind::Execute,
     );
     call.raw_input = Some(serde_json::json!({ "command": source }).to_string());
+    fixture_for(call, dimensions, mode)
+}
+
+fn fixture_for(call: ToolCall, dimensions: Size<Pixels>, mode: ThemeMode) -> Result<Fixture> {
+    let tool = call.id.clone();
     let script = Script::new()
         .emit(Duration::ZERO, ThreadEvent::ToolCall(call))
         .ask_permissions(
@@ -135,27 +159,96 @@ pub(super) fn fixture(source: &str, dimensions: Size<Pixels>, mode: ThemeMode) -
     Ok(fixture)
 }
 
-pub(super) fn check() -> Result<()> {
+struct Drawn {
+    label: Option<String>,
+    warning: Option<String>,
+    direction: Option<String>,
+    painted: String,
+    underlined: usize,
+}
+
+fn drawn(fixture: &mut Fixture) -> Result<Drawn> {
     use crate::composer::permission_card::{record_permission_text, take_permission_text};
 
+    let (label, warning, direction) = fixture.window(|window, _| {
+        let text = |id| {
+            window
+                .try_find(id)
+                .and_then(|node| node.label().map(str::to_owned))
+        };
+        (
+            text("permission-details"),
+            text("permission-review-confusables"),
+            text("permission-review-direction"),
+        )
+    })?;
+    record_permission_text();
+    fixture.window(|window, _| window.refresh())?;
+    fixture.frame()?;
+    let (painted, underlined) = take_permission_text();
+    Ok(Drawn {
+        label,
+        warning,
+        direction,
+        painted,
+        underlined,
+    })
+}
+
+/// The body of a file edit is prose: «с» in a Russian sentence there is
+/// not marked, while the same letter as the file's name is.
+fn check_edit() -> Result<()> {
+    const SENTENCE: &str = "Исправить поиск с кэшем";
+    let mut call = ToolCall::new(
+        ToolCallId::new("unicode-edit"),
+        "Edit notes",
+        ToolKind::Edit,
+    );
+    call.content.push(ToolCallContent::Diff(Diff {
+        path: "notes/\u{430}".into(),
+        old_text: Some(SENTENCE.into()),
+        new_text: format!("{SENTENCE}."),
+        operation: None,
+        unified_patch: None,
+    }));
+    let mut fixture = fixture_for(call, size(px(1080.), px(760.)), ThemeMode::Light)?;
+    let drawn = drawn(&mut fixture)?;
+    let expected =
+        format!("notes/\u{430}⟨LF⟩\nBefore⟨LF⟩\n{SENTENCE}⟨LF⟩\nAfter⟨LF⟩\n{SENTENCE}.⟨LF⟩\n");
+    if drawn.underlined != 1
+        || !drawn.painted.contains(SENTENCE)
+        || !drawn
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.starts_with("1 marked character (Cyrillic)"))
+    {
+        return Err(format!(
+            "the edit painted {:?} with {} underlined clusters and note {:?} (expected about {expected:?})",
+            drawn.painted, drawn.underlined, drawn.warning
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn check() -> Result<()> {
     let mut failures = Vec::new();
-    for &(name, source, drawn, marked, rtl) in CASES {
+    if let Err(error) = check_edit() {
+        failures.push(error.to_string());
+    }
+    for &(name, source, drawn_text, marked, rtl) in CASES {
         let mut fixture = fixture(source, size(px(1080.), px(760.)), ThemeMode::Light)?;
-        let (label, warning, direction) = fixture.window(|window, _| {
-            let text = |id| {
-                window
-                    .try_find(id)
-                    .and_then(|node| node.label().map(str::to_owned))
-            };
-            (
-                text("permission-details"),
-                text("permission-review-confusables"),
-                text("permission-review-direction"),
-            )
-        })?;
+        let Drawn {
+            label,
+            warning,
+            direction,
+            painted,
+            underlined,
+        } = drawn(&mut fixture)?;
+        let drawn = drawn_text;
         // The face decides that a stack is unreadable, as for a missing
         // glyph, so the label keeps the source text.
-        let spoken = if name == "stacked-marks" {
+        let spoken = if matches!(name, "stacked-marks" | "scale-boundary") {
             source
         } else {
             drawn
@@ -163,10 +256,6 @@ pub(super) fn check() -> Result<()> {
         if label.as_deref() != Some(spoken) {
             failures.push(format!("{name} drew {label:?}"));
         }
-        record_permission_text();
-        fixture.window(|window, _| window.refresh())?;
-        fixture.frame()?;
-        let (painted, underlined) = take_permission_text();
         if painted != drawn || underlined != marked {
             failures.push(format!(
                 "{name} painted {painted:?} with {underlined} underlined clusters"
@@ -195,7 +284,10 @@ pub(super) fn check() -> Result<()> {
     if !failures.is_empty() {
         return Err(failures.join("; ").into());
     }
-    log::info!("{} Unicode permission review cases passed.", CASES.len());
+    log::info!(
+        "{} Unicode permission review cases and the edit surface case passed.",
+        CASES.len()
+    );
     Ok(())
 }
 

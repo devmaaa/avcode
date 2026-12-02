@@ -147,6 +147,14 @@ fn status(status: ToolStatus, running: bool) -> Status {
     }
 }
 
+/// The words the card's status states, for Copy: none once completed.
+pub(crate) fn status_words(tool: ToolStatus, running: bool) -> Option<&'static str> {
+    match status(tool, running) {
+        Status::None => None,
+        Status::Pill(_, words) | Status::Quiet(words) => Some(words),
+    }
+}
+
 /// The Lucide icon for a kind of tool call.
 pub(crate) const fn kind_icon(kind: ToolKind) -> &'static str {
     match kind {

@@ -29,6 +29,7 @@ mod mode_control;
 mod native_timeline;
 pub(crate) mod permissions;
 pub(crate) mod questions;
+mod quitting;
 mod retry;
 mod shell;
 #[cfg(feature = "snapshots")]
@@ -72,6 +73,8 @@ pub(crate) struct WorkspaceView {
     panel: bool,
     paint_queued: bool,
     quit_prompt: Option<Task<()>>,
+    /// A quit waiting for the drafts to be saved ([`quitting`]).
+    quit_wait: Option<RequestId>,
     _pump: Task<()>,
     _input_subscription: Subscription,
     _keys: Subscription,
@@ -138,6 +141,13 @@ impl WorkspaceView {
         if !checked_harnesses.is_empty() {
             discovery_recheck.started(std::time::Instant::now());
         }
+        let kept_copy_notice = engine.kept_upgrade_copy().map(|copy| {
+            format!(
+                "An older copy of your threads is kept at {}. avcode did not remove it.",
+                copy.display()
+            )
+            .into()
+        });
         let mut view = Self {
             engine,
             commands: command_delivery::Queue::default(),
@@ -173,16 +183,26 @@ impl WorkspaceView {
             panel: false,
             paint_queued: false,
             quit_prompt: None,
+            quit_wait: None,
             _pump: pump,
             _input_subscription: input_subscription,
             _keys: keys,
             _quit: quit,
         };
+        view.shell.notice = kept_copy_notice;
         view.refresh_threads();
         let request = view.request_id();
         view.send_command(Command::ListHarnessCatalogues { request });
-        view.start_sidebar_clock(shell::now_ms, cx);
-        view.clock_focus(window.is_window_active(), cx);
+        view.watch_window(window, cx);
+        view
+    }
+
+    /// The window's clocks, focus and preference failures, watched for the
+    /// life of the window.
+    fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_sidebar_clock(shell::now_ms, cx);
+        self.clock_focus(window.is_window_active(), cx);
+        self.watch_preference_failures(cx);
         cx.observe_window_activation(window, |this, window, cx| {
             crate::theme::caret_policy(window.is_window_active(), cx);
             this.discovery_window_activation(window.is_window_active(), cx);
@@ -194,7 +214,6 @@ impl WorkspaceView {
             }
         })
         .detach();
-        view
     }
 
     fn request_id(&mut self) -> RequestId {

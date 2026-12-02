@@ -8,6 +8,7 @@ use gpui_kit::{EntityInputHandler as _, px, size};
 use super::{Fixture, Result, scenes};
 
 mod busy;
+mod copy_states;
 mod edge;
 mod find_parity;
 mod long;
@@ -29,6 +30,7 @@ pub(super) fn run() -> Result<()> {
     edge::markdown_parity()?;
     find_parity::shown_text_is_drawn_text()?;
     window_limits::run()?;
+    copy_states::run()?;
     edge::distinct_code_copy()?;
     retry::keeps_an_identical_draft()?;
     disclosure_anchor()?;

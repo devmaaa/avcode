@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::TestWindowExt as _;
@@ -140,26 +140,61 @@ fn drafts_retry(folder: &Path) -> Result<()> {
     cx.update_window(window.into(), |_, window, cx| {
         window.click("retry-drafts", cx);
     })?;
-    cx.run_until_parked();
+    until(
+        &mut cx,
+        Duration::from_secs(5),
+        "Retry to reopen the draft store",
+        |cx| {
+            Ok(cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("draft-store-failure").is_none()
+            })?)
+        },
+    )?;
     cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        if window.try_find("draft-store-failure").is_some() {
-            return Err("Retry did not reopen the draft store".into());
-        }
         window.press("cmd-n", cx);
         window.render_frame(cx);
         window.input("A draft immediately before closing.", cx);
         window.press("escape", cx);
         Ok::<(), Box<dyn std::error::Error>>(())
     })??;
-    cx.run_until_parked();
-    let sqlite = rusqlite::Connection::open(database)?;
-    let value: String = sqlite.query_row("SELECT value FROM drafts", [], |row| row.get(0))?;
-    if !value.ends_with("\nA draft immediately before closing.") {
-        return Err("closing New Thread before the save interval lost the edit".into());
-    }
+    // Well inside the writer's 300 ms save interval: the close saved it.
+    until(
+        &mut cx,
+        Duration::from_millis(250),
+        "closing New Thread to save the edit before the save interval",
+        |_| Ok(saved_draft(&database).ends_with("\nA draft immediately before closing.")),
+    )?;
     log::info!("Draft Retry reopened the store and closing New Thread saved its edit");
     Ok(())
+}
+
+/// Runs the window's work until `ready`, for at most `within`: a draft
+/// writer answers from its own thread.
+pub(super) fn until(
+    cx: &mut HeadlessAppContext,
+    within: Duration,
+    what: &str,
+    mut ready: impl FnMut(&mut HeadlessAppContext) -> Result<bool>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        cx.run_until_parked();
+        if ready(cx)? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The one draft row's text, or nothing while there is none.
+pub(super) fn saved_draft(database: &Path) -> String {
+    rusqlite::Connection::open(database)
+        .and_then(|sqlite| sqlite.query_row("SELECT value FROM drafts", [], |row| row.get(0)))
+        .unwrap_or_default()
 }
 
 fn mount(folder: &Path, cx: &mut HeadlessAppContext) -> Result<WindowHandle<base::Root>> {

@@ -5,6 +5,7 @@ use avcode_events::{ThreadActivity, ThreadEvent};
 use serde_json::json;
 
 use super::*;
+use crate::memory_trend::{self, Sample};
 use crate::view::WorkspaceView;
 
 pub(super) fn run(threads: usize, idle_seconds: usize, short: bool) -> Result<()> {
@@ -78,18 +79,48 @@ fn cache_sample(fixture: &mut Fixture, phase: &str, requested: usize) -> Result<
 /// The scrollbars fade out on the wall clock, not the injected one, two
 /// seconds after their last scroll (the component library's default).
 const SCROLLBAR_FADE: Duration = Duration::from_millis(2_100);
+/// A focused text field's caret blinks for five seconds after the last
+/// activity, then holds still (`theme::caret_policy`).
+const CARET_SETTLES: Duration = Duration::from_millis(5_100);
 
-/// An idle app: the window open in the background (a headless window is
-/// never focused), no turn running, nothing waiting. It may not wake at
-/// all; any wake-up fails the check and is named by its source.
+/// An idle app: no turn running, nothing waiting. It may not wake at all;
+/// any wake-up fails the check and is named by its source. Two windows
+/// are idle: a focused one whose sidebar was hidden while one of its ages
+/// had a deadline armed (a hidden label may not wake it), and one in the
+/// background (a headless window is never focused until told).
 fn idle(fixture: &mut Fixture, clock: &Cell<u64>, seconds: usize) -> Result<()> {
     if fixture.window(|window, _| window.is_window_active())? {
         return Err("the idle check needs a window in the background".into());
     }
-    // Let the last scroll's fade end in real time and draw it, so the
-    // count below holds only what the app itself schedules.
+    fixture.focus_window()?;
+    fixture.frame()?;
+    if fixture.read(|view| view.snapshot_clock().1).is_none() {
+        return Err("no sidebar age armed a deadline to hide".into());
+    }
+    let sidebar = |fixture: &mut Fixture| {
+        fixture.update(|view, window, cx| {
+            view.set_snapshot_pref(crate::preferences::Change::ToggleSidebar, window, cx);
+        })?;
+        fixture.frame().map(drop)
+    };
+    sidebar(fixture)?;
+    // The frame that hid the sidebar drew no label: nothing may stay armed.
+    if let Some(stale) = fixture.read(|view| view.snapshot_clock().1) {
+        return Err(format!("a hidden sidebar age kept a deadline armed for {stale}").into());
+    }
+    count_idle(fixture, clock, seconds, "idle-sidebar-hidden")?;
+    sidebar(fixture)?;
+    fixture.blur_window()?;
+    fixture.frame()?;
+    count_idle(fixture, clock, seconds, "idle")
+}
+
+fn count_idle(fixture: &mut Fixture, clock: &Cell<u64>, seconds: usize, case: &str) -> Result<()> {
+    // Let the last scroll's fade end in real time and the caret settle,
+    // and draw that, so the count below holds only what the app itself
+    // schedules while nothing happens.
     std::thread::sleep(SCROLLBAR_FADE);
-    advance(fixture, clock, SCROLLBAR_FADE);
+    advance(fixture, clock, CARET_SETTLES);
     fixture.frame()?;
     let dispatcher = fixture.cx.background_executor.dispatcher().clone();
     let scheduler = dispatcher
@@ -130,7 +161,7 @@ fn idle(fixture: &mut Fixture, clock: &Cell<u64>, seconds: usize) -> Result<()> 
         ("a next-frame callback", callbacks),
     ];
     emit(&json!({
-        "case": "idle", "seconds": seconds, "window_clock_wakes": woke[..3].iter().map(|(_, n)| n).sum::<usize>(),
+        "case": case, "seconds": seconds, "window_clock_wakes": woke[..3].iter().map(|(_, n)| n).sum::<usize>(),
         "timer_tasks_queued": timer_tasks, "callbacks": callbacks, "next_window_deadline": next,
         "seconds_wakes": woke[0].1, "deadline_wakes": woke[1].1, "folder_probes": woke[2].1,
     }))?;
@@ -142,7 +173,7 @@ fn idle(fixture: &mut Fixture, clock: &Cell<u64>, seconds: usize) -> Result<()> 
     verify(
         sources.is_empty() && next.is_none(),
         &format!(
-            "the idle app woke: {}; next deadline {next:?}",
+            "the {case} app woke: {}; next deadline {next:?}",
             sources.join(", ")
         ),
     )
@@ -159,19 +190,12 @@ pub(super) struct Soak {
     pub(super) warmup: usize,
 }
 
-/// Bytes of memory (the physical footprint) per minute allowed to grow beyond the app's own
-/// accounted history charge, and the most the charge's peak may still
-/// grow per minute in the judged minutes. A peak still growing means the
-/// windows were not full yet, and taking it out would then rest on how
-/// closely the charge tracks real memory.
-const ALLOWED_RESIDUAL: f64 = 64. * 1024.;
-const SETTLED_CHARGE: f64 = 64. * 1024.;
-
 pub(super) fn soak(plan: Soak) -> Result<()> {
     let data = Data::new()?;
     let _ = data.seed(&vec![session(700, false); plan.threads], false, false)?;
     let (mut fixture, clock) = setup(&data, soak_script())?;
     let mut samples = Vec::new();
+    let mut others = Vec::new();
     for minute in 1..=plan.minutes {
         let id = Data::id((minute - 1) % plan.threads);
         fixture.open(&id)?;
@@ -187,67 +211,44 @@ pub(super) fn soak(plan: Soak) -> Result<()> {
         let footprint = process_footprint()?;
         let held = fixture.read(WorkspaceView::loaded_history);
         let charge = 3 * held.bytes + 1024 * held.entries;
-        samples.push((rss as f64, footprint as f64, charge as f64));
+        let heap = heap_in_use()?;
+        samples.push(Sample {
+            memory: heap as f64,
+            charge: charge as f64,
+        });
+        others.push((rss as f64, footprint as f64));
         emit(&json!({"case": "soak-minute", "minute": minute, "rss": rss,
-            "process_peak_rss": peak, "footprint": footprint, "held_entries": held.entries,
+            "process_peak_rss": peak, "footprint": footprint, "heap_in_use": heap,
+            "held_entries": held.entries,
             "held_bytes": held.bytes, "estimated_history_charge": charge}))?;
     }
-    judge(plan, &samples)
+    judge(plan, &samples, &others)
 }
 
-/// The memory gate: the trend of the process's physical footprint with the
-/// accounted charge taken out, over the minutes after the warm-up, and the
-/// charge's ceiling. The footprint, not resident size: the system
-/// compresses pages nothing touches, and resident size then drops them,
-/// which hides exactly the memory a leak holds. What is taken out is the
-/// highest charge so far: the allocator keeps memory a trimmed window gave
-/// back, so the footprint follows the charge's peak, not its dips.
-fn judge(plan: Soak, samples: &[(f64, f64, f64)]) -> Result<()> {
-    let peaks: Vec<f64> = samples
-        .iter()
-        .scan(0_f64, |peak, (_, _, charge)| {
-            *peak = peak.max(*charge);
-            Some(*peak)
-        })
-        .collect();
-    let judged = samples.get(plan.warmup..).unwrap_or_default();
-    let rss: Vec<f64> = judged.iter().map(|(rss, _, _)| *rss).collect();
-    let footprint: Vec<f64> = judged.iter().map(|(_, footprint, _)| *footprint).collect();
-    let charge: Vec<f64> = judged.iter().map(|(_, _, charge)| *charge).collect();
-    let residual: Vec<f64> = footprint
-        .iter()
-        .zip(&peaks[plan.warmup.min(peaks.len())..])
-        .map(|(footprint, peak)| footprint - peak)
-        .collect();
-    let residual_slope = trend(&residual);
-    let charge_slope = slope(&charge);
-    let peak_slope = trend(&peaks[plan.warmup.min(peaks.len())..]);
-    let max_charge = peaks.last().copied().unwrap_or_default();
+/// The memory gate, `memory_trend::judge`: the allocator's live bytes less
+/// the accounted charge, once the charge has reached a verified plateau,
+/// judged on the median of six stretches, and the charge's ceiling. The
+/// footprint and resident size are printed beside it; they keep the
+/// allocator's slack and the system compresses idle pages, so a leak can
+/// stay out of sight in them for hours.
+fn judge(plan: Soak, samples: &[Sample], others: &[(f64, f64)]) -> Result<()> {
+    let (verdict, failure) = memory_trend::judge(samples, plan.warmup, CACHE_BYTES as f64);
+    let judged = others.get(verdict.plateau..).unwrap_or_default();
+    let rss: Vec<f64> = judged.iter().map(|(rss, _)| *rss).collect();
+    let footprint: Vec<f64> = judged.iter().map(|(_, footprint)| *footprint).collect();
     emit(
         &json!({"case": "soak", "threads": plan.threads, "minutes": plan.minutes,
-        "warmup_minutes": plan.warmup, "rss_bytes_per_minute": slope(&rss),
-        "footprint_bytes_per_minute": slope(&footprint),
-        "charge_bytes_per_minute": charge_slope,
-        "charge_peak_bytes_per_minute": peak_slope,
-        "residual_bytes_per_minute": residual_slope,
-        "allowed_residual_bytes_per_minute": ALLOWED_RESIDUAL,
-        "allowed_charge_bytes_per_minute": SETTLED_CHARGE,
-        "footprint_bytes_per_charge_byte": fitted(&charge, &footprint),
-        "maximum_estimated_history_charge": max_charge,
+        "warmup_minutes": plan.warmup, "plateau_minute": verdict.plateau + 1,
+        "judged_minutes": verdict.judged,
+        "rss_bytes_per_minute": memory_trend::slope(&rss),
+        "footprint_bytes_per_minute": memory_trend::slope(&footprint),
+        "stretch_bytes_per_minute": verdict.piece_slopes,
+        "growth_bytes_per_minute": verdict.growth,
+        "allowed_growth_bytes_per_minute": memory_trend::ALLOWED_GROWTH,
+        "maximum_estimated_history_charge": verdict.highest_charge,
         "allowed_history_charge": CACHE_BYTES}),
     )?;
-    verify(
-        max_charge <= CACHE_BYTES as f64,
-        "the soak retained more than the history cache bound",
-    )?;
-    verify(
-        judged.len() >= 8 && peak_slope <= SETTLED_CHARGE,
-        "the soak ended before its history windows were full; its slope would be warm-up",
-    )?;
-    verify(
-        residual_slope <= ALLOWED_RESIDUAL,
-        "memory grew beyond the accounted history charge after the warm-up",
-    )
+    failure.map_or(Ok(()), |failure| Err(failure.words().into()))
 }
 
 fn soak_script() -> Script {
@@ -284,52 +285,4 @@ fn do_turn(fixture: &mut Fixture, id: &ThreadId) -> Result<()> {
             .delegation_summary(id)
             .is_some_and(|summary| summary.activity == ThreadActivity::Idle)
     })
-}
-
-/// The median of the slopes between every two samples, per sample. A leak
-/// grows every minute and moves it; a single step (the allocator taking a
-/// new region once) moves it only as much as its share of the pairs.
-fn trend(samples: &[f64]) -> f64 {
-    let mut slopes: Vec<f64> = samples
-        .iter()
-        .enumerate()
-        .flat_map(|(first, a)| {
-            samples[first + 1..]
-                .iter()
-                .enumerate()
-                .map(move |(gap, b)| (b - a) / (gap + 1) as f64)
-        })
-        .collect();
-    if slopes.is_empty() {
-        return 0.;
-    }
-    let middle = slopes.len() / 2;
-    let (_, median, _) = slopes.select_nth_unstable_by(middle, f64::total_cmp);
-    *median
-}
-
-/// Least-squares slope of evenly spaced samples, per sample.
-fn slope(samples: &[f64]) -> f64 {
-    let times: Vec<f64> = (0..samples.len()).map(|index| index as f64).collect();
-    fitted(&times, samples)
-}
-
-/// Least-squares slope of `y` against `x`; zero without spread in `x`.
-fn fitted(x: &[f64], y: &[f64]) -> f64 {
-    let count = x.len().min(y.len()) as f64;
-    if count < 2. {
-        return 0.;
-    }
-    let (mean_x, mean_y) = (x.iter().sum::<f64>() / count, y.iter().sum::<f64>() / count);
-    let (covariance, variance) = x.iter().zip(y).fold((0., 0.), |(cov, var), (x, y)| {
-        (
-            cov + (x - mean_x) * (y - mean_y),
-            var + (x - mean_x) * (x - mean_x),
-        )
-    });
-    if variance == 0. {
-        0.
-    } else {
-        covariance / variance
-    }
 }

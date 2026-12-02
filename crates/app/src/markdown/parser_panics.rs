@@ -4,7 +4,9 @@
 //! `catch_unwind` (avcode's in `syntax.rs`, the text view's in gpui-kit), and
 //! the message is then drawn, and read by Find, as plain lines. What the
 //! default panic hook would print to stderr on every such parse is dropped
-//! here instead: the first one is logged once, without the text.
+//! here instead: the first one is logged once, without the text. Only a
+//! panic located in the pinned parser package's own sources is dropped;
+//! every other panic reaches the earlier hook.
 
 use std::panic::{Location, PanicHookInfo};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,55 +32,30 @@ pub(crate) fn quiet() {
     }));
 }
 
-/// Whether a panic was raised in the parser crate's own sources: a path
-/// with a `markdown-<version>` directory followed by `src`.
+/// The parser's package as Cargo unpacks it from crates.io: its name and the
+/// version the lock file pins (a test keeps the two equal).
+const PARSER_PACKAGE: &str = "markdown-1.0.0";
+
+/// Whether a panic was raised in the parser's own sources.
 fn raised_by_parser(location: Option<&Location<'_>>) -> bool {
-    location.is_some_and(|location| {
-        let file = location.file().replace('\\', "/");
-        let mut parts = file.split('/').peekable();
-        while let Some(part) = parts.next() {
-            if part
-                .strip_prefix("markdown-")
-                .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
-                && parts.peek() == Some(&"src")
-            {
-                return true;
-            }
-        }
-        false
+    location.is_some_and(|location| parser_source(location.file()))
+}
+
+/// Whether `file` is a source of the pinned parser package as Cargo
+/// unpacks it: `…/registry/src/index.crates.io-<hash>/markdown-1.0.0/src/…`.
+/// Anything else, a vendored copy included, is not quieted: its panics
+/// reach the earlier hook.
+fn parser_source(file: &str) -> bool {
+    let file = file.replace('\\', "/");
+    let parts: Vec<&str> = file.split('/').collect();
+    parts.windows(5).any(|window| {
+        matches!(
+            window,
+            ["registry", "src", index, package, "src"]
+                if index.starts_with("index.crates.io-") && *package == PARSER_PACKAGE
+        )
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::markdown::{literal, shown, syntax};
-
-    /// The smallest input found that makes the parser panic.
-    const PANICS: &str = "1. ```\n-";
-
-    #[test]
-    fn the_parser_panic_is_caught_and_find_reads_the_plain_lines_drawn() {
-        let source = literal::source(PANICS);
-        assert!(
-            syntax::parse(&source).is_none(),
-            "the parser no longer panics"
-        );
-        // The view draws a source it cannot parse as one paragraph of its
-        // lines; Find reads the same parse.
-        assert_eq!(shown::text(PANICS), "1. ```\n-\n");
-    }
-
-    #[test]
-    fn a_parser_panic_is_kept_off_stderr_and_others_are_not() {
-        static INSTALLED: std::sync::Once = std::sync::Once::new();
-        INSTALLED.call_once(quiet);
-        let before = QUIETED.load(Ordering::Relaxed);
-        assert!(syntax::parse(PANICS).is_none());
-        assert!(
-            QUIETED.load(Ordering::Relaxed) > before,
-            "the hook let it through"
-        );
-        assert!(!raised_by_parser(Some(Location::caller())));
-    }
-}
+mod tests;

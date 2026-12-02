@@ -9,6 +9,8 @@
 //! while one is out is answered by one more flush after it, which holds
 //! every edit made in between.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -81,7 +83,7 @@ impl WorkspaceView {
     }
 
     fn start_draft_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let flush = self.conversation.drafts.begin_flush(cx);
+        let flush = self.conversation.drafts.begin_flush();
         cx.spawn_in(window, async move |view, cx| {
             let result = flush.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -91,7 +93,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn draft_flush_finished(
+    pub(in crate::view) fn draft_flush_finished(
         &mut self,
         result: std::io::Result<Option<std::collections::BTreeMap<String, SharedString>>>,
         window: &mut Window,
@@ -112,9 +114,58 @@ impl WorkspaceView {
     }
 }
 
-/// How long a first message waits for its start to be saved before the
-/// person is told it couldn't be: the writer's own deadline for a save.
-pub(super) const START_SAVE_BOUND: Duration = crate::composer::drafts::SAVE_DEADLINE;
+/// How long anything waits for the draft writer's answer before the person
+/// is told and offered a way on: the writer's own deadline for a save.
+/// A first message's start, Delete, Retry and Quit all wait this long.
+pub(super) const WRITER_BOUND: Duration = crate::composer::drafts::SAVE_DEADLINE;
+pub(super) const START_SAVE_BOUND: Duration = WRITER_BOUND;
+
+/// How a bounded wait for a draft save ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Saved {
+    Yes,
+    Failed,
+    /// The writer has not answered within [`WRITER_BOUND`]; the text stays
+    /// in memory and in the writer's queue.
+    NotYet,
+}
+
+/// What runs when a bounded wait ends, whichever way.
+pub(super) type Within =
+    Box<dyn FnOnce(&mut WorkspaceView, Saved, &mut Window, &mut Context<WorkspaceView>)>;
+
+impl WorkspaceView {
+    /// Saves the drafts in the background and runs `then` once a flush
+    /// holding every edit so far answered, or once [`WRITER_BOUND`] passed
+    /// without an answer, whichever is first. Never both.
+    pub(super) fn save_drafts_within(
+        &mut self,
+        then: Within,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = Rc::new(RefCell::new(Some(then)));
+        let answered = Rc::clone(&slot);
+        let waiter: Then = Box::new(move |view, saved, window, cx| {
+            let then = answered.borrow_mut().take();
+            if let Some(then) = then {
+                let saved = if saved { Saved::Yes } else { Saved::Failed };
+                then(view, saved, window, cx);
+            }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor().timer(WRITER_BOUND).await;
+            let then = slot.borrow_mut().take();
+            if let Some(then) = then {
+                let _ = view.update_in(cx, |view, window, cx| {
+                    then(view, Saved::NotYet, window, cx);
+                });
+            }
+        })
+        .detach();
+        self.save_drafts_then(Some(waiter), window, cx);
+    }
+}
 
 #[cfg(test)]
 mod tests {

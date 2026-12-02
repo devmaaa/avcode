@@ -35,7 +35,7 @@ impl Row<'_> {
         let decision = outcome.as_ref().map_or_else(
             || {
                 if self.native.is_some() || self.running {
-                    "Waiting for your decision"
+                    crate::thread_markdown::PERMISSION_WAITING
                 } else {
                     "Turn ended before a decision"
                 }

@@ -31,6 +31,7 @@ impl WorkspaceView {
         let mut lost_focus = false;
         for mut event in batch {
             self.commands.received(&mut event);
+            changed |= self.deletion_completed(&event);
             changed |= match event {
                 EngineEvent::ThreadStarted { request, thread } => {
                     self.thread_started(request, thread, window, cx);

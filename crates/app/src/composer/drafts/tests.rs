@@ -428,6 +428,24 @@ fn a_marked_start_survives_a_thread_list_while_its_save_is_out() -> io::Result<(
 }
 
 #[test]
+fn a_draft_kept_for_recovery_leaves_its_thread_and_names_it() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let mut drafts = open(&path)?;
+    let thread = ThreadId::new("deleted");
+    drafts.set(&thread, "restored while deleting");
+    drafts.keep_for_recovery(&thread);
+    drafts.flush()?;
+    drop(drafts);
+    let drafts = open(&path)?;
+    assert!(drafts.get(&thread).is_empty());
+    let kept = drafts.next_recovery(None).unwrap();
+    assert_eq!(kept.text, "restored while deleting");
+    assert!(matches!(kept.source, recovery::Source::Thread("deleted")));
+    Ok(())
+}
+
+#[test]
 fn recovery_keeps_multiple_earlier_drafts_and_the_imported_message() -> io::Result<()> {
     let mut rows = Drafts::from([
         (legacy::FIRST_MESSAGE.into(), "imported".into()),

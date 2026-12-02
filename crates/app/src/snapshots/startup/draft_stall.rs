@@ -41,12 +41,10 @@ pub(super) fn check(folder: &Path) -> Result<()> {
     let _ = release.send(());
     held.join()
         .map_err(|_| "the stalled disk's thread failed")?;
-    cx.run_until_parked();
-    let sqlite = rusqlite::Connection::open(folder.join("drafts.sqlite3"))?;
-    let value: String = sqlite.query_row("SELECT value FROM drafts", [], |row| row.get(0))?;
-    if !value.ends_with(TEXT) {
-        return Err("a save held by a stalled disk lost the draft".into());
-    }
+    let database = folder.join("drafts.sqlite3");
+    super::until(&mut cx, STALL, "the held draft to be saved", |_| {
+        Ok(super::saved_draft(&database).ends_with(TEXT))
+    })?;
     log::info!("Actions went on while the disk stalled, and the draft was saved after");
     Ok(())
 }

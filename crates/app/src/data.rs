@@ -10,6 +10,13 @@ use avcode_events::{Harness, HarnessSet};
 
 use crate::preferences::Preferences;
 
+mod preference_writer;
+#[cfg(feature = "snapshots")]
+pub(crate) use preference_writer::STALL as PREFERENCES_STALL;
+use preference_writer::{Failures, PreferenceWriter};
+
+use crate::answer::Answer;
+
 const MAX_PREFERENCE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) struct LocalData {
@@ -73,7 +80,9 @@ fn folder(development: bool) -> &'static str {
 #[derive(Default)]
 pub(crate) struct PreferenceFile {
     pub(crate) value: Preferences,
-    writable_path: Option<PathBuf>,
+    /// Writes the file off the window's thread; none when the file must
+    /// be kept as found (unreadable, or from a newer version).
+    writer: Option<PreferenceWriter>,
 }
 
 impl PreferenceFile {
@@ -95,7 +104,7 @@ impl PreferenceFile {
             Ok(text) => match Preferences::decode(&text) {
                 Some(value) => Self {
                     value,
-                    writable_path: Some(path),
+                    writer: writer(path),
                 },
                 None => {
                     log::warn!(
@@ -105,7 +114,7 @@ impl PreferenceFile {
                 }
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
-                writable_path: Some(path),
+                writer: writer(path),
                 ..Self::default()
             },
             Err(error) => {
@@ -115,13 +124,36 @@ impl PreferenceFile {
         }
     }
 
+    /// Hands the current value to the writer; returns at once.
     pub(crate) fn save(&self) {
-        if let Some(path) = &self.writable_path
-            && let Err(error) = write_atomically(path, &self.value.encode())
-        {
-            log::warn!("could not save application preferences: {error}");
+        if let Some(writer) = &self.writer {
+            writer.save(self.value.encode());
         }
     }
+
+    /// Answered once every change so far is written or failed; `None`
+    /// when nothing is ever written.
+    pub(crate) fn ask_flush(&self) -> Option<Answer<io::Result<()>>> {
+        self.writer.as_ref().map(PreferenceWriter::ask_flush)
+    }
+
+    /// Each failed save, once until one succeeds again.
+    pub(crate) fn failures(&self) -> Option<Failures> {
+        self.writer.as_ref().map(PreferenceWriter::failures)
+    }
+
+    /// Saves and waits: for setup code off the window's thread and tests.
+    #[cfg(any(test, feature = "snapshots"))]
+    pub(crate) fn save_and_wait(&self) -> io::Result<()> {
+        self.save();
+        self.ask_flush().and_then(Answer::wait).unwrap_or(Ok(()))
+    }
+}
+
+fn writer(path: PathBuf) -> Option<PreferenceWriter> {
+    PreferenceWriter::start(path)
+        .inspect_err(|error| log::warn!("could not start the preferences writer: {error}"))
+        .ok()
 }
 
 fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
@@ -169,7 +201,7 @@ mod tests {
         let path = directory.path().join("preferences");
         let mut prefs = PreferenceFile::open(path.clone());
         prefs.value.apply(Change::SidebarWidth(350));
-        prefs.save();
+        prefs.save_and_wait()?;
         assert_eq!(PreferenceFile::open(path.clone()).value, prefs.value);
         let future =
             prefs
@@ -180,7 +212,7 @@ mod tests {
         let mut prefs = PreferenceFile::open(path.clone());
         assert_eq!(prefs.value, Preferences::default());
         prefs.value.apply(Change::ToggleSidebar);
-        prefs.save();
+        prefs.save_and_wait()?;
         assert_eq!(fs::read_to_string(&path)?, future);
         Ok(())
     }
@@ -194,7 +226,7 @@ mod tests {
         let mut file = PreferenceFile::open(path.clone());
         assert_eq!(file.value, Preferences::default());
         file.value.apply(crate::preferences::Change::ToggleSidebar);
-        file.save();
+        file.save_and_wait()?;
         assert_eq!(fs::read_to_string(path)?, torn);
         Ok(())
     }
@@ -208,7 +240,7 @@ mod tests {
         file.value.apply(Change::Appearance(Appearance::Light));
         file.save();
         file.value.apply(Change::Appearance(Appearance::Dark));
-        file.save();
+        file.save_and_wait()?;
         assert_eq!(
             PreferenceFile::open(path).value.appearance,
             Appearance::Dark

@@ -272,3 +272,31 @@ fn oracle_native_late_chunk_after_settle_is_drawn_one_way() {
         assert_eq!(check(&entries, 1), None, "corrected: {corrected}");
     }
 }
+
+/// The generated logs reach the seams the oracle is meant to cover: valid
+/// question requests and resolutions, sparse root tool updates, and native
+/// entries owned by a turn that already ended.
+#[test]
+fn oracle_generator_reaches_every_seam() {
+    let (mut asked, mut resolved, mut updated, mut earlier_owner) = (0, 0, 0, 0);
+    for seed in 0..200 {
+        let mut latest_turn = Seq::FIRST;
+        for entry in generated(seed, length(seed)) {
+            match &entry.event {
+                event if event.opens_turn() => latest_turn = entry.seq,
+                ThreadEvent::QuestionRequested { .. } => asked += 1,
+                ThreadEvent::QuestionResolved { .. } => resolved += 1,
+                ThreadEvent::ToolCallUpdate(_) => updated += 1,
+                ThreadEvent::NativeSubagentEntry {
+                    owning_turn_start: Some(owner),
+                    ..
+                } if *owner < latest_turn => earlier_owner += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        asked > 100 && resolved > 50 && updated > 100 && earlier_owner > 100,
+        "asked {asked}, resolved {resolved}, updated {updated}, earlier owner {earlier_owner}"
+    );
+}

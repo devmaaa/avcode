@@ -66,6 +66,7 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
             return shell::verify_terminal_scroll();
         }
         startup::verify()?;
+        shell::writer_waits::check()?;
         shell::verify_edges()?;
         shell::sidebar_controls()?;
         return shell::keyboard();

@@ -16,6 +16,25 @@ impl WorkspaceView {
         self.start_clocks(now_ms, cx);
     }
 
+    /// A failed preferences save is told once, in the shell's notice,
+    /// until a save succeeds again. The wait holds no thread and no timer.
+    pub(in crate::view) fn watch_preference_failures(&mut self, cx: &mut Context<Self>) {
+        let Some(mut failures) = self.shell.preferences.failures() else {
+            return;
+        };
+        self.shell.preference_failures = Some(cx.spawn(async move |view, cx| {
+            while let Some(error) = (&mut failures).await {
+                let told = view.update(cx, |view, cx| {
+                    view.shell.notice = Some(preference_failure(&error).into());
+                    cx.notify();
+                });
+                if told.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub(crate) fn observe_appearance(view: &Entity<Self>, window: &mut Window) {
         let view = view.downgrade();
         window
@@ -45,4 +64,10 @@ impl WorkspaceView {
         }
         cx.notify();
     }
+}
+
+fn preference_failure(error: &str) -> String {
+    format!(
+        "Couldn’t save your window settings ({error}). They apply until avcode quits; check that the data folder is writable."
+    )
 }

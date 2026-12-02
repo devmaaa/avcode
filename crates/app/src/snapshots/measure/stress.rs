@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use avcode_engine::{
     EngineConfig, Script,
-    session_measure::{process_footprint, process_memory},
+    session_measure::{heap_in_use, process_footprint, process_memory},
     stress_data::{CLOCK, Data, SEED, Session},
 };
 use avcode_events::{Seq, ThreadId};

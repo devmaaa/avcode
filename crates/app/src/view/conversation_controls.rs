@@ -99,6 +99,16 @@ impl WorkspaceView {
             return;
         };
         let tab = &mut self.tabs[index];
+        if self.shell.deletions.includes(&tab.info.id) {
+            // Being deleted: the composer is closed and keeps the draft it
+            // had, so nothing typed now could be erased by the deletion.
+            let kept = tab.draft.clone();
+            if self.input.read(cx).value() != kept {
+                self.input
+                    .update(cx, |input, cx| input.set_value(kept, window, cx));
+            }
+            return;
+        }
         if self.input.read(cx).text().len() > crate::composer::drafts::MAX_DRAFT_BYTES {
             tab.draft_limit_notice = true;
             let previous = tab

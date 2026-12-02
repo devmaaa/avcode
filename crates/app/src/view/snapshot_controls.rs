@@ -10,6 +10,7 @@ use gpui_kit::Focusable as _;
 mod decisions;
 
 mod stress;
+mod writes;
 
 impl WorkspaceView {
     pub(crate) fn active_tab(&self) -> Option<&ThreadTab> {
@@ -35,6 +36,16 @@ impl WorkspaceView {
             .cursor
             .as_ref()
             .and_then(|cursor| self.shell.cursor_index(cursor))
+    }
+
+    /// Waits for the preferences writer, off the window's thread in the
+    /// app; checks block on it before reading the file.
+    pub(crate) fn snapshot_flush_preferences(&self) -> std::io::Result<()> {
+        self.shell
+            .preferences
+            .ask_flush()
+            .and_then(crate::answer::Answer::wait)
+            .unwrap_or(Ok(()))
     }
 
     pub(crate) fn set_snapshot_pref(

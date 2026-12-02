@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Failure, StartupView, State};
+use super::{Failed, Failure, StartupView, State};
 use crate::assets;
 use crate::surface::texture_button::{Tone, adopt};
 use crate::surface::{TextureCard, card_description, card_footer, card_header, etched_separator};
@@ -34,10 +34,10 @@ impl Failure {
 }
 
 impl StartupView {
-    fn failure(&self, failure: Failure, cx: &Context<Self>) -> impl IntoElement {
-        let (title, detail) = failure.words();
+    fn failure(&self, failure: &Failed, cx: &Context<Self>) -> impl IntoElement {
+        let (title, detail) = failure.reason.words();
         let palette = Palette::of(cx);
-        let state = failure.state();
+        let state = failure.reason.state();
         div()
             .id("database-startup-failure")
             .test_support()
@@ -80,7 +80,15 @@ impl StartupView {
                                     .pl(icon::SM + space::SM)
                                     .pb(space::XS)
                                     .whitespace_normal(),
-                            ),
+                            )
+                            .when_some(failure.copy_detail(), |header, copy| {
+                                header.child(
+                                    card_description(copy, cx)
+                                        .pl(icon::SM + space::SM)
+                                        .pb(space::XS)
+                                        .whitespace_normal(),
+                                )
+                            }),
                     )
                     .child(etched_separator(cx))
                     .child(self.actions(cx)),
@@ -161,7 +169,7 @@ impl Render for StartupView {
                     },
                 )
                 .into_any_element(),
-            State::Failed(failure) => self.failure(*failure, cx).into_any_element(),
+            State::Failed(failure) => self.failure(failure, cx).into_any_element(),
         };
         v_flex()
             .size_full()

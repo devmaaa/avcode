@@ -1,4 +1,4 @@
-use avcode_events::{PlanEntry, PlanEntryStatus, StopReason, SubagentStatus, Usage};
+use avcode_events::{PlanEntry, PlanEntryStatus, StopReason, Usage};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{App, Div, ParentElement as _, SharedString, Styled as _, div, svg};
 
@@ -128,16 +128,6 @@ pub(crate) fn end_label(reason: StopReason) -> &'static str {
         StopReason::MaxTurnRequests => "Request limit reached",
         StopReason::Refusal => "The harness declined to continue",
         _ => "Turn ended",
-    }
-}
-
-pub(crate) fn subagent_label(status: SubagentStatus) -> &'static str {
-    match status {
-        SubagentStatus::Started => "Started",
-        SubagentStatus::Running => "In progress",
-        SubagentStatus::Completed => "Completed",
-        SubagentStatus::Failed => "Failed",
-        _ => "Unknown",
     }
 }
 

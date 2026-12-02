@@ -9,6 +9,35 @@ use avcode_events::{
 use super::{Applied, Item, Thread};
 use crate::permission::visible_controls;
 
+/// How a question ended, in the words its row states.
+pub(crate) fn outcome_label(outcome: &QuestionOutcome) -> &'static str {
+    match outcome {
+        QuestionOutcome::Answered { .. } => "Answered",
+        QuestionOutcome::Declined => "Declined",
+        QuestionOutcome::Withdrawn => "Withdrawn by the harness",
+        QuestionOutcome::TurnEnded => "Closed when the turn ended",
+        QuestionOutcome::Interrupted => "Interrupted by restart",
+        QuestionOutcome::Unknown => "Question closed",
+    }
+}
+
+/// The answer given to question `key`, as its row states it.
+pub(crate) fn answer_text(outcome: &QuestionOutcome, key: Option<&str>) -> Option<String> {
+    let QuestionOutcome::Answered { answers } = outcome else {
+        return None;
+    };
+    let answer = answers.iter().find(|answer| key == Some(&answer.key))?;
+    Some(
+        answer
+            .selected
+            .iter()
+            .chain(answer.text.iter())
+            .map(|text| visible_controls(text))
+            .collect::<Vec<_>>()
+            .join(" · "),
+    )
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum DecisionId {
     Permission(PermissionId),
@@ -224,8 +253,11 @@ mod tests {
             [Item::Tool(actual), Item::QuestionNotice(text)] if *actual == call
                 && text == "Codex⟨U+202E⟩ asked you to open example⟨U+200B⟩.test. avcode declined the request."
         ));
+        // Copy writes the notice as the row shows it, escapes included,
+        // and never the raw invisible characters.
         let copied = crate::thread_markdown::thread("Review", &thread);
-        assert!(!copied.contains("example"));
+        assert!(copied.contains("example⟨U+200B⟩.test"), "{copied}");
+        assert!(!copied.contains('\u{200b}') && !copied.contains('\u{202e}'));
     }
 
     #[test]

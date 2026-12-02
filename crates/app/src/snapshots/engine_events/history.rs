@@ -412,6 +412,8 @@ fn child_disclosure(path: &std::path::Path, mode: ThemeMode) -> Result<()> {
     fixture.frame()?;
     fixture.click(format!("sidebar-{parent}"))?;
     fixture.frame()?;
+    // The preferences are written off the window's thread: wait for them.
+    fixture.read(crate::view::WorkspaceView::snapshot_flush_preferences)?;
     let prefs = PreferenceFile::open(path.to_owned());
     if !prefs.value.collapsed_parents.contains(&parent)
         || !fixture.read(|view| {

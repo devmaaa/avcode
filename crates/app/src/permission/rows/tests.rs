@@ -239,8 +239,14 @@ fn false_marks_on_common_words_are_measured() {
     );
 }
 
+fn prose(source: &str) -> Notes {
+    Notes::with_prose(source, std::slice::from_ref(&(0..source.len())))
+}
+
+/// Only text known to be prose (the body of a file edit) has the
+/// exemption; the same text as a command or path is marked.
 #[test]
-fn a_one_letter_word_in_running_text_of_its_script_is_not_marked() {
+fn a_one_letter_word_in_prose_of_its_script_is_not_marked() {
     for source in [
         "Исправить поиск с кэшем",
         "git commit -m 'Исправить поиск с кэшем'",
@@ -253,11 +259,30 @@ fn a_one_letter_word_in_running_text_of_its_script_is_not_marked() {
         "Виправити пошук і додати тест",
         "είναι ο φίλος",
     ] {
-        let notes = Notes::new(source);
+        let notes = prose(source);
         assert_eq!(notes.marked_count, 0, "{source}");
         // The folded one-line preview shows the text itself.
         assert!(!notes.needs_full_review(), "{source}");
+        let executed = Notes::new(source);
+        assert!(executed.marked_count > 0, "{source}");
+        assert!(executed.needs_full_review(), "{source}");
     }
+}
+
+#[test]
+fn a_one_letter_file_name_in_a_command_is_marked() {
+    // The checker's case: a Cyrillic а as the last argument.
+    let source = "stat поиск \u{430};";
+    assert_eq!(marked(source), ("\u{430}".to_owned(), 1));
+    assert!(Notes::new(source).needs_full_review());
+    // A prose range elsewhere in the text does not reach it.
+    let notes = Notes::with_prose(source, std::slice::from_ref(&(0..4)));
+    assert_eq!(notes.marked_count, 1);
+    // Only a prose range around it would.
+    assert_eq!(
+        Notes::with_prose(source, std::slice::from_ref(&(5..source.len()))).marked_count,
+        0
+    );
 }
 
 #[test]
@@ -309,10 +334,16 @@ fn a_one_letter_look_alike_outside_running_text_is_marked() {
         assert_eq!(marks, expected, "{source:?}");
         assert_eq!(count, expected.chars().count(), "{source:?}");
         assert!(notes.needs_full_review(), "{source:?}");
+        // Not running text, so prose marks it too.
+        let in_prose = prose(source);
+        let prose_marks: String = in_prose.marks(0).map(|r| &source[r.clone()]).collect();
+        assert_eq!(prose_marks, expected, "prose {source:?}");
+        assert!(in_prose.needs_full_review(), "prose {source:?}");
     }
 }
 
-/// The same word sets inside generated sentences of their own script.
+/// The same word sets inside generated sentences of their own script, as
+/// the prose of a file edit; the executed rate is printed beside it.
 #[test]
 #[expect(clippy::print_stdout, reason = "prints the measured false-mark rate")]
 fn false_marks_in_generated_sentences_are_measured() {
@@ -348,6 +379,7 @@ fn false_marks_in_generated_sentences_are_measured() {
         };
         let (mut occurrences, mut marked_occurrences, mut marked_sentences) = (0, 0, 0);
         let (mut one_letter, mut one_letter_marked) = (0, 0);
+        let mut executed_marked = 0;
         let mut marked_words = std::collections::BTreeSet::new();
         const SENTENCES: usize = 2000;
         for _ in 0..SENTENCES {
@@ -362,7 +394,8 @@ fn false_marks_in_generated_sentences_are_measured() {
                 sentence.push_str(word);
             }
             sentence.push('.');
-            let notes = Notes::new(&sentence);
+            let notes = prose(&sentence);
+            executed_marked += usize::from(Notes::new(&sentence).marked_count > 0);
             marked_sentences += usize::from(notes.marked_count > 0);
             for (range, word) in ranges {
                 occurrences += 1;
@@ -381,9 +414,11 @@ fn false_marks_in_generated_sentences_are_measured() {
         }
         report.push(format!(
             "{language}: {:.1}% of word occurrences and {:.1}% of {SENTENCES} sentences marked; \
-             one-letter words {one_letter_marked} of {one_letter} marked; marked words {marked_words:?}",
+             one-letter words {one_letter_marked} of {one_letter} marked; as executed text \
+             {:.1}% of sentences marked; marked words {marked_words:?}",
             marked_occurrences as f64 * 100. / occurrences as f64,
             marked_sentences as f64 * 100. / SENTENCES as f64,
+            executed_marked as f64 * 100. / SENTENCES as f64,
         ));
         if marked_words.into_iter().collect::<Vec<_>>() != expected {
             differ.push(language);

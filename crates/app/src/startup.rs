@@ -99,14 +99,14 @@ struct Started {
 
 #[cfg(test)]
 fn open(directory: &Path, harnesses: HarnessSet) -> Result<Started, Failure> {
-    open_with_upgrade_notice(directory, harnesses, None)
+    open_with_upgrade_notice(directory, harnesses, None).map_err(|failed| failed.reason)
 }
 
 fn open_with_upgrade_notice(
     directory: &Path,
     harnesses: HarnessSet,
     upgrade: Option<StorageUpgradeNotice>,
-) -> Result<Started, Failure> {
+) -> Result<Started, Failed> {
     let open = || {
         let data = data::local_config(directory, harnesses)?;
         let (mut engine, events) = avcode_engine::start_with_upgrade_notice(data.engine, upgrade)?;
@@ -123,18 +123,45 @@ fn open_with_upgrade_notice(
     };
     open().map_err(|error| {
         log::error!("could not start the engine: {error}");
-        Failure::from_io(&error)
+        Failed::in_directory(Failure::from_io(&error), directory)
     })
 }
 
 enum State {
     Opening(Option<OpeningUpgrade>),
-    Failed(Failure),
+    Failed(Failed),
     Ready(Entity<WorkspaceView>),
 }
 
 struct OpeningUpgrade {
     copy: Option<PathBuf>,
+}
+
+struct Failed {
+    reason: Failure,
+    copy: Option<PathBuf>,
+}
+
+impl Failed {
+    fn in_directory(reason: Failure, directory: &Path) -> Self {
+        let copy = match reason {
+            Failure::Damaged | Failure::Unavailable | Failure::DiskFull { .. } => {
+                avcode_engine::previous_store_copy(&data::database_path(directory))
+            }
+            _ => None,
+        };
+        Self { reason, copy }
+    }
+
+    fn copy_detail(&self) -> Option<SharedString> {
+        self.copy.as_ref().map(|path| {
+            format!(
+                "A copy of your threads from before the upgrade is kept at {}. Keep it until avcode opens normally.",
+                path.display()
+            )
+            .into()
+        })
+    }
 }
 
 pub(crate) struct StartupView {
@@ -211,7 +238,10 @@ impl StartupView {
     #[cfg(feature = "snapshots")]
     pub(crate) fn failure_scene(failure: Failure, directory: PathBuf) -> Self {
         let mut view = Self::new(Some(directory), HarnessSet::NONE);
-        view.state = State::Failed(failure);
+        view.state = State::Failed(Failed {
+            reason: failure,
+            copy: None,
+        });
         view
     }
 
@@ -224,7 +254,10 @@ impl StartupView {
         let harnesses = self.harnesses;
         let (notice, upgrading) = StorageUpgradeNotice::channel();
         let opening = cx.background_spawn(async move {
-            let directory = directory.ok_or(Failure::Unavailable)?;
+            let directory = directory.ok_or(Failed {
+                reason: Failure::Unavailable,
+                copy: None,
+            })?;
             open_with_upgrade_notice(&directory, harnesses, Some(notice))
         });
         self.upgrade_notice = Some(cx.spawn(async move |this, cx| {
@@ -247,7 +280,7 @@ impl StartupView {
 
     fn finished(
         &mut self,
-        result: Result<Started, Failure>,
+        result: Result<Started, Failed>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

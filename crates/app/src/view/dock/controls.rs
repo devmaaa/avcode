@@ -260,6 +260,18 @@ impl WorkspaceView {
 
     /// The one line under the composer, most pressing first; what Copy
     /// thread is doing goes with it, never hidden by it.
+    /// The thread's composer takes text: the thread is loaded, not
+    /// archived, its harness usable, and it is not being deleted.
+    pub(in crate::view) fn composer_open(&self, tab: &ThreadTab) -> bool {
+        let archived = self
+            .summary(&tab.info.id)
+            .is_some_and(|thread| thread.archived);
+        tab.ready()
+            && !archived
+            && self.can_use(&tab.info.driver)
+            && !self.shell.deletions.includes(&tab.info.id)
+    }
+
     pub(in crate::view) fn composer_notice(&self, tab: &ThreadTab) -> Option<SharedString> {
         let notice = self.composer_own_notice(tab);
         match (tab.copy_status.map(|copy| copy.words()), notice) {
@@ -273,7 +285,9 @@ impl WorkspaceView {
         let archived = self
             .summary(&tab.info.id)
             .is_some_and(|thread| thread.archived);
-        if tab.draft_limit_notice {
+        if self.shell.deletions.includes(&tab.info.id) {
+            Some(DELETING.into())
+        } else if tab.draft_limit_notice {
             Some(composer::drafts::LIMIT_NOTICE.into())
         } else if tab.return_while_running && tab.stopping() {
             Some(composer::return_key::TURN_STOPPING.into())
@@ -336,3 +350,6 @@ impl WorkspaceView {
         }
     }
 }
+
+/// Under a composer closed from a confirmed deletion until its answer.
+pub(in crate::view) const DELETING: &str = "This thread is being deleted.";

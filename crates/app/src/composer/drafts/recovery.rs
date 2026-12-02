@@ -24,16 +24,7 @@ pub(crate) struct Recovery<'a> {
 /// Save the new drafts and their unseen predecessors in one transaction.
 pub(super) fn protect_unseen(drafts: &Drafts, pending: &Changes) -> io::Result<Changes> {
     let mut writes = pending.clone();
-    let mut serial = rows(drafts)
-        .filter_map(|(key, _)| {
-            key.strip_prefix(PREFIX)?
-                .split_once(':')?
-                .0
-                .parse::<u64>()
-                .ok()
-        })
-        .max()
-        .unwrap_or_default();
+    let mut serial = last_serial(drafts);
     for (key, latest) in pending {
         if let Some(earlier) = drafts.get(key)
             && !earlier.is_empty()
@@ -48,6 +39,20 @@ pub(super) fn protect_unseen(drafts: &Drafts, pending: &Changes) -> io::Result<C
     Ok(writes)
 }
 
+/// The highest recovery serial in use.
+fn last_serial(drafts: &Drafts) -> u64 {
+    rows(drafts)
+        .filter_map(|(key, _)| {
+            key.strip_prefix(PREFIX)?
+                .split_once(':')?
+                .0
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+        .unwrap_or_default()
+}
+
 pub(super) fn source_key(key: &str) -> Option<&str> {
     let (_, source) = key.strip_prefix(PREFIX)?.split_once(':')?;
     Some(source)
@@ -60,6 +65,22 @@ pub(super) fn rows(drafts: &Drafts) -> impl Iterator<Item = (&String, &gpui_kit:
 }
 
 impl DraftFile {
+    /// Moves a thread's draft into the recovery slot, with the thread as
+    /// its source, instead of erasing it.
+    pub(crate) fn keep_for_recovery(&mut self, thread: &avcode_events::ThreadId) {
+        let text = self.read(&thread.0);
+        if text.is_empty() {
+            return;
+        }
+        let Some(serial) = last_serial(&self.drafts).checked_add(1) else {
+            log::warn!("draft recovery IDs are exhausted; the draft is kept in place");
+            return;
+        };
+        let kept = format!("{PREFIX}{serial:020}:{}", thread.0);
+        let text: gpui_kit::SharedString = text.to_owned().into();
+        self.write([(kept, text), (thread.0.clone(), "".into())]);
+    }
+
     pub(crate) fn next_recovery(&self, after: Option<&str>) -> Option<Recovery<'_>> {
         if after.is_none()
             && let Some(legacy) = self.recovery(legacy::FIRST_MESSAGE)

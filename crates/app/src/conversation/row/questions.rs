@@ -5,6 +5,7 @@ use gpui_kit::*;
 use crate::conversation::{disclosure, note};
 use crate::permission::visible_controls;
 use crate::theme::{scale::column, tokens::StateKind};
+use crate::thread::questions::{answer_text, outcome_label};
 
 use super::Row;
 
@@ -64,31 +65,4 @@ impl Row<'_> {
             }))
             .into_any_element()
     }
-}
-
-fn outcome_label(outcome: &QuestionOutcome) -> &'static str {
-    match outcome {
-        QuestionOutcome::Answered { .. } => "Answered",
-        QuestionOutcome::Declined => "Declined",
-        QuestionOutcome::Withdrawn => "Withdrawn by the harness",
-        QuestionOutcome::TurnEnded => "Closed when the turn ended",
-        QuestionOutcome::Interrupted => "Interrupted by restart",
-        QuestionOutcome::Unknown => "Question closed",
-    }
-}
-
-fn answer_text(outcome: &QuestionOutcome, key: Option<&str>) -> Option<String> {
-    let QuestionOutcome::Answered { answers } = outcome else {
-        return None;
-    };
-    let answer = answers.iter().find(|answer| key == Some(&answer.key))?;
-    Some(
-        answer
-            .selected
-            .iter()
-            .chain(answer.text.iter())
-            .map(|text| visible_controls(text))
-            .collect::<Vec<_>>()
-            .join(" · "),
-    )
 }

@@ -108,9 +108,13 @@ fn check_new_thread(window: WindowHandle<base::Root>, cx: &mut HeadlessAppContex
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     })??;
-    // The saves these actions asked for run in the background; they end
-    // before the store is repaired.
-    cx.run_until_parked();
+    // The saves these actions asked for are answered by the writer's own
+    // thread; they end, failing, before the store is repaired.
+    let settled = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < settled {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
     Ok(())
 }
 
@@ -120,10 +124,14 @@ fn check_recovery(window: WindowHandle<base::Root>, cx: &mut HeadlessAppContext)
         window.render_frame(cx);
         window.click("retry-drafts", cx);
     })?;
-    // Retry saves in the background.
-    cx.run_until_parked();
+    // Retry saves in the background; the writer answers from its thread.
+    wait_for(cx, "Retry to reopen the store", |cx| {
+        Ok(cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("review-earlier-drafts").is_some()
+        })?)
+    })?;
     cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
         window.click("review-earlier-drafts", cx);
         window.render_frame(cx);
         let origin = window
@@ -205,7 +213,7 @@ fn seed_thread(folder: &Path) -> Result<ThreadId> {
                 .apply(crate::preferences::Change::Selected(Some(
                     thread.id.clone(),
                 )));
-            preferences.save();
+            preferences.save_and_wait()?;
             return Ok(thread.id);
         }
         std::thread::sleep(Duration::from_millis(5));

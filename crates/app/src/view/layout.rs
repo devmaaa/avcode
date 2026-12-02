@@ -105,7 +105,9 @@ impl Render for WorkspaceView {
             .children(self.dir_picker_overlay(window, cx))
             .children(self.settings_modal_overlay(window, cx))
             .children(self.delete_overlay(cx))
-            .children(self.stop_overlay(cx));
+            .children(self.stop_overlay(cx))
+            // Last, so it is painted after every label of the frame.
+            .child(self.shell.clock.frame_marker());
         self.wake_permission_reviews(permission_deadline, cx);
         layout
     }
@@ -184,10 +186,7 @@ impl WorkspaceView {
                 ))
                 .into_any_element();
         }
-        let archived = self
-            .summary(&tab.info.id)
-            .is_some_and(|thread| thread.archived);
-        let ready = tab.ready() && !archived && self.can_use(&tab.info.driver);
+        let ready = self.composer_open(tab);
         let _ = colors;
         let measured = self.dock.measured.clone();
         v_flex()

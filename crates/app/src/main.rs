@@ -1,6 +1,7 @@
 //! The avcode desktop app. The engine runs on its own runtime and the window
 //! sends commands and draws the engine events it receives.
 
+mod answer;
 mod arguments;
 mod assets;
 mod catalogues;
@@ -18,6 +19,8 @@ mod dock_icon;
 #[cfg(feature = "highlighting")]
 mod highlight;
 mod markdown;
+#[cfg(any(test, feature = "snapshots"))]
+mod memory_trend;
 mod new_thread;
 mod permission;
 mod permission_mode;

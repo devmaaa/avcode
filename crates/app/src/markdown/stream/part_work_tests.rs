@@ -41,12 +41,16 @@ const LINES: &[&str] = &[
     "word word word word word word word word word word word word word word",
 ];
 
-/// Random nesting of fences, tables, lists, quotes, comments and entities,
-/// with long prose lines so a part reaches its byte limit before its line
-/// limit.
+/// Random nesting of fences, tables, lists, quotes, comments and entities.
+/// With long prose lines (`pad` words) a part reaches its byte limit before
+/// its line limit; with none, its line limit first.
 fn generated(seed: u64, size: usize) -> String {
+    generated_with(seed, size, 24)
+}
+
+fn generated_with(seed: u64, size: usize, pad: usize) -> String {
     let mut rng = Rng(seed);
-    let pad = " word".repeat(24);
+    let pad = " word".repeat(pad);
     let mut text = String::new();
     while text.len() < size {
         for _ in 0..rng.below(4) {
@@ -103,4 +107,55 @@ fn a_long_mixed_reply_streamed_in_its_parts_keeps_bounded_work() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same mixed set with lines of about 500 bytes, so the byte limit
+/// ends each part well before 160 lines.
+#[test]
+fn a_long_mixed_reply_of_long_lines_keeps_bounded_work() {
+    let mut failures = Vec::new();
+    for seed in 1_u64..=4 {
+        let text = generated_with(seed, 192 * 1024, 96);
+        let (parsed, worst) = streamed_in_parts(&text);
+        // Now 1.9–2.5 times, at most 107 KB in one update (mend rounds
+        // included). With a 96 KiB byte limit: 4.6–6.6 times, 158–211 KB.
+        if parsed > 4 * text.len() || worst > 128 * 1024 {
+            failures.push(format!(
+                "seed {seed}: {} bytes, parsed {parsed} ({:.2}x), worst update {worst}",
+                text.len(),
+                parsed as f64 / text.len() as f64
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same mixed set with short lines, so the line limit ends each part.
+#[test]
+fn a_long_mixed_reply_of_short_lines_keeps_bounded_work() {
+    let mut failures = Vec::new();
+    for seed in 1_u64..=4 {
+        let text = generated_with(seed, 48 * 1024, 0);
+        let (parsed, worst) = streamed_in_parts(&text);
+        // Now 1.4–2.9 times, at most 8.6 KB in one update. With a 2,000
+        // line limit: 5.9–11.2 times, 76–117 KB.
+        if parsed > 5 * text.len() || worst > 16 * 1024 {
+            failures.push(format!(
+                "seed {seed}: {} bytes, parsed {parsed} ({:.2}x), worst update {worst}",
+                text.len(),
+                parsed as f64 / text.len() as f64
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each limit on its own: the work checks above hold for these values.
+/// Raising either lets one stream parse a whole unsettled block on every
+/// update; measure both checks again before changing one.
+#[test]
+fn each_part_limit_is_pinned() {
+    use crate::markdown::source::{DISPLAY_BYTES, DISPLAY_LINES};
+    assert_eq!(DISPLAY_BYTES, 24 * 1024, "the byte limit of a part changed");
+    assert_eq!(DISPLAY_LINES, 160, "the line limit of a part changed");
 }

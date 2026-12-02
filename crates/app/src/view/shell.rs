@@ -99,6 +99,10 @@ pub(super) struct Shell {
     settings_modal: Option<settings_modal::SettingsTab>,
     settings_scroll: ScrollHandle,
     actions: Option<ThreadActions>,
+    /// Deletions confirmed and not yet answered.
+    pub(super) deletions: actions::pending_delete::Deletions,
+    /// Tells the person when a preferences save fails ([`presentation`]).
+    preference_failures: Option<Task<()>>,
 }
 
 impl Shell {
@@ -142,6 +146,8 @@ impl Shell {
             settings_modal: None,
             settings_scroll: ScrollHandle::new(),
             actions: None,
+            preference_failures: None,
+            deletions: Default::default(),
         }
     }
 
@@ -326,7 +332,19 @@ impl WorkspaceView {
         self.shell
             .preference(preferences::Change::ForgetChildren(id.clone()));
         self.unload_tab(id);
-        self.conversation.drafts.set(id, "");
+        // A draft that changed after the deletion was confirmed (restored
+        // from disk meanwhile; nothing can be typed) is kept for recovery.
+        let changed = self
+            .shell
+            .deletions
+            .draft_at_confirmation(id)
+            .is_some_and(|before| before != self.conversation.drafts.get(id));
+        if changed {
+            self.conversation.drafts.keep_for_recovery(id);
+        } else {
+            self.conversation.drafts.set(id, "");
+        }
+        self.shell.deletions.deleted(id);
         let was_active = self.active.as_ref() == Some(id);
         if was_active {
             self.active = None;

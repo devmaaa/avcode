@@ -1,10 +1,14 @@
 //! Generated thread logs for the single-oracle check: every kind of entry
-//! that moves an answer's fence boundary, in random order, root and native.
+//! that moves an answer's fence boundary, in random order, root and native,
+//! with valid question requests and resolutions, sparse updates of root
+//! tools, and native entries owned by a turn that already ended.
 
 use avcode_events::{
     EngineMessageSource, NativeSubagentItem, NativeTimelineGapReason, PermissionId,
-    PermissionOption, PermissionOptionId, PermissionOptionKind, PermissionOutcome, Seq, StopReason,
-    SubagentStatus, ThreadEvent, ThreadLogEntry, ToolCall, ToolCallId, ToolKind,
+    PermissionOption, PermissionOptionId, PermissionOptionKind, PermissionOutcome, Question,
+    QuestionId, QuestionOutcome, QuestionRequest, QuestionResponse, Seq, StopReason,
+    SubagentStatus, ThreadEvent, ThreadLogEntry, ToolCall, ToolCallContent, ToolCallId,
+    ToolCallUpdate, ToolKind, ToolStatus,
 };
 
 pub(super) struct Rng(pub(super) u64);
@@ -89,11 +93,91 @@ fn native_item(rng: &mut Rng) -> NativeSubagentItem {
     }
 }
 
-fn event(rng: &mut Rng, counter: &mut usize, open: &mut Vec<String>) -> ThreadEvent {
+/// What earlier entries made available to later ones.
+#[derive(Default)]
+struct Seams {
+    questions: Vec<String>,
+    tools: Vec<ToolCallId>,
+    /// Where each turn opened.
+    turns: Vec<Seq>,
+}
+
+fn event(
+    rng: &mut Rng,
+    counter: &mut usize,
+    open: &mut Vec<String>,
+    seams: &mut Seams,
+) -> ThreadEvent {
     *counter += 1;
-    match rng.below(40) {
+    match rng.below(46) {
         roll @ 0..=21 => answer_event(roll, rng, *counter),
-        roll => work_event(roll, rng, *counter, open),
+        roll @ 22..=39 => work_event(roll, rng, *counter, open),
+        roll => seam_event(roll, rng, *counter, seams),
+    }
+}
+
+/// Questions, sparse root tool updates and native work of an earlier turn.
+fn seam_event(roll: usize, rng: &mut Rng, counter: usize, seams: &mut Seams) -> ThreadEvent {
+    match roll {
+        40 => {
+            let id = format!("q{counter}");
+            seams.questions.push(id.clone());
+            ThreadEvent::QuestionRequested {
+                id: QuestionId(id),
+                question: QuestionRequest {
+                    questions: vec![Question {
+                        key: "name".into(),
+                        text: rng.pick(TEXTS).into(),
+                        free_text: true,
+                        required: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            }
+        }
+        41 => match seams.questions.pop() {
+            Some(id) => ThreadEvent::QuestionResolved {
+                id: QuestionId(id),
+                outcome: if rng.below(2) == 0 {
+                    QuestionOutcome::Answered {
+                        answers: vec![QuestionResponse {
+                            key: "name".into(),
+                            text: Some(rng.pick(TEXTS).into()),
+                            ..Default::default()
+                        }],
+                    }
+                } else {
+                    QuestionOutcome::Declined
+                },
+            },
+            None => ThreadEvent::Unknown,
+        },
+        42 | 43 => match seams.tools.get(rng.below(seams.tools.len().max(1))) {
+            Some(id) if roll == 42 => {
+                ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(id.clone()).status(
+                    [
+                        ToolStatus::InProgress,
+                        ToolStatus::Completed,
+                        ToolStatus::Failed,
+                    ][rng.below(3)],
+                ))
+            }
+            Some(id) => ThreadEvent::ToolCallUpdate(ToolCallUpdate::new(id.clone()).content(vec![
+                ToolCallContent::Text {
+                    text: rng.pick(TEXTS).into(),
+                },
+            ])),
+            None => ThreadEvent::Unknown,
+        },
+        _ => ThreadEvent::NativeSubagentEntry {
+            id: rng.pick(NATIVE).into(),
+            item: native_item(rng),
+            owning_turn_start: seams
+                .turns
+                .get(rng.below(seams.turns.len().max(1)))
+                .copied(),
+        },
     }
 }
 
@@ -219,11 +303,23 @@ pub(super) fn generated(seed: u64, len: usize) -> Vec<ThreadLogEntry> {
     let mut rng = Rng(seed);
     let mut counter = 0;
     let mut open = Vec::new();
+    let mut seams = Seams {
+        turns: vec![Seq::FIRST],
+        ..Seams::default()
+    };
     let mut events = vec![ThreadEvent::UserMessage {
         text: "first".into(),
     }];
     while events.len() < len {
-        events.push(event(&mut rng, &mut counter, &mut open));
+        let event = event(&mut rng, &mut counter, &mut open, &mut seams);
+        let seq = Seq(events.len() as u64 + 1);
+        match &event {
+            event if event.opens_turn() => seams.turns.push(seq),
+            ThreadEvent::TurnEnd { .. } => seams.questions.clear(),
+            ThreadEvent::ToolCall(call) => seams.tools.push(call.id.clone()),
+            _ => {}
+        }
+        events.push(event);
     }
     events
         .into_iter()

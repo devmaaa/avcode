@@ -18,6 +18,10 @@ use gpui_kit::SharedString;
 use rusqlite::{Connection, ErrorCode};
 
 use super::{Drafts, database, recovery};
+use crate::answer::{self, Answer, Reply};
+
+/// What a flush answers: rows read again when a failed store reopened.
+pub(super) type Flushed = io::Result<Option<Drafts>>;
 
 pub(super) const SAVE_INTERVAL: Duration = Duration::from_millis(300);
 pub(super) const BUSY_BUDGET: Duration = Duration::from_millis(50);
@@ -53,7 +57,7 @@ struct Edits {
 
 enum Message {
     Save(Instant),
-    Flush(Sender<io::Result<Option<Drafts>>>),
+    Flush(Reply<io::Result<Option<Drafts>>>),
     Stop,
 }
 
@@ -104,13 +108,31 @@ impl Writer {
         }
     }
 
-    pub(super) fn flush(&self) -> io::Result<Option<Drafts>> {
-        let (send, receive) = mpsc::channel();
+    /// Asks for every queued edit to be saved now; a failed store is
+    /// reopened. The answer comes from the writer's thread.
+    pub(super) fn ask_flush(&self) -> io::Result<Answer<Flushed>> {
+        let (reply, answer) = answer::channel();
         self.0
             .send
-            .send(Message::Flush(send))
+            .send(Message::Flush(reply))
             .map_err(|_| unavailable())?;
-        receive.recv().map_err(|_| unavailable())?
+        Ok(answer)
+    }
+
+    /// [`Self::ask_flush`] and a blocking wait, where blocking is allowed.
+    pub(super) fn flush(&self) -> io::Result<Option<Drafts>> {
+        self.ask_flush()?
+            .wait()
+            .unwrap_or_else(|| Err(unavailable()))
+    }
+
+    /// Lets the writer go without waiting for it: a quit without saving
+    /// must not wait on a stuck disk. The thread is told to stop and is
+    /// left to end on its own.
+    pub(super) fn abandon(self) {
+        if let Ok(mut worker) = Arc::try_unwrap(self.0) {
+            drop(worker.thread.take());
+        }
     }
 
     pub(super) fn saved(&self, revision: u64) -> bool {
@@ -133,7 +155,7 @@ impl Drop for Worker {
     }
 }
 
-fn unavailable() -> io::Error {
+pub(super) fn unavailable() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
         "the composer drafts writer is unavailable",
@@ -171,7 +193,7 @@ fn run(path: &Path, connection: Option<Connection>, messages: &Receiver<Message>
             Err(error) => log::warn!("Could not save composer drafts: {error}"),
         }
         if let Some(reply) = flush {
-            let _ = reply.send(result);
+            reply.send(result);
         }
     }
 }
@@ -291,6 +313,24 @@ mod tests {
             writer.flush().unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn abandoning_never_waits_for_a_stuck_writer() {
+        let (send, receive) = mpsc::channel();
+        let stuck = thread::spawn(move || {
+            // A writer held by the disk: it reads nothing for a long time.
+            thread::sleep(Duration::from_secs(5));
+            drop(receive);
+        });
+        let writer = Writer(Arc::new(Worker {
+            send,
+            shared: Arc::default(),
+            thread: Some(stuck),
+        }));
+        let started = Instant::now();
+        writer.abandon();
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

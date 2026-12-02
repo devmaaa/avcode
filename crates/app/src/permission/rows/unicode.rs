@@ -75,7 +75,21 @@ pub(crate) struct Notes {
 }
 
 impl Notes {
+    /// Marks for text that will be executed or resolved: a command, its
+    /// arguments, a path, a host, a folder, a tool name, or raw input whose
+    /// meaning avcode does not know. Every word whose letters all have
+    /// ASCII look-alikes is marked, whatever stands beside it. The app
+    /// reaches it as `with_prose` with no prose ranges.
+    #[cfg(test)]
     pub(crate) fn new(text: &str) -> Self {
+        Self::with_prose(text, &[])
+    }
+
+    /// Marks for text whose `prose` ranges are known to be prose or file
+    /// content and are never executed or used as a name: the old and new
+    /// text of a file edit. Only there may a one-letter word inside running
+    /// text of its own script stay unmarked.
+    pub(crate) fn with_prose(text: &str, prose: &[Range<usize>]) -> Self {
         let mut notes = Self::default();
         if text.is_ascii() {
             return notes;
@@ -86,7 +100,7 @@ impl Notes {
             let token = part.trim_end_matches(token_boundary);
             if !token.is_ascii() {
                 let ascii_context = token.bytes().any(|byte| byte.is_ascii_alphanumeric())
-                    || reads_as_ascii_word(text, start, token, &mut confusable);
+                    || reads_as_ascii_word(text, prose, start, token, &mut confusable);
                 let mut offset = start;
                 for word in token.split_inclusive(word_boundary) {
                     if !word.is_ascii() {
@@ -192,6 +206,7 @@ fn token_boundary(character: char) -> bool {
 /// one-letter word inside running text of its own script.
 fn reads_as_ascii_word(
     text: &str,
+    prose: &[Range<usize>],
     start: usize,
     token: &str,
     confusable: &mut std::collections::HashMap<char, bool>,
@@ -199,17 +214,30 @@ fn reads_as_ascii_word(
     let mut at = start;
     for part in token.split_inclusive(word_boundary) {
         let word = part.trim_end_matches(word_boundary);
-        if reads_as_ascii(word, confusable)
-            && !in_running_text(text, at..at + word.len(), confusable)
-        {
-            return true;
+        let range = at..at + word.len();
+        if reads_as_ascii(word, confusable) {
+            // Only inside one prose range, and only with its own neighbours.
+            // The ranges are sorted and do not overlap.
+            let running = prose
+                .get(prose.partition_point(|prose| prose.end < range.end))
+                .filter(|prose| prose.start <= range.start)
+                .is_some_and(|prose| {
+                    in_running_text(
+                        &text[prose.clone()],
+                        range.start - prose.start..range.end - prose.start,
+                        confusable,
+                    )
+                });
+            if !running {
+                return true;
+            }
         }
         at += part.len();
     }
     false
 }
 
-/// A one-letter word such as Russian «с» in «поиск с кэшем». The word
+/// A one-letter word such as Russian «с» in «поиск с кэшем», in prose. The word
 /// right before it, separated by spaces only, belongs to the same script
 /// and has a letter with no ASCII look-alike; after it comes a space, the
 /// end of the text, or one sentence punctuation mark followed by a space or
