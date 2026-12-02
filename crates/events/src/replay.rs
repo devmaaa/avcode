@@ -2,14 +2,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Seq, ThreadLogEntry};
 
-/// Requests the newest entries strictly before `before` and strictly after
-/// the command's `after`. Omit `before` to start at the current end.
+/// Requests entries strictly before `before` and strictly after the
+/// command's `after`. By default pages start at the newest end of that range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Seq>,
     /// Requested entry count, clamped to the engine's page limit.
     pub limit: u32,
+    /// Start at the oldest end of the range and read towards the newest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward: bool,
 }
 
 /// An inclusive range of missing sequence numbers.
@@ -19,7 +22,7 @@ pub struct ReplayGap {
     pub last: Seq,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadLogPage {
     /// Entries returned in ascending order.
     pub entries: Vec<ThreadLogEntry>,

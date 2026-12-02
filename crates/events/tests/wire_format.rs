@@ -870,7 +870,8 @@ fn replay_pages_and_recovery_markers_have_a_fixed_shape() {
             request: Some(RequestId(9)),
             page: Some(ReplayPage {
                 before: Some(Seq(42)),
-                limit: 12
+                limit: 12,
+                forward: false
             }),
         })
         .unwrap(),

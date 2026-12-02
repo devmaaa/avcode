@@ -34,6 +34,26 @@ fn driver_events_round_trip_as_documented_json() {
             json!({"type":"model_refusal_retried","retracted":["b"],"continued":true}),
         ),
         (
+            ThreadEvent::AnswerRetracted { id: "a".into() },
+            json!({"type":"answer_retracted","id":"a"}),
+        ),
+        (
+            ThreadEvent::HarnessConversationCleared,
+            json!({"type":"harness_conversation_cleared"}),
+        ),
+        (
+            ThreadEvent::ReasoningLevelCleared,
+            json!({"type":"reasoning_level_cleared"}),
+        ),
+        (
+            ThreadEvent::NativeSubagentLinked {
+                id: "tool-a".into(),
+                harness_session: "session-a".into(),
+                task: "task-a".into(),
+            },
+            json!({"type":"native_subagent_linked","id":"tool-a","harness_session":"session-a","task":"task-a"}),
+        ),
+        (
             ThreadEvent::TurnProgress { stalled: true },
             json!({"type":"turn_progress","stalled":true}),
         ),

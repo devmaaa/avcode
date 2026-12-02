@@ -6,6 +6,7 @@ use crate::{PlanEntry, ThreadEvent, ToolCall, ToolCallId, ToolCallUpdate};
 #[serde(rename_all = "snake_case")]
 pub enum NativeTimelineGapReason {
     MissingTurnStart,
+    MissingTaskHistory,
     DriverDisconnected,
     OutputLimit,
     #[serde(other)]
@@ -33,6 +34,9 @@ pub enum NativeSubagentItem {
         text: String,
         #[serde(default, skip_serializing_if = "is_false")]
         continued: bool,
+    },
+    AnswerRetracted {
+        id: String,
     },
     ThoughtItem {
         id: String,
@@ -72,6 +76,7 @@ impl NativeSubagentItem {
                 text,
                 continued,
             },
+            ThreadEvent::AnswerRetracted { id } => Self::AnswerRetracted { id },
             ThreadEvent::ThoughtItem { id } => Self::ThoughtItem { id },
             ThreadEvent::ThoughtCorrected {
                 id,
@@ -106,6 +111,7 @@ impl From<NativeSubagentItem> for ThreadEvent {
                 text,
                 continued,
             },
+            NativeSubagentItem::AnswerRetracted { id } => Self::AnswerRetracted { id },
             NativeSubagentItem::ThoughtItem { id } => Self::ThoughtItem { id },
             NativeSubagentItem::ThoughtCorrected {
                 id,

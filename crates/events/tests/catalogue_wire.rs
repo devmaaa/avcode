@@ -182,6 +182,17 @@ fn the_engine_answers_with_catalogues_and_their_changes() {
 }
 
 #[test]
+fn the_engine_acknowledges_a_saved_model_choice_by_request() {
+    assert_eq!(
+        round_trip(&EngineEvent::ModelChoiceAccepted {
+            thread: ThreadId::new("a"),
+            request: RequestId(8),
+        }),
+        json!({"type": "model_choice_accepted", "thread": "a", "request": 8}),
+    );
+}
+
+#[test]
 fn a_thread_starts_on_a_chosen_model_and_level() {
     assert_eq!(
         round_trip(&Command::StartThread {

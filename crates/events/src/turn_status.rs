@@ -89,6 +89,9 @@ pub enum TurnFailure {
     DiscoveryStale,
     SelectionChanged,
     UpdateNeeded,
+    PromptUncertain,
+    SettingsNotApplied,
+    Provider,
     #[serde(other)]
     Unknown,
 }

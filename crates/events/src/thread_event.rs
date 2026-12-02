@@ -79,6 +79,10 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "is_false")]
         continued: bool,
     },
+    /// This answer item was replaced by a later harness message.
+    AnswerRetracted {
+        id: String,
+    },
     /// A piece of the harness's reasoning, as markdown.
     ThoughtChunk {
         text: String,
@@ -176,6 +180,12 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call: Option<ToolCallId>,
     },
+    /// Links a native timeline to the stable task in its harness session.
+    NativeSubagentLinked {
+        id: String,
+        harness_session: String,
+        task: String,
+    },
     /// One item in a native subagent's timeline, saved in the owning thread.
     NativeSubagentEntry {
         id: String,
@@ -195,10 +205,16 @@ pub enum ThreadEvent {
     ThreadModelReported {
         model: String,
     },
+    /// A harness rerouted the open turn to another model.
+    TurnModelRerouted {
+        model: String,
+    },
     /// The reasoning level the harness reported in use or accepted.
     ReasoningLevelReported {
         level: String,
     },
+    /// The harness cleared the previous level without reporting a new one.
+    ReasoningLevelCleared,
     /// The person's model choice, written by the engine; it applies from the next turn.
     ModelChoiceChanged {
         #[serde(default, flatten)]
@@ -226,6 +242,8 @@ pub enum ThreadEvent {
     },
     /// The harness session was replaced, so the harness's history may differ.
     HarnessSessionReset,
+    /// The harness cleared the conversation within the same harness session.
+    HarnessConversationCleared,
     /// A saved row could be read but its event could not be decoded.
     LogEntryUnreadable,
     /// A saved event exceeded the page's entry budget.
@@ -255,6 +273,11 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent: Option<String>,
     },
+    /// Native subagents the live connection reports are still working
+    /// after the parent prompt response.
+    NativeWorkContinues {
+        ids: Vec<String>,
+    },
     NativeTimelineGap {
         id: String,
         reason: NativeTimelineGapReason,
@@ -265,6 +288,10 @@ pub enum ThreadEvent {
     ToolServerUnavailable,
     ToolServerPermissionAllowed {
         tool: String,
+    },
+    /// An engine observation that needs attention in the thread.
+    EngineNotice {
+        text: String,
     },
     /// An event written by a newer avcode that this version does not know.
     #[serde(other)]
@@ -286,6 +313,9 @@ pub struct ToolCall {
     pub kind: ToolKind,
     #[serde(default)]
     pub status: ToolStatus,
+    /// The latest progress report while the tool is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ToolCallContent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -307,6 +337,7 @@ impl ToolCall {
             title: title.into(),
             kind,
             status: ToolStatus::Pending,
+            progress: None,
             content: Vec::new(),
             locations: Vec::new(),
             raw_input: None,
@@ -327,6 +358,11 @@ impl ToolCall {
         }
         if let Some(status) = update.status {
             self.status = status;
+        }
+        if self.status.is_finished() {
+            self.progress = None;
+        } else if update.progress.is_some() {
+            self.progress.clone_from(&update.progress);
         }
         if let Some(content) = &update.content {
             self.content.clone_from(content);
@@ -357,6 +393,9 @@ pub struct ToolCallUpdate {
     pub kind: Option<ToolKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ToolStatus>,
+    /// The latest progress report while the tool is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Vec<ToolCallContent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,6 +415,7 @@ impl ToolCallUpdate {
             title: None,
             kind: None,
             status: None,
+            progress: None,
             content: None,
             locations: None,
             raw_input: None,
@@ -424,6 +464,8 @@ pub enum ToolStatus {
     #[default]
     Pending,
     InProgress,
+    /// The harness can continue this command after its turn ends.
+    Background,
     Completed,
     Failed,
     Stopped,
@@ -497,6 +539,8 @@ pub struct Diff {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DiffOperation {
     Modified,
+    /// Before and after text whose position in the file was not verified.
+    Replacement,
     Created,
     Deleted,
     Renamed {

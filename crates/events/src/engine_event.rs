@@ -70,6 +70,11 @@ pub enum EngineEvent {
         request: RequestId,
         seq: Seq,
     },
+    /// The thread's model choice is durable, including a choice already saved.
+    ModelChoiceAccepted {
+        thread: ThreadId,
+        request: RequestId,
+    },
     /// The engine signalled a stop. A saved turn still awaits its turn end.
     TurnStopAccepted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
