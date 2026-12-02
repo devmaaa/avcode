@@ -230,6 +230,7 @@ fn thread_events_have_a_fixed_shape() {
 
     assert_eq!(
         round_trip(&ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Cancelled,
             detail: None,
@@ -263,6 +264,7 @@ fn engine_events_and_commands_have_a_fixed_shape() {
 
     assert_eq!(
         round_trip(&Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(3),
             driver: DriverSpec::Scripted {
@@ -285,6 +287,7 @@ fn engine_events_and_commands_have_a_fixed_shape() {
 fn a_claude_thread_selects_the_configured_driver() {
     assert_eq!(
         round_trip(&Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(4),
             driver: DriverSpec::Claude,
@@ -942,4 +945,37 @@ fn harness_update_needed_keeps_its_wire_shape() {
         serde_json::to_value(RejectionKind::HarnessUpdateNeeded).unwrap(),
         "harness_update_needed"
     );
+}
+
+#[test]
+fn permission_answers_pin_the_optional_review_sequence_and_changed_reason() {
+    let legacy = json!({
+        "type": "answer_permission", "thread": "thread", "id": "permission",
+        "outcome": {"outcome": "selected", "option": "allow"}, "request": 2
+    });
+    for reviewed in [None, Some(Seq(18))] {
+        let mut expected = legacy.clone();
+        if let Some(seq) = reviewed {
+            expected["reviewed_through"] = json!(seq.0);
+        }
+        let command = serde_json::from_value::<Command>(expected.clone()).unwrap();
+        assert!(
+            matches!(command, Command::AnswerPermission { reviewed_through, .. }
+            if reviewed_through == reviewed)
+        );
+        assert_eq!(serde_json::to_value(&command).unwrap(), expected);
+    }
+    let failure = json!({
+        "type": "command_rejected", "thread": "thread", "request": 2,
+        "kind": "permission_review_changed", "reason": "the permission request changed after it was reviewed"
+    });
+    let event = serde_json::from_value::<EngineEvent>(failure.clone()).unwrap();
+    assert!(matches!(
+        event,
+        EngineEvent::CommandRejected {
+            kind: RejectionKind::PermissionReviewChanged,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(event).unwrap(), failure);
 }

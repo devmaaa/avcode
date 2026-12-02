@@ -47,7 +47,7 @@ impl fmt::Display for DiscoveryFailure {
 }
 
 /// The coding agent program whose installation was checked.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Harness {
     ClaudeCode,

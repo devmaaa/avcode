@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    PermissionId, PermissionMode, PermissionOption, QuestionId, Seq, ThreadInfo, ToolCallId,
+    ModelChoice, PermissionId, PermissionMode, PermissionOption, QuestionId, Seq, ThreadInfo,
+    ToolCallId,
 };
 
 /// The information needed to list a thread, without reading its log.
@@ -10,8 +11,16 @@ pub struct ThreadSummary {
     #[serde(flatten)]
     pub info: ThreadInfo,
     pub title: String,
+    /// The model the harness last reported in use, or the delegated
+    /// selection before it reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The reasoning level the harness last reported in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_level: Option<String>,
+    /// The person's choice, as last recorded in the thread log.
+    #[serde(default, skip_serializing_if = "ModelChoice::is_harness_default")]
+    pub model_choice: ModelChoice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<String>,
     /// The mode in force, as last recorded in the thread log.
@@ -50,6 +59,10 @@ pub struct ThreadSummary {
     /// Latest turn end, permission request that needed attention, or manual unread position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_attention_seq: Option<Seq>,
+    /// How the last turn ended; `None` while a turn runs, before the first
+    /// one ends, and in summaries saved before avcode kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_end: Option<crate::TurnEnding>,
 }
 
 impl ThreadSummary {
@@ -58,6 +71,8 @@ impl ThreadSummary {
             info,
             title,
             model: None,
+            reasoning_level: None,
+            model_choice: ModelChoice::default(),
             working_directory: None,
             permission_mode: PermissionMode::default(),
             created_at_ms,
@@ -75,6 +90,7 @@ impl ThreadSummary {
             delegations: None,
             delegated_harness: None,
             last_attention_seq: None,
+            last_turn_end: None,
         }
     }
 }
@@ -85,6 +101,7 @@ pub enum ThreadActivity {
     #[default]
     Idle,
     Running,
+    Stalled,
     WaitingForPermission,
     WaitingForChildren,
     Failed,

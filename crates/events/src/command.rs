@@ -4,7 +4,7 @@ use crate::ids::{PermissionId, RequestId, Seq, ThreadId};
 use crate::permission_mode::PermissionMode;
 use crate::replay::ReplayPage;
 use crate::thread_event::PermissionOutcome;
-use crate::{QuestionAnswer, QuestionId};
+use crate::{ModelChoice, QuestionAnswer, QuestionId};
 
 /// A request from the app to the engine. The engine answers with engine
 /// events; a command that cannot be carried out is answered with
@@ -31,7 +31,25 @@ pub enum Command {
         /// The person's first message, saved together with the new thread.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_prompt: Option<String>,
+        /// The model and reasoning level to start on, written as the
+        /// `model` and `reasoning_level` fields. Absent ones are left to the
+        /// harness.
+        #[serde(default, flatten)]
+        choice: ModelChoice,
     },
+    /// Replace a thread's model choice. Recorded at once with
+    /// [`crate::ThreadEvent::ModelChoiceChanged`] and taking effect with the
+    /// next turn. `None` in either field returns it to the harness default.
+    SetModelChoice {
+        thread: ThreadId,
+        #[serde(default, flatten)]
+        choice: ModelChoice,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// Send every harness catalogue the engine holds, as one
+    /// [`crate::EngineEvent::HarnessCatalogues`].
+    ListHarnessCatalogues { request: RequestId },
     /// Change a thread's permission mode. Answered in the thread log with
     /// [`crate::ThreadEvent::PermissionModeChanged`]. A narrower mode takes
     /// effect at once, a wider one with the next turn.
@@ -65,6 +83,9 @@ pub enum Command {
         thread: ThreadId,
         id: PermissionId,
         outcome: PermissionOutcome,
+        /// Latest sequence of the thread log applied before allowing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_through: Option<Seq>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
     },
@@ -79,6 +100,12 @@ pub enum Command {
         page: Option<ReplayPage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
+    },
+    /// Reads the full structured content saved for one tool log entry.
+    ReadToolContent {
+        thread: ThreadId,
+        seq: Seq,
+        request: RequestId,
     },
     /// List the thread tree, including threads that have no running task.
     /// Answered with [`crate::EngineEvent::ThreadList`].

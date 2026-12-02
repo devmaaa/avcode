@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+use crate::catalogue::HarnessCatalogue;
 use crate::command::DriverSpec;
 use crate::discovery::DiscoveryResult;
 use crate::ids::{RequestId, Seq, ThreadId};
 use crate::replay::ThreadLogPage;
-use crate::thread_event::ThreadEvent;
+use crate::thread_event::{ThreadEvent, ToolCallContent};
 use crate::thread_summary::ThreadSummary;
 
 /// Anything the engine tells the app.
@@ -38,6 +39,16 @@ pub enum EngineEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
         page: ThreadLogPage,
+    },
+    /// A requested tool entry's content, when it was retained and is readable.
+    ToolContent {
+        thread: ThreadId,
+        seq: Seq,
+        request: RequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<ToolCallContent>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_input: Option<String>,
     },
     /// The thread tree as records with parent ids, newest activity first.
     ThreadList {
@@ -90,6 +101,17 @@ pub enum EngineEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
     },
+    /// Every harness catalogue the engine holds, in answer to
+    /// [`crate::Command::ListHarnessCatalogues`]. A harness without an entry
+    /// has reported nothing yet.
+    HarnessCatalogues {
+        request: RequestId,
+        catalogues: Vec<HarnessCatalogue>,
+    },
+    /// A harness reported a new catalogue, or a saved one stopped applying,
+    /// for example after the harness was updated. An empty catalogue means
+    /// the harness default is all that is known.
+    HarnessCatalogueChanged { catalogue: HarnessCatalogue },
     DelegationResultsDeliveryAccepted {
         parent: ThreadId,
         wake: crate::WakeId,
@@ -116,6 +138,8 @@ pub enum RejectionKind {
     /// The permission request is not waiting any more, or the option was not
     /// offered. A late click: nothing for the person to do.
     PermissionNotWaiting,
+    /// The waiting request has newer material than the person reviewed.
+    PermissionReviewChanged,
     /// The driver runs a harness and the command named no folder.
     WorkingFolderRequired,
     /// The folder is not an absolute path to an existing directory.
@@ -140,6 +164,9 @@ pub enum RejectionKind {
     InvalidQuestionAnswer,
     /// Discovery found a release older than the driver supports.
     HarnessUpdateNeeded,
+    /// A model or reasoning level id that cannot be passed to a harness:
+    /// too long or containing control characters.
+    ModelChoiceInvalid,
     /// Anything else, including kinds written by a newer avcode.
     #[default]
     #[serde(other)]

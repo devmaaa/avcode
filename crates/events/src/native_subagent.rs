@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{PlanEntry, ThreadEvent, ToolCall, ToolCallUpdate};
+use crate::{PlanEntry, ThreadEvent, ToolCall, ToolCallId, ToolCallUpdate};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +25,28 @@ pub enum NativeSubagentItem {
     ThoughtChunk {
         text: String,
     },
+    MessageItem {
+        id: String,
+    },
+    MessageCorrected {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        continued: bool,
+    },
+    ThoughtItem {
+        id: String,
+    },
+    ThoughtCorrected {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        continued: bool,
+    },
+    ProposedPlanChunk {
+        id: ToolCallId,
+        text: String,
+    },
     ToolCall(ToolCall),
     ToolCallUpdate(ToolCallUpdate),
     Plan {
@@ -40,6 +62,27 @@ impl NativeSubagentItem {
         Some(match event {
             ThreadEvent::MessageChunk { text } => Self::MessageChunk { text },
             ThreadEvent::ThoughtChunk { text } => Self::ThoughtChunk { text },
+            ThreadEvent::MessageItem { id } => Self::MessageItem { id },
+            ThreadEvent::MessageCorrected {
+                id,
+                text,
+                continued,
+            } => Self::MessageCorrected {
+                id,
+                text,
+                continued,
+            },
+            ThreadEvent::ThoughtItem { id } => Self::ThoughtItem { id },
+            ThreadEvent::ThoughtCorrected {
+                id,
+                text,
+                continued,
+            } => Self::ThoughtCorrected {
+                id,
+                text,
+                continued,
+            },
+            ThreadEvent::ProposedPlanChunk { id, text } => Self::ProposedPlanChunk { id, text },
             ThreadEvent::ToolCall(call) => Self::ToolCall(call),
             ThreadEvent::ToolCallUpdate(update) => Self::ToolCallUpdate(update),
             ThreadEvent::Plan { entries } => Self::Plan { entries },
@@ -53,10 +96,37 @@ impl From<NativeSubagentItem> for ThreadEvent {
         match item {
             NativeSubagentItem::MessageChunk { text } => Self::MessageChunk { text },
             NativeSubagentItem::ThoughtChunk { text } => Self::ThoughtChunk { text },
+            NativeSubagentItem::MessageItem { id } => Self::MessageItem { id },
+            NativeSubagentItem::MessageCorrected {
+                id,
+                text,
+                continued,
+            } => Self::MessageCorrected {
+                id,
+                text,
+                continued,
+            },
+            NativeSubagentItem::ThoughtItem { id } => Self::ThoughtItem { id },
+            NativeSubagentItem::ThoughtCorrected {
+                id,
+                text,
+                continued,
+            } => Self::ThoughtCorrected {
+                id,
+                text,
+                continued,
+            },
+            NativeSubagentItem::ProposedPlanChunk { id, text } => {
+                Self::ProposedPlanChunk { id, text }
+            }
             NativeSubagentItem::ToolCall(call) => Self::ToolCall(call),
             NativeSubagentItem::ToolCallUpdate(update) => Self::ToolCallUpdate(update),
             NativeSubagentItem::Plan { entries } => Self::Plan { entries },
             NativeSubagentItem::Unknown => Self::Unknown,
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

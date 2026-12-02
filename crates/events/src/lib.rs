@@ -24,6 +24,7 @@
 //!   `type` field, never by position, so reordering a Rust enum changes nothing
 //!   on disk.
 
+mod catalogue;
 mod command;
 mod delegation;
 mod discovery;
@@ -31,13 +32,19 @@ mod engine_event;
 mod ids;
 mod native_subagent;
 mod permission_mode;
+mod plan;
 mod probe_failure;
 mod question;
 mod replay;
 mod thread_event;
 mod thread_summary;
+mod tool_payload;
+mod turn_status;
 mod wire_path;
 
+pub use catalogue::{
+    CatalogueKey, CatalogueModel, HarnessCatalogue, ModelChoice, ModelChoiceRefusal, ReasoningLevel,
+};
 pub use command::{Command, DriverSpec};
 pub use delegation::{
     Delegate, DelegationAnswer, DelegationCall, DelegationCapabilities, DelegationError,
@@ -54,6 +61,7 @@ pub use engine_event::{EngineEvent, RejectionKind, ThreadInfo, ThreadLogEntry};
 pub use ids::{PermissionId, PermissionOptionId, RequestId, Seq, ThreadId, ToolCallId};
 pub use native_subagent::{NativeSubagentItem, NativeTimelineGapReason};
 pub use permission_mode::{PermissionMode, PermissionModeCause, PermissionResolver};
+pub use plan::{PlanEntry, PlanEntryPriority, PlanEntryStatus};
 pub use probe_failure::{ProbeFailure, ProbeIoKind};
 pub use question::{
     Question, QuestionAnswer, QuestionDeclineReason, QuestionId, QuestionOption, QuestionOutcome,
@@ -62,10 +70,14 @@ pub use question::{
 pub use replay::{ReplayGap, ReplayPage, ThreadLogPage};
 pub use thread_event::{
     Diff, DiffOperation, Location, PermissionOption, PermissionOptionKind, PermissionOutcome,
-    PermissionTarget, PlanEntry, PlanEntryPriority, PlanEntryStatus, StopOrigin, StopReason,
-    SubagentStatus, ThreadEvent, ToolCall, ToolCallContent, ToolCallUpdate, ToolKind, ToolStatus,
-    Usage,
+    PermissionTarget, StopOrigin, SubagentStatus, ThreadEvent, ToolCall, ToolCallContent,
+    ToolCallUpdate, ToolKind, ToolStatus,
 };
 pub use thread_summary::{
     PendingPermissionSummary, PendingQuestionSummary, ThreadActivity, ThreadSummary,
 };
+pub use tool_payload::ToolPayload;
+pub use turn_status::{StopReason, TurnEnding, TurnFailure, Usage, UsageLimits, UsageWindow};
+
+/// Maximum UTF-8 bytes in a prompt submitted from the composer.
+pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
