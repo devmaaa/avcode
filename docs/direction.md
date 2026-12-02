@@ -42,7 +42,7 @@ It is built in this order, and no step needs a subscription until the last:
 
 1. **The interface, on the scripted driver.** Scripts cover every kind of thread event, so the whole conversation view is built and judged on prepared data.
 2. **The drivers, on recorded sessions.** Each translator is tested against recorded protocol messages, and each transport against a replay harness.
-3. **Real harnesses.** Only when the interface and the drivers are in place is avcode run against Claude Code, Codex and Antigravity themselves.
+3. **Real harnesses.** Only when the interface and the drivers are in place is avcode run against the harnesses themselves, one at a time: Codex first, then Claude Code, Antigravity last (decided by the owner on 2026-12-02). A harness that is not connected yet is never started in any form.
 
 Step 1 also had to answer four questions about GPUI, since the stack is the riskiest choice (ADR 0001). Measured on scripted data, off screen, on an M4 Pro:
 
