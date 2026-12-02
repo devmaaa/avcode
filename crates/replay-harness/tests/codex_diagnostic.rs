@@ -323,13 +323,10 @@ fn symlink_target_is_pinned_and_scripts_cannot_pass_check() {
     )
     .unwrap();
     replay.request.run(Stage::Describe).unwrap();
+    let refusal = replay.request.run(Stage::Check).unwrap_err().to_string();
     assert!(
-        replay
-            .request
-            .run(Stage::Check)
-            .unwrap_err()
-            .to_string()
-            .contains("shims")
+        refusal.contains("shims"),
+        "refused for another reason: {refusal}"
     );
     assert!(!replay.work().join("did-run").exists());
 }
