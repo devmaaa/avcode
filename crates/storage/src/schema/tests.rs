@@ -399,3 +399,5 @@ fn a_compressed_entry_is_saved_with_its_codec() {
     assert!(saved_bytes < 256, "stored {saved_bytes} bytes");
     assert_eq!(store.read_after(&thread, Some(Seq(2))).unwrap(), [entry]);
 }
+
+mod oversized_native;

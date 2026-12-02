@@ -10,6 +10,8 @@ use crate::error::sqlite_integer;
 use crate::frame::Decoder;
 use crate::{StorageError, Store};
 
+mod oversized;
+
 #[derive(Debug, Default)]
 pub struct NativeRestartWork {
     pub scopes: Vec<String>,
@@ -143,33 +145,44 @@ fn update(
     Ok(())
 }
 
-/// Seed the new projection once from older native logs. The candidate query
-/// avoids opening unrelated logs and the body reader retains one row at a time.
-pub(crate) fn backfill(connection: &Connection) -> Result<(), StorageError> {
+/// Seed the projection from older native logs. If it already exists, revisit
+/// only threads with legacy rows the first backfill could have skipped.
+pub(crate) fn backfill(connection: &Connection, seed: bool) -> Result<(), StorageError> {
     let mut candidates = connection.prepare(
         "SELECT id FROM threads WHERE
-         CASE WHEN json_valid(driver_json)
-              THEN json_extract(driver_json, '$.driver') IN ('claude', 'antigravity')
-              ELSE 0 END
-         OR EXISTS (SELECT 1 FROM thread_tool_titles WHERE thread_id = threads.id AND scope IS NOT NULL)
-         OR EXISTS (SELECT 1 FROM terminal_checkpoints WHERE thread_id = threads.id AND scope != '')",
+         EXISTS (SELECT 1 FROM thread_log WHERE thread_id = threads.id
+                 AND codec = 0 AND read_class IN (0, 2) AND octet_length(event_json) > ?2)
+         OR (?1 AND (
+             CASE WHEN json_valid(driver_json)
+                  THEN json_extract(driver_json, '$.driver') IN ('claude', 'antigravity')
+                  ELSE 0 END
+             OR EXISTS (SELECT 1 FROM thread_tool_titles WHERE thread_id = threads.id AND scope IS NOT NULL)
+             OR EXISTS (SELECT 1 FROM terminal_checkpoints WHERE thread_id = threads.id AND scope != '')
+         ))",
     )?;
     let mut logs = connection.prepare(
         "SELECT seq, time_ms,
              CASE WHEN octet_length(event_json) <= ?2 THEN event_json END,
-             codec, decoded_bytes, read_class
+             codec, decoded_bytes, read_class,
+             CASE WHEN codec = 0 AND octet_length(event_json) > ?2 THEN rowid END
          FROM thread_log WHERE thread_id = ?1 AND read_class IN (0, 2)
          ORDER BY seq",
     )?;
-    let mut threads = candidates.query([])?;
     let mut decoder = Decoder::default();
     let limit = crate::tool_payload::REVIEW_BYTES;
+    let mut threads = candidates.query(params![seed, limit])?;
+    let mut clear = connection.prepare("DELETE FROM native_restart_work WHERE thread_id = ?1")?;
     while let Some(thread) = threads.next()? {
         let thread: String = thread.get(0)?;
+        clear.execute([&thread])?;
         let mut rows = logs.query(params![thread, limit])?;
         while let Some(row) = rows.next()? {
-            let entry = crate::thread_log::decode_entry(row, &mut decoder, limit as usize)?;
-            observe(connection, &thread, &entry)?;
+            if let Some(rowid) = row.get(6)? {
+                oversized::observe(connection, &thread, row.get(0)?, rowid)?;
+            } else {
+                let entry = crate::thread_log::decode_entry(row, &mut decoder, limit as usize)?;
+                observe(connection, &thread, &entry)?;
+            }
         }
     }
     Ok(())

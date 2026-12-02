@@ -41,7 +41,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
 const COMPACT_VERSION: i32 = 15;
 const CHECKPOINT_VERSION: i32 = 16;
 const DELETION_VERSION: i32 = 17;
-const CURRENT_VERSION: i32 = 18;
+const NATIVE_WORK_VERSION: i32 = 18;
+const CURRENT_VERSION: i32 = 19;
 
 #[cfg(test)]
 mod compact_tests;
@@ -190,9 +191,12 @@ fn migrate_transaction(
         transaction.execute_batch(include_str!("schema/017_deleted_thread_sequences.sql"))?;
         transaction.pragma_update(None, "user_version", DELETION_VERSION)?;
     }
-    if version < CURRENT_VERSION {
+    if version < NATIVE_WORK_VERSION {
         transaction.execute_batch(include_str!("schema/018_native_restart_work.sql"))?;
-        crate::native_restart::backfill(transaction)?;
+    }
+    if version < CURRENT_VERSION {
+        transaction.execute_batch(include_str!("schema/019_oversized_native_entries.sql"))?;
+        crate::native_restart::backfill(transaction, version < NATIVE_WORK_VERSION)?;
         transaction.pragma_update(None, "user_version", CURRENT_VERSION)?;
     }
     if version < 4 {
@@ -235,6 +239,10 @@ fn migrate_transaction(
         .map_err(schema_error)?;
     transaction
         .prepare("SELECT scope, kind, tool_id, first_seq FROM native_restart_work LIMIT 0")
+        .map_err(StorageError::from)
+        .map_err(schema_error)?;
+    transaction
+        .prepare("SELECT thread_id, seq FROM oversized_native_entries LIMIT 0")
         .map_err(StorageError::from)
         .map_err(schema_error)?;
     Ok(())

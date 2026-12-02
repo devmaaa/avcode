@@ -18,7 +18,10 @@ pub const MAX_PERMISSION_REVIEW_BYTES: usize = 4 * 1024 * 1024;
 const READ_AFTER: &str = "SELECT seq, time_ms,
     CASE WHEN codec = 0 OR (codec = 1 AND octet_length(event_json) <= ?3) THEN event_json END,
     codec, decoded_bytes, read_class FROM thread_log
-    WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq";
+    WHERE thread_id = ?1 AND seq > ?2
+    AND NOT (?4 AND EXISTS (SELECT 1 FROM oversized_native_entries
+                           WHERE thread_id = ?1 AND seq = thread_log.seq))
+    ORDER BY seq";
 
 impl Store {
     /// Saves the replacement harness session and its visible notice together.
@@ -100,7 +103,18 @@ impl Store {
         after: Option<Seq>,
     ) -> Result<Vec<ThreadLogEntry>, StorageError> {
         self.last_seq(thread)?;
-        read_entries(&self.connection, thread, after)
+        read_entries(&self.connection, thread, after, false)
+    }
+
+    /// Reads the live turn for repair. The native work index supplies the tool
+    /// states for oversized legacy native entries.
+    pub fn read_for_restart(
+        &self,
+        thread: &ThreadId,
+        after: Option<Seq>,
+    ) -> Result<Vec<ThreadLogEntry>, StorageError> {
+        self.last_seq(thread)?;
+        read_entries(&self.connection, thread, after, true)
     }
 
     /// Reads one exact permission dependency, independent of the history page limits.
@@ -136,6 +150,7 @@ fn read_entries(
     connection: &Connection,
     thread: &ThreadId,
     after: Option<Seq>,
+    restart: bool,
 ) -> Result<Vec<ThreadLogEntry>, StorageError> {
     // A cursor past the signed integer range is past every stored entry.
     let after = after.map_or(0, |seq| i64::try_from(seq.0).unwrap_or(i64::MAX));
@@ -143,7 +158,8 @@ fn read_entries(
     let mut rows = statement.query(params![
         thread.as_str(),
         after,
-        crate::tool_payload::REVIEW_BYTES
+        crate::tool_payload::REVIEW_BYTES,
+        restart
     ])?;
     let mut entries = Vec::new();
     let mut decoder = Decoder::default();
@@ -360,11 +376,14 @@ fn replay_projection(
 ) -> Result<bool, StorageError> {
     let saved_mode = record.permission_mode;
     let mut statement = connection.prepare_cached(
-        "SELECT seq, time_ms, CASE
+        "SELECT log.seq, log.time_ms, CASE
+             WHEN native.seq IS NOT NULL THEN NULL
              WHEN codec = 0 AND (?4 IS NULL OR octet_length(event_json) <= ?4) THEN event_json
              WHEN codec = 1 AND octet_length(event_json) <= ?3 THEN event_json
-         END, codec, decoded_bytes, read_class FROM thread_log
-         WHERE thread_id = ?1 AND (?2 IS NULL OR seq < ?2) ORDER BY seq",
+         END, codec, decoded_bytes, read_class, native.seq IS NOT NULL
+         FROM thread_log AS log
+         LEFT JOIN oversized_native_entries AS native USING (thread_id, seq)
+         WHERE log.thread_id = ?1 AND (?2 IS NULL OR log.seq < ?2) ORDER BY log.seq",
     )?;
     let before = before.map(|seq| sqlite_integer("seq", seq.0)).transpose()?;
     let mut rows = statement.query(params![
@@ -376,20 +395,26 @@ fn replay_projection(
     let mut decoder = Decoder::default();
     let mut read = || {
         rows.next()?
-            .map(|row| decode_entry(row, &mut decoder, usize::MAX))
+            .map(|row| {
+                Ok::<_, StorageError>((
+                    decode_entry(row, &mut decoder, usize::MAX)?,
+                    row.get::<_, bool>(6)?,
+                ))
+            })
             .transpose()
     };
     let mut next = read()?;
     let mut expected = Seq::FIRST;
     let mut complete = true;
-    while let Some(entry) = next.take() {
-        complete &=
-            entry.seq == expected && !matches!(entry.event, ThreadEvent::LogEntryUnreadable);
+    while let Some((entry, known_native)) = next.take() {
+        // Native entries cannot close the thread's turn or change a decision.
+        complete &= entry.seq == expected
+            && (known_native || !matches!(entry.event, ThreadEvent::LogEntryUnreadable));
         expected = entry.seq.next();
         next = read()?;
         if affects_summary(&entry.event) {
             let resolved =
-                immediately_resolved(&entry.event, next.as_ref().map(|next| &next.event));
+                immediately_resolved(&entry.event, next.as_ref().map(|(next, _)| &next.event));
             let title = if resolved {
                 None
             } else {
