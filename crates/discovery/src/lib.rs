@@ -28,9 +28,12 @@ pub use avcode_events::{
 pub use environment::{Environment, EnvironmentError};
 pub use executable::ExecutableIdentity;
 pub use launch_failure::LaunchFailure;
-pub use session_environment::inherited_variables;
+pub use session_environment::{
+    inherited_variables, inherited_variables_for, launch_setting_allowed,
+};
 pub use shell_environment::{ShellEnvironmentUnavailable, merge_launchctl_path, merge_login_shell};
 use shell_environment::{safe_value, shell_names};
+pub use version::valid_version;
 
 use process::Probe;
 
@@ -106,7 +109,8 @@ impl<'a> Search<'a> {
         executable: &Path,
     ) -> Result<Vec<(OsString, OsString)>, JoinPathsError> {
         let search_dirs = paths::search_dirs(harness, self.environment, &self.node_bins);
-        self.environment.variables_for(executable, &search_dirs)
+        self.environment
+            .variables_for(harness, executable, &search_dirs)
     }
 
     async fn probe(&self, harness: Harness, executable_name: &str) -> InspectedHarness {

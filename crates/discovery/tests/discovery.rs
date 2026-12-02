@@ -263,7 +263,10 @@ async fn probes_omit_inherited_harness_session_markers_and_keep_other_settings()
 [ -z "${CLAUDECODE+x}${CLAUDE_CODE_MESSAGING_TOKEN+x}${CLAUDE_EFFORT+x}" ] || exit 61
 [ -z "${CODEX_THREAD_ID+x}${CODEX_INTERNAL_ORIGINATOR_OVERRIDE+x}" ] || exit 62
 [ "$HTTPS_PROXY" = https://proxy.example ] || exit 63
-[ "$AGY_EXAMPLE_PREFERENCE" = preserved ] || exit 64
+case "${0##*/}" in
+  codex) [ -z "${AGY_EXAMPLE_PREFERENCE+x}" ] || exit 64 ;;
+  *) [ "$AGY_EXAMPLE_PREFERENCE" = preserved ] || exit 64 ;;
+esac
 "#;
     fixture.install("bin/claude", &format!("{checks}{CLAUDE}"));
     fixture.install("bin/codex", &format!("{checks}{CODEX}"));

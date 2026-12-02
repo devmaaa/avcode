@@ -56,12 +56,18 @@ const LOCALE: &[&str] = &[
     "LC_PAPER",
     "LC_TELEPHONE",
 ];
+const PROFILE_DIRECTORIES: &[&str] = &["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME"];
 
 /// The settings a login shell can contribute to discovery.
 pub(crate) fn shell_names() -> impl Iterator<Item = &'static str> {
-    ["PATH"]
-        .into_iter()
-        .chain(PROXIES.iter().chain(CERTIFICATES).chain(LOCALE).copied())
+    ["PATH"].into_iter().chain(
+        PROXIES
+            .iter()
+            .chain(CERTIFICATES)
+            .chain(LOCALE)
+            .chain(PROFILE_DIRECTORIES)
+            .copied(),
+    )
 }
 
 /// Why discovery used its inherited settings and known install folders.
@@ -86,7 +92,7 @@ impl fmt::Display for ShellEnvironmentUnavailable {
 }
 
 /// Merge the login shell's PATH ahead of inherited directories. Inherited
-/// proxy and certificate choices take precedence; take the locale as a unit.
+/// profile, proxy and certificate choices take precedence. Take locale as a unit.
 pub async fn merge_login_shell(
     environment: &mut Environment,
     shell: &Path,
@@ -183,7 +189,7 @@ async fn capture_environment(
 ) -> Result<Output, ShellEnvironmentUnavailable> {
     use ShellEnvironmentUnavailable::{InvalidOutput, TimedOut, Unavailable};
 
-    let mut process = Process::spawn(command).map_err(|_| Unavailable)?;
+    let mut process = Process::spawn_in_session(command).map_err(|_| Unavailable)?;
     let captured = timeout(deadline, process.capture()).await;
     let result = captured.unwrap_or(Err(crate::ProbeFailure::TimedOut));
     let output = process.finish(result).await.map_err(|error| match error {
@@ -230,8 +236,11 @@ fn parse(bytes: &[u8], begin: &[u8], end: &[u8]) -> Option<Vec<(&'static str, Os
     (!variables.is_empty()).then_some(variables)
 }
 
-/// Proxy settings may contain URL userinfo. Only use credential-free values.
+/// Only accept absolute profile directories and credential-free proxy URLs.
 pub(crate) fn safe_value(name: &str, value: &OsStr) -> bool {
+    if PROFILE_DIRECTORIES.contains(&name) {
+        return Path::new(value).is_absolute();
+    }
     if name.eq_ignore_ascii_case("no_proxy") || !PROXIES.contains(&name) {
         return true;
     }
@@ -248,7 +257,10 @@ fn merge(environment: &mut Environment, variables: Vec<(&'static str, OsString)>
         if name == "PATH" {
             has_path = prepend_path(environment, &value);
         } else if !(inherited_locale && LOCALE.contains(&name))
-            && !environment.variables.iter().any(|(key, _)| key == name)
+            && !environment
+                .variables
+                .iter()
+                .any(|(key, inherited)| key == name && safe_value(name, inherited))
         {
             environment.variables.push((name.into(), value));
         }

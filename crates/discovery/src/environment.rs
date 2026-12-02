@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::{paths, session_environment};
+use crate::{Harness, paths, session_environment};
 
 /// The paths and limits discovery may use. No login data is accepted here.
 #[derive(Clone)]
@@ -52,6 +52,7 @@ impl Environment {
 
     pub(crate) fn variables_for(
         &self,
+        harness: Harness,
         executable: &Path,
         search_dirs: &[PathBuf],
     ) -> Result<Vec<(OsString, OsString)>, JoinPathsError> {
@@ -71,7 +72,7 @@ impl Environment {
             .filter(|(name, value)| {
                 name != "HOME"
                     && name != "PATH"
-                    && session_environment::for_launch(name, value, nested)
+                    && session_environment::for_launch(harness, name, value, nested)
             })
             .cloned()
             .collect::<Vec<_>>();
