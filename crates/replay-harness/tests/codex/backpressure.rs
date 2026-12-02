@@ -53,7 +53,7 @@ async fn one_codex_frame_over_the_event_cap_saves_its_prefix_and_keeps_reading()
 #[tokio::test]
 async fn streamed_tool_output_has_a_bounded_log() {
     let bytes = 2 * 1024 * 1024;
-    let measurement = long_command_output(bytes).await;
+    let measurement = long_command_output(bytes, StopReason::Completed).await;
     assert!(
         measurement.stored <= 1_100_000,
         "{} encoded bytes",
@@ -64,10 +64,20 @@ async fn streamed_tool_output_has_a_bounded_log() {
 }
 
 #[tokio::test]
+async fn forced_stop_and_harness_exit_keep_the_latest_capped_output() {
+    let bytes = 2 * 1024 * 1024;
+    for reason in [StopReason::Cancelled, StopReason::Failed] {
+        let measurement = long_command_output(bytes, reason).await;
+        assert_eq!(measurement.terminals, [16_384, 16_384], "{reason:?}");
+        assert_eq!(measurement.omitted, bytes - 32_768, "{reason:?}");
+    }
+}
+
+#[tokio::test]
 #[ignore = "measures a 64 MiB command replay"]
 #[expect(clippy::print_stdout, reason = "prints the tool storage benchmark")]
 async fn measure_sixty_four_mib_of_command_output() {
-    let measurement = long_command_output(64 * 1024 * 1024).await;
+    let measurement = long_command_output(64 * 1024 * 1024, StopReason::Completed).await;
     println!(
         "64 MiB command output: {} encoded log bytes, {} SQLite bytes, Completed",
         measurement.stored, measurement.database,
@@ -90,7 +100,7 @@ impl Measurement {
         let ThreadEvent::ToolCallUpdate(update) = event else {
             return;
         };
-        if update.status != Some(ToolStatus::Completed) {
+        if !update.status.is_some_and(ToolStatus::is_finished) {
             return;
         }
         for item in update.content.iter().flatten() {
@@ -105,7 +115,7 @@ impl Measurement {
     }
 }
 
-async fn long_command_output(bytes: usize) -> Measurement {
+async fn long_command_output(bytes: usize, ending: StopReason) -> Measurement {
     use avcode_events::ReplayPage;
     use avcode_storage::Store;
 
@@ -121,23 +131,40 @@ async fn long_command_output(bytes: usize) -> Measurement {
             }
         }}))
     };
-    let mut replay = Replay::start(&[
+    let mut steps = vec![
         turn(3, PROMPT),
         turn_reply(3, "turn-1"),
         item("item/started", "inProgress"),
         backpressure_support::repeat(&chunk, bytes / 4096),
-        item("item/completed", "completed"),
-        turn_end("turn-1", "completed"),
-    ])
-    .await;
+    ];
+    match ending {
+        StopReason::Completed => steps.extend([
+            item("item/completed", "completed"),
+            turn_end("turn-1", "completed"),
+        ]),
+        StopReason::Cancelled => steps.extend([
+            frame(&json!({"method":"item/agentMessage/delta","params":{
+                "threadId":SESSION,"turnId":"turn-1","itemId":"marker","delta":"output generated"
+            }})),
+            json!("hang"),
+        ]),
+        _ => steps.push(json!({"exit":1})),
+    }
+    let mut replay = Replay::start(&steps).await;
     replay.prompt(PROMPT);
     tokio::time::timeout(Duration::from_secs(240), async {
         loop {
-            if let EngineEvent::Thread { entry, .. } = replay.events.recv().await.unwrap()
-                && let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event
-            {
-                assert_eq!(reason, StopReason::Completed, "{detail:?}");
-                break;
+            if let EngineEvent::Thread { entry, .. } = replay.events.recv().await.unwrap() {
+                if let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event {
+                    assert_eq!(reason, ending, "{detail:?}");
+                    break;
+                }
+                if matches!(&entry.event, ThreadEvent::MessageChunk { text } if text == "output generated") {
+                    let _ = replay.engine.send(Command::CancelTurn {
+                        request: None,
+                        thread: replay.thread.clone(),
+                    });
+                }
             }
         }
     })
