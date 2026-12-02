@@ -275,3 +275,84 @@ fn keeps_how_the_last_turn_ended_and_clears_it_when_a_turn_begins() {
         Some(StopReason::Interrupted)
     );
 }
+
+/// A stop requested for the running turn is kept until the turn ends,
+/// however it ends, and a second request changes nothing.
+#[test]
+fn keeps_a_stop_request_only_while_its_turn_runs() {
+    use avcode_events::StopReason;
+    let at = |seq, event| ThreadLogEntry {
+        seq: Seq(seq),
+        time_ms: seq,
+        event,
+    };
+    let user = || ThreadEvent::UserMessage {
+        text: "Check".into(),
+    };
+    let mut record = empty_thread();
+    assert!(
+        !project(
+            &mut record,
+            &at(1, ThreadEvent::TurnStopRequested),
+            None,
+            false
+        ),
+        "no turn runs"
+    );
+    assert!(!record.summary().stop_requested);
+    for (index, reason) in [
+        StopReason::Cancelled,
+        StopReason::Completed,
+        StopReason::Failed,
+        StopReason::Interrupted,
+        StopReason::UsageLimit,
+        StopReason::Unknown,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = 10 * (index as u64 + 1);
+        project(&mut record, &at(seq, user()), None, false);
+        assert!(project(
+            &mut record,
+            &at(seq + 1, ThreadEvent::TurnStopRequested),
+            None,
+            false
+        ));
+        assert!(record.summary().stop_requested, "{reason:?}");
+        assert!(
+            !project(
+                &mut record,
+                &at(seq + 2, ThreadEvent::TurnStopRequested),
+                None,
+                false
+            ),
+            "a second request changes nothing"
+        );
+        project(
+            &mut record,
+            &at(
+                seq + 3,
+                ThreadEvent::TurnEnd {
+                    reason,
+                    failure: None,
+                    detail: None,
+                    stop_origin: None,
+                },
+            ),
+            None,
+            false,
+        );
+        assert!(!record.summary().stop_requested, "{reason:?}: ended");
+    }
+    // A new turn starts without it, even when a log lost the end.
+    project(&mut record, &at(100, user()), None, false);
+    project(
+        &mut record,
+        &at(101, ThreadEvent::TurnStopRequested),
+        None,
+        false,
+    );
+    project(&mut record, &at(102, user()), None, false);
+    assert!(!record.summary().stop_requested);
+}

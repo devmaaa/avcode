@@ -4,16 +4,16 @@
 //! - the well's meter draws Failed, Declined, Cancelled and Limit reached
 //!   as four different pills, and its header says those groups in words and
 //!   every count to assistive technology;
-//! - once the parent records a stop, the well's row reads "Stopping" with
-//!   no Cancel, while the sidebar and the shelf, which read only the child's
-//!   summary, still read "Working".
+//! - a stop is one fact, in the child's own summary: the parent's record
+//!   alone changes no place; with the fact the well, the sidebar and the
+//!   shelf read "Stopping", and the well's row offers no Cancel.
 
 use avcode_events::{DelegationId, DelegationState, ThreadEvent};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, Pixels};
 
 use super::parity::{Picture, named};
-use super::sources::{offers_cancel, three_words};
+use super::sources::{three_words, with_summary};
 use super::{CLOCK, first_item};
 use crate::snapshots::thread_setup::timeline;
 use crate::snapshots::{Fixture, Result};
@@ -158,27 +158,60 @@ fn meter(fixture: &mut Fixture) -> Result<()> {
     Ok(())
 }
 
-/// The parent records that "Verify replay order" is being stopped while
-/// its child still runs.
-fn stopping(fixture: &mut Fixture) -> Result<()> {
-    let title = "Verify replay order";
+/// "Verify replay order", the second child of `well-mixed`.
+pub(super) const STOPPING: (usize, &str) = (1, "Verify replay order");
+
+/// A stop reaches "Verify replay order" while it runs: its parent records
+/// the stop, and the child's own summary says a stop was requested.
+pub(super) fn stop_child(fixture: &mut Fixture) -> Result<()> {
+    record_stop(fixture, DelegationState::Stopping)?;
+    let id = avcode_events::ThreadId::new(format!("well-child-{}", STOPPING.0));
+    let mut summary = fixture
+        .read(|view| view.delegation_summary(&id).cloned())
+        .ok_or("no summary of the child")?;
+    summary.stop_requested = true;
+    fixture.update(|view, window, cx| {
+        view.apply_batch(
+            vec![avcode_events::EngineEvent::ThreadSummaryChanged { summary }],
+            window,
+            cx,
+        );
+    })?;
+    fixture.frame().map(|_| ())
+}
+
+fn record_stop(fixture: &mut Fixture, state: DelegationState) -> Result<()> {
     timeline::apply_at(
         fixture,
         vec![ThreadEvent::DelegationChanged {
             delegation: DelegationId("well-1".into()),
-            state: DelegationState::Stopping,
+            state,
         }],
         CLOCK,
     )?;
-    fixture.frame()?;
-    let words = three_words(fixture, 1, title)?;
-    let expected = [Some("Stopping"), Some("Working"), Some("Working")];
-    if words.iter().map(Option::as_deref).ne(expected) || offers_cancel(fixture, title)? {
+    fixture.frame().map(|_| ())
+}
+
+/// The three places read one fact, the child's summary: the parent's
+/// record of a stop alone changes none of them; once the child's summary
+/// says a stop was requested all three read "Stopping", and the well's row
+/// offers no Cancel.
+fn stopping(fixture: &mut Fixture) -> Result<()> {
+    let (child, title) = STOPPING;
+    record_stop(fixture, DelegationState::Stopping)?;
+    let words = three_words(fixture, child, title)?;
+    let working = [Some("Working"); 3];
+    if words.iter().map(Option::as_deref).ne(working) {
+        return Err(format!("the parent's record alone reads {words:?}").into());
+    }
+    let (words, cancel) = with_summary(fixture, STOPPING, |summary| {
+        summary.stop_requested = true;
+    })?;
+    if words.iter().map(Option::as_deref).ne([Some("Stopping"); 3]) || cancel {
         return Err(format!(
-            "a stopping child reads {words:?} (well, sidebar, shelf) and offers Cancel: {}",
-            offers_cancel(fixture, title)?
+            "a stopping child reads {words:?} (well, sidebar, shelf) and offers Cancel: {cancel}"
         )
         .into());
     }
-    Ok(())
+    record_stop(fixture, DelegationState::Running)
 }

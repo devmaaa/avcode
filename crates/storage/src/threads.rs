@@ -33,7 +33,8 @@ const THREAD_COLUMNS: &str = "id, parent_id, driver_json, harness_session_id, ti
                              turn_started_at_ms, turn_started_seq, last_attention_seq,
                              read_through_seq, summary_updated_at_ms, delegations_json,
                              delegated_harness_json, pending_questions_json, active_tools_json,
-                             reasoning_level, model_choice_json, last_turn_end_json";
+                             reasoning_level, model_choice_json, last_turn_end_json,
+                             stop_requested";
 
 impl ThreadRecord {
     pub fn summary(&self) -> ThreadSummary {
@@ -45,6 +46,7 @@ impl ThreadRecord {
             reasoning_level: state.reasoning_level.clone(),
             model_choice: state.model_choice.clone(),
             last_turn_end: state.last_turn_end,
+            stop_requested: state.stop_requested,
             working_directory: self.working_directory.clone(),
             permission_mode: self.permission_mode,
             created_at_ms: self.created_at_ms,
@@ -307,7 +309,8 @@ pub(crate) fn write_projection(
          turn_started_seq = ?12, last_attention_seq = ?13, read_through_seq = ?14,
          summary_updated_at_ms = ?15, model = ?16, delegated_harness_json = ?17,
          pending_questions_json = ?18, active_tools_json = ?19, reasoning_level = ?20,
-         model_choice_json = ?21, last_turn_end_json = ?22 WHERE id = ?1",
+         model_choice_json = ?21, last_turn_end_json = ?22, stop_requested = ?23
+         WHERE id = ?1",
         )?
         .execute(params![
             record.info.id.as_str(),
@@ -345,6 +348,7 @@ pub(crate) fn write_projection(
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
+            state.stop_requested,
         ])?;
     Ok(())
 }
@@ -388,10 +392,11 @@ fn read_thread(
             updated_at_ms: read_optional_integer(row, 21)?,
             pending_questions: json.read(row, 24)?.unwrap_or_default(),
             active_tools: json.read(row, 25)?.unwrap_or_default(),
-            activity_order: unsigned_integer(29, row.get(29)?)?,
+            activity_order: unsigned_integer(30, row.get(30)?)?,
             reasoning_level: row.get(26)?,
             model_choice: json.read(row, 27)?.unwrap_or_default(),
             last_turn_end: json.read(row, 28)?,
+            stop_requested: read_flag(row, 29)?,
             delegations: json.read(row, 22)?,
             delegated_harness: json.read(row, 23)?,
         },
@@ -425,6 +430,12 @@ impl ProjectionJson {
         self.malformed = true;
         Ok(None)
     }
+}
+
+/// A flag column: 1 is set. NULL, 0 and any value a newer avcode wrote read
+/// as not set.
+fn read_flag(row: &Row<'_>, column: usize) -> rusqlite::Result<bool> {
+    Ok(matches!(row.get_ref(column)?, ValueRef::Integer(1)))
 }
 
 fn read_optional_integer(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {

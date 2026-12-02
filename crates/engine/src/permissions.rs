@@ -3,8 +3,8 @@
 mod grants;
 
 use avcode_events::{
-    PermissionId, PermissionMode, PermissionOption, PermissionOptionKind, PermissionOutcome,
-    PermissionResolver, RejectionKind, Seq, ThreadEvent, ToolKind,
+    MAX_WAITING_PERMISSIONS, PermissionId, PermissionMode, PermissionOption, PermissionOptionKind,
+    PermissionOutcome, PermissionResolver, RejectionKind, Seq, ThreadEvent, ToolCallId, ToolKind,
 };
 use tokio::sync::oneshot;
 
@@ -53,7 +53,7 @@ impl PendingPermissions {
         let request = ThreadEvent::PermissionRequest {
             target: details.target.clone(),
             id: id.clone(),
-            tool_call,
+            tool_call: tool_call.clone(),
             options: options.clone(),
             grant: details.grant.clone(),
             subagent: details.subagent.clone(),
@@ -70,6 +70,9 @@ impl PendingPermissions {
         } else {
             pending.decision(mode)
         };
+        if answer.is_none() && self.0.len() >= MAX_WAITING_PERMISSIONS {
+            return decline_at_limit(log, pending, tool_call).await;
+        }
         if let Some((outcome, by)) = answer {
             log.record_batch(vec![request, pending.resolution(&outcome, by)])
                 .await?;
@@ -212,6 +215,33 @@ impl PendingPermissions {
     }
 }
 
+/// Refuses a request that would wait past [`MAX_WAITING_PERMISSIONS`]: the
+/// log keeps one entry for it, and its own reply gets the harness's refusing
+/// answer (the offered one-time refusal, else a cancellation, which every
+/// driver sends as a refusal). Nothing is ever allowed here.
+async fn decline_at_limit(
+    log: &mut ThreadLogRecorder,
+    pending: PendingPermission,
+    tool_call: ToolCallId,
+) -> Result<(), LogError> {
+    let refusal = pending
+        .options
+        .iter()
+        .find(|option| option.kind == PermissionOptionKind::RejectOnce)
+        .map_or(PermissionOutcome::Cancelled, |option| {
+            PermissionOutcome::Selected {
+                option: option.id.clone(),
+            }
+        });
+    log.record(ThreadEvent::PermissionDeclinedAtLimit {
+        tool_call,
+        subagent: pending.details.subagent,
+    })
+    .await?;
+    let _ = pending.reply.send(refusal);
+    Ok(())
+}
+
 fn refuses(details: &PermissionDetails, mode: &ThreadMode) -> bool {
     decide(
         mode.effective().min(mode.limit()),
@@ -270,6 +300,8 @@ impl PendingPermission {
     }
 }
 
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

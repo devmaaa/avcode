@@ -10,6 +10,8 @@ pub(crate) enum Status {
     Idle,
     Unread,
     Working,
+    /// Running, and a stop was requested for the turn.
+    Stopping,
     /// Running, with no word from the harness for a while.
     Stalled,
     Interrupted,
@@ -21,6 +23,10 @@ impl Status {
     pub(crate) fn of(thread: &ThreadSummary) -> Self {
         if !thread.pending_permissions.is_empty() || !thread.pending_questions.is_empty() {
             return Self::Waiting;
+        }
+        // The summary keeps the fact only while the turn runs.
+        if thread.stop_requested {
+            return Self::Stopping;
         }
         match thread.activity {
             ThreadActivity::WaitingForPermission | ThreadActivity::WaitingForQuestion => {
@@ -40,6 +46,7 @@ impl Status {
             Self::Idle => "Idle",
             Self::Unread => "Unread",
             Self::Working => "Working",
+            Self::Stopping => "Stopping",
             Self::Stalled => "Stalled",
             Self::Interrupted => "Interrupted",
             Self::Failed => "Failed",
@@ -52,7 +59,7 @@ impl Status {
     pub(crate) fn icon(self) -> Option<&'static str> {
         match self {
             Self::Idle | Self::Unread => None,
-            Self::Working => Some("icons/loader-circle.svg"),
+            Self::Working | Self::Stopping => Some("icons/loader-circle.svg"),
             Self::Stalled => Some("icons/circle-alert.svg"),
             Self::Interrupted => Some("icons/circle-pause.svg"),
             Self::Failed => Some("icons/circle-x.svg"),
@@ -63,7 +70,7 @@ impl Status {
     /// The state tone the mark takes its colour from.
     pub(crate) fn state(self) -> StateKind {
         match self {
-            Self::Working => StateKind::Working,
+            Self::Working | Self::Stopping => StateKind::Working,
             Self::Waiting | Self::Interrupted | Self::Stalled => StateKind::Attention,
             Self::Failed => StateKind::Failure,
             Self::Idle | Self::Unread => StateKind::Neutral,
@@ -97,7 +104,7 @@ impl Rollup {
             totals.threads += 1;
             totals.waiting += waiting_count(thread);
             totals.unread += usize::from(thread.unread);
-            totals.working += usize::from(status == Status::Working);
+            totals.working += usize::from(matches!(status, Status::Working | Status::Stopping));
             totals.stalled += usize::from(status == Status::Stalled);
             totals.failed += usize::from(status == Status::Failed);
             totals.interrupted += usize::from(status == Status::Interrupted);

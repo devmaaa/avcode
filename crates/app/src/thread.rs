@@ -73,6 +73,9 @@ pub(crate) enum Item {
     HarnessSessionReset,
     ToolServerUnavailable,
     ToolServerPermissionAllowed(String),
+    /// How many permission requests of this turn were refused at once
+    /// because [`avcode_events::MAX_WAITING_PERMISSIONS`] were waiting.
+    PermissionsDeclined(usize),
     QuestionNotice(String),
     WorkingFolderRebound(String),
     HistoryNotice(replay::HistoryNotice),
@@ -138,6 +141,10 @@ pub(crate) struct Thread {
     usage: Option<Usage>,
     /// The open turn has had no word from the harness for a while.
     stalled: bool,
+    /// A stop was requested for the open turn.
+    stop_requested: bool,
+    /// This turn's line counting requests declined at the waiting limit.
+    declined: Option<usize>,
     /// The account's usage windows as last reported in this thread's log.
     usage_limits: Option<avcode_events::UsageLimits>,
     mode: ModeChange,
@@ -180,6 +187,8 @@ impl Thread {
             turns: turn_metadata::Turns::default(),
             usage: None,
             stalled: false,
+            stop_requested: false,
+            declined: None,
             usage_limits: None,
             mode: ModeChange::default(),
             waiting_mode: None,
@@ -207,6 +216,11 @@ impl Thread {
     /// Whether the open turn has had no word from the harness for a while.
     pub(crate) fn stalled(&self) -> bool {
         self.stalled && self.turn_running()
+    }
+
+    /// Whether a stop was requested for the open turn, by anyone.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop_requested && self.turn_running()
     }
 
     pub(crate) fn in_running_turn(&self, index: usize) -> bool {
@@ -351,22 +365,14 @@ impl Thread {
     }
 
     fn apply_event(&mut self, event: &ThreadEvent) -> Applied {
+        if let Some(applied) = self.apply_permission(event) {
+            return applied;
+        }
         match event {
             ThreadEvent::UserMessage { text } => self.open_turn(Item::User { text: text.clone() }),
             ThreadEvent::ToolCall(call) => self.announce_tool(call),
             ThreadEvent::ToolCallUpdate(update) => self.update_tool(update),
             ThreadEvent::ProposedPlanChunk { id, text } => self.append_proposed_plan(id, text),
-            ThreadEvent::PermissionRequest {
-                id,
-                tool_call,
-                options,
-                grant,
-                target,
-                ..
-            } => self.request_permission(id, tool_call, options, grant.as_deref(), target.as_ref()),
-            ThreadEvent::PermissionResolved { id, outcome, by } => {
-                self.resolve_permission(id, outcome, *by)
-            }
             ThreadEvent::PermissionModeWaiting { requested } => self.wait_for_mode(*requested),
             ThreadEvent::PermissionModeChanged {
                 requested,
@@ -391,7 +397,8 @@ impl Thread {
             }
             ThreadEvent::Usage(_)
             | ThreadEvent::UsageLimits(_)
-            | ThreadEvent::TurnProgress { .. } => self.apply_report(event),
+            | ThreadEvent::TurnProgress { .. }
+            | ThreadEvent::TurnStopRequested => self.apply_report(event),
             ThreadEvent::ThreadModelReported { model } => {
                 self.model = Some(model.clone());
                 self.turns
@@ -435,6 +442,7 @@ impl Thread {
             } => {
                 self.turn_start = None;
                 self.stalled = false;
+                self.stop_requested = false;
                 // A quiet completed end adds no row, unless the turn said
                 // nothing at all after the person's message.
                 if *reason == StopReason::Completed
@@ -462,6 +470,7 @@ impl Thread {
             ThreadEvent::TurnProgress { stalled } => {
                 self.stalled = *stalled && self.turn_running();
             }
+            ThreadEvent::TurnStopRequested => self.stop_requested = self.turn_running(),
             _ => {}
         }
         Applied::Other
@@ -487,6 +496,8 @@ impl Thread {
         self.plan = None;
         self.usage = None;
         self.stalled = false;
+        self.stop_requested = false;
+        self.declined = None;
         self.push(item)
     }
 

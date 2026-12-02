@@ -2,13 +2,33 @@
 
 use avcode_events::{
     PermissionId, PermissionMode, PermissionOption, PermissionOptionKind, PermissionOutcome,
-    PermissionResolver, PermissionTarget, Seq, ToolCall, ToolCallId,
+    PermissionResolver, PermissionTarget, Seq, ThreadEvent, ToolCall, ToolCallId,
 };
 
 use super::{Applied, AutomaticPermission, Item, ModeChange, Thread};
 
 impl Thread {
-    pub(super) fn request_permission(
+    /// A permission request, its answer, or a request declined at the
+    /// waiting limit; `None` for any other event.
+    pub(super) fn apply_permission(&mut self, event: &ThreadEvent) -> Option<Applied> {
+        Some(match event {
+            ThreadEvent::PermissionRequest {
+                id,
+                tool_call,
+                options,
+                grant,
+                target,
+                ..
+            } => self.request_permission(id, tool_call, options, grant.as_deref(), target.as_ref()),
+            ThreadEvent::PermissionResolved { id, outcome, by } => {
+                self.resolve_permission(id, outcome, *by)
+            }
+            ThreadEvent::PermissionDeclinedAtLimit { .. } => self.decline_at_limit(),
+            _ => return None,
+        })
+    }
+
+    fn request_permission(
         &mut self,
         id: &PermissionId,
         tool_call: &ToolCallId,
@@ -117,7 +137,7 @@ impl Thread {
                 .is_some_and(|agent| agent.permission_gap())
     }
 
-    pub(super) fn resolve_permission(
+    fn resolve_permission(
         &mut self,
         id: &PermissionId,
         outcome: &PermissionOutcome,
@@ -156,6 +176,18 @@ impl Thread {
                 *outcome = Some(PermissionOutcome::Cancelled);
             }
         }
+    }
+
+    /// One line per turn counts the requests refused at the waiting limit.
+    fn decline_at_limit(&mut self) -> Applied {
+        if let Some(index) = self.declined
+            && let Some(Item::PermissionsDeclined(count)) = self.items.get_mut(index)
+        {
+            *count += 1;
+            return Applied::Changed(index);
+        }
+        self.declined = Some(self.items.len());
+        self.push(Item::PermissionsDeclined(1))
     }
 
     pub(super) fn wait_for_mode(&mut self, requested: PermissionMode) -> Applied {

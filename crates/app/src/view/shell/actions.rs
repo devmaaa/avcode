@@ -167,7 +167,12 @@ impl WorkspaceView {
         self.shell
             .apply(Change::Cursor(Some(RowKey::Thread(id.clone()))));
         self.focus_sidebar(window, cx);
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title(thread)));
+        // The field takes no input past the engine's title limit.
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(title(thread))
+                .validate(|text, _| avcode_events::title_fits(text.trim()))
+        });
         input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);

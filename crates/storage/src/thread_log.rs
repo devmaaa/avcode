@@ -270,6 +270,7 @@ pub(crate) fn rebuild_projection(
     let unread = state.unread;
     let last_attention_seq = state.last_attention_seq;
     state.activity = ThreadActivity::Idle;
+    state.stop_requested = false;
     state.pending_permissions.clear();
     state.pending_questions.clear();
     state.turn_started_seq = None;
@@ -287,6 +288,7 @@ pub(crate) fn rebuild_projection(
         // A missing entry may have already closed the turn. Startup must not
         // append a second end or an answer to a permission it cannot verify.
         state.activity = ThreadActivity::Unknown;
+        state.stop_requested = false;
         state.pending_permissions.clear();
         state.pending_questions.clear();
         state.turn_started_seq = None;

@@ -31,6 +31,17 @@ pub(crate) fn offered_choices(
     })
 }
 
+/// The line that counts the permission requests of a turn refused at once
+/// because [`avcode_events::MAX_WAITING_PERMISSIONS`] were waiting.
+pub(crate) fn declined_at_limit(count: usize) -> String {
+    let limit = avcode_events::MAX_WAITING_PERMISSIONS;
+    if count == 1 {
+        format!("1 permission request was declined because {limit} were waiting.")
+    } else {
+        format!("{count} permission requests were declined because {limit} were waiting.")
+    }
+}
+
 pub(crate) fn resolution(
     outcome: &PermissionOutcome,
     options: &[PermissionOption],

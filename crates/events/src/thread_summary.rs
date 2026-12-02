@@ -35,6 +35,16 @@ pub struct ThreadSummary {
     pub activity_order: u64,
     #[serde(default, skip_serializing_if = "ThreadActivity::is_idle")]
     pub activity: ThreadActivity,
+    /// A stop was requested for the running turn
+    /// ([`crate::ThreadEvent::TurnStopRequested`]). Never set without a
+    /// running turn: the turn's end clears it, and a new turn starts
+    /// without it.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "set_or_not"
+    )]
+    pub stop_requested: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_permissions: Vec<PendingPermissionSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +89,7 @@ impl ThreadSummary {
             updated_at_ms: created_at_ms,
             activity_order: 0,
             activity: ThreadActivity::Idle,
+            stop_requested: false,
             pending_permissions: Vec::new(),
             pending_questions: Vec::new(),
             unread: false,
@@ -144,6 +155,18 @@ pub struct PendingQuestionSummary {
 
 fn first_seq() -> Seq {
     Seq::FIRST
+}
+
+/// Reads a flag that only `true` sets: a value a newer avcode wrote in its
+/// place reads as not set rather than failing the summary.
+fn set_or_not<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Set(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(matches!(Flag::deserialize(reader)?, Flag::Set(true)))
 }
 
 fn is_false(value: &bool) -> bool {

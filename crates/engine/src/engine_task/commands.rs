@@ -106,6 +106,13 @@ impl EngineTask {
         thread: &ThreadId,
         change: ThreadChange,
     ) -> Result<(), Rejection> {
+        if let ThreadChange::Rename(title) = &change
+            && !avcode_events::title_fits(title.trim())
+        {
+            let limit = avcode_events::MAX_THREAD_TITLE_CHARS;
+            let reason = format!("a thread title can be at most {limit} characters long");
+            return Err(Rejection(RejectionKind::TitleTooLong, reason));
+        }
         let archive = match &change {
             ThreadChange::Archive(archived) => Some(*archived),
             _ => None,

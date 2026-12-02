@@ -29,7 +29,7 @@ pub(super) struct Places {
     pub(super) rows: HashMap<ThreadId, usize>,
     /// How many of each folder's threads take each status, so a patch
     /// moves its folder's totals by the difference.
-    pub(super) statuses: HashMap<Option<String>, [usize; 7]>,
+    pub(super) statuses: HashMap<Option<String>, [usize; 8]>,
 }
 
 impl Places {
@@ -146,7 +146,7 @@ impl Projection {
             .saturating_add_signed(waiting_change(previous, next));
         totals.unread =
             (totals.unread + usize::from(next.unread)).saturating_sub(usize::from(previous.unread));
-        totals.working = statuses[Status::Working as usize];
+        totals.working = statuses[Status::Working as usize] + statuses[Status::Stopping as usize];
         totals.stalled = statuses[Status::Stalled as usize];
         totals.failed = statuses[Status::Failed as usize];
         totals.interrupted = statuses[Status::Interrupted as usize];
@@ -159,10 +159,11 @@ impl Projection {
 }
 
 /// Every status, least urgent first, as [`Status`] orders them.
-pub(super) const STATUSES: [Status; 7] = [
+pub(super) const STATUSES: [Status; 8] = [
     Status::Idle,
     Status::Unread,
     Status::Working,
+    Status::Stopping,
     Status::Stalled,
     Status::Interrupted,
     Status::Failed,
@@ -170,8 +171,8 @@ pub(super) const STATUSES: [Status; 7] = [
 ];
 
 /// How many threads of a folder take each status, by `status as usize`.
-pub(super) fn tally<'a>(threads: impl Iterator<Item = &'a ThreadSummary>) -> [usize; 7] {
-    let mut statuses = [0; 7];
+pub(super) fn tally<'a>(threads: impl Iterator<Item = &'a ThreadSummary>) -> [usize; 8] {
+    let mut statuses = [0; 8];
     for thread in threads {
         statuses[Status::of(thread) as usize] += 1;
     }

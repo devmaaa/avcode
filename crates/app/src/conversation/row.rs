@@ -141,6 +141,7 @@ impl Row<'_> {
             | Item::HarnessSessionReset
             | Item::ToolServerUnavailable
             | Item::ToolServerPermissionAllowed(_)
+            | Item::PermissionsDeclined(_)
             | Item::HistoryNotice(_) => true,
             Item::TurnEnd { reason, detail, .. } => {
                 turn::ending(*reason, detail.as_deref()).next.is_none()
@@ -238,6 +239,15 @@ impl Row<'_> {
                 format!("Allowed the harness to call {tool}."),
                 cx,
             )
+            .into_any_element(),
+            Item::PermissionsDeclined(count) => note::line(
+                note::Kind::new("icons/triangle-alert.svg", StateKind::Attention),
+                crate::permission::declined_at_limit(*count),
+                cx,
+            )
+            .id("permissions-declined")
+            .test_support()
+            .role(Role::Status)
             .into_any_element(),
             Item::HistoryNotice(notice) => history_notice(*notice, cx).into_any_element(),
             Item::TurnEnd {

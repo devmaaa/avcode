@@ -147,6 +147,9 @@ A command line, path, diff reference or network host reported for a permission r
 **Withheld input**:
 The part of a waiting permission request's tool payload that its log entry left out for size. The app reads it back from the saved original before the request can be allowed; until then, and when it cannot be read back, the request can only be refused.
 
+**Waiting limit**:
+At most 64 permission requests wait in one thread. One more is refused at once with the harness's refusing answer and recorded; the thread shows one line counting the requests declined in the turn.
+
 **Allow rule**:
 The one decision every way of allowing a permission request asks (the deck card, its shortcuts, Needs you, the send guard): the request can be allowed only when its thread copy is current for the request, its input is whole or read back whole, and all of it has been shown in this session at the same version. A delegated launch uses the full assignment. Not knowing counts as not complete. Refusing never asks the rule.
 
@@ -210,6 +213,10 @@ A person's command to record and interrupt work in a thread and its descendants 
 
 **Stop origin**:
 The first stop that reached a child turn. It can come from a subtree stop, a cancelled delegation or the person stopping the turn in the child.
+
+**Stop request**:
+The fact, in a thread's own log and summary, that a stop reached its running turn, whoever asked for it: the person, the parent's cancel, a subtree stop. The engine writes it once per turn, and the turn's end clears it. The sidebar, the Agents shelf and the Recessed Well read it as Stopping.
+_Avoid_: stopping state (the parent's record of a delegation)
 
 **Turn ending**:
 How a thread's last turn ended: its stop reason and, when a stop reached it, its stop origin. The thread summary keeps it, so the sidebar, the Agents shelf and the Recessed Well say the same of a delegated thread (Done, Cancelled, Failed, Limit reached, Declined, Interrupted) without opening its parent. An upgrade fills it from the thread log; a summary whose log cannot tell reads as Ended.

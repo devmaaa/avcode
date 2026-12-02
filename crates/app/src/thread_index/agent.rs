@@ -30,7 +30,7 @@ impl Span {
 pub(crate) fn span(thread: &ThreadSummary) -> Span {
     let live = matches!(
         Status::of(thread),
-        Status::Working | Status::Stalled | Status::Waiting
+        Status::Working | Status::Stopping | Status::Stalled | Status::Waiting
     ) || matches!(thread.activity, ThreadActivity::Running);
     Span {
         start: thread.created_at_ms,
@@ -43,7 +43,7 @@ pub(crate) fn ticking(thread: &ThreadSummary) -> bool {
     thread.delegated_harness.is_some()
         && matches!(
             Status::of(thread),
-            Status::Working | Status::Stalled | Status::Waiting
+            Status::Working | Status::Stopping | Status::Stalled | Status::Waiting
         )
 }
 

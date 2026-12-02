@@ -44,6 +44,9 @@ pub struct ThreadProjection {
     pub model_choice: ModelChoice,
     /// How the last turn ended; cleared when a turn begins.
     pub last_turn_end: Option<TurnEnding>,
+    /// A stop was requested for the running turn; cleared when it ends and
+    /// when a turn begins.
+    pub stop_requested: bool,
 }
 
 impl ThreadProjection {
@@ -67,6 +70,7 @@ impl ThreadProjection {
     fn begin(&mut self, entry: &ThreadLogEntry) {
         self.activity = ThreadActivity::Running;
         self.last_turn_end = None;
+        self.stop_requested = false;
         self.turn_started_at_ms = Some(entry.time_ms);
         self.turn_started_seq = Some(entry.seq);
         self.pending_permissions.clear();
@@ -87,6 +91,7 @@ impl ThreadProjection {
             reason
         };
         self.last_turn_end = Some(TurnEnding { reason, origin });
+        self.stop_requested = false;
         self.activity = if reason == StopReason::Interrupted {
             ThreadActivity::Interrupted
         } else if reason == StopReason::Failed {
@@ -100,6 +105,14 @@ impl ThreadProjection {
         self.pending_permissions.clear();
         self.pending_questions.clear();
         self.attention(seq);
+    }
+
+    /// Keeps a stop requested for the running turn. Only a running turn can
+    /// be stopping, and a second request changes nothing.
+    fn request_stop(&mut self) -> bool {
+        let changed = self.has_live_turn() && !self.stop_requested;
+        self.stop_requested |= changed;
+        changed
     }
 
     fn attention(&mut self, seq: Seq) {
@@ -120,6 +133,7 @@ pub fn affects_summary(event: &ThreadEvent) -> bool {
             | ThreadEvent::QuestionRequested { .. }
             | ThreadEvent::QuestionResolved { .. }
             | ThreadEvent::TurnEnd { .. }
+            | ThreadEvent::TurnStopRequested
             | ThreadEvent::TurnProgress { .. }
             | ThreadEvent::PermissionModeChanged { .. }
             | ThreadEvent::ThreadModelReported { .. }
@@ -224,6 +238,8 @@ pub fn project(
             }
             state.activity = to;
         }
+        ThreadEvent::TurnStopRequested if state.request_stop() => {}
+        ThreadEvent::TurnStopRequested => return false,
         ThreadEvent::TurnEnd {
             reason,
             detail,

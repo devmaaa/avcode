@@ -32,6 +32,7 @@ mod engine_event;
 mod ids;
 mod native_subagent;
 mod permission_mode;
+mod permission_request;
 mod plan;
 mod probe_failure;
 mod question;
@@ -61,6 +62,9 @@ pub use engine_event::{EngineEvent, RejectionKind, ThreadInfo, ThreadLogEntry};
 pub use ids::{PermissionId, PermissionOptionId, RequestId, Seq, ThreadId, ToolCallId};
 pub use native_subagent::{NativeSubagentItem, NativeTimelineGapReason};
 pub use permission_mode::{PermissionMode, PermissionModeCause, PermissionResolver};
+pub use permission_request::{
+    PermissionOption, PermissionOptionKind, PermissionOutcome, PermissionTarget,
+};
 pub use plan::{PlanEntry, PlanEntryPriority, PlanEntryStatus};
 pub use probe_failure::{ProbeFailure, ProbeIoKind};
 pub use question::{
@@ -69,9 +73,8 @@ pub use question::{
 };
 pub use replay::{ReplayGap, ReplayPage, ThreadLogPage};
 pub use thread_event::{
-    Diff, DiffOperation, Location, PermissionOption, PermissionOptionKind, PermissionOutcome,
-    PermissionTarget, StopOrigin, SubagentStatus, ThreadEvent, ToolCall, ToolCallContent,
-    ToolCallUpdate, ToolKind, ToolStatus,
+    Diff, DiffOperation, Location, StopOrigin, SubagentStatus, ThreadEvent, ToolCall,
+    ToolCallContent, ToolCallUpdate, ToolKind, ToolStatus,
 };
 pub use thread_summary::{
     PendingPermissionSummary, PendingQuestionSummary, ThreadActivity, ThreadSummary,
@@ -81,3 +84,16 @@ pub use turn_status::{StopReason, TurnEnding, TurnFailure, Usage, UsageLimits, U
 
 /// Maximum UTF-8 bytes in a prompt submitted from the composer.
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
+
+/// Maximum length of a thread's title, in characters (Unicode scalar
+/// values), whether the person renamed the thread or a delegation named it.
+pub const MAX_THREAD_TITLE_CHARS: usize = 120;
+
+/// Whether `title` is at most [`MAX_THREAD_TITLE_CHARS`] characters long.
+pub fn title_fits(title: &str) -> bool {
+    title.chars().nth(MAX_THREAD_TITLE_CHARS).is_none()
+}
+
+/// The most permission requests that wait for the person in one thread. A
+/// request past it is refused at once ([`ThreadEvent::PermissionDeclinedAtLimit`]).
+pub const MAX_WAITING_PERMISSIONS: usize = 64;

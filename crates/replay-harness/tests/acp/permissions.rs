@@ -236,6 +236,7 @@ async fn cancel_answers_pending_permissions_and_reads_until_the_prompt_finishes(
     let (first, _) = permission(&mut replay).await;
     let (second, _) = permission(&mut replay).await;
     replay.cancel();
+    assert_eq!(replay.event().await, ThreadEvent::TurnStopRequested);
     assert_eq!(
         replay.event().await,
         resolved(first, PermissionOutcome::Cancelled)

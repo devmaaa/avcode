@@ -13,9 +13,10 @@ use crate::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{PermissionId, PermissionOptionId, ToolCallId};
+use crate::ids::{PermissionId, ToolCallId};
 use crate::native_subagent::NativeSubagentItem;
 use crate::permission_mode::{PermissionMode, PermissionModeCause, PermissionResolver};
+use crate::permission_request::{PermissionOption, PermissionOutcome, PermissionTarget};
 
 /// One thing that happened in a thread.
 ///
@@ -52,6 +53,9 @@ pub enum ThreadEvent {
     },
     DelegationWakeChanged(DelegationWake),
     SubtreeStopRequested,
+    /// A stop reached the running turn, whatever asked for it. The engine
+    /// writes it once, when it signals the stop; the turn's end follows.
+    TurnStopRequested,
     /// A piece of the harness's answer, as markdown. Chunks split markup at
     /// arbitrary places; only their concatenation is meaningful.
     MessageChunk {
@@ -126,6 +130,15 @@ pub enum ThreadEvent {
         /// Who answered. Written only when it was not the person.
         #[serde(default, skip_serializing_if = "PermissionResolver::is_person")]
         by: PermissionResolver,
+    },
+    /// A permission request the engine refused at once with the harness's
+    /// refusing answer, because [`crate::MAX_WAITING_PERMISSIONS`] requests
+    /// of the thread were already waiting. It never waited, so no
+    /// [`ThreadEvent::PermissionRequest`] comes with it.
+    PermissionDeclinedAtLimit {
+        tool_call: ToolCallId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
     },
     /// The thread's permission mode was set, or a change of it was refused.
     /// The first entry of a thread log, and one more for every later change.
@@ -496,25 +509,6 @@ pub enum DiffOperation {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PermissionTarget {
-    CommandLine {
-        command: String,
-    },
-    Path {
-        path: String,
-    },
-    Diff {
-        tool_call: ToolCallId,
-    },
-    NetworkHost {
-        host: String,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopOrigin {
@@ -532,40 +526,6 @@ pub struct Location {
     /// One-based line number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
-}
-
-/// One choice offered by a permission request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionOption {
-    pub id: PermissionOptionId,
-    /// The label the harness gives the option.
-    pub label: String,
-    pub kind: PermissionOptionKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionOptionKind {
-    AllowOnce,
-    AllowAlways,
-    RejectOnce,
-    RejectAlways,
-    #[serde(other)]
-    Unknown,
-}
-
-/// The answer to a permission request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum PermissionOutcome {
-    /// The person chose one of the offered options.
-    Selected { option: PermissionOptionId },
-    /// No choice was made: the turn was cancelled or ended first. A driver
-    /// treats this as a rejection.
-    Cancelled,
-    /// An outcome written by a newer avcode; read as [`PermissionOutcome::Cancelled`].
-    #[serde(other)]
-    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

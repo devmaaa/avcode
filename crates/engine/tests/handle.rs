@@ -413,14 +413,22 @@ async fn a_permission_request_waits_for_its_answer() {
         ]
     );
 
-    // Cancelled while waiting: the request is resolved before the turn ends.
+    cancelled_while_waiting(&engine, &mut events, &thread).await;
+}
+
+/// Cancelled while waiting: the request is resolved before the turn ends.
+async fn cancelled_while_waiting(
+    engine: &avcode_engine::Engine,
+    events: &mut EngineEvents,
+    thread: &ThreadId,
+) {
     let _ = engine.send(Command::SendPrompt {
         request: None,
         thread: thread.clone(),
         text: "edit it again".into(),
     });
     let id = loop {
-        if let EngineEvent::Thread { entry, .. } = next(&mut events).await
+        if let EngineEvent::Thread { entry, .. } = next(events).await
             && let ThreadEvent::PermissionRequest { id, .. } = entry.event
         {
             break id;
@@ -430,16 +438,19 @@ async fn a_permission_request_waits_for_its_answer() {
         request: None,
         thread: thread.clone(),
     });
-    let rest = until_turn_end(&mut events, &thread).await;
+    let rest = until_turn_end(events, thread).await;
     assert_eq!(
         events_of(&rest),
         vec![
+            ThreadEvent::TurnStopRequested,
             ThreadEvent::PermissionResolved {
                 id,
                 outcome: PermissionOutcome::Cancelled,
                 by: PermissionResolver::Person,
             },
-            settle(ToolStatus::Stopped),
+            ThreadEvent::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new("t1")).status(ToolStatus::Stopped)
+            ),
             ThreadEvent::TurnEnd {
                 failure: None,
                 stop_origin: None,

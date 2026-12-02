@@ -30,7 +30,9 @@ pub(in crate::view) fn status_mark(status: Status, id: SharedString, cx: &App) -
             .rounded(radius::PILL)
             .bg(palette.text.primary)
             .into_any_element(),
-        Status::Working => crate::conversation::delegation::mark::ring(palette).into_any_element(),
+        Status::Working | Status::Stopping => {
+            crate::conversation::delegation::mark::ring(palette).into_any_element()
+        }
         _ => match status.icon() {
             Some(path) => svg()
                 .path(path)

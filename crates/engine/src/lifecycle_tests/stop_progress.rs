@@ -42,14 +42,22 @@ async fn repeated_stop_receipts_name_the_same_thread_while_the_driver_is_stoppin
     allow_end.send(true).unwrap();
     let entries = through_end(&mut events, &thread).await;
     assert!(matches!(
-        &entries[..],
-        [ThreadLogEntry {
+        entries.last(),
+        Some(ThreadLogEntry {
             event: ThreadEvent::TurnEnd {
                 reason: StopReason::Cancelled,
                 detail: None,
                 ..
             },
             ..
-        }]
+        })
     ));
+    // Two stops of one turn wrote one fact, before its end.
+    let log = replay(&engine, &mut events, &thread, None).await;
+    let facts: Vec<_> = log
+        .iter()
+        .filter(|entry| entry.event == ThreadEvent::TurnStopRequested)
+        .collect();
+    assert_eq!(facts.len(), 1);
+    assert!(facts[0].seq < entries.last().unwrap().seq);
 }

@@ -150,7 +150,7 @@ async fn spawn_with_ancestors(
     );
     let task = ThreadTask::new(session, inbox, log, mode, Duration::from_millis(50));
     tokio::spawn(async move {
-        task.run().await;
+        Box::pin(task.run()).await;
         drop(storage);
     });
     (commands, events)
@@ -199,6 +199,10 @@ async fn a_driver_that_ignores_cancel_is_stopped_after_the_grace_period() {
     ));
 
     commands.send(ThreadAction::Cancel.into()).unwrap();
+    assert_eq!(
+        next_thread_event(&mut events).await,
+        ThreadEvent::TurnStopRequested
+    );
     let ThreadEvent::TurnEnd { reason, detail, .. } = next_thread_event(&mut events).await else {
         panic!("expected the turn to end");
     };
@@ -443,6 +447,10 @@ async fn a_driver_that_ignores_live_mode_changes_is_checked_after_the_turn() {
         }
     ));
     commands.send(ThreadAction::Cancel.into()).unwrap();
+    assert_eq!(
+        next_thread_event(&mut events).await,
+        ThreadEvent::TurnStopRequested
+    );
     assert!(matches!(
         next_thread_event(&mut events).await,
         ThreadEvent::TurnEnd {

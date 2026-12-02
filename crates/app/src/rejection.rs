@@ -58,6 +58,7 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
         (ModelChoiceInvalid, _) => {
             "This model or reasoning level can’t be passed to the harness. Choose another one."
         }
+        (TitleTooLong, _) => "This title is too long. Shorten it and try again.",
         (ReplayGap, _) => REPLAY_GAP,
         (Other, _) => "Something went wrong, so try again.",
     })

@@ -5,6 +5,7 @@ mod gates;
 mod permissions;
 mod questions;
 mod retirement;
+mod stop_fact;
 mod stop_progress;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -308,16 +309,23 @@ async fn a_forced_stop_crosses_the_deadline_and_reopens_with_a_fresh_session() {
     }
     let first = through_end(&mut events, &thread).await;
     assert_eq!(retired_sessions.try_recv(), Ok(0));
+    // 257 stops of one turn write one fact.
     assert!(matches!(
         &first[..],
-        [ThreadLogEntry {
-            event: ThreadEvent::TurnEnd {
-                reason: StopReason::Cancelled,
-                detail: Some(_),
+        [
+            ThreadLogEntry {
+                event: ThreadEvent::TurnStopRequested,
                 ..
             },
-            ..
-        }]
+            ThreadLogEntry {
+                event: ThreadEvent::TurnEnd {
+                    reason: StopReason::Cancelled,
+                    detail: Some(_),
+                    ..
+                },
+                ..
+            }
+        ]
     ));
     prompt(&engine, &thread, "next", 260);
     let second = through_end(&mut events, &thread).await;

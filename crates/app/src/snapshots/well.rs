@@ -31,6 +31,7 @@ const GALLERY: &str = "recessed-well";
 const SCENES: &[&str] = &[
     "well-demo",
     "well-mixed",
+    "well-mixed-shelf",
     "well-one",
     "well-worst",
     "well-many",
@@ -233,11 +234,20 @@ fn prepare(scene: &str, dimensions: Size<Pixels>, mode: ThemeMode) -> Result<Fix
     let agents = match scene {
         "well-one" => demo().into_iter().take(1).collect(),
         "well-worst" => worst(),
-        "well-mixed" => mixed(),
+        "well-mixed" | "well-mixed-shelf" => mixed(),
         "well-many" => many(18),
         _ => demo(),
     };
     let mut fixture = cohort(&agents, dimensions, mode)?;
+    if scene.starts_with("well-mixed") {
+        // One child is being stopped: the well, the sidebar and the shelf
+        // all say so.
+        marks::stop_child(&mut fixture)?;
+    }
+    if scene == "well-mixed-shelf" {
+        fixture.click("thread-agents")?;
+        fixture.frame()?;
+    }
     if scene == "well-folded" {
         let key = first_item(&mut fixture)?;
         fixture.click(("recessed-well-head", key))?;

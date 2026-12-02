@@ -44,6 +44,7 @@ struct RunningTurn<'a> {
     origin: Option<EngineMessageSource>,
     excerpt: AnswerExcerpt,
     open_tools: OpenTools,
+    stop_noted: bool,
 }
 
 pub(crate) async fn run(
@@ -78,6 +79,7 @@ pub(crate) async fn run(
         origin,
         excerpt: AnswerExcerpt::default(),
         open_tools: OpenTools::default(),
+        stop_noted: false,
     };
     let exit = {
         let (ended, completion) = oneshot::channel();
@@ -94,6 +96,7 @@ pub(crate) async fn run(
         return Ok(false);
     };
     stop.finish();
+    active.note_stop().await?;
     // Close first to bound the drain even if the driver spawned a reader.
     output.inbox.close();
     let retired = matches!(exit, TurnExit::UnsupportedMode | TurnExit::ForcedStop);
@@ -120,6 +123,7 @@ impl RunningTurn<'_> {
         let mut stopping = self.stop.requests();
         let mut settled_pending = false;
         loop {
+            self.note_stop().await?;
             if let Ok(exit) = completion.try_recv() {
                 return Ok(Some(exit));
             }
@@ -133,6 +137,7 @@ impl RunningTurn<'_> {
                 result = &mut completion => return Ok(result.ok()),
                 () = driver_lifetime::wait_for_stop(&mut stopping), if !settled_pending => {
                     settled_pending = true;
+                    self.note_stop().await?;
                     self.end_pending().await?;
                 }
                 Ok(()) = changed.changed() => {}
@@ -159,6 +164,18 @@ impl RunningTurn<'_> {
         self.permissions
             .apply_policy(self.log, self.mode, None)
             .await
+    }
+
+    /// Writes the fact that a stop reached this turn, once, whatever asked
+    /// for it: the first time the turn sees the stop signal, and at the
+    /// latest before its end is saved. A stop that arrives after the driver
+    /// returned is refused by the signal and writes nothing.
+    async fn note_stop(&mut self) -> Result<(), LogError> {
+        if self.stop_noted || !self.stop.cancelled() {
+            return Ok(());
+        }
+        self.stop_noted = true;
+        self.log.record(ThreadEvent::TurnStopRequested).await
     }
 
     async fn end_pending(&mut self) -> Result<(), LogError> {
@@ -288,8 +305,10 @@ impl RunningTurn<'_> {
                 | ThreadEvent::DelegatedThreadLinked(..)
                 | ThreadEvent::DelegationWakeChanged(..)
                 | ThreadEvent::SubtreeStopRequested
+                | ThreadEvent::TurnStopRequested
                 | ThreadEvent::PermissionRequest { .. }
                 | ThreadEvent::PermissionResolved { .. }
+                | ThreadEvent::PermissionDeclinedAtLimit { .. }
                 | ThreadEvent::QuestionRequested { .. }
                 | ThreadEvent::QuestionResolved { .. }
                 | ThreadEvent::PermissionModeChanged { .. }

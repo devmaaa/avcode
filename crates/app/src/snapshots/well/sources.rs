@@ -124,7 +124,7 @@ pub(super) fn offers_cancel(fixture: &mut Fixture, title: &str) -> Result<bool> 
 
 /// Sends `child`'s summary changed by `change`, reads the three places and
 /// whether the well's row offers Cancel, and puts the summary back.
-fn with_summary(
+pub(super) fn with_summary(
     fixture: &mut Fixture,
     (child, title): (usize, &str),
     change: impl FnOnce(&mut avcode_events::ThreadSummary),
@@ -243,6 +243,26 @@ fn without_the_parent(fixture: &mut Fixture, sidebar: &[Said], shelf: &[Said]) -
             words(&from_a_child)
         )
         .into());
+    }
+    // A stop reaches the child: its summary alone says so.
+    super::marks::stop_child(fixture)?;
+    let child = super::marks::STOPPING.0;
+    let stopping = fixture.window(|window, _| {
+        [
+            format!("status-well-child-{child}"),
+            format!("agent-well-child-{child}-mark"),
+        ]
+        .map(|id| {
+            window
+                .try_find(named(id))
+                .and_then(|mark| mark.label().map(str::to_owned))
+        })
+    })?;
+    if stopping
+        .iter()
+        .any(|word| word.as_deref() != Some("Stopping"))
+    {
+        return Err(format!("without the parent a stopping child reads {stopping:?}").into());
     }
     Ok(())
 }

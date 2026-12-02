@@ -25,8 +25,9 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (11, include_str!("schema/011_tool_payloads.sql")),
     (12, include_str!("schema/012_last_turn_end.sql")),
     (13, include_str!("schema/013_fill_last_turn_end.sql")),
+    (14, include_str!("schema/014_stop_requested.sql")),
 ];
-const CURRENT_VERSION: i32 = 13;
+const CURRENT_VERSION: i32 = 14;
 
 #[cfg(test)]
 mod tests;

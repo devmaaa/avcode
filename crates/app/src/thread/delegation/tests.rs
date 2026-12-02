@@ -265,3 +265,46 @@ fn a_cohort_reads_its_own_delegations_in_request_order() {
     assert_eq!(ids(later), ["other"]);
     assert!(ids(TurnId(Seq(4))).is_empty());
 }
+
+/// The child's summary says a stop was requested: the sidebar and the
+/// Agents shelf (the summary alone, parent not loaded) and the Recessed Well
+/// (parent loaded, whatever its record says) read the same "Stopping".
+#[test]
+fn one_stop_fact_reads_stopping_in_the_sidebar_the_shelf_and_the_well() {
+    let mut child = summary("child");
+    child.info.parent = Some(ThreadId::new("parent"));
+    child.delegated_harness = Some(Harness::Codex);
+    let link = DelegationLink {
+        delegation: DelegationId("review".into()),
+        child: child.info.id.clone(),
+        turn: TurnId(Seq::FIRST),
+        effective_mode: PermissionMode::Ask,
+    };
+    let record = |state| Delegation {
+        state: Some(state),
+        link: Some(link.clone()),
+        ..Delegation::default()
+    };
+    for activity in [ThreadActivity::Running, ThreadActivity::Stalled] {
+        child.activity = activity;
+        child.stop_requested = true;
+        assert_eq!(CardState::of_summary(&child), CardState::Stopping);
+        assert_eq!(
+            crate::sidebar_status::Status::of(&child).label(),
+            "Stopping"
+        );
+        for recorded in [DelegationState::Running, DelegationState::Stopping] {
+            let well = record(recorded);
+            assert_eq!(well.card_state(Some(&child)), CardState::Stopping);
+            assert!(!well.cancellable(Some(&child)), "no Cancel beside Stopping");
+        }
+        // Without the fact the three agree it works, whatever the parent's
+        // record says.
+        child.stop_requested = false;
+        assert_eq!(CardState::of_summary(&child), CardState::Working);
+        assert_eq!(
+            record(DelegationState::Stopping).card_state(Some(&child)),
+            CardState::Working
+        );
+    }
+}

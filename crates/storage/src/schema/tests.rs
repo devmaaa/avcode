@@ -290,3 +290,59 @@ fn a_failed_fill_leaves_the_database_as_it_was() {
         .unwrap();
     assert_eq!((version, filled), (12, 0));
 }
+
+/// A database of the previous version opens with every stop read as not
+/// requested; a running turn's stop survives a reopen with the turn; a value
+/// a newer avcode wrote in the column reads as not requested.
+#[test]
+fn a_version_thirteen_database_reads_no_stop_and_keeps_a_new_one() {
+    use avcode_events::{ThreadEvent, ThreadLogEntry};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    database_with_endings(&path, 13);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(version(&store.connection).unwrap(), CURRENT_VERSION);
+    let records = store.list_threads().unwrap();
+    assert!(!records.is_empty());
+    assert!(
+        records
+            .iter()
+            .all(|record| !record.summary().stop_requested)
+    );
+
+    let id = ThreadId::new("done");
+    for (seq, event) in [
+        (
+            3,
+            ThreadEvent::UserMessage {
+                text: "Again".into(),
+            },
+        ),
+        (4, ThreadEvent::TurnStopRequested),
+    ] {
+        let entry = ThreadLogEntry {
+            seq: Seq(seq),
+            time_ms: seq,
+            event,
+        };
+        store.append(&id, &entry).unwrap();
+    }
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let record = store.thread(&id).unwrap().unwrap();
+    assert!(record.summary().stop_requested, "the turn still runs");
+
+    // The table is strict, so a newer avcode can write only integers.
+    for newer in [7, 2, -1] {
+        store
+            .connection
+            .execute(
+                "UPDATE threads SET stop_requested = ?1 WHERE id = 'done'",
+                [newer],
+            )
+            .unwrap();
+        let record = store.thread(&id).unwrap().unwrap();
+        assert!(!record.summary().stop_requested, "{newer}");
+    }
+}

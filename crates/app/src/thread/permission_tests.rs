@@ -329,3 +329,72 @@ fn apply_entries(thread: &mut Thread, entries: &[ThreadLogEntry]) {
         thread.apply(entry);
     }
 }
+
+#[test]
+fn requests_declined_at_the_waiting_limit_read_as_one_line_per_turn() {
+    let mut thread = Thread::new(ThreadId::new("review"));
+    let user = || ThreadEvent::UserMessage {
+        text: "Review".into(),
+    };
+    let declined = |id: &str| ThreadEvent::PermissionDeclinedAtLimit {
+        tool_call: ToolCallId::new(id),
+        subagent: None,
+    };
+    apply(&mut thread, user());
+    let first = apply(&mut thread, declined("a"));
+    apply(&mut thread, ThreadEvent::MessageChunk { text: "…".into() });
+    assert_eq!(apply(&mut thread, declined("b")), first, "the same line");
+    assert_eq!(
+        thread.items().last(),
+        Some(&Item::Message { text: "…".into() })
+    );
+    let Applied::Changed(line) = first else {
+        panic!("expected a line");
+    };
+    assert_eq!(thread.items()[line], Item::PermissionsDeclined(2));
+    assert_eq!(
+        crate::permission::declined_at_limit(2),
+        "2 permission requests were declined because 64 were waiting."
+    );
+    assert!(
+        thread_markdown::thread("Review", thread.items())
+            .contains("2 permission requests were declined because 64 were waiting.")
+    );
+    apply(&mut thread, user());
+    apply(&mut thread, declined("c"));
+    assert_eq!(thread.items().last(), Some(&Item::PermissionsDeclined(1)));
+    assert_eq!(
+        crate::permission::declined_at_limit(1),
+        "1 permission request was declined because 64 were waiting."
+    );
+}
+
+#[test]
+fn a_stop_requested_for_the_turn_is_known_until_it_ends() {
+    let mut thread = Thread::new(ThreadId::new("review"));
+    apply(&mut thread, ThreadEvent::TurnStopRequested);
+    assert!(!thread.stop_requested(), "no turn runs");
+    apply(
+        &mut thread,
+        ThreadEvent::UserMessage {
+            text: "Review".into(),
+        },
+    );
+    assert!(!thread.stop_requested());
+    assert_eq!(
+        apply(&mut thread, ThreadEvent::TurnStopRequested),
+        Applied::Other,
+        "no row of its own"
+    );
+    assert!(thread.stop_requested());
+    apply(
+        &mut thread,
+        ThreadEvent::TurnEnd {
+            reason: StopReason::Cancelled,
+            failure: None,
+            detail: None,
+            stop_origin: None,
+        },
+    );
+    assert!(!thread.stop_requested());
+}

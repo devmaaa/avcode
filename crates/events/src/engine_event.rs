@@ -167,6 +167,8 @@ pub enum RejectionKind {
     /// A model or reasoning level id that cannot be passed to a harness:
     /// too long or containing control characters.
     ModelChoiceInvalid,
+    /// A new thread title is longer than [`crate::MAX_THREAD_TITLE_CHARS`].
+    TitleTooLong,
     /// Anything else, including kinds written by a newer avcode.
     #[default]
     #[serde(other)]

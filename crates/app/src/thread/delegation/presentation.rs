@@ -62,21 +62,6 @@ impl CardState {
         )
     }
 
-    /// Whether the thread's turn is over: nothing is left to cancel.
-    pub(crate) fn ended(self) -> bool {
-        matches!(
-            self,
-            Self::Done
-                | Self::Failed
-                | Self::Stopped
-                | Self::Cancelled
-                | Self::Refused
-                | Self::Limited
-                | Self::Declined
-                | Self::Ended
-        )
-    }
-
     pub(crate) fn can_cancel(self) -> bool {
         matches!(
             self,
@@ -93,24 +78,17 @@ impl Delegation {
     pub(crate) fn card_state(&self, child: Option<&ThreadSummary>) -> CardState {
         match child.filter(|_| self.link.is_some()) {
             Some(child) if !matches!(self.state, Some(State::Rejected { .. })) => {
-                let state = CardState::of_summary(child);
-                // The parent recorded a stop the child's summary cannot know:
-                // while the child still runs, it is stopping.
-                if self.state == Some(State::Stopping) && !state.ended() {
-                    CardState::Stopping
-                } else {
-                    state
-                }
+                CardState::of_summary(child)
             }
             _ => self.recorded_state(child),
         }
     }
 
     /// Whether the delegation can still be cancelled: the parent's record
-    /// allows it, and the thread's turn is not over (a row never offers
-    /// Cancel beside a word that says it ended).
+    /// allows it, and the thread's turn is neither over nor stopping (a row
+    /// never offers Cancel beside a word that says it ended or stops).
     pub(crate) fn cancellable(&self, child: Option<&ThreadSummary>) -> bool {
-        self.recorded_state(child).can_cancel() && !self.card_state(child).ended()
+        self.recorded_state(child).can_cancel() && self.card_state(child).can_cancel()
     }
 
     /// The state the parent's record gives: what decides whether the

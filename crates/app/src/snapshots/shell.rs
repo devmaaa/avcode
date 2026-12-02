@@ -402,6 +402,17 @@ pub(super) fn keyboard() -> Result<()> {
                 .map(|row| row.summary.info.id.clone())
         })
         .ok_or("missing manually renamed thread")?;
+    // The field takes a title up to the limit, counted in characters, and
+    // no character past it.
+    let longest = "é".repeat(avcode_events::MAX_THREAD_TITLE_CHARS);
+    press(&mut fixture, &["f2"])?;
+    fixture.window(|window, cx| window.input(&longest, cx))?;
+    fixture.window(|window, cx| window.input("x", cx))?;
+    press(&mut fixture, &["enter"])?;
+    fixture.wait("rename at the title limit", |view| {
+        view.delegation_summary(&renamed)
+            .is_some_and(|summary| summary.title == longest)
+    })?;
     press(&mut fixture, &["f2", "backspace", "enter"])?;
     fixture.wait("blank rename restoring the original title", |view| {
         view.delegation_summary(&renamed).is_some_and(|summary| {

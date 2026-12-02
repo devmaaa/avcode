@@ -110,7 +110,7 @@ async fn start_parent(
     (engine, events, root)
 }
 
-async fn ready_child(events: &mut EngineEvents) -> DelegationLink {
+pub(super) async fn ready_child(events: &mut EngineEvents) -> DelegationLink {
     let EngineEvent::Thread {
         entry:
             ThreadLogEntry {
@@ -187,7 +187,7 @@ async fn assert_outcome(events: &mut EngineEvents, child: &ThreadId, expected: S
     assert_eq!(settled, Some(outcome));
 }
 
-fn parent_script() -> Script {
+pub(super) fn parent_script() -> Script {
     Script::new()
         .delegation(ScriptDelegation::Submit {
             bind: "child".into(),

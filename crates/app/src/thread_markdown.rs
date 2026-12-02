@@ -99,6 +99,9 @@ pub(crate) fn thread(title: &str, items: &[Item]) -> String {
                 );
             }
             Item::ToolServerUnavailable | Item::ToolServerPermissionAllowed(_) => {}
+            Item::PermissionsDeclined(count) => {
+                let _ = writeln!(markdown, "{}\n", permission::declined_at_limit(*count));
+            }
             Item::TurnEnd {
                 reason,
                 detail,

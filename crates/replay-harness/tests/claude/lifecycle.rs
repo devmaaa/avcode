@@ -133,6 +133,7 @@ async fn cancelling_a_pending_permission_preserves_the_process_after_ack_and_res
             option: options[0].id.clone(),
         },
     });
+    assert_eq!(replay.event().await, ThreadEvent::TurnStopRequested);
     assert_eq!(
         replay.event().await,
         ThreadEvent::PermissionResolved {

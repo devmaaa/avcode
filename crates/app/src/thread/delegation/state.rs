@@ -1,7 +1,8 @@
 //! A delegated thread's state and one mark for each state, the same in the
 //! sidebar, the Agents shelf and the Recessed Well. It comes from the
 //! child's own summary ([`CardState::of_summary`]): while it works, its
-//! activity; once its turn ended, how it ended (`last_turn_end`, the stop
+//! activity, or Stopping once a stop reached its turn (`stop_requested`,
+//! whoever asked for the stop); once its turn ended, how it ended (`last_turn_end`, the stop
 //! reason the storage projection keeps when it ends a turn). So a child
 //! reads the same whether or not its parent's thread is loaded. The well
 //! reads the parent's record only for what the child's summary cannot say
@@ -37,12 +38,13 @@ pub(crate) struct Mark {
 
 impl CardState {
     /// A delegated thread's state from its own summary: while it works or
-    /// waits, its activity; once its turn ended, how it ended
+    /// waits, its activity, or Stopping once a stop was requested; once its turn ended, how it ended
     /// (`ThreadSummary::last_turn_end`). A summary saved before avcode kept
     /// that reads as ended, with no claim of how.
     pub(crate) fn of_summary(child: &ThreadSummary) -> Self {
         match Status::of(child) {
             Status::Waiting => return Self::Waiting,
+            Status::Stopping => return Self::Stopping,
             Status::Working | Status::Stalled => return Self::Working,
             _ => {}
         }

@@ -62,7 +62,12 @@ pub(super) fn captures(
         .map(|(scene, _)| *scene)
         .chain(STOPS.iter().map(|(scene, _)| *scene))
         .chain(WAKES.iter().map(|(scene, _)| *scene))
-        .chain(["diff-renamed", "diff-binary", "wake-failed"]);
+        .chain([
+            "diff-renamed",
+            "diff-binary",
+            "wake-failed",
+            "permissions-declined",
+        ]);
     let mut matched = false;
     for scene in scenes.filter(|scene| requested == GALLERY || requested == *scene) {
         matched = true;
@@ -105,6 +110,9 @@ fn prepare(scene: &str, fixture: &mut Fixture) -> Result<()> {
     if scene == "wake-failed" {
         return wake(fixture, None);
     }
+    if scene == "permissions-declined" {
+        return declined(fixture);
+    }
     structured_diff(fixture, scene == "diff-binary")
 }
 
@@ -122,6 +130,27 @@ fn refusal(fixture: &mut Fixture, cause: DelegationRefusal) -> Result<()> {
                     },
                 },
             },
+            stop(None),
+        ],
+    )
+}
+
+/// Three requests of one turn refused because 64 were waiting: one line.
+fn declined(fixture: &mut Fixture) -> Result<()> {
+    let declined = |id: &str| ThreadEvent::PermissionDeclinedAtLimit {
+        tool_call: ToolCallId::new(id),
+        subagent: None,
+    };
+    timeline::apply(
+        fixture,
+        vec![
+            opening(),
+            declined("a"),
+            ThreadEvent::MessageChunk {
+                text: "Several edits are waiting for your answer.".into(),
+            },
+            declined("b"),
+            declined("c"),
             stop(None),
         ],
     )

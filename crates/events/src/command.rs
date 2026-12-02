@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{PermissionId, RequestId, Seq, ThreadId};
 use crate::permission_mode::PermissionMode;
+use crate::permission_request::PermissionOutcome;
 use crate::replay::ReplayPage;
-use crate::thread_event::PermissionOutcome;
 use crate::{ModelChoice, QuestionAnswer, QuestionId};
 
 /// A request from the app to the engine. The engine answers with engine

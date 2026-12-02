@@ -38,8 +38,11 @@ impl ThreadTab {
         self.sending() || self.running() || self.stop.active()
     }
 
+    /// Whether the turn is stopping: this window asked to stop it, or the
+    /// thread's log says a stop reached it, whoever asked
+    /// (`ThreadEvent::TurnStopRequested`).
     pub(crate) fn stopping(&self) -> bool {
-        self.stop.active()
+        self.stop.active() || (!self.save_failed && self.copy.borrow().stop_requested())
     }
 
     pub(crate) fn prepare_stop(&mut self, request: RequestId) -> Option<Command> {

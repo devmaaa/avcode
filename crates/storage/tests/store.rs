@@ -396,7 +396,7 @@ fn migrates_version_one_with_existing_thread_data() {
     let version: i32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     assert_eq!(
         Store::open(&path).unwrap().last_seq(&id).unwrap(),
         Some(Seq(2))
@@ -420,7 +420,7 @@ fn rejects_newer_schema_and_an_unrelated_database_without_modifying_them() {
         Store::open(&path),
         Err(StorageError::NewerSchema {
             found: 99,
-            supported: 13
+            supported: 14
         })
     ));
     assert_eq!(fs::read(&path).unwrap(), before);

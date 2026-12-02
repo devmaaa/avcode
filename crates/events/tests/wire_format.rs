@@ -979,3 +979,68 @@ fn permission_answers_pin_the_optional_review_sequence_and_changed_reason() {
     ));
     assert_eq!(serde_json::to_value(event).unwrap(), failure);
 }
+
+#[test]
+fn stop_facts_declined_requests_and_title_limits_have_a_fixed_shape() {
+    use avcode_events::{DriverSpec, ThreadInfo, ThreadSummary};
+
+    assert_eq!(
+        round_trip(&ThreadEvent::TurnStopRequested),
+        json!({ "type": "turn_stop_requested" })
+    );
+    assert_eq!(
+        round_trip(&ThreadEvent::PermissionDeclinedAtLimit {
+            tool_call: ToolCallId::new("t1"),
+            subagent: None,
+        }),
+        json!({ "type": "permission_declined_at_limit", "tool_call": "t1" })
+    );
+    assert_eq!(
+        round_trip(&ThreadEvent::PermissionDeclinedAtLimit {
+            tool_call: ToolCallId::new("t1"),
+            subagent: Some("helper".into()),
+        }),
+        json!({ "type": "permission_declined_at_limit", "tool_call": "t1", "subagent": "helper" })
+    );
+    assert_eq!(
+        serde_json::to_value(RejectionKind::TitleTooLong).unwrap(),
+        json!("title_too_long")
+    );
+
+    let mut summary = ThreadSummary::new(
+        ThreadInfo {
+            id: ThreadId::new("child"),
+            parent: None,
+            driver: DriverSpec::Claude,
+        },
+        "Stopping".into(),
+        10,
+    );
+    let older = round_trip(&summary);
+    assert!(
+        older.get("stop_requested").is_none(),
+        "written only when set"
+    );
+    summary.stop_requested = true;
+    let wire = round_trip(&summary);
+    assert_eq!(wire["stop_requested"], json!(true));
+    // An older summary and a value a newer avcode wrote read as not requested.
+    for value in [None, Some(json!("soon")), Some(json!({ "by": "person" }))] {
+        let mut record = older.clone();
+        if let Some(value) = value {
+            record["stop_requested"] = value;
+        }
+        let read: ThreadSummary = serde_json::from_value(record).expect("reads");
+        assert!(!read.stop_requested);
+    }
+}
+
+#[test]
+fn a_thread_title_is_limited_in_characters() {
+    use avcode_events::{MAX_THREAD_TITLE_CHARS, title_fits};
+
+    assert_eq!(MAX_THREAD_TITLE_CHARS, 120);
+    assert!(title_fits(&"é".repeat(120)), "240 bytes, 120 characters");
+    assert!(!title_fits(&"é".repeat(121)));
+    assert!(title_fits(""));
+}
