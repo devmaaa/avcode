@@ -104,6 +104,9 @@ _Avoid_: session (unqualified), thread
 One opening message from the person or engine and everything the harness does until it stops and waits again.
 _Avoid_: run, request, step
 
+**Output hold**:
+A pause in reading harness stdout while the recorder catches up on translated thread events. Stop and the control writes stay available. Silence deadlines pause until reading resumes.
+
 **Stalled turn**:
 An open turn that has received no owned harness progress for 90 seconds and is not waiting for the person. Owned progress clears the indication. Stop remains available.
 

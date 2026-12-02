@@ -14,10 +14,18 @@ A database created before this change starts with an empty journal.
 
 After taking the database owner lock and opening SQLite, verify each recorded
 leader against the process table. The thread must still exist and the PID
-must still be the leader of the recorded process group. Signal a matching
-group once and record what happened in its thread log. If the identity does
-not match, discard the record and note that an existing saved harness session
-may still be held. A restart sends no prompt.
+must still be the leader of the recorded process group. Send TERM to a
+matching group, then verify the leader again before KILL if the group is
+still present. The wait is bounded by 500 ms per group. Record what
+happened in the thread log. An empty group with no matching leader has
+already exited. A remaining group whose leader cannot be verified may
+still hold the saved harness session. Recovery sends no prompt.
+
+If the journal cannot be read, open the threads without signalling any
+group and record uncertainty for every saved harness session. After saving
+the notices, move the invalid journal to the fixed sibling ending in
+`.processes.unreadable`. A failure to move or clear the journal is logged.
+New harness processes still require a writable journal.
 
 The engine verifies a new live process before it gives the driver its pipes.
 The operating system can start the child before avcode writes the first journal

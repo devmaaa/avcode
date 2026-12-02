@@ -59,6 +59,10 @@ A pattern is used where its problem exists. Global state, a builder for a three-
 - **A driver change comes with a recorded session** that shows the behaviour. Tests never reach a network or a real subscription.
 - **The wire format is pinned.** A change to the JSON of an `events` type shows up as a failing test, since saved thread logs must stay readable.
 
+## Drafts
+
+The first accepted edit in a batch starts a 300 ms save interval that continued typing cannot extend. SQLite lock contention adds at most 50 ms of retries, so the writer attempts to settle the edit within 350 ms, plus disk and scheduler time. A crash can lose edits still in that window. If the save fails, avcode reports it and keeps the unsaved text in memory until the disk is writable or the person explicitly quits without saving. Normal quit, closing a form, switching threads and Send wait for a successful save of pending edits.
+
 ## Seeing the interface
 
 The app can draw itself to image files without a window, so an interface change is checked by looking at it, by people and by coding agents alike.

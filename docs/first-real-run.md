@@ -2,6 +2,8 @@
 
 The owner decides when to cross the phase 1 gate. Start with the checks in `docs/engineering.md` and the prepared Codex replays passing. Use the diagnostic from a foreground terminal. Keep the normal app's harness discovery off for this experiment.
 
+The [write gate unit test](../crates/engine/src/codex/diagnostic/session/client.rs) exercises rejection of a model start during the handshake. The [watchdog unit test](../crates/engine/src/codex/diagnostic/process.rs) exercises the deadline while the protocol caller is still blocked. The [diagnostic replays](../crates/replay-harness/tests/codex_diagnostic.rs) check the refusal when an earlier stage has no saved pass, the outbound traffic of a normal handshake and cleanup of a descendant that ignores TERM.
+
 ## Prepare a disposable location
 
 1. Use the official native Codex **0.171.0** binary for this machine. Verify its release asset or package provenance. Choose the absolute path to the native executable. A symlink to that executable is fine. For a package-manager launcher script, locate the native executable it would select and verify that target with the install source. Keep the binary in place through all stages. [Codex 0.171.0 release](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
