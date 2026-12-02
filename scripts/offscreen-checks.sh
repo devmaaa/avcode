@@ -31,4 +31,5 @@ for checks in engine-event-checks native-checks delegation-checks \
 done
 run measure check-work
 run measure check-history-window
+run measure stress short
 echo "All off-screen checks passed."
