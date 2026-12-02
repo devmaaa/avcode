@@ -28,6 +28,7 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
             "Wait for this thread and its child threads to finish or stop them, then try again."
         }
         (TurnRunning, _) => "A turn is already running. Wait for it to finish or stop it.",
+        (PromptStopped, _) => "Stopped before sending. Your message is still here.",
         (NoTurnRunning, _) => "The turn has already ended.",
         (TurnFinishing, _) => "The turn is finishing.",
         (WorkingFolderRequired, Scope::Start | Scope::StartChild) => {

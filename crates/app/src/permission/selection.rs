@@ -24,9 +24,17 @@ pub(crate) struct Section {
 }
 
 impl Section {
+    #[cfg(test)]
     fn new(text: SharedString, start: usize) -> Self {
-        let plan = Rc::new(rows::Text::new(&text));
-        let notes = Rc::new(rows::Notes::new(&text));
+        let notes = rows::Notes::new(&text);
+        let spell = rows::ambiguous([&notes]);
+        Self::spelled(text, start, notes, &spell)
+    }
+
+    /// `spell` holds the look-alikes spelled out across the whole review.
+    fn spelled(text: SharedString, start: usize, notes: rows::Notes, spell: &rows::Spell) -> Self {
+        let plan = Rc::new(rows::Text::spelling(&text, spell));
+        let notes = Rc::new(notes);
         let label = match plan.display(&text) {
             std::borrow::Cow::Borrowed(_) => text.clone(),
             std::borrow::Cow::Owned(label) => label.into(),
@@ -48,9 +56,19 @@ pub(crate) struct Source {
 
 impl Source {
     pub(crate) fn new(details: &ReviewDetails) -> Self {
-        let target = Section::new(details.target.clone().into(), 0);
-        let input = (!details.input.is_empty())
-            .then(|| Section::new(details.input.join("\n").into(), target.text.len() + 1));
+        // Look-alikes of the same thing anywhere in the review are spelled
+        // out at every occurrence, in the target and the input alike.
+        let target: SharedString = details.target.clone().into();
+        let input: Option<SharedString> =
+            (!details.input.is_empty()).then(|| details.input.join("\n").into());
+        let target_notes = rows::Notes::new(&target);
+        let input_notes = input.as_deref().map(rows::Notes::new);
+        let spell = rows::ambiguous(std::iter::once(&target_notes).chain(input_notes.as_ref()));
+        let start = target.len() + 1;
+        let target = Section::spelled(target, 0, target_notes, &spell);
+        let input = input
+            .zip(input_notes)
+            .map(|(text, notes)| Section::spelled(text, start, notes, &spell));
         Self { target, input }
     }
 

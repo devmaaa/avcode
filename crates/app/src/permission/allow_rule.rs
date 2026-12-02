@@ -7,6 +7,8 @@
 
 use std::time::{Duration, Instant};
 
+use avcode_events::PermissionIssue;
+
 use super::version::Version;
 
 /// Time to read a new or changed request before allowing it.
@@ -25,7 +27,7 @@ pub(crate) enum Call {
     /// Loaded, but what it carries does not say what will run: a command
     /// approval with no command, or an action of a shape avcode cannot
     /// describe (`subject::call_fact`).
-    Undescribed,
+    Undescribed(PermissionIssue),
 }
 
 /// What the log entry kept of the call's input and proposed change.
@@ -70,7 +72,7 @@ pub(crate) struct Facts {
 pub(crate) enum Blocked {
     CallLoading,
     CallUnknown,
-    CallUndescribed,
+    CallUndescribed(PermissionIssue),
     InputLoading,
     InputUnavailable,
     InputElsewhere,
@@ -88,7 +90,7 @@ pub(crate) fn may_allow(facts: Facts) -> Result<(), Blocked> {
         Call::Loaded => {}
         Call::Loading => return Err(Blocked::CallLoading),
         Call::Unknown => return Err(Blocked::CallUnknown),
-        Call::Undescribed => return Err(Blocked::CallUndescribed),
+        Call::Undescribed(issue) => return Err(Blocked::CallUndescribed(issue)),
     }
     match facts.input {
         Input::Whole | Input::ReadBack => {}
@@ -122,9 +124,7 @@ impl Blocked {
             Self::CallUnknown => {
                 "The whole tool call couldn’t be verified. You can deny this request."
             }
-            Self::CallUndescribed => {
-                "The harness did not say exactly what will run. You can deny this request."
-            }
+            Self::CallUndescribed(issue) => undescribed_words(issue),
             Self::InputLoading => super::review::WITHHELD_LOADING,
             Self::InputUnavailable => super::WITHHELD_UNAVAILABLE,
             Self::InputElsewhere => super::WITHHELD_OPEN_THREAD,
@@ -137,6 +137,34 @@ impl Blocked {
             Self::Changed => "This request changed. Review the current input before allowing.",
             Self::NotShown => "Allow waits until this request is shown; you can deny it now.",
         }
+    }
+}
+
+fn undescribed_words(issue: PermissionIssue) -> &'static str {
+    macro_rules! guidance {
+        ($reason:literal) => {
+            concat!(
+                $reason,
+                " You can safely refuse. The harness may ask again. Stop ends the turn."
+            )
+        };
+    }
+    match issue {
+        PermissionIssue::MissingCommand => guidance!("The harness left out the command."),
+        PermissionIssue::MissingFolder => guidance!("The harness left out the working folder."),
+        PermissionIssue::MissingFile => guidance!("The harness left out the file."),
+        PermissionIssue::MissingToolName => guidance!("The harness left out the tool’s name."),
+        PermissionIssue::MissingToolCall => {
+            guidance!("avcode couldn’t match this request to one running tool.")
+        }
+        PermissionIssue::MissingInput => {
+            guidance!("The harness left out details of what will run.")
+        }
+        PermissionIssue::MissingUrl => guidance!("The harness left out the web address."),
+        PermissionIssue::Invalid => {
+            guidance!("avcode couldn’t verify the details from the harness.")
+        }
+        PermissionIssue::Unsupported => guidance!("avcode doesn’t know this kind of request yet."),
     }
 }
 

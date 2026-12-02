@@ -94,7 +94,7 @@ fn undescribed_never_allows() -> Result<()> {
                 target: Some(PermissionTarget::Review {
                     description: PermissionDescription::Undescribed {
                         tool: "Write".into(),
-                        reason: "missing content".into(),
+                        reason: avcode_events::PermissionIssue::MissingInput,
                     },
                     scope: None,
                     target: None,

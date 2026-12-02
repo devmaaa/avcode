@@ -23,12 +23,12 @@ use super::draft_saves::{Saved, WRITER_BOUND, Within};
 
 /// What a quit asks about: what is actually unsaved, drafts, a named
 /// setting, or both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Reason {
     /// The drafts: not saved, or not yet; none when they are saved.
     drafts: Option<Saved>,
     /// A change that decides what runs, not saved, named.
-    setting: Option<&'static str>,
+    setting: Option<String>,
 }
 
 impl WorkspaceView {
@@ -148,7 +148,7 @@ impl WorkspaceView {
             self.save_then_quit(false, window, cx);
             return;
         }
-        if self.shell.preferences.unsaved_critical().is_some() {
+        if !self.shell.preferences.unsaved_critical().is_empty() {
             self.quit_choice(None, window, cx);
             return;
         }
@@ -166,17 +166,22 @@ impl WorkspaceView {
     pub(super) fn save_at_shutdown(&mut self) {
         let deadline = std::time::Instant::now() + WRITER_BOUND;
         let preferences = &self.shell.preferences;
-        let pending = preferences
-            .unsaved_critical()
-            .map(|what| (what, preferences.ask_flush()));
-        let intent = pending.as_ref().map(|(what, _)| {
-            let key = format!("{}{what}", crate::composer::drafts::SETTING_ROW);
-            (key, preferences.value.encode())
-        });
+        let pending = preferences.unsaved_critical();
+        // Each pending field with the value it was to be written with.
+        let intent: std::collections::BTreeMap<String, String> = pending
+            .iter()
+            .map(|field| {
+                let key = format!("{}{}", crate::composer::drafts::SETTING_ROW, field.key());
+                (key, field.value_in(&preferences.value))
+            })
+            .collect();
+        let answer = (!pending.is_empty())
+            .then(|| preferences.ask_flush())
+            .flatten();
         let files = self.conversation.drafts.save_at_shutdown(deadline, intent);
-        if let Some((_, answer)) = pending {
-            let _ = answer.and_then(|answer| answer.wait_until(deadline));
-            if self.shell.preferences.unsaved_critical().is_none() {
+        if let Some(answer) = answer {
+            let _ = answer.wait_until(deadline);
+            if self.shell.preferences.unsaved_critical().is_empty() {
                 crate::composer::drafts::DraftFile::remove_recovery_files(&files);
             } else {
                 log::warn!("A setting was not written before shutdown; the next start says so");
@@ -187,12 +192,15 @@ impl WorkspaceView {
     fn quit_choice(&mut self, drafts: Option<Saved>, window: &mut Window, cx: &mut Context<Self>) {
         let reason = Reason {
             drafts,
-            setting: self.shell.preferences.unsaved_critical(),
+            setting: Some(crate::preferences::critical_names(
+                &self.shell.preferences.unsaved_critical(),
+            ))
+            .filter(|names| !names.is_empty()),
         };
         // A waiting quit ends here: the person decides what happens next,
         // and every callback of the waits it had finds it gone.
         self.quit_wait = None;
-        let (title, detail) = quit_words(reason);
+        let (title, detail) = quit_words(&reason);
         let answer = window.prompt(
             PromptLevel::Warning,
             &title,
@@ -219,6 +227,7 @@ impl WorkspaceView {
                         Some(QuitDraftChoice::Discard) => {
                             // Never waits on a writer stuck on the disk.
                             view.conversation.drafts.quit_without_saving();
+                            view.shell.preferences.discard();
                             cx.quit();
                         }
                         _ => {}
@@ -232,13 +241,13 @@ impl WorkspaceView {
 const QUIT_DRAFT_WARNING: &str = "If you quit without saving, you’ll lose any unsaved draft edits. Keep avcode open to copy them or check that the data folder is writable and has free space.";
 const QUIT_DRAFT_WAITING: &str = "The disk hasn’t answered yet. Your text is kept in avcode while it stays open. If you quit without saving, you’ll lose any unsaved draft edits.";
 
-fn quit_words(reason: Reason) -> (String, String) {
+fn quit_words(reason: &Reason) -> (String, String) {
     let setting = |what: &str| {
         format!(
             "Your change to {what} hasn’t been saved. If you quit without saving, avcode may start with the earlier choice."
         )
     };
-    match (reason.drafts, reason.setting) {
+    match (reason.drafts, reason.setting.as_deref()) {
         (Some(Saved::NotYet), None) => (
             "Your drafts aren’t saved yet".into(),
             QUIT_DRAFT_WAITING.into(),
@@ -350,23 +359,23 @@ mod tests {
         );
         assert!(QUIT_DRAFT_WARNING.contains("lose any unsaved draft edits"));
         assert!(QUIT_DRAFT_WAITING.contains("kept in avcode"));
-        let setting = Some("an installation pin");
-        let (title, detail) = quit_words(Reason {
+        let setting = Some("an installation pin".to_owned());
+        let (title, detail) = quit_words(&Reason {
             drafts: None,
-            setting,
+            setting: setting.clone(),
         });
         assert!(title.contains("setting") && detail.contains("an installation pin"));
         assert!(
             !detail.contains("draft"),
             "a setting alone does not mention drafts"
         );
-        let (title, detail) = quit_words(Reason {
+        let (title, detail) = quit_words(&Reason {
             drafts: Some(Saved::NotYet),
             setting,
         });
         assert!(title.contains("drafts and a setting"));
         assert!(detail.contains("draft edits") && detail.contains("an installation pin"));
-        let (_, detail) = quit_words(Reason {
+        let (_, detail) = quit_words(&Reason {
             drafts: Some(Saved::NotYet),
             setting: None,
         });

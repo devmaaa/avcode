@@ -298,6 +298,7 @@ fn pins_across_restart() -> Result<()> {
             &[QUICK],
             "⌘D unpinning",
         )?;
+        reopened.read(crate::view::WorkspaceView::snapshot_flush_preferences)?;
         Ok(())
     })();
     let cleanup = fs::remove_dir_all(&root);

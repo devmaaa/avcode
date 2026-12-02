@@ -20,6 +20,11 @@ use crate::view::{CriticalState, WorkspaceView};
 
 const HELD: &str = "setting-held";
 const FREE: &str = "setting-free";
+/// Held through the shutdown's wait, written right after, before exit.
+const LATE: &str = "setting-late";
+/// A pin and a folder's harness, both held.
+const TWO: &str = "setting-two";
+const FOLDER: &str = "/prepared/work";
 
 pub(crate) fn check() -> Result<()> {
     let unique = std::time::SystemTime::now()
@@ -37,6 +42,22 @@ pub(crate) fn check() -> Result<()> {
         named(
             "setting written at exit",
             setting_at_exit(&scratch.join("free"), FREE),
+        )?;
+        named(
+            "setting written late",
+            setting_at_exit(&scratch.join("late"), LATE),
+        )?;
+        named(
+            "two settings at exit",
+            setting_at_exit(&scratch.join("two"), TWO),
+        )?;
+        named(
+            "quit names both settings",
+            quit_names_every_setting(&scratch.join("every")),
+        )?;
+        named(
+            "discard drops the setting",
+            discard_drops_the_setting(&scratch.join("discard")),
         )?;
         named(
             "not saved follows the file",
@@ -69,16 +90,24 @@ pub(crate) fn check() -> Result<()> {
 pub(super) fn child(folder: &Path, case: &str) -> Result<()> {
     let (mut fixture, _) = workspace(folder, true)?;
     fixture.read(WorkspaceView::snapshot_flush_preferences)?;
-    let held = (case == HELD).then(|| {
+    let held = (case != FREE).then(|| {
         crate::data::PREFERENCES_STALL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
     pin(&mut fixture, "/prepared/latest")?;
+    if case == TWO {
+        folder_harness(&mut fixture)?;
+    }
     if held.is_none() {
         fixture.read(WorkspaceView::snapshot_flush_preferences)?;
     }
     fixture.update(|view, _, _| view.snapshot_shutdown_drafts())?;
+    if case == LATE {
+        // The writer finishes after the wait, while the process still runs.
+        drop(held);
+        fixture.read(WorkspaceView::snapshot_flush_preferences)?;
+    }
     std::process::exit(CHILD_EXIT);
 }
 
@@ -103,10 +132,16 @@ fn setting_at_exit(folder: &Path, case: &str) -> Result<()> {
         PreferenceFile::open(folder.join("preferences")),
     )?;
     fixture.update(|view, _, _| view.use_drafts(drafts))?;
+    if case == LATE {
+        // An unrelated setting written before Settings opens.
+        fixture.window(|window, cx| window.press("cmd-b", cx))?;
+        fixture.read(WorkspaceView::snapshot_flush_preferences)?;
+    }
     fixture.update(|view, _, cx| view.snapshot_open_settings(cx))?;
     fixture.frame()?;
     let told = critical(&mut fixture) == Some(CriticalState::LostAtExit);
-    if told != (case == HELD) {
+    let lost = case == HELD || case == TWO;
+    if told != lost {
         return Err(format!("Settings told={told} for {case}").into());
     }
     if told {
@@ -114,8 +149,12 @@ fn setting_at_exit(folder: &Path, case: &str) -> Result<()> {
         if !shown {
             return Err("Settings did not show the line".into());
         }
+        let names = fixture.read(WorkspaceView::snapshot_critical_names);
+        if case == TWO && !(names.contains("Codex") && names.contains(FOLDER)) {
+            return Err(format!("Settings did not name every field: {names}").into());
+        }
+        // Seen and closed: gone, with nothing cleared by hand.
         fixture.update(|view, _, cx| view.snapshot_close_settings(cx))?;
-        fixture.update(|view, _, cx| view.snapshot_clear_critical(cx))?;
         fixture.update(|view, _, cx| view.snapshot_open_settings(cx))?;
         if critical(&mut fixture).is_some() {
             return Err("Settings said it more than once".into());
@@ -141,9 +180,43 @@ fn not_saved_follows_the_file(folder: &Path) -> Result<()> {
         )
     })?;
     std::fs::remove_dir(&path)?;
+    // The sidebar toggle's write is held until after the frame that still
+    // paints "Not saved"; then it lands while the window is idle.
+    let held = crate::data::PREFERENCES_STALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     fixture.window(|window, cx| window.press("cmd-b", cx))?;
-    fixture.read(WorkspaceView::snapshot_flush_preferences)?;
     fixture.frame()?;
+    let painted = fixture.window(|window, _| window.try_find("retry-critical-save").is_some())?;
+    drop(held);
+    if !painted {
+        return Err("the pin was not shown as not saved before its write".into());
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while PreferenceFile::open(path.clone()).value.harness_pins
+        [avcode_events::Harness::Codex.index().unwrap_or(0)]
+    .is_none()
+    {
+        if std::time::Instant::now() >= until {
+            return Err("the held write never reached the disk".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Idle: no forced frame. The write's own news repaints the window.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        fixture.cx.run_until_parked();
+        fixture.window(|window, cx| window.simulate_next_frame(cx))?;
+        let painted =
+            fixture.window(|window, _| window.try_find("retry-critical-save").is_some())?;
+        if !painted {
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            return Err("\"Not saved\" stayed painted after the value reached the disk".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     if critical(&mut fixture) != Some(CriticalState::Saved) {
         return Err(format!(
             "the line did not follow the file: {:?}",
@@ -180,6 +253,80 @@ fn second_quit_names_the_setting(folder: &Path) -> Result<()> {
     let title = result?;
     if !title.contains("setting") || title.contains("draft") {
         return Err(format!("the second quit asked about the wrong thing: {title}").into());
+    }
+    Ok(())
+}
+
+fn folder_harness(fixture: &mut Fixture) -> Result<()> {
+    let change =
+        crate::preferences::Change::Started(FOLDER.into(), avcode_events::DriverSpec::Codex);
+    fixture.update(|view, _, cx| view.snapshot_change_setting(change, cx))
+}
+
+/// With a pin and a folder's harness both still saving, the quit choice
+/// names both.
+fn quit_names_every_setting(folder: &Path) -> Result<()> {
+    let (mut fixture, _) = workspace(folder, true)?;
+    let shown = prompts(&mut fixture);
+    fixture.read(WorkspaceView::snapshot_flush_preferences)?;
+    let held = crate::data::PREFERENCES_STALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = (|| -> Result<String> {
+        pin(&mut fixture, "/prepared/latest")?;
+        folder_harness(&mut fixture)?;
+        fixture.update(|view, window, cx| view.quit_after_saving(window, cx))?;
+        fixture.wait("the drafts' phase over", |view| {
+            !view.snapshot_draft_flush_out()
+        })?;
+        fixture.cx.advance_clock(PAST_BOUND);
+        fixture.frame()?;
+        answer(&mut fixture, &shown, 0)
+    })();
+    drop(held);
+    let words = result?;
+    if !(words.contains("Codex") && words.contains(FOLDER)) {
+        return Err(format!("the quit choice did not name every setting: {words}").into());
+    }
+    Ok(())
+}
+
+/// "Quit without saving" drops the setting still saving: the shutdown
+/// that follows does not wait on it, and it is never written; the value
+/// already on disk stays.
+fn discard_drops_the_setting(folder: &Path) -> Result<()> {
+    let (mut fixture, _) = workspace(folder, true)?;
+    let shown = prompts(&mut fixture);
+    pin(&mut fixture, "/prepared/committed")?;
+    fixture.read(WorkspaceView::snapshot_flush_preferences)?;
+    let held = crate::data::PREFERENCES_STALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = (|| -> Result<std::time::Duration> {
+        pin(&mut fixture, "/prepared/discarded")?;
+        fixture.update(|view, window, cx| view.quit_after_saving(window, cx))?;
+        fixture.wait("the drafts' phase over", |view| {
+            !view.snapshot_draft_flush_out()
+        })?;
+        fixture.cx.advance_clock(PAST_BOUND);
+        fixture.frame()?;
+        answer(&mut fixture, &shown, 2)?;
+        let started = std::time::Instant::now();
+        fixture.update(|view, _, _| view.snapshot_shutdown_drafts())?;
+        Ok(started.elapsed())
+    })();
+    drop(held);
+    let waited = result?;
+    if waited >= std::time::Duration::from_millis(150) {
+        return Err(format!("the shutdown waited {waited:?} on a discarded setting").into());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let saved = PreferenceFile::open(folder.join("preferences"))
+        .value
+        .harness_pins[avcode_events::Harness::Codex.index().unwrap_or(0)]
+    .clone();
+    if saved.as_deref() != Some(Path::new("/prepared/committed")) {
+        return Err(format!("the discarded setting was written: {saved:?}").into());
     }
     Ok(())
 }

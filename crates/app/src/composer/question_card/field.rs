@@ -38,6 +38,7 @@ pub(super) fn render(
 ) -> impl IntoElement {
     let palette = Palette::of(cx);
     let text = visible_label(&question.text).into_owned();
+    let labels = ValueLine::choices(question.options.iter().map(|option| option.label.as_str()));
     v_flex()
         .id(("question-field", index))
         .role(Role::Group)
@@ -80,19 +81,25 @@ pub(super) fn render(
                 )
                 .children(question.required.then(|| required(cx))),
         )
-        .children(question.options.iter().zip(&field.options).enumerate().map(
-            |(choice, (option, focus))| {
-                option_row(
-                    card,
-                    (index, choice),
-                    question,
-                    option,
-                    (focus, field.selected.contains(&choice)),
-                    cx,
-                )
-            },
-        ))
-        .children(option_note(question, cx))
+        .children(
+            question
+                .options
+                .iter()
+                .zip(&labels)
+                .zip(&field.options)
+                .enumerate()
+                .map(|(choice, ((option, label), focus))| {
+                    option_row(
+                        card,
+                        (index, choice),
+                        question,
+                        (option, label),
+                        (focus, field.selected.contains(&choice)),
+                        cx,
+                    )
+                }),
+        )
+        .children(option_note(&labels, cx))
         .children(field.text.as_ref().map(|editor| {
             let label = if question.options.is_empty() {
                 "Your answer"
@@ -120,13 +127,12 @@ pub(super) fn render(
 }
 
 /// What the underlines in the option labels mean.
-fn option_note(question: &Question, cx: &App) -> Option<impl IntoElement + use<>> {
+fn option_note(labels: &[ValueLine], cx: &App) -> Option<impl IntoElement + use<>> {
     let mut marked = 0;
     let mut kinds: Vec<String> = Vec::new();
-    for option in &question.options {
-        let line = ValueLine::of(&option.label);
+    for line in labels {
         marked += line.marked_count;
-        for kind in line.kinds {
+        for kind in line.kinds.iter().cloned() {
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
@@ -160,15 +166,15 @@ fn option_row(
     card: &Card<'_>,
     (field, option): (usize, usize),
     question: &Question,
-    choice: &QuestionOption,
+    (choice, label_line): (&QuestionOption, &ValueLine),
     (focus, selected): (&FocusHandle, bool),
     cx: &Context<WorkspaceView>,
 ) -> AnyElement {
     let palette = Palette::of(cx);
     let (thread, id) = (card.key.0.clone(), card.key.1.clone());
     let element = SharedString::from(format!("question-option-{field}-{option}"));
-    // The label is returned verbatim as the answer: an exact value.
-    let label_line = ValueLine::of(&choice.label);
+    // The label is returned verbatim as the answer: an exact value, spelled
+    // among its sibling choices (`ValueLine::choices`).
     let label = label_line.text.clone();
     let description = choice
         .description
@@ -193,7 +199,7 @@ fn option_row(
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .text_color(palette.text.primary)
-                .child(crate::composer::reviewed_value::text(&label_line, cx))
+                .child(crate::composer::reviewed_value::text(label_line, cx))
                 .children(description.map(|detail| {
                     div()
                         .text_size(typography::SMALL.size)

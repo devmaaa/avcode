@@ -142,23 +142,33 @@ impl DraftFile {
     /// the store saves them too; both get at most `bound`. If the store
     /// saved them in time, the files are removed. Never joins the writer.
     ///
-    /// `setting` is a change that decides what runs, still not written: it
-    /// is recorded at once in its own recovery file, whose paths are
-    /// returned so the caller can remove them if the preferences are
-    /// written within the same deadline.
+    /// `settings` are the rows of the critical fields still not written,
+    /// each with the value it was to have: recorded at once in their own
+    /// recovery file, whose paths are returned so the caller can remove it
+    /// if the preferences are written within the same deadline.
+    ///
+    /// The files this shutdown writes are its writer's own: if its flush
+    /// reopens a failed store, it does not import them, so a draft is not
+    /// both saved live and offered; they stay for the next start.
     pub(crate) fn save_at_shutdown(
         &mut self,
         deadline: std::time::Instant,
-        setting: Option<(String, String)>,
+        settings: BTreeMap<String, String>,
     ) -> Vec<std::path::PathBuf> {
         let file = std::mem::take(self);
         let Some(writer) = file.writer else {
             return Vec::new();
         };
-        let setting = setting.and_then(|row| {
-            let store = file.path.as_ref()?;
-            unsaved::start_write(store, BTreeMap::from([row]))
-        });
+        let store = file.path.clone();
+        let session = |tag: &str| {
+            let session = unsaved::session(store.as_deref()?, tag);
+            writer.own_session(session.clone());
+            Some(session)
+        };
+        let setting = (!settings.is_empty())
+            .then(|| session("s"))
+            .flatten()
+            .and_then(|name| unsaved::start_write(store.as_deref()?, &name, settings));
         let saved_revision = writer.saved_revision();
         let rows = unsaved::rows(
             &file
@@ -179,11 +189,10 @@ impl DraftFile {
             return settings(deadline).unwrap_or_default();
         }
         // The files first, so a stalled store cannot use up their time.
-        let written = file
-            .path
-            .as_ref()
-            .filter(|_| !rows.is_empty())
-            .and_then(|store| unsaved::start_write(store, rows));
+        let written = (!rows.is_empty())
+            .then(|| session("d"))
+            .flatten()
+            .and_then(|name| unsaved::start_write(store.as_deref()?, &name, rows));
         let flushed = writer.ask_flush().ok();
         let files = written.and_then(|written| {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -233,6 +242,15 @@ impl DraftFile {
         if let Some(writer) = std::mem::take(self).writer {
             writer.cancel();
         }
+    }
+
+    /// Recovery files whose import failed (no room, a busy store), with the
+    /// reason: a Retry tries them again.
+    pub(crate) fn waiting_recovery(&self) -> Vec<(std::path::PathBuf, String)> {
+        self.writer
+            .as_ref()
+            .map(Writer::waiting)
+            .unwrap_or_default()
     }
 
     /// Recovery files kept because they could not be read back.

@@ -42,3 +42,10 @@ pub(super) const ARMENIAN: &str = "և ու բարև այո ոչ մայր հայ�
 կարդալ աշխատել սիրել ապրել քնել մեկ երկու երեք չորս հինգ վեց յոթ ութ ինը տաս այս այն ես դու նա \
 մենք դուք նրանք ինչ որտեղ երբ ինչու ով հետ համար մեջ վրա տակ ֆայլ թուղթ ծառ ծաղիկ շուն կատու \
 ձի ձուկ թռչուն ձեռք ոտք գլուխ աչք սիրտ հող կրակ քամի անձրև ձյուն";
+
+pub(super) const ACCENTED_LATIN: &str = "café crème déjà été français garçon élève fenêtre forêt \
+hôtel naïve noël où père mère résumé théâtre über für schön Mädchen Größe Straße Fußball Bär \
+Käse Brücke Löwe niño año señor mañana corazón canción jalapeño pingüino árbol sí más acción \
+coração não pão são irmã avó você está até também Praha město čeština řeka žena škola dobrý \
+příliš kůň łódź źródło żółw gęś ćma pięć więcej szkoła mąka ılık kılıç ağaç çiçek şehir göz \
+öğrenci kuş ışık Việt Nam tiếng nước người đường được Ångström smörgås Åland ærø søster";

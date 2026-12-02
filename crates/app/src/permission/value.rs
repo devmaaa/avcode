@@ -33,10 +33,45 @@ impl ValueLine {
         self
     }
 
-    /// An exact value, marked and escaped.
-    pub(crate) fn value(mut self, value: &str) -> Self {
+    /// An exact value, marked and escaped. Look-alikes of the same thing
+    /// within it are spelled out at every occurrence.
+    pub(crate) fn value(self, value: &str) -> Self {
         let notes = rows::Notes::new(value);
-        let spelled = rows::spelled(value, &notes);
+        let spell = rows::ambiguous([&notes]);
+        self.spelled(value, &notes, &spell)
+    }
+
+    /// The choices of one question, shown together: look-alikes of the
+    /// same thing anywhere among them are spelled out at every occurrence,
+    /// so no two choices draw alike.
+    pub(crate) fn choices<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<Self> {
+        let values: Vec<_> = values
+            .into_iter()
+            .map(|value| (value, rows::Notes::new(value)))
+            .collect();
+        let spell = rows::ambiguous(values.iter().map(|(_, notes)| notes));
+        values
+            .iter()
+            .map(|(value, notes)| Self::default().spelled(value, notes, &spell))
+            .collect()
+    }
+
+    /// The values of a resolved answer. Its row has no note of its own, so
+    /// every marked code point is spelled out where it stands.
+    pub(crate) fn answers<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<Self> {
+        let values: Vec<_> = values
+            .into_iter()
+            .map(|value| (value, rows::Notes::new(value)))
+            .collect();
+        let spell = rows::every_marked(values.iter().map(|(_, notes)| notes));
+        values
+            .iter()
+            .map(|(value, notes)| Self::default().spelled(value, notes, &spell))
+            .collect()
+    }
+
+    fn spelled(mut self, value: &str, notes: &rows::Notes, spell: &rows::Spell) -> Self {
+        let spelled = rows::spelled(value, notes, spell);
         let base = self.text.len();
         self.text.push_str(&spelled.text);
         let shift = |range: Range<usize>| range.start + base..range.end + base;
@@ -99,12 +134,33 @@ mod tests {
         let marked: Vec<_> = line.marks.iter().map(|r| &line.text[r.clone()]).collect();
         assert_eq!(marked, ["\u{430}"]);
         assert_eq!(line.marked_count, 1);
-        assert_eq!(line.kinds, ["Cyrillic"]);
+        assert_eq!(
+            line.kinds,
+            ["Cyrillic", "“\u{430}” (U+0430) looks like “a”"]
+        );
         // A look-alike digit or symbol is marked wherever it stands.
         let model = ValueLine::of("gpt\u{2212}5");
         let marked: Vec<_> = model.marks.iter().map(|r| &model.text[r.clone()]).collect();
         assert_eq!(marked, ["\u{2212}"]);
         assert_eq!(model.kinds, ["“\u{2212}” (U+2212) looks like “-”"]);
         assert!(ValueLine::of("plain").marks.is_empty());
+    }
+
+    #[test]
+    fn look_alikes_of_one_thing_are_spelled_where_they_stand() {
+        // One hyphen look-alike: its glyph, underline and note.
+        let one = ValueLine::of("Pre\u{2010}flight");
+        assert_eq!(one.text, "Pre\u{2010}flight");
+        // Two different ones in one value: each occurrence its code point.
+        let two = ValueLine::of("a\u{2010}b\u{2011}c\u{2010}");
+        assert_eq!(two.text, "a⟨U+2010⟩b⟨U+2011⟩c⟨U+2010⟩");
+        // Among the choices of one question: each occurrence in every row.
+        let choices = ValueLine::choices(["Pre\u{2010}flight", "Pre\u{2011}flight", "plain"]);
+        let texts: Vec<_> = choices.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["Pre⟨U+2010⟩flight", "Pre⟨U+2011⟩flight", "plain"]);
+        // A resolved answer row has no note: every marked code point inline.
+        let answer = ValueLine::answers(["Pre\u{2010}flight"]);
+        assert_eq!(answer[0].text, "Pre⟨U+2010⟩flight");
+        assert_eq!(answer[0].marks.len(), 1);
     }
 }

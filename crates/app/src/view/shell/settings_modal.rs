@@ -74,6 +74,7 @@ impl WorkspaceView {
 
     pub(in crate::view) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
         if self.shell.settings_modal.take().is_some() {
+            self.settings_closed();
             cx.notify();
         }
     }

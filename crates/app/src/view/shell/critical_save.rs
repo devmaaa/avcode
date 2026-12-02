@@ -23,102 +23,88 @@ pub(crate) enum State {
     LostAtExit,
 }
 
+/// What the window remembers itself; everything else is read from the
+/// one owner of pending critical fields, the preferences writer.
+#[derive(Default)]
 pub(in crate::view) struct CriticalSave {
-    what: &'static str,
-    pub(in crate::view) state: State,
-    _answer: Option<Task<()>>,
+    /// A critical change was made this session: once nothing is pending,
+    /// Settings says it is saved.
+    changed: bool,
+    /// Fields a previous run did not write before the platform ended it,
+    /// named; told in Settings until the person closes it.
+    lost: Vec<String>,
 }
 
 impl WorkspaceView {
     /// Applies a preference change; one that decides what runs is shown
-    /// as a save until it is written.
+    /// as a save until a write covers it.
     pub(in crate::view) fn change_setting(&mut self, change: Change, cx: &mut Context<Self>) {
-        let critical = change.critical();
+        let critical = change.critical().is_some();
         self.shell.preference(change);
-        if let Some(what) = critical {
-            self.watch_critical(what, cx);
+        if critical {
+            self.shell.critical.get_or_insert_default().changed = true;
         }
-    }
-
-    /// Retry: writes the unsaved critical change again. A value already on
-    /// disk (a later save wrote the whole file) is reported saved.
-    pub(crate) fn retry_critical_save(&mut self, cx: &mut Context<Self>) {
-        let Some(what) = self.shell.preferences.unsaved_critical() else {
-            if let Some(save) = &mut self.shell.critical
-                && matches!(save.state, State::NotSaved(_))
-            {
-                save.state = State::Saved;
-                cx.notify();
-            }
-            return;
-        };
-        self.shell.preferences.retry_critical();
-        self.watch_critical(what, cx);
-    }
-
-    fn watch_critical(&mut self, what: &'static str, cx: &mut Context<Self>) {
-        let answer = self.shell.preferences.ask_flush();
-        let Some(answer) = answer else {
-            let reason = self.shell.preferences.unsaved_reason();
-            self.shell.critical = Some(CriticalSave {
-                what,
-                state: State::NotSaved(reason),
-                _answer: None,
-            });
-            cx.notify();
-            return;
-        };
-        let task = cx.spawn(async move |view, cx| {
-            let _ = answer.await;
-            let _ = view.update(cx, |view, cx| {
-                let preferences = &view.shell.preferences;
-                let state = match preferences.unsaved_critical() {
-                    None => State::Saved,
-                    Some(_) => State::NotSaved(preferences.unsaved_reason()),
-                };
-                if let Some(save) = &mut view.shell.critical {
-                    save.state = state;
-                }
-                cx.notify();
-            });
-        });
-        self.shell.critical = Some(CriticalSave {
-            what,
-            state: State::Saving,
-            _answer: Some(task),
-        });
         cx.notify();
     }
 
-    /// Settings opens: a critical change recorded at the last shutdown as
-    /// still unsaved is told once, unless the file holds it after all.
+    /// Retry: writes the current value again for every field still
+    /// pending. With nothing pending the line already says saved.
+    pub(crate) fn retry_critical_save(&mut self, cx: &mut Context<Self>) {
+        self.shell.preferences.retry_critical();
+        cx.notify();
+    }
+
+    /// Settings opens: each field a previous run left unsaved at its end is
+    /// told, unless the file holds its intended value after all. The rows
+    /// are then removed; the words stay until Settings closes.
     pub(in crate::view) fn tell_settings_left_at_exit(&mut self) {
-        let current = self.shell.preferences.value.encode();
-        for (key, what, intended) in self.conversation.drafts.settings_left_at_exit() {
+        for (key, field, intended) in self.conversation.drafts.settings_left_at_exit() {
             self.conversation.drafts.forget_row(&key);
-            if intended == current {
+            let Some(field) = crate::preferences::Critical::from_key(&field) else {
                 continue;
-            }
-            if let Some(what) = crate::preferences::critical_name(&what) {
-                self.shell.critical = Some(CriticalSave {
-                    what,
-                    state: State::LostAtExit,
-                    _answer: None,
-                });
+            };
+            if field.value_in(&self.shell.preferences.value) != intended {
+                self.shell
+                    .critical
+                    .get_or_insert_default()
+                    .lost
+                    .push(field.name());
             }
         }
     }
 
-    /// Where the save stands, following the file: "not saved" turns to
-    /// saved once any later write has put the value on disk.
+    /// Settings closed: what it told about a previous run is gone.
+    pub(in crate::view) fn settings_closed(&mut self) {
+        if let Some(save) = &mut self.shell.critical {
+            save.lost.clear();
+        }
+    }
+
+    /// Where the saves stand, read from the writer's pending fields: saving,
+    /// not saved (the writer failed, or nothing is being saved), or saved
+    /// once a write has covered every field.
     pub(in crate::view) fn critical_state(&self) -> Option<State> {
         let save = self.shell.critical.as_ref()?;
-        Some(match &save.state {
-            State::NotSaved(_) if self.shell.preferences.unsaved_critical().is_none() => {
-                State::Saved
-            }
-            state => state.clone(),
-        })
+        if !save.lost.is_empty() {
+            return Some(State::LostAtExit);
+        }
+        let preferences = &self.shell.preferences;
+        if !preferences.unsaved_critical().is_empty() {
+            return Some(if preferences.failing() {
+                State::NotSaved(preferences.unsaved_reason())
+            } else {
+                State::Saving
+            });
+        }
+        save.changed.then_some(State::Saved)
+    }
+
+    /// The fields the line names.
+    pub(in crate::view) fn critical_names(&self) -> String {
+        match &self.shell.critical {
+            Some(save) if !save.lost.is_empty() => save.lost.join(" and "),
+            _ => crate::preferences::critical_names(&self.shell.preferences.unsaved_critical()),
+        }
     }
 
     /// The save's line: in Settings always, elsewhere while it is saving
@@ -128,29 +114,22 @@ impl WorkspaceView {
         in_settings: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let save = self.shell.critical.as_ref()?;
         let palette = Palette::of(cx);
+        let names = self.critical_names();
         let (text, tone, retry) = match &self.critical_state()? {
-            State::Saving => (
-                format!("Saving {}…", save.what),
-                StateKind::Attention,
-                false,
-            ),
-            State::Saved if in_settings => {
-                (format!("Saved {}.", save.what), StateKind::Success, false)
-            }
+            State::Saving => (format!("Saving {names}…"), StateKind::Attention, false),
+            State::Saved if in_settings => ("Saved.".to_owned(), StateKind::Success, false),
             State::Saved => return None,
             State::LostAtExit if in_settings => (
                 format!(
-                    "Your last change to {} wasn’t saved before avcode closed. The setting below is the one in use; choose it again if it isn’t what you want.",
-                    save.what
+                    "Your last change to {names} wasn’t saved before avcode closed. The setting below is the one in use; choose it again if it isn’t what you want."
                 ),
                 StateKind::Attention,
                 false,
             ),
             State::LostAtExit => return None,
             State::NotSaved(reason) => (
-                format!("Not saved: {}. {reason}.", save.what),
+                format!("Not saved: {names}. {reason}."),
                 StateKind::Failure,
                 true,
             ),

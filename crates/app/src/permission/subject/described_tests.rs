@@ -1,6 +1,8 @@
 //! Drawing plausible input cannot substitute for the driver's description.
 
-use avcode_events::{PermissionDescription, PermissionTarget, ToolCall, ToolCallId, ToolKind};
+use avcode_events::{
+    PermissionDescription, PermissionIssue, PermissionTarget, ToolCall, ToolCallId, ToolKind,
+};
 
 use super::tests::{facts, waiting_with_contract};
 use crate::permission::allow_rule::{Blocked, Shown};
@@ -12,16 +14,22 @@ fn allowing_requires_a_positive_description_from_the_driver() {
     };
     let invalid = PermissionDescription::Undescribed {
         tool: "Bash".into(),
-        reason: "wrong command kind".into(),
+        reason: PermissionIssue::Invalid,
     };
     for (description, expected) in [
         (Some(description), None),
-        (Some(invalid), Some(Blocked::CallUndescribed)),
+        (
+            Some(invalid),
+            Some(Blocked::CallUndescribed(PermissionIssue::Invalid)),
+        ),
         (
             Some(PermissionDescription::Unknown),
-            Some(Blocked::CallUndescribed),
+            Some(Blocked::CallUndescribed(PermissionIssue::Unsupported)),
         ),
-        (None, Some(Blocked::CallUndescribed)),
+        (
+            None,
+            Some(Blocked::CallUndescribed(PermissionIssue::Unsupported)),
+        ),
     ] {
         let mut call = ToolCall::new(ToolCallId::new("tool"), "Friendly title", ToolKind::Execute);
         call.raw_input = Some(r#"{"command":"printf prepared","cwd":"/prepared"}"#.into());

@@ -17,15 +17,19 @@ impl WorkspaceView {
     }
 
     /// A failed preferences save is told once, in the shell's notice,
-    /// until a save succeeds again. The wait holds no thread and no timer.
+    /// until a save succeeds again; a write that clears a pending critical
+    /// field repaints the window, so a "Not saved" line follows the file
+    /// even while the app is idle. The wait holds no thread and no timer.
     pub(in crate::view) fn watch_preference_failures(&mut self, cx: &mut Context<Self>) {
-        let Some(mut failures) = self.shell.preferences.failures() else {
+        let Some(mut events) = self.shell.preferences.events() else {
             return;
         };
         self.shell.preference_failures = Some(cx.spawn(async move |view, cx| {
-            while let Some(error) = (&mut failures).await {
+            while let Some(event) = (&mut events).await {
                 let told = view.update(cx, |view, cx| {
-                    view.shell.notice = Some(preference_failure(&error).into());
+                    if let crate::data::PreferenceEvent::Failure(error) = event {
+                        view.shell.notice = Some(preference_failure(&error).into());
+                    }
                     cx.notify();
                 });
                 if told.is_err() {

@@ -5,10 +5,12 @@
 //! the writer never waits for it: a stuck disk cannot hold the window.
 //!
 //! A critical change (one that decides what runs: an installation pin, the
-//! harness chosen for a folder) is pending until written, and the window
-//! shows it as saving, saved, or not saved with the reason. The writer's
-//! file operations never run under the lock the window takes.
+//! harness chosen for a folder) is pending, field by field, until a write
+//! covers it; the window is told when one clears, so what it shows follows
+//! the file. The writer's file operations never run under the lock the
+//! window takes.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -35,10 +37,14 @@ struct State {
     failing: bool,
     /// A failure not yet reported to the window.
     unreported: Option<String>,
+    /// A pending critical field cleared since the window last looked.
+    settled: bool,
     reporter: Option<Waker>,
     stop: bool,
-    /// The newest critical change handed over, by number and name.
-    critical: Option<(u64, &'static str)>,
+    /// Quit without saving: nothing not yet written is written.
+    cancelled: bool,
+    /// Each pending critical field, by key, and the change that set it.
+    pending: BTreeMap<String, u64>,
     /// The highest change number written successfully.
     committed: u64,
     /// Why the last write failed, while it has not succeeded since.
@@ -73,31 +79,42 @@ impl PreferenceWriter {
     }
 
     pub(crate) fn save(&self, text: String) {
-        self.hand_over(text, None);
+        self.hand_over(text, &[]);
     }
 
-    /// Hands over a change that decides what runs, named for the person.
-    pub(crate) fn save_critical(&self, text: String, what: &'static str) {
-        self.hand_over(text, Some(what));
+    /// Hands over a file whose `fields` decide what runs: each stays
+    /// pending until a write covers it.
+    pub(crate) fn save_critical(&self, text: String, fields: &[String]) {
+        self.hand_over(text, fields);
     }
 
-    fn hand_over(&self, text: String, critical: Option<&'static str>) {
+    fn hand_over(&self, text: String, fields: &[String]) {
         let mut state = self.0.lock();
+        if state.cancelled {
+            return;
+        }
         state.latest = Some(text);
         state.asked += 1;
-        if let Some(what) = critical {
-            state.critical = Some((state.asked, what));
+        let asked = state.asked;
+        for field in fields {
+            state.pending.insert(field.clone(), asked);
         }
         self.0.wake.notify_all();
     }
 
-    /// The critical change not yet written, if any.
-    pub(crate) fn unsaved_critical(&self) -> Option<&'static str> {
-        let state = self.0.lock();
-        state
-            .critical
-            .filter(|(asked, _)| *asked > state.committed)
-            .map(|(_, what)| what)
+    /// The keys of the critical fields not yet written.
+    pub(crate) fn unsaved_critical(&self) -> Vec<String> {
+        self.0.lock().pending.keys().cloned().collect()
+    }
+
+    /// Quit without saving: what is not yet written is dropped, and the
+    /// writer checks again before it writes. A value already on disk stays.
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock();
+        state.cancelled = true;
+        state.latest = None;
+        state.pending.clear();
+        self.0.wake.notify_all();
     }
 
     /// Why the last write failed, while it has not succeeded since.
@@ -122,10 +139,11 @@ impl PreferenceWriter {
         answer
     }
 
-    /// The next failure not yet reported, once; `None` when the writer
-    /// stopped. Awaiting it holds no thread and schedules no timer.
-    pub(crate) fn failures(&self) -> Failures {
-        Failures(Arc::clone(&self.0))
+    /// What the window must hear: a failure, once until a write succeeds
+    /// again, or a critical field that a write cleared; `None` when the
+    /// writer stopped. Awaiting it holds no thread and schedules no timer.
+    pub(crate) fn events(&self) -> Events {
+        Events(Arc::clone(&self.0))
     }
 }
 
@@ -136,15 +154,27 @@ impl Drop for PreferenceWriter {
     }
 }
 
-pub(crate) struct Failures(Arc<Shared>);
+/// What the writer tells the window.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// A write failed; told once until one succeeds again.
+    Failure(String),
+    /// A write cleared a pending critical field.
+    Settled,
+}
 
-impl Future for Failures {
-    type Output = Option<String>;
+pub(crate) struct Events(Arc<Shared>);
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<String>> {
+impl Future for Events {
+    type Output = Option<Event>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
         let mut state = self.0.lock();
         if let Some(failure) = state.unreported.take() {
-            return Poll::Ready(Some(failure));
+            return Poll::Ready(Some(Event::Failure(failure)));
+        }
+        if std::mem::take(&mut state.settled) {
+            return Poll::Ready(Some(Event::Settled));
         }
         if state.stop {
             return Poll::Ready(None);
@@ -162,11 +192,24 @@ fn run(path: &std::path::Path, shared: &Shared) {
             drop(state);
             #[cfg(feature = "snapshots")]
             drop(STALL.lock().unwrap_or_else(PoisonError::into_inner));
+            // Checked again after any wait, before the file is touched.
+            if shared.lock().cancelled {
+                state = shared.lock();
+                continue;
+            }
             let result = super::write_atomically(path, &text);
             state = shared.lock();
             state.written = written;
             if result.is_ok() {
                 state.committed = written;
+                let before = state.pending.len();
+                state.pending.retain(|_, asked| *asked > written);
+                if state.pending.len() != before {
+                    state.settled = true;
+                    if let Some(reporter) = state.reporter.take() {
+                        reporter.wake();
+                    }
+                }
             }
             settle(&mut state, &result);
             continue;
@@ -235,7 +278,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let folder = directory.path().join("missing");
         let writer = PreferenceWriter::start(folder.join("preferences"))?;
-        let mut failures = writer.failures();
+        let mut failures = writer.events();
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         for value in 0..3 {
@@ -264,30 +307,58 @@ mod tests {
     }
 
     #[test]
-    fn a_critical_change_is_pending_until_written() -> io::Result<()> {
+    fn each_critical_field_is_pending_until_a_write_covers_it() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("preferences");
-        let writer = PreferenceWriter::start(path.clone())?;
-        writer.save_critical("a pin".into(), "an installation pin");
-        writer.ask_flush().wait().unwrap()?;
+        let folder = directory.path().join("gone");
+        let writer = PreferenceWriter::start(folder.join("preferences"))?;
+        let mut events = writer.events();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        writer.save_critical("a pin".into(), &["pin:codex".into()]);
+        writer.save_critical("and a folder".into(), &["folder:/work".into()]);
+        assert!(writer.ask_flush().wait().unwrap().is_err());
         assert_eq!(
             writer.unsaved_critical(),
-            None,
-            "written: no longer pending"
+            ["folder:/work", "pin:codex"],
+            "both remain"
         );
-        assert_eq!(writer.error(), None);
-        assert!(!path.with_extension("pending").exists(), "no marker file");
+        assert!(writer.error().is_some(), "the reason is kept");
+        let _ = Pin::new(&mut events).poll(&mut cx);
+        // A later ordinary write covers both and tells the window.
+        std::fs::create_dir(&folder)?;
+        writer.save("ordinary".into());
+        writer.ask_flush().wait().unwrap()?;
+        assert!(writer.unsaved_critical().is_empty());
+        assert_eq!(
+            Pin::new(&mut events).poll(&mut cx),
+            Poll::Ready(Some(Event::Settled))
+        );
+        assert!(
+            !folder
+                .join("preferences")
+                .with_extension("pending")
+                .exists(),
+            "no marker file"
+        );
         Ok(())
     }
 
     #[test]
-    fn a_failed_critical_change_stays_pending() -> io::Result<()> {
+    fn cancelling_drops_what_is_not_yet_written() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
-        let writer = PreferenceWriter::start(directory.path().join("gone").join("preferences"))?;
-        writer.save_critical("a pin".into(), "an installation pin");
-        assert!(writer.ask_flush().wait().unwrap().is_err());
-        assert_eq!(writer.unsaved_critical(), Some("an installation pin"));
-        assert!(writer.error().is_some(), "the reason is kept");
+        let path = directory.path().join("preferences");
+        let writer = PreferenceWriter::start(path.clone())?;
+        writer.save("committed".into());
+        writer.ask_flush().wait().unwrap()?;
+        writer.cancel();
+        writer.save_critical("dropped".into(), &["pin:codex".into()]);
+        assert!(writer.unsaved_critical().is_empty());
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "committed",
+            "a committed value stays"
+        );
         Ok(())
     }
 

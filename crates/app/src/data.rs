@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use avcode_engine::{DiscoveryEnvironment, EngineConfig};
 use avcode_events::{Harness, HarnessSet};
 
-use crate::preferences::Preferences;
+use crate::preferences::{Critical, Preferences};
 
 mod preference_writer;
+pub(crate) use preference_writer::Event as PreferenceEvent;
 #[cfg(feature = "snapshots")]
 pub(crate) use preference_writer::STALL as PREFERENCES_STALL;
-use preference_writer::{Failures, PreferenceWriter};
+use preference_writer::{Events, PreferenceWriter};
 
 use crate::answer::Answer;
 
@@ -86,8 +87,8 @@ pub(crate) struct PreferenceFile {
     writer: Option<PreferenceWriter>,
     /// Why no writer exists: preferences are then not being saved.
     not_saving: Option<String>,
-    /// A critical change made while nothing is saved, named.
-    unsaved_without_writer: Option<&'static str>,
+    /// Critical fields changed while nothing is saved.
+    unsaved_without_writer: std::collections::BTreeSet<Critical>,
 }
 
 impl PreferenceFile {
@@ -155,29 +156,56 @@ impl PreferenceFile {
         }
     }
 
-    /// Hands over a change that decides what runs: it is pending until
-    /// written, and a quit waits for it. With nothing being saved it stays
-    /// unsaved.
-    pub(crate) fn save_critical(&mut self, what: &'static str) {
+    /// Hands over a change to a field that decides what runs: the field is
+    /// pending until a write covers it, and a quit waits for it. With
+    /// nothing being saved it stays unsaved.
+    pub(crate) fn save_critical(&mut self, field: Critical) {
         match &self.writer {
-            Some(writer) => writer.save_critical(self.value.encode(), what),
-            None => self.unsaved_without_writer = Some(what),
+            Some(writer) => writer.save_critical(self.value.encode(), &[field.key()]),
+            None => {
+                self.unsaved_without_writer.insert(field);
+            }
         }
     }
 
-    /// Writes the newest critical change again: Retry.
+    /// Retry: writes the current value again for every field still pending.
     pub(crate) fn retry_critical(&mut self) {
-        if let Some(what) = self.unsaved_critical() {
-            self.save_critical(what);
+        let fields: Vec<String> = self.unsaved_critical().iter().map(Critical::key).collect();
+        if let (Some(writer), false) = (&self.writer, fields.is_empty()) {
+            writer.save_critical(self.value.encode(), &fields);
         }
     }
 
-    /// The critical change not yet written, named for the person.
-    pub(crate) fn unsaved_critical(&self) -> Option<&'static str> {
+    /// Every critical field not yet written. The one owner of what is
+    /// pending: Settings, the quit choice and a shutdown all read it.
+    pub(crate) fn unsaved_critical(&self) -> Vec<Critical> {
         match &self.writer {
-            Some(writer) => writer.unsaved_critical(),
-            None => self.unsaved_without_writer,
+            Some(writer) => writer
+                .unsaved_critical()
+                .iter()
+                .filter_map(|key| Critical::from_key(key))
+                .collect(),
+            None => self.unsaved_without_writer.iter().cloned().collect(),
         }
+    }
+
+    /// The last write failed, or nothing is being saved.
+    pub(crate) fn failing(&self) -> bool {
+        self.not_saving.is_some()
+            || self.writer.is_none()
+            || self
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.error().is_some())
+    }
+
+    /// Quit without saving: nothing not yet written is written. A value
+    /// already on disk stays.
+    pub(crate) fn discard(&mut self) {
+        if let Some(writer) = &self.writer {
+            writer.cancel();
+        }
+        self.unsaved_without_writer.clear();
     }
 
     /// Why a critical change is not saved: the last write's error, or why
@@ -200,9 +228,10 @@ impl PreferenceFile {
         self.writer.as_ref().map(PreferenceWriter::ask_flush)
     }
 
-    /// Each failed save, once until one succeeds again.
-    pub(crate) fn failures(&self) -> Option<Failures> {
-        self.writer.as_ref().map(PreferenceWriter::failures)
+    /// A failed save, once until one succeeds again, or a pending critical
+    /// field that a write cleared.
+    pub(crate) fn events(&self) -> Option<Events> {
+        self.writer.as_ref().map(PreferenceWriter::events)
     }
 
     /// Saves and waits: for setup code off the window's thread and tests.

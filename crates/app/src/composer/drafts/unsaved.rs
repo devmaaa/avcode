@@ -47,16 +47,18 @@ pub(crate) const SETTING: &str = "\0setting:";
 /// place.
 pub(super) fn start_write(
     store: &Path,
+    session: &str,
     rows: BTreeMap<String, String>,
 ) -> Option<mpsc::Receiver<Vec<PathBuf>>> {
     let (done, written) = mpsc::channel();
     let store = store.to_owned();
+    let session = session.to_owned();
     let started = thread::Builder::new()
         .name("unsaved-drafts".into())
         .spawn(move || {
             let mut files = Vec::new();
             for (index, chunk) in chunks(rows).into_iter().enumerate() {
-                match write_new(&store, index, &chunk) {
+                match write_new(&store, &session, index, &chunk) {
                     Ok(file) => files.push(file),
                     Err(error) => log::error!("Could not write unsaved drafts: {error}"),
                 }
@@ -100,11 +102,17 @@ fn encode(rows: &BTreeMap<String, String>) -> Option<String> {
 }
 
 /// A new file, synced, put in place without replacing anything.
-fn write_new(store: &Path, index: usize, text: &str) -> io::Result<PathBuf> {
+/// A name no earlier file has: every file one shutdown writes starts with
+/// it, so that shutdown's own writer can leave them for the next start.
+pub(super) fn session(store: &Path, tag: &str) -> String {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
-    let name = format!("{}-{nonce}-{}-{index}", prefix(store), std::process::id());
+    format!("{}-{nonce}-{}{tag}", prefix(store), std::process::id())
+}
+
+fn write_new(store: &Path, session: &str, index: usize, text: &str) -> io::Result<PathBuf> {
+    let name = format!("{session}-{index}");
     let file = store.with_file_name(&name);
     let staging = store.with_file_name(format!("{name}{STAGING}"));
     let mut opened = fs::OpenOptions::new()
@@ -171,14 +179,30 @@ pub(super) struct Imported {
     pub(super) any: bool,
     /// Files kept untouched because they could not be read back.
     pub(super) damaged: Vec<PathBuf>,
+    /// Files whose import failed (no room, a busy store): still waiting,
+    /// with the reason, for a Retry.
+    pub(super) waiting: Vec<(PathBuf, String)>,
 }
 
 /// Imports every recovery file beside the opened store into its recovery
-/// slot, one transaction per file, and removes each once committed.
-pub(super) fn import(store: &Path, connection: &mut Connection, drafts: &mut Drafts) -> Imported {
+/// slot, one transaction per file, and removes each once committed. Files
+/// of a shutdown named in `own` are left for the next start: that
+/// shutdown's writer must not offer what it is itself saving live.
+pub(super) fn import(
+    store: &Path,
+    connection: &mut Connection,
+    drafts: &mut Drafts,
+    own: &[String],
+) -> Imported {
     let (waiting, mut damaged) = listed(store);
     let mut imported = Imported::default();
     for file in waiting {
+        let name = file
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        if own.iter().any(|session| name.starts_with(session.as_str())) {
+            continue;
+        }
         // One id for a file and its unlinked staging copy: read once.
         let id = file.file_name().map_or_else(String::new, |name| {
             let name = name.to_string_lossy();
@@ -212,6 +236,7 @@ pub(super) fn import(store: &Path, connection: &mut Connection, drafts: &mut Dra
         changes.insert(record, "1".into());
         if let Err(error) = database::write(connection, &changes) {
             log::warn!("Could not import a recovery file; it is kept: {error}");
+            imported.waiting.push((file, error.to_string()));
             continue;
         }
         apply_changes(drafts, &changes);

@@ -51,6 +51,12 @@ struct Shared {
     cancelled: AtomicBool,
     /// Recovery files kept because they could not be read back.
     damaged: Mutex<Vec<PathBuf>>,
+    /// Recovery files whose import failed, with the reason; a flush reopens
+    /// the store and tries them again.
+    waiting: Mutex<Vec<(PathBuf, String)>>,
+    /// The sessions of recovery files this process's shutdown is writing:
+    /// never imported by this writer.
+    own: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -73,7 +79,12 @@ impl Writer {
         let shared = Arc::new(Shared::default());
         let (connection, drafts) = match database::open(&path) {
             Ok((mut connection, mut drafts)) => {
-                shared.imported(super::unsaved::import(&path, &mut connection, &mut drafts));
+                shared.imported(super::unsaved::import(
+                    &path,
+                    &mut connection,
+                    &mut drafts,
+                    &[],
+                ));
                 (Some(connection), Some(drafts))
             }
             Err(error) => {
@@ -161,6 +172,27 @@ impl Writer {
         self.0.shared.saved.load(Ordering::Acquire)
     }
 
+    /// Recovery files whose import failed, with the reason.
+    pub(super) fn waiting(&self) -> Vec<(PathBuf, String)> {
+        self.0
+            .shared
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The files of a shutdown this process writes are its own: this
+    /// writer leaves them for the next start.
+    pub(super) fn own_session(&self, session: String) {
+        self.0
+            .shared
+            .own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(session);
+    }
+
     /// Recovery files kept because they could not be read back.
     pub(super) fn damaged(&self) -> Vec<PathBuf> {
         self.0
@@ -204,6 +236,25 @@ impl Shared {
             .damaged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = imported.damaged;
+        *self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = imported.waiting;
+    }
+
+    fn import_waiting(&self) -> bool {
+        !self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn own(&self) -> Vec<String> {
+        self.own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn cancelled(&self) -> bool {
@@ -234,7 +285,10 @@ fn run(path: &Path, connection: Option<Connection>, messages: &Receiver<Message>
         );
         pending.revision = pending.revision.max(queued.revision);
         pending.changes.extend(queued.changes);
-        let reopen = flush.is_some() && shared.failed.load(Ordering::Acquire);
+        // A flush reopens a failed store, and tries recovery files whose
+        // import failed again.
+        let reopen =
+            flush.is_some() && (shared.failed.load(Ordering::Acquire) || shared.import_waiting());
         let result = disk.save(path, &pending.changes, reopen, shared);
         shared.failed.store(result.is_err(), Ordering::Release);
         match &result {
@@ -284,7 +338,7 @@ impl Disk {
         let mut rows = if reopen {
             self.connection = None;
             let (mut connection, mut rows) = database::open(path)?;
-            let imported = super::unsaved::import(path, &mut connection, &mut rows);
+            let imported = super::unsaved::import(path, &mut connection, &mut rows, &shared.own());
             let any = imported.any;
             shared.imported(imported);
             self.connection = Some(connection);

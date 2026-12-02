@@ -236,10 +236,9 @@ fn check_edit() -> Result<()> {
         let drawn = drawn(&mut fixture)?;
         if drawn.underlined != 1
             || !drawn.painted.contains(COMMAND)
-            || !drawn
-                .warning
-                .as_deref()
-                .is_some_and(|warning| warning.starts_with("1 marked character (Cyrillic)"))
+            || !drawn.warning.as_deref().is_some_and(|warning| {
+                warning.starts_with("1 marked character (Cyrillic and “\u{430}” (U+0430)")
+            })
         {
             return Err(format!(
                 "the {form} edit painted {:?} with {} underlined clusters and note {:?}",
@@ -283,7 +282,7 @@ pub(super) fn check() -> Result<()> {
         }
         if warning.is_some() != (marked > 0)
             || warning.as_ref().is_some_and(|warning| {
-                !warning.starts_with(&marked.to_string()) || !warning.contains("(Cyrillic)")
+                !warning.starts_with(&marked.to_string()) || !warning.contains("(Cyrillic")
             })
         {
             failures.push(format!("{name} had the wrong look-alike count"));

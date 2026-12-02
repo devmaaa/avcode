@@ -119,9 +119,10 @@ pub(super) fn prompts(fixture: &mut Fixture) -> Prompts {
     let shown: Prompts = Rc::default();
     let copy = Rc::clone(&shown);
     fixture.cx.update(|cx| {
-        cx.set_prompt_builder(move |_, title, _, _, handle, window, cx| {
+        cx.set_prompt_builder(move |_, title, detail, _, handle, window, cx| {
             let view = cx.new(|cx| Prompt(cx.focus_handle()));
-            copy.borrow_mut().push((title.to_owned(), view.clone()));
+            let words = format!("{title}\n{}", detail.unwrap_or_default());
+            copy.borrow_mut().push((words, view.clone()));
             handle.with_view(view, window, cx)
         });
     });
@@ -264,6 +265,8 @@ fn setting_retry(folder: &Path) -> Result<()> {
             Some(crate::view::CriticalState::NotSaved(_))
         )
     })?;
+    // The state can change after the frame `wait` drew: draw it.
+    fixture.frame()?;
     if !fixture.window(|window, _| window.try_find("retry-critical-save").is_some())? {
         return Err("the unsaved pin offered no Retry".into());
     }

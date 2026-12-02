@@ -20,6 +20,7 @@ mod input;
 mod pictures;
 mod reads;
 mod refusals;
+mod sample;
 mod unicode;
 mod values;
 mod versions;
@@ -43,6 +44,7 @@ pub(super) const SCENES: &[&str] = &[
 
 pub(super) fn check() -> Result<()> {
     pictures::check()?;
+    sample::check()?;
     unicode::check()?;
     values::check()?;
     reads::check()?;

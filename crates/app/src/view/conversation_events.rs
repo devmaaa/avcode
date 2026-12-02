@@ -84,7 +84,13 @@ impl WorkspaceView {
                 request,
                 page,
             } => self.apply_replay_page(thread, request, page, window, cx),
+            EngineEvent::ThreadPreparation { threads } => {
+                let changed = self.preparing_threads != threads;
+                self.preparing_threads = threads;
+                changed
+            }
             EngineEvent::ThreadStreamLagged => {
+                self.preparing_threads.clear();
                 self.recover_event_stream(cx);
                 true
             }

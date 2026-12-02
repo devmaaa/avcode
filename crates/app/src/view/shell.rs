@@ -259,7 +259,7 @@ impl Shell {
         let critical = change.critical();
         if self.preferences.value.apply(change) {
             match critical {
-                Some(what) => self.preferences.save_critical(what),
+                Some(field) => self.preferences.save_critical(field),
                 None => self.preferences.save(),
             }
             if rebuild {

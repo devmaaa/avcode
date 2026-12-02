@@ -40,15 +40,18 @@ fn the_note_says_what_a_symbol_resembles() {
         notes.kinds().collect::<Vec<_>>(),
         [
             "Cyrillic",
+            "“\u{430}” (U+0430) looks like “a”",
             "“\u{1d7da}” (U+1D7DA) looks like “2”",
             "“\u{2212}” (U+2212) looks like “-”",
         ]
     );
     assert_eq!(notes.marked_count, 4);
     let many = Notes::new("\u{2010}\u{2011}\u{2012}\u{2013}\u{2212}\u{2024}");
+    // Every marked code point is named, so two values that differ only in
+    // which one they use never share a note.
     let kinds: Vec<_> = many.kinds().collect();
-    assert_eq!(kinds.len(), 5);
-    assert_eq!(kinds[4], "2 more look-alike symbols");
+    assert_eq!(kinds.len(), 6);
+    assert_eq!(kinds[5], "“\u{2024}” (U+2024) looks like “.”");
 }
 
 /// Ordinary typographic punctuation and whether the Unicode security
@@ -92,6 +95,37 @@ fn typographic_punctuation_is_marked_exactly_where_the_tables_map_it() {
     }
 }
 
+/// Each word set with the words the rule marks in it, pinned.
+const SETS: &[(&str, &str, &[&str])] = &[
+    (
+        "Russian",
+        words::RUSSIAN,
+        &[
+            "а", "гора", "его", "её", "о", "об", "оса", "с", "сера", "со", "сор", "у", "ухо",
+        ],
+    ),
+    (
+        "Ukrainian",
+        words::UKRAINIAN,
+        &["гора", "рух", "у", "і", "їх", "її"],
+    ),
+    (
+        "Greek",
+        words::GREEK,
+        &["αύριο", "για", "να", "ναι", "ο", "οι", "σου"],
+    ),
+    (
+        "Armenian",
+        words::ARMENIAN,
+        &["այո", "այս", "հաց", "ու", "ֆայլ"],
+    ),
+    (
+        "accented Latin",
+        words::ACCENTED_LATIN,
+        &["kılıç", "ærø", "ılık", "ışık"],
+    ),
+];
+
 /// The word sets inside generated sentences of their own script: plain,
 /// and with typographic punctuation. Marked words and punctuation are
 /// pinned, so a change to the rule shows here.
@@ -101,22 +135,7 @@ fn false_marks_in_generated_sentences_are_measured() {
     let typography: Vec<char> = "“”’«»–—…\u{a0}".chars().collect();
     let mut report = Vec::new();
     let mut differ = Vec::new();
-    for (language, words, expected) in [
-        (
-            "Russian",
-            words::RUSSIAN,
-            &[
-                "а", "гора", "его", "о", "об", "оса", "с", "сера", "со", "сор", "у", "ухо",
-            ][..],
-        ),
-        ("Ukrainian", words::UKRAINIAN, &["гора", "рух", "у", "і"]),
-        (
-            "Greek",
-            words::GREEK,
-            &["για", "να", "ναι", "ο", "οι", "σου"],
-        ),
-        ("Armenian", words::ARMENIAN, &["այո", "այս", "հաց", "ու"]),
-    ] {
+    for &(language, words, expected) in SETS {
         let words: Vec<_> = words
             .split_whitespace()
             .collect::<std::collections::BTreeSet<_>>()

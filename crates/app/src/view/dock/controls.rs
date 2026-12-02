@@ -298,6 +298,8 @@ impl WorkspaceView {
             Some(composer::return_key::TURN_RUNNING.into())
         } else if let Some(notice) = &tab.notice {
             Some(notice.clone())
+        } else if self.preparing_threads.contains(&tab.info.id) {
+            Some("Preparing this thread’s history for faster opening…".into())
         } else if archived {
             Some("Restore this thread from Archive to send another message.".into())
         } else {

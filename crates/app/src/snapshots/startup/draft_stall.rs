@@ -42,7 +42,9 @@ pub(super) fn check(folder: &Path) -> Result<()> {
     held.join()
         .map_err(|_| "the stalled disk's thread failed")?;
     let database = folder.join("drafts.sqlite3");
-    super::until(&mut cx, STALL, "the held draft to be saved", |_| {
+    // How long the save takes once the disk answers is not what this
+    // checks; a loaded machine gets ample time.
+    super::until(&mut cx, STALL * 4, "the held draft to be saved", |_| {
         Ok(super::saved_draft(&database).ends_with(TEXT))
     })?;
     log::info!("Actions went on while the disk stalled, and the draft was saved after");

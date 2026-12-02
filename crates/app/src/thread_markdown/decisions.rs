@@ -88,7 +88,7 @@ fn target(markdown: &mut String, target: &PermissionTarget) {
                 exact::line(markdown, "Tool: ", tool);
             }
             if let Some(scope) = scope {
-                let _ = writeln!(markdown, "{scope}\n");
+                exact::line(markdown, "Request details: ", scope);
             }
             if let Some(inner) = inner {
                 self::target(markdown, inner);

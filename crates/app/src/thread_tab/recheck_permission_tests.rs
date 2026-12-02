@@ -92,7 +92,9 @@ fn probe_an_earlier_turns_early_input_is_never_shown_as_this_calls_input() {
     // A command call that names no command is refused as undescribed.
     assert_eq!(
         review.blocked_as(Shown::Whole),
-        Some(Blocked::CallUndescribed)
+        Some(Blocked::CallUndescribed(
+            avcode_events::PermissionIssue::Unsupported
+        ))
     );
     assert_eq!(review.details.target, fresh.details.target);
     assert_eq!(

@@ -1,7 +1,9 @@
 //! A pure plan over source ranges and fixed cell widths.
 
 mod unicode;
-pub(crate) use unicode::Notes;
+#[cfg(any(test, feature = "snapshots"))]
+pub(crate) use unicode::target;
+pub(crate) use unicode::{Notes, Spell, ambiguous, every_marked};
 
 /// Whether a drawable cluster carries marks over or under its base, whose
 /// height decides how small the letter has to be drawn.
@@ -72,7 +74,14 @@ impl Piece<'_> {
 pub(crate) struct Text(Option<Vec<Unit>>);
 
 impl Text {
+    #[cfg(test)]
     pub(crate) fn new(source: &str) -> Self {
+        Self::spelling(source, &Spell::new())
+    }
+
+    /// The plan with each code point in `spell` drawn as its marker at
+    /// every occurrence (`ambiguous`, `every_marked`).
+    pub(crate) fn spelling(source: &str, spell: &Spell) -> Self {
         // Leading and trailing white space is named, so a value padded with
         // spaces never draws like one without. Line breaks have markers.
         let lead = source.len() - source.trim_start_matches(char::is_whitespace).len();
@@ -89,7 +98,7 @@ impl Text {
             if (at < lead || at >= trail) && !cluster.contains('\n') {
                 push_escapes(&mut units, at, cluster);
             } else {
-                push_cluster(&mut units, at, cluster);
+                push_cluster(&mut units, at, cluster, spell);
             }
         }
         Self(Some(units))
@@ -216,7 +225,7 @@ fn at(source: &str, start: usize, unit: Unit) -> Piece<'_> {
     }
 }
 
-fn push_cluster(units: &mut Vec<Unit>, mut start: usize, mut cluster: &str) {
+fn push_cluster(units: &mut Vec<Unit>, mut start: usize, mut cluster: &str, spell: &Spell) {
     // A cluster not in form C would draw like another composition of the
     // same letters: spell it out (`Notes` marks and names it).
     if cluster.len() > MAX_CLUSTER_BYTES || unicode::not_composed(cluster) {
@@ -224,7 +233,7 @@ fn push_cluster(units: &mut Vec<Unit>, mut start: usize, mut cluster: &str) {
         return;
     }
     while !cluster.is_empty() {
-        let prefix = unicode::literal_prefix(cluster);
+        let prefix = unicode::literal_prefix(cluster, spell);
         if prefix > 0 {
             let text = &cluster[..prefix];
             let kind = match text.chars().next() {
@@ -357,7 +366,7 @@ pub(crate) struct Spelled {
 
 /// The review's spelling of a whole value on one line (line breaks become
 /// `⟨LF⟩`), with its marked and marker ranges.
-pub(crate) fn spelled(source: &str, notes: &Notes) -> Spelled {
+pub(crate) fn spelled(source: &str, notes: &Notes, spell: &Spell) -> Spelled {
     if source.is_empty() {
         return Spelled {
             text: EMPTY.to_owned(),
@@ -365,7 +374,7 @@ pub(crate) fn spelled(source: &str, notes: &Notes) -> Spelled {
             markers: std::iter::once(0..EMPTY.len()).collect(),
         };
     }
-    let text = Text::new(source);
+    let text = Text::spelling(source, spell);
     let Some(units) = &text.0 else {
         let mut markers = Vec::new();
         let mut spelling = String::with_capacity(source.len());

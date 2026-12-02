@@ -70,12 +70,10 @@ impl Row<'_> {
 }
 
 /// The answer's values, each its own exact value: a selected label is the
-/// answer verbatim, so it is drawn as the option was.
+/// answer verbatim, in the same spelling as the options.
 fn answers(outcome: &QuestionOutcome, key: Option<&str>, cx: &App) -> Option<AnyElement> {
-    let values: Vec<_> = answer_values(outcome, key)?
-        .into_iter()
-        .map(ValueLine::of)
-        .collect();
+    // Every marked code point is spelled out on this row: it has no note.
+    let values = ValueLine::answers(answer_values(outcome, key)?);
     Some(
         note::detail(cx)
             .child(reviewed_value::list(&values, cx))

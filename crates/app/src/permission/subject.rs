@@ -290,6 +290,10 @@ fn call_fact(call: &ToolCall, target: Option<&PermissionTarget>) -> Call {
             description: PermissionDescription::Described { .. } | PermissionDescription::Prepared,
             ..
         }) => Call::Unknown,
-        _ => Call::Undescribed,
+        Some(PermissionTarget::Review {
+            description: PermissionDescription::Undescribed { reason, .. },
+            ..
+        }) => Call::Undescribed(*reason),
+        _ => Call::Undescribed(avcode_events::PermissionIssue::Unsupported),
     }
 }

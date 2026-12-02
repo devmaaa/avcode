@@ -147,14 +147,24 @@ fn what_shaping_hides_is_spelled_out() {
 }
 
 #[test]
-fn a_look_alike_under_a_diacritic_is_marked_beside_another_script() {
-    // The checker's pair: Cyrillic `ӧ` (over `о`) against Latin `ö`.
+fn a_look_alike_under_a_diacritic_is_marked_anywhere() {
+    // The checker's pairs: Cyrillic `ӧ` (over `о`) against Latin `ö`, beside
+    // another script and alone in a path.
     assert_eq!(marked("\u{65b0}\u{4e7}"), ("\u{4e7}".to_owned(), 1));
     assert_eq!(marked("\u{65b0}\u{f6}"), (String::new(), 0));
-    // A single-script word keeps the whole-word rule: Russian `её` and
-    // Greek `όχι` are not marked for their accents.
-    assert_eq!(marked("её").1, 0);
+    assert_eq!(marked("Project/\u{4e7}"), ("\u{4e7}".to_owned(), 1));
+    assert_eq!(marked("Project/\u{f6}"), (String::new(), 0));
+    // The word rule reads base letters under their accents, in any script:
+    // Russian `её` reads as `ee`, Greek `όσο` as `ooo`; `όχι` keeps its
+    // `χ`, which has no ASCII look-alike, so it is not marked.
+    assert_eq!(marked("её").1, 2);
+    assert_eq!(marked("όσο").1, 3);
     assert_eq!(marked("όχι").1, 0);
+    // A Latin accent sits on an ASCII base: what it looks like.
+    assert_eq!(marked("café naïve").1, 0);
+    // A Hangul syllable decomposes into jamo, not accents: `아이` is not
+    // read as `ᄋ` (which looks like `o`) twice.
+    assert_eq!(marked("아이 안녕하세요 우유").1, 0);
 }
 
 #[test]
@@ -208,7 +218,17 @@ fn a_word_made_only_of_look_alikes_is_marked() {
         assert_eq!(marks, expected, "{source}");
         assert_eq!(count, expected.chars().count(), "{source}");
         let notes = Notes::new(source);
-        assert_eq!(notes.kinds().collect::<Vec<_>>(), ["Cyrillic"], "{source}");
+        assert_eq!(
+            notes.kinds().next().as_deref(),
+            Some("Cyrillic"),
+            "{source}"
+        );
+        // Then every marked code point, named.
+        assert_eq!(
+            notes.kinds().count(),
+            1 + notes.look_alikes().count(),
+            "{source}"
+        );
     }
 }
 
@@ -231,7 +251,15 @@ fn the_note_names_each_marked_script() {
     let notes = Notes::new("p\u{430}ypal.com 1\u{2113} \u{3bd}\u{3b1}");
     assert_eq!(
         notes.kinds().collect::<Vec<_>>(),
-        ["Cyrillic", "symbols", "Greek"]
+        [
+            "Cyrillic",
+            "symbols",
+            "Greek",
+            "“а” (U+0430) looks like “a”",
+            "“ℓ” (U+2113) looks like “l”",
+            "“ν” (U+03BD) looks like “v”",
+            "“α” (U+03B1) looks like “a”",
+        ]
     );
 }
 
@@ -248,16 +276,29 @@ fn false_marks_on_common_words_are_measured() {
             "Russian",
             words::RUSSIAN,
             &[
-                "а", "гора", "его", "о", "об", "оса", "с", "сера", "со", "сор", "у", "ухо",
+                "а", "гора", "его", "её", "о", "об", "оса", "с", "сера", "со", "сор", "у", "ухо",
             ][..],
         ),
-        ("Ukrainian", words::UKRAINIAN, &["гора", "рух", "у", "і"]),
+        (
+            "Ukrainian",
+            words::UKRAINIAN,
+            &["гора", "рух", "у", "і", "їх", "її"],
+        ),
         (
             "Greek",
             words::GREEK,
-            &["για", "να", "ναι", "ο", "οι", "σου"],
+            &["αύριο", "για", "να", "ναι", "ο", "οι", "σου"],
         ),
-        ("Armenian", words::ARMENIAN, &["այո", "այս", "հաց", "ու"]),
+        (
+            "Armenian",
+            words::ARMENIAN,
+            &["այո", "այս", "հաց", "ու", "ֆայլ"],
+        ),
+        (
+            "accented Latin",
+            words::ACCENTED_LATIN,
+            &["kılıç", "ærø", "ılık", "ışık"],
+        ),
     ] {
         let words: std::collections::BTreeSet<_> = words.split_whitespace().collect();
         let marked: Vec<_> = words

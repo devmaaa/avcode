@@ -36,6 +36,27 @@ impl WorkspaceView {
                 StateKind::Failure,
                 texture_button::adopt("retry-drafts", retry, Tone::Raised, radius::SM, cx),
             )
+        } else if let Some((_, why)) = drafts.waiting_recovery().into_iter().next() {
+            let retry = Button::new("retry-waiting-recovery")
+                .small()
+                .label("Retry")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.retry_draft_store(window, cx);
+                }));
+            (
+                "waiting-recovery-notice",
+                SharedString::from(format!(
+                    "Drafts kept at an earlier shutdown are waiting to be offered: {why}. Free some space, then Retry."
+                )),
+                StateKind::Attention,
+                texture_button::adopt(
+                    "retry-waiting-recovery",
+                    retry,
+                    Tone::Raised,
+                    radius::SM,
+                    cx,
+                ),
+            )
         } else if let Some(kept) = drafts.damaged_recovery().into_iter().next() {
             let shown = kept.clone();
             let open = Button::new("show-damaged-recovery")

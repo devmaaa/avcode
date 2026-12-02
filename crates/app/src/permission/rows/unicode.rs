@@ -45,11 +45,41 @@ pub(super) fn escaped(character: char) -> bool {
 /// Marks stay with their base when the grapheme is drawable. Variation
 /// selectors, joiners, tags and every other default-ignorable code point
 /// are always markers: shaping would otherwise hide them.
-pub(super) fn literal_prefix(cluster: &str) -> usize {
+pub(super) fn literal_prefix(cluster: &str, spell: &Spell) -> usize {
     cluster
         .char_indices()
-        .find(|&(_, character)| escaped(character))
+        .find(|&(_, character)| escaped(character) || spell.contains(&character))
         .map_or(cluster.len(), |(at, _)| at)
+}
+
+/// Marked code points spelled out at every occurrence.
+pub(crate) type Spell = std::collections::BTreeSet<char>;
+
+/// The marked code points a reader cannot tell apart where they are shown
+/// together (one value, or the choices of one question): two or more
+/// different ones that look like the same thing. A code point that is the
+/// only one of its look-alike keeps its glyph, its underline and its note.
+pub(crate) fn ambiguous<'a>(notes: impl IntoIterator<Item = &'a Notes>) -> Spell {
+    let mut by_target: std::collections::HashMap<&str, Spell> = std::collections::HashMap::new();
+    for notes in notes {
+        for (character, target) in notes.look_alikes() {
+            by_target.entry(target).or_default().insert(character);
+        }
+    }
+    by_target
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .flatten()
+        .collect()
+}
+
+/// Every marked code point among `notes`: what a resolved answer spells
+/// out, since its row has no note of its own.
+pub(crate) fn every_marked<'a>(notes: impl IntoIterator<Item = &'a Notes>) -> Spell {
+    notes
+        .into_iter()
+        .flat_map(|notes| notes.look_alikes().map(|(character, _)| character))
+        .collect()
 }
 
 /// Whether a cluster is not in normalisation form C: it would draw like a
@@ -65,15 +95,12 @@ pub(crate) struct Notes {
     marked: Vec<Range<usize>>,
     /// The scripts of the marked letters, in order of first appearance.
     scripts: Vec<Script>,
-    /// Each marked digit, punctuation mark or symbol and the ASCII text it
-    /// resembles, in order of first appearance.
-    resembles: Vec<(char, String)>,
+    /// Each marked code point and what a reader takes it for (its
+    /// look-alike target), in order of first appearance.
+    looks: Vec<(char, String)>,
     /// Some cluster is not in normalisation form C and is spelled out.
     uncomposed: bool,
 }
-
-/// How many look-alike digits, punctuation marks and symbols the note names.
-const NAMED_RESEMBLANCES: usize = 4;
 
 impl Notes {
     /// Marks for any text a card shows for review or as an exact value.
@@ -93,8 +120,7 @@ impl Notes {
             if !token.is_ascii() {
                 // Letters of more than one script in one token (Common,
                 // Inherited and digits do not count) mark every letter that
-                // has an ASCII look-alike, as an ASCII letter beside them does,
-                // and every letter whose base under a diacritic has one.
+                // has an ASCII look-alike, as an ASCII letter beside them does.
                 let mixed = !token
                     .chars()
                     .filter(|c| c.is_alphabetic())
@@ -109,7 +135,7 @@ impl Notes {
                 let mut offset = start;
                 for word in token.split_inclusive(word_boundary) {
                     if !word.is_ascii() {
-                        notes.word(offset, word, (ascii_context, mixed), &mut confusable);
+                        notes.word(offset, word, ascii_context, &mut confusable);
                     }
                     offset += word.len();
                 }
@@ -122,13 +148,11 @@ impl Notes {
                 && !character.is_alphabetic()
                 && let Some(ascii) = looks
                     .entry(character)
-                    .or_insert_with(|| ascii_look_alike(character))
+                    .or_insert_with(|| target(character))
                     .clone()
             {
                 notes.add(at..at + character.len_utf8());
-                if notes.resembles.iter().all(|(seen, _)| *seen != character) {
-                    notes.resembles.push((character, ascii));
-                }
+                notes.looks_like(character, ascii);
             }
         }
         // A cluster that is not in form C is spelled out as code points
@@ -162,7 +186,7 @@ impl Notes {
         &mut self,
         base: usize,
         word: &str,
-        (ascii_context, mixed): (bool, bool),
+        ascii_context: bool,
         confusable: &mut std::collections::HashMap<char, bool>,
     ) {
         let bidi = CodePointMapData::<BidiClass>::new();
@@ -175,7 +199,18 @@ impl Notes {
             );
             self.right_to_left |= right_to_left && character.is_alphabetic();
             // Digits, punctuation and symbols have their own pass.
-            if !ascii_context || !character.is_alphabetic() {
+            if !character.is_alphabetic() {
+                continue;
+            }
+            // Marked wherever it stands, whatever its context: a look-alike
+            // that is not ordinary text in its own script, and one whose
+            // plain counterpart is ASCII punctuation, which can stand beside
+            // any script without a mark (`anywhere`).
+            let styled = *confusable
+                .entry(character)
+                .or_insert_with(|| look_alike(character))
+                && anywhere(character, scripts.get(character));
+            if !ascii_context && !styled {
                 continue;
             }
             let other_script = ascii_letter
@@ -184,16 +219,18 @@ impl Notes {
                     Script::Latin | Script::Common | Script::Inherited
                 );
             if other_script
+                || styled
                 || *confusable
                     .entry(character)
-                    .or_insert_with(|| ascii_skeleton(character))
-                || (mixed && base_look_alike(character))
+                    .or_insert_with(|| look_alike(character))
             {
                 self.add(base + at..base + at + character.len_utf8());
                 let script = scripts.get(character);
                 if !self.scripts.contains(&script) {
                     self.scripts.push(script);
                 }
+                let target = target(character).unwrap_or_else(|| character.to_string());
+                self.looks_like(character, target);
             }
         }
     }
@@ -203,10 +240,24 @@ impl Notes {
         self.marked.push(range);
     }
 
+    fn looks_like(&mut self, character: char, target: String) {
+        if self.looks.iter().all(|(seen, _)| *seen != character) {
+            self.looks.push((character, target));
+        }
+    }
+
+    /// Each marked code point with what a reader takes it for.
+    pub(crate) fn look_alikes(&self) -> impl Iterator<Item = (char, &str)> {
+        self.looks
+            .iter()
+            .map(|(character, target)| (*character, target.as_str()))
+    }
+
     /// What the note under the review names: the script of each marked
     /// letter ("symbols" and "other Latin forms" for look-alikes that are
-    /// not letters of another script), then what each marked digit,
-    /// punctuation mark or symbol resembles.
+    /// not letters of another script), then every marked code point and
+    /// what it looks like, so two values that differ only in which look-alike
+    /// they use never have the same note.
     pub(crate) fn kinds(&self) -> impl Iterator<Item = String> + '_ {
         let scripts = self.scripts.iter().map(|&script| {
             match script {
@@ -218,16 +269,13 @@ impl Notes {
             }
             .to_owned()
         });
-        let named = self.resembles.iter().take(NAMED_RESEMBLANCES);
-        let rest = self.resembles.len().saturating_sub(NAMED_RESEMBLANCES);
         scripts
-            .chain(named.map(|(character, ascii)| {
+            .chain(self.looks.iter().map(|(character, target)| {
                 format!(
-                    "“{character}” (U+{:04X}) looks like “{ascii}”",
+                    "“{character}” (U+{:04X}) looks like “{target}”",
                     u32::from(*character)
                 )
             }))
-            .chain((rest > 0).then(|| format!("{rest} more look-alike symbols")))
             .chain(
                 self.uncomposed
                     .then(|| "letters not in composed form, shown as code points".to_owned()),
@@ -265,7 +313,44 @@ fn token_boundary(character: char) -> bool {
 fn reads_as_ascii(word: &str, confusable: &mut std::collections::HashMap<char, bool>) -> bool {
     let mut letters = word.chars().filter(|c| c.is_alphabetic()).peekable();
     letters.peek().is_some()
-        && letters.all(|c| *confusable.entry(c).or_insert_with(|| ascii_skeleton(c)))
+        && letters.all(|c| *confusable.entry(c).or_insert_with(|| look_alike(c)))
+}
+
+/// A look-alike letter marked wherever it stands: a styled letter
+/// (mathematical, enclosed: script Common), one that UTS #39 restricts
+/// from ordinary use (obsolete, compatibility or technical forms such as
+/// `ᲃ` or fullwidth `ａ`), and one that looks like ASCII punctuation (`ノ`
+/// for `/`), since the plain punctuation can stand beside any script.
+fn anywhere(character: char, script: Script) -> bool {
+    use unicode_security::GeneralSecurityProfile as _;
+    matches!(script, Script::Common | Script::Inherited)
+        || !character.identifier_allowed()
+        || target(character).is_some_and(|target| {
+            target.is_ascii() && !target.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+/// A letter that a reader can take for ASCII: it has an ASCII look-alike,
+/// or its base under its accents does (Cyrillic `ӧ` over `о`). A Latin `ö`
+/// sits on an ASCII base and is what it looks like.
+fn look_alike(character: char) -> bool {
+    ascii_skeleton(character) || base_look_alike(character)
+}
+
+/// What a reader takes a look-alike for: its ASCII look-alike, or for a
+/// letter over a look-alike base, the same accents over the ASCII letter.
+pub(crate) fn target(character: char) -> Option<String> {
+    if let Some(ascii) = ascii_look_alike(character) {
+        return Some(ascii);
+    }
+    base_look_alike(character).then(|| {
+        let mut bytes = [0; 4];
+        let skeleton: String =
+            unicode_security::skeleton(character.encode_utf8(&mut bytes)).collect();
+        ComposingNormalizerBorrowed::new_nfc()
+            .normalize(&skeleton)
+            .into_owned()
+    })
 }
 
 /// A letter whose base, under its diacritics, is a non-ASCII look-alike of
@@ -274,10 +359,12 @@ fn base_look_alike(character: char) -> bool {
     let mut bytes = [0; 4];
     let decomposed =
         DecomposingNormalizerBorrowed::new_nfd().normalize(character.encode_utf8(&mut bytes));
-    decomposed
-        .chars()
+    // Only accents count: a Hangul syllable also decomposes, into jamo.
+    let mut parts = decomposed.chars();
+    parts
         .next()
         .is_some_and(|base| base != character && !base.is_ascii() && ascii_skeleton(base))
+        && parts.all(mark)
 }
 
 fn ascii_skeleton(character: char) -> bool {

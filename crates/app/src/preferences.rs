@@ -8,7 +8,10 @@ use avcode_events::{DriverSpec, Harness, ThreadId};
 
 use crate::composer::dock::models::Pins;
 
+mod critical;
 mod format;
+
+pub(crate) use critical::{Critical, names as critical_names};
 
 pub(crate) const MIN_WIDTH: u16 = 230;
 pub(crate) const MAX_WIDTH: u16 = 480;
@@ -68,29 +71,6 @@ pub(crate) enum Change {
     /// Pin or unpin a model: a tab's key and the model's id.
     TogglePin(String, String),
     HarnessPin(Harness, Option<PathBuf>),
-}
-
-impl Change {
-    /// A change that decides what runs, named for the person: it is
-    /// pending until written, and a quit waits for it.
-    pub(crate) fn critical(&self) -> Option<&'static str> {
-        match self {
-            Self::HarnessPin(..) => Some(CRITICAL[0]),
-            Self::Started(..) => Some(CRITICAL[1]),
-            _ => None,
-        }
-    }
-}
-
-/// The names of the changes that decide what runs.
-const CRITICAL: [&str; 2] = [
-    "the installation chosen for a harness",
-    "the harness chosen for a working folder",
-];
-
-/// A critical change's name as recorded, if it is one avcode knows.
-pub(crate) fn critical_name(recorded: &str) -> Option<&'static str> {
-    CRITICAL.into_iter().find(|name| *name == recorded)
 }
 
 impl Default for Preferences {

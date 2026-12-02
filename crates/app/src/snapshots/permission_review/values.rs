@@ -109,7 +109,7 @@ fn launch() -> Result<()> {
         || folder.is_none_or(|(_, marks, _)| *marks != 1)
         || !warning.as_deref().is_some_and(|warning| {
             warning.starts_with(
-                "2 marked characters (“\u{2212}” (U+2212) looks like “-” and Cyrillic)",
+                "2 marked characters (“\u{2212}” (U+2212) looks like “-”, Cyrillic and “\u{430}” (U+0430) looks like “a”)",
             )
         })
     {
@@ -180,9 +180,9 @@ fn question_option() -> Result<()> {
         || plain.is_none_or(|(_, marks, _)| *marks != 0)
         || real.is_none_or(|(_, _, markers)| *markers != 1)
         || spelled.is_none_or(|(_, _, markers)| *markers != 2)
-        || !warning
-            .as_deref()
-            .is_some_and(|warning| warning.starts_with("1 marked character (Cyrillic)"))
+        || !warning.as_deref().is_some_and(|warning| {
+            warning.starts_with("1 marked character (Cyrillic and “\u{430}” (U+0430)")
+        })
     {
         return Err(format!(
             "the question options were drawn as {lines:?} with the note {warning:?}"
@@ -211,7 +211,8 @@ fn question_option() -> Result<()> {
     let lines = drawn(&mut fixture)?;
     if !lines
         .iter()
-        .any(|(text, marks, _)| text == label && *marks == 1)
+        // The answer row has no note: the marked letter is spelled out.
+        .any(|(text, marks, _)| text == "Deploy to p⟨U+0430⟩ypal" && *marks == 1)
     {
         return Err(format!("the answered row drew {lines:?}").into());
     }
