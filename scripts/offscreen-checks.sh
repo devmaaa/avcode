@@ -26,8 +26,9 @@ run check-persistence seed "$data"
 run check-persistence reopen "$data"
 for checks in engine-event-checks native-checks delegation-checks \
     contract-checks question-checks dock-checks corner-checks \
-    permission-review-checks motion-checks tree-checks; do
+    permission-review-checks motion-checks tree-checks markdown-stream-checks; do
     run snapshot "$checks"
 done
 run measure check-work
+run measure check-history-window
 echo "All off-screen checks passed."
