@@ -62,8 +62,8 @@ impl<W> Saves<W> {
         (done, again)
     }
 
-    #[cfg(test)]
-    fn out(&self) -> bool {
+    #[cfg(any(test, feature = "snapshots"))]
+    pub(super) fn out(&self) -> bool {
         self.out.is_some()
     }
 }

@@ -1,6 +1,6 @@
 //! Names the exact match used by the engine's standing thread grant.
 
-use super::visible_controls;
+use super::value::ValueLine;
 
 pub(super) struct Scope {
     pub(super) subject: String,
@@ -9,18 +9,20 @@ pub(super) struct Scope {
 }
 
 impl Scope {
-    pub(super) fn words(&self, waiting: usize) -> String {
-        let subject = visible_controls(&self.subject);
-        let mut text = format!("Allow {} “{subject}” in this thread", self.description);
+    /// The grant's subject and folder are exact values: marked and escaped.
+    pub(super) fn words(&self, waiting: usize) -> ValueLine {
+        let mut line = ValueLine::default()
+            .words(&format!("Allow {} “", self.description))
+            .value(&self.subject)
+            .words("” in this thread");
         if let Some(folder) = &self.folder {
-            let folder = visible_controls(folder);
-            text.push_str(&format!(" in folder “{folder}”"));
+            line = line.words(" in folder “").value(folder).words("”");
         }
         if waiting > 0 {
             let noun = if waiting == 1 { "request" } else { "requests" };
-            text.push_str(&format!(" · also answers {waiting} other waiting {noun}"));
+            line = line.words(&format!(" · also answers {waiting} other waiting {noun}"));
         }
-        text
+        line
     }
 }
 
@@ -79,7 +81,7 @@ mod tests {
             ),
         ];
         for (key, waiting, words) in cases {
-            assert_eq!(scope(key).words(waiting), words);
+            assert_eq!(scope(key).words(waiting).text, words);
         }
     }
 }

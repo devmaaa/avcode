@@ -23,6 +23,13 @@ pub(crate) use {
     native::{NOT_INCLUDED, STILL_RUNNING},
 };
 
+/// The tool-server notices, in the words their rows use.
+pub(crate) const TOOL_SERVER_UNAVAILABLE: &str = "This harness could not be given avcode’s tools.";
+
+pub(crate) fn tool_server_allowed(tool: &str) -> String {
+    format!("Allowed the harness to call {tool}.")
+}
+
 pub(crate) fn message(item: &Item) -> Option<&str> {
     match item {
         Item::User { text }
@@ -115,6 +122,7 @@ fn item_text(markdown: &mut String, thread: &Thread, index: usize, item: &Item, 
             outcome,
             grant,
             automatic,
+            target,
             ..
         } => decisions::permission(
             markdown,
@@ -124,6 +132,7 @@ fn item_text(markdown: &mut String, thread: &Thread, index: usize, item: &Item, 
                 outcome: outcome.as_ref(),
                 grant: grant.as_deref(),
                 automatic: automatic.as_ref(),
+                target: target.as_ref(),
             },
             scope,
         ),
@@ -135,7 +144,12 @@ fn item_text(markdown: &mut String, thread: &Thread, index: usize, item: &Item, 
         | Item::HarnessSessionReset
         | Item::PermissionsDeclined(_)
         | Item::TurnEnd { .. } => notice(markdown, heading, item),
-        Item::ToolServerUnavailable | Item::ToolServerPermissionAllowed(_) => {}
+        Item::ToolServerUnavailable => {
+            let _ = writeln!(markdown, "{TOOL_SERVER_UNAVAILABLE}\n");
+        }
+        Item::ToolServerPermissionAllowed(tool) => {
+            let _ = writeln!(markdown, "{}\n", tool_server_allowed(tool));
+        }
     }
 }
 

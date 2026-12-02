@@ -32,6 +32,7 @@ pub(crate) mod permission_card;
 pub(crate) mod question_card;
 pub(crate) mod recall;
 pub(crate) mod return_key;
+pub(crate) mod reviewed_value;
 pub(crate) mod search_bar;
 pub(crate) mod shelf_view;
 pub(crate) mod status_strip;
@@ -56,6 +57,8 @@ pub(crate) struct Controls {
     /// A model choice the harness has not confirmed, or its refusal (true).
     pub(crate) model_note: Option<(SharedString, bool)>,
     pub(crate) retry_save: bool,
+    /// A deletion with no outcome past its bound: Check again.
+    pub(crate) check_deletion: bool,
     pub(crate) delegation: Option<delegation_controls::Dock>,
     /// The Decision Deck over the composer, when anything is in it.
     pub(crate) deck: Option<AnyElement>,
@@ -98,7 +101,7 @@ pub(crate) fn render(
                 None,
                 cx,
             );
-            let retry = controls.retry_save.then(|| retry_save(cx));
+            let retry = notice_action(controls.retry_save, controls.check_deletion, cx);
             let line = banner(message, retry);
             appear(key, line)
         }))
@@ -520,6 +523,30 @@ fn retry_save(cx: &Context<WorkspaceView>) -> AnyElement {
         }));
     texture_button::adopt("retry-thread-save", button, Tone::Raised, radius::SM, cx)
         .into_any_element()
+}
+
+/// The button beside a composer notice: retry a failed save, or check a
+/// deletion that has no outcome yet.
+fn notice_action(
+    retry: bool,
+    check_deletion: bool,
+    cx: &Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    if retry {
+        Some(retry_save(cx))
+    } else {
+        check_deletion.then(|| self::check_deletion(cx))
+    }
+}
+
+fn check_deletion(cx: &Context<WorkspaceView>) -> AnyElement {
+    let button = Button::new("check-deletion")
+        .small()
+        .flex_none()
+        .label("Check again")
+        .tooltip("Ask the engine whether the thread is gone")
+        .on_click(cx.listener(|view, _, _, cx| view.check_deletions(cx)));
+    texture_button::adopt("check-deletion", button, Tone::Raised, radius::SM, cx).into_any_element()
 }
 
 /// The way back to the latest message while the reader is above it.

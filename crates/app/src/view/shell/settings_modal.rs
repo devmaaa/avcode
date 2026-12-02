@@ -26,6 +26,14 @@ const NAV_WIDTH: Pixels = px(176.);
 const HEAD_HEIGHT: Pixels = px(44.);
 const SHEET_RADIUS: Pixels = px(15.);
 
+/// Said once in Settings when the previous run ended while saving a
+/// change that decides what runs.
+fn earlier_unsaved(what: &str) -> String {
+    format!(
+        "Your last change to {what} wasn’t saved before avcode closed. The setting below is the one in use; choose it again if it isn’t what you want."
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     #[default]
@@ -60,8 +68,7 @@ impl WorkspaceView {
         if self.shell.settings_modal.is_some() {
             self.shell.settings_modal = None;
         } else {
-            self.shell.dir_picker = None;
-            self.shell.settings_modal = Some(SettingsTab::Harnesses);
+            self.open_settings_modal(cx);
         }
         cx.notify();
     }
@@ -69,12 +76,37 @@ impl WorkspaceView {
     pub(in crate::view) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.shell.dir_picker = None;
         self.shell.settings_modal = Some(SettingsTab::Harnesses);
+        if let Some(what) = self.shell.preferences.take_earlier_unsaved() {
+            self.shell.settings_note = Some(earlier_unsaved(&what));
+        }
         cx.notify();
     }
 
-    pub(super) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::view) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.shell.settings_note = None;
         if self.shell.settings_modal.take().is_some() {
             cx.notify();
+        }
+    }
+
+    /// The note said once: a change the previous run did not save.
+    fn settings_note(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let note = self.shell.settings_note.clone()?;
+        Some(
+            div()
+                .id("settings-unsaved-note")
+                .test_support()
+                .text_size(typography::SMALL.size)
+                .text_color(Palette::of(cx).state.tone(StateKind::Attention).foreground)
+                .child(note),
+        )
+    }
+
+    fn settings_body(&self, tab: SettingsTab, cx: &Context<Self>) -> Div {
+        match tab {
+            SettingsTab::Harnesses => self.harnesses_settings_body(cx),
+            SettingsTab::Appearance => self.appearance_settings_body(cx),
+            SettingsTab::Workspace => self.workspace_settings_body(cx),
         }
     }
 
@@ -88,11 +120,7 @@ impl WorkspaceView {
         let width = MODAL_WIDTH.min(window.viewport_size().width - space::XL * 2.);
         let height = MODAL_HEIGHT.min(window.viewport_size().height - space::XL * 2.);
         let nav = settings_nav(active_tab, cx);
-        let body = match active_tab {
-            SettingsTab::Harnesses => self.harnesses_settings_body(cx),
-            SettingsTab::Appearance => self.appearance_settings_body(cx),
-            SettingsTab::Workspace => self.workspace_settings_body(cx),
-        };
+        let body = self.settings_body(active_tab, cx);
         let main = v_flex()
             .flex_1()
             .min_w_0()
@@ -130,6 +158,7 @@ impl WorkspaceView {
                         .py(overlay::BODY_Y)
                         .px(space::LG)
                         .gap(overlay::BODY_GAP)
+                        .children(self.settings_note(cx))
                         .child(body),
                     &self.shell.settings_scroll,
                     cx,

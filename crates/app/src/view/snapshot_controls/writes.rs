@@ -62,6 +62,51 @@ impl WorkspaceView {
         None
     }
 
+    /// A deletion of `thread` as if confirmed and sent with no draft to
+    /// save: its request, for the receipts a check delivers by hand. The
+    /// engine never hears of it.
+    pub(crate) fn snapshot_seed_sent_delete(
+        &mut self,
+        thread: &ThreadId,
+        cx: &mut Context<Self>,
+    ) -> avcode_events::RequestId {
+        let wait = self.request_id();
+        let request = self.request_id();
+        self.shell.deletions.begin(wait, [thread.clone()]);
+        self.shell.deletions.sent(wait, request);
+        self.bound_deletion(wait, cx);
+        request
+    }
+
+    /// A draft flush is out: its answer and its waiters have not run.
+    pub(crate) fn snapshot_draft_flush_out(&self) -> bool {
+        self.conversation.draft_saves.out()
+    }
+
+    pub(crate) fn snapshot_deletion_unconfirmed(&self, thread: &ThreadId) -> bool {
+        self.shell.deletions.unconfirmed(thread)
+    }
+
+    /// The Settings note said once, if any.
+    pub(crate) fn snapshot_settings_note(&self) -> Option<String> {
+        self.shell.settings_note.clone()
+    }
+
+    pub(crate) fn snapshot_open_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_modal(cx);
+    }
+
+    pub(crate) fn snapshot_close_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_settings_modal(cx);
+    }
+
+    /// The platform's own termination path, as at logout.
+    pub(crate) fn snapshot_shutdown_drafts(&mut self) {
+        self.conversation
+            .drafts
+            .save_at_shutdown(crate::view::draft_saves::WRITER_BOUND);
+    }
+
     pub(crate) fn snapshot_deleting(&self, thread: &ThreadId) -> bool {
         self.shell.deletions.includes(thread)
     }

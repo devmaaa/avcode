@@ -183,6 +183,7 @@ pub(crate) mod rows;
 pub(crate) mod scroll;
 pub(crate) mod selection;
 pub(crate) mod subject;
+pub(crate) mod value;
 mod version;
 pub(crate) use review::{
     LaunchContext, ReviewDetails, WITHHELD_OPEN_THREAD, WITHHELD_UNAVAILABLE, input_withheld,
@@ -227,11 +228,14 @@ mod tests {
         ]);
         let review = review_details(Some(&call), Some(&grant.to_string()), None);
         assert_eq!(review.target, "printf test\nexit");
-        assert_eq!(review.folder.as_deref(), Some("/workspace with spaces"));
         assert_eq!(
-            review.scope.as_deref(),
+            review.folder.as_ref().map(|folder| folder.text.as_str()),
+            Some("/workspace with spaces")
+        );
+        assert_eq!(
+            review.scope.as_ref().map(|scope| scope.text.as_str()),
             Some(
-                "Allow exact command “printf test\nexit” in this thread in folder “/workspace with spaces”"
+                "Allow exact command “printf test⟨LF⟩exit” in this thread in folder “/workspace with spaces”"
             )
         );
     }

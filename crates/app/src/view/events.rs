@@ -30,8 +30,7 @@ impl WorkspaceView {
         let mut deleted_cursor = None;
         let mut lost_focus = false;
         for mut event in batch {
-            self.commands.received(&mut event);
-            changed |= self.deletion_completed(&event);
+            changed |= self.receive_command_event(&mut event);
             changed |= match event {
                 EngineEvent::ThreadStarted { request, thread } => {
                     self.thread_started(request, thread, window, cx);
@@ -44,6 +43,7 @@ impl WorkspaceView {
                     deleted_cursor = deleted_cursor.or(position);
                     lost_focus |= removed_active;
                     restore |= self.replace_thread_list(threads, window, cx);
+                    self.deletion_list_arrived(request);
                     rebuild = true;
                     check_folders = true;
                     true
@@ -356,6 +356,11 @@ impl WorkspaceView {
                 .is_some_and(|index| self.tabs[index].command_rejected(kind));
             return changed;
         };
+        if self.deletion_refused(request) {
+            // A deletion refused: a list asked for now decides whether the
+            // thread stays.
+            return true;
+        }
         if let Some(thread) = thread
             && self.finish_model_pick(thread, request)
         {

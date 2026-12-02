@@ -70,6 +70,18 @@ pub(crate) enum Change {
     HarnessPin(Harness, Option<PathBuf>),
 }
 
+impl Change {
+    /// A change that decides what runs, named for the person: it is
+    /// pending until written, and a quit waits for it.
+    pub(crate) fn critical(&self) -> Option<&'static str> {
+        match self {
+            Self::HarnessPin(..) => Some("the installation chosen for a harness"),
+            Self::Started(..) => Some("the harness chosen for a working folder"),
+            _ => None,
+        }
+    }
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {

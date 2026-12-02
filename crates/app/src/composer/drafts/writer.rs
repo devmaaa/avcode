@@ -67,7 +67,10 @@ impl Writer {
         lease: Option<DataFolderLease>,
     ) -> io::Result<(Self, Option<Drafts>)> {
         let (connection, drafts) = match database::open(&path) {
-            Ok((connection, drafts)) => (Some(connection), Some(drafts)),
+            Ok((mut connection, mut drafts)) => {
+                super::unsaved::import(&path, &mut connection, &mut drafts);
+                (Some(connection), Some(drafts))
+            }
             Err(error) => {
                 log::warn!("Could not open composer drafts: {error}");
                 (None, None)
@@ -119,7 +122,8 @@ impl Writer {
         Ok(answer)
     }
 
-    /// [`Self::ask_flush`] and a blocking wait, where blocking is allowed.
+    /// [`Self::ask_flush`] and a blocking wait: only for the tests.
+    #[cfg(test)]
     pub(super) fn flush(&self) -> io::Result<Option<Drafts>> {
         self.ask_flush()?
             .wait()

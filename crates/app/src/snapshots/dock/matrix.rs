@@ -310,7 +310,7 @@ pub(super) fn launch_contents(fixture: &mut Fixture) -> Result<()> {
         ),
         (
             "permission-review-context",
-            Some(context.summary.as_str()),
+            Some(context.summary.text.as_str()),
             typography::SMALL,
             FontWeight::NORMAL,
         ),
@@ -322,13 +322,17 @@ pub(super) fn launch_contents(fixture: &mut Fixture) -> Result<()> {
         ),
         (
             "permission-review-folder",
-            context.folder.as_deref(),
+            context.folder.as_ref().map(|folder| folder.text.as_str()),
             typography::SMALL,
             FontWeight::NORMAL,
         ),
         (
             "permission-grant-scope",
-            review.details.scope.as_deref(),
+            review
+                .details
+                .scope
+                .as_ref()
+                .map(|scope| scope.text.as_str()),
             typography::CAPTION,
             FontWeight::NORMAL,
         ),

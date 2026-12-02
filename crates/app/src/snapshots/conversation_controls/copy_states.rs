@@ -46,8 +46,18 @@ fn fixture(name: &str, script: Script) -> Result<Fixture> {
     )
 }
 
-/// Copies the thread through the shortcut and returns the clipboard.
+/// Copies the thread through the shortcut and returns the clipboard, which
+/// may not state any of [`UNTRUE`].
 fn copy(fixture: &mut Fixture, state: &str) -> Result<String> {
+    let text = copy_text(fixture)?;
+    if let Some(word) = UNTRUE.iter().find(|word| text.contains(*word)) {
+        return Err(format!("Copy at {state} said “{word}”:\n{text}").into());
+    }
+    Ok(text)
+}
+
+/// Copies the thread through the shortcut over a sentinel clipboard.
+pub(super) fn copy_text(fixture: &mut Fixture) -> Result<String> {
     fixture.cx.update(|cx| {
         crate::clipboard::write(cx, ClipboardItem::new_string("sentinel".into()));
     });
@@ -60,13 +70,10 @@ fn copy(fixture: &mut Fixture, state: &str) -> Result<String> {
         .cx
         .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
         .ok_or("Copy left no text")?;
-    if let Some(word) = UNTRUE.iter().find(|word| text.contains(*word)) {
-        return Err(format!("Copy at {state} said “{word}”:\n{text}").into());
-    }
     Ok(text)
 }
 
-fn expect(text: &str, state: &str, words: &[&str]) -> Result<()> {
+pub(super) fn expect(text: &str, state: &str, words: &[&str]) -> Result<()> {
     match words.iter().find(|word| !text.contains(*word)) {
         Some(word) => Err(format!("Copy at {state} left out “{word}”:\n{text}").into()),
         None => Ok(()),

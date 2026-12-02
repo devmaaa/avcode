@@ -2,9 +2,9 @@
 
 use avcode_events::{
     NativeSubagentItem, PermissionId, PermissionOption, PermissionOptionId, PermissionOptionKind,
-    Question, QuestionId, QuestionOutcome, QuestionRequest, QuestionResponse, Seq, StopReason,
-    SubagentStatus, ThreadEvent, ThreadId, ThreadLogEntry, ToolCall, ToolCallContent, ToolCallId,
-    ToolKind, ToolStatus,
+    PermissionTarget, Question, QuestionId, QuestionOption, QuestionOutcome, QuestionRequest,
+    QuestionResponse, Seq, StopReason, SubagentStatus, ThreadEvent, ThreadId, ThreadLogEntry,
+    ToolCall, ToolCallContent, ToolCallId, ToolKind, ToolStatus,
 };
 
 use super::*;
@@ -224,4 +224,114 @@ fn typed_exit_and_omitted_bytes_win_over_legacy_output() {
     markdown.clear();
     tool::tool(&mut markdown, &call, ("##", false));
     assert!(markdown.contains("Exit status 3"));
+}
+
+/// An asynchronous question: asked, still waiting after its turn ended.
+fn asynchronous_question() -> Vec<ThreadEvent> {
+    vec![
+        prompt(),
+        ThreadEvent::QuestionRequested {
+            id: QuestionId("async-question".into()),
+            question: QuestionRequest {
+                title: Some("Prepared setup".into()),
+                questions: vec![Question {
+                    key: "where".into(),
+                    header: Some("Folder".into()),
+                    text: "Which folder?".into(),
+                    options: vec![
+                        QuestionOption {
+                            label: "Local folder".into(),
+                            description: Some("Prepared local explanation".into()),
+                        },
+                        QuestionOption {
+                            label: "Other folder".into(),
+                            description: None,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        },
+        end(),
+    ]
+}
+
+#[test]
+fn a_question_waiting_after_its_turn_ended_is_copied_as_waiting_with_its_choices() {
+    let waiting = copied(asynchronous_question());
+    assert!(waiting.contains(QUESTION_WAITING), "{waiting}");
+    assert!(!waiting.contains("Turn ended before"), "{waiting}");
+    for shown in [
+        "Prepared setup",
+        "Folder",
+        "Which folder?",
+        "Local folder",
+        "Prepared local explanation",
+        "Other folder",
+    ] {
+        assert!(waiting.contains(shown), "{shown} missing:\n{waiting}");
+    }
+    let mut events = asynchronous_question();
+    events.push(ThreadEvent::QuestionResolved {
+        id: QuestionId("async-question".into()),
+        outcome: QuestionOutcome::Answered {
+            answers: vec![QuestionResponse {
+                key: "where".into(),
+                selected: vec!["Local folder".into()],
+                text: None,
+            }],
+        },
+    });
+    let answered = copied(events);
+    assert!(answered.contains("Answered"), "{answered}");
+    assert!(answered.contains("> Local folder"), "{answered}");
+    assert!(!answered.contains(QUESTION_WAITING), "{answered}");
+}
+
+#[test]
+fn a_permission_is_copied_with_its_typed_target_and_offered_choices() {
+    let mut request = permission();
+    if let ThreadEvent::PermissionRequest {
+        target, options, ..
+    } = &mut request
+    {
+        *target = Some(PermissionTarget::CommandLine {
+            command: "rm -rf prepared/build".into(),
+        });
+        options.insert(
+            0,
+            PermissionOption {
+                id: PermissionOptionId::new("yes"),
+                label: "Run".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+        );
+    }
+    let text = copied(vec![prompt(), tool(ToolStatus::Pending), request]);
+    for shown in [
+        "Prepared tool",
+        "rm -rf prepared/build",
+        "Allow once",
+        "Deny once",
+    ] {
+        assert!(text.contains(shown), "{shown} missing:\n{text}");
+    }
+    assert!(text.contains(PERMISSION_WAITING), "{text}");
+}
+
+#[test]
+fn tool_server_notices_are_copied_as_the_view_words_them() {
+    let text = copied(vec![
+        prompt(),
+        ThreadEvent::ToolServerUnavailable,
+        ThreadEvent::ToolServerPermissionAllowed {
+            tool: "avcode_delegate".into(),
+        },
+    ]);
+    assert!(text.contains(TOOL_SERVER_UNAVAILABLE), "{text}");
+    assert!(
+        text.contains(&tool_server_allowed("avcode_delegate")),
+        "{text}"
+    );
 }

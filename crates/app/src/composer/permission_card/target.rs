@@ -20,6 +20,7 @@ use crate::composer::deck::fit::{self, Fit};
 use crate::permission::allow_rule::{Blocked, Presented};
 use crate::permission::scroll::{OpenReview, ReviewPaint};
 use crate::permission::selection::{Section, Source};
+use crate::permission::value::ValueLine;
 use crate::permission::{LaunchContext, ReviewDetails};
 use crate::surface::texture_button::{self, Tone};
 use crate::surface::{Edge, EdgeOf as _};
@@ -158,14 +159,13 @@ pub(crate) fn review_in(
                 .as_ref()
                 .map(|context| launch_context(context, cx)),
         )
-        .children(
-            details
-                .folder
-                .as_ref()
-                .map(|folder| detail_line(folder.clone(), cx)),
-        )
+        .children(details.folder.as_ref().map(|folder| {
+            value_line(folder, typography::CAPTION, cx).px(request_card::WELL_FOOT_LEFT)
+        }))
         .children(details.scope.as_ref().map(|scope| grant_scope(scope, cx)))
-        .children(super::review_tools::notes(&source, form, &scroll, cx))
+        .children(super::review_tools::notes(
+            &source, details, form, &scroll, cx,
+        ))
         .child(
             div()
                 .w_full()
@@ -491,33 +491,42 @@ pub(super) fn caption_line(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.clone().test_text(text))
 }
 
-pub(super) fn grant_scope(scope: &str, cx: &App) -> impl IntoElement {
-    caption_line(scope.to_owned(), cx)
+/// A muted line naming exact values, drawn by `reviewed_value::text`.
+fn value_line(line: &ValueLine, size: crate::theme::scale::TextStyle, cx: &App) -> Div {
+    div()
+        .min_w_0()
+        .text_size(size.size)
+        .line_height(size.line_height)
+        .text_color(Palette::of(cx).text.muted)
+        .child(crate::composer::reviewed_value::text(line))
+}
+
+pub(super) fn grant_scope(scope: &ValueLine, cx: &App) -> impl IntoElement {
+    value_line(scope, typography::CAPTION, cx)
         .id("permission-grant-scope")
         .test_support()
         .role(Role::Note)
-        .aria_label(scope.to_owned())
+        .aria_label(scope.text.clone())
 }
 
 pub(super) fn launch_context(context: &LaunchContext, cx: &App) -> Div {
+    let narrowing = context
+        .narrowing
+        .as_ref()
+        .map(|text| ValueLine::default().words(text));
     let lines = [
-        ("permission-review-context", Some(context.summary.as_str())),
-        ("permission-review-narrowing", context.narrowing.as_deref()),
-        ("permission-review-folder", context.folder.as_deref()),
+        ("permission-review-context", Some(&context.summary)),
+        ("permission-review-narrowing", narrowing.as_ref()),
+        ("permission-review-folder", context.folder.as_ref()),
     ];
-    v_flex().children(lines.into_iter().filter_map(|(id, text)| {
-        let text = text?.to_owned();
+    v_flex().children(lines.into_iter().filter_map(|(id, line)| {
+        let line = line?;
         Some(
-            div()
-                .min_w_0()
+            value_line(line, typography::SMALL, cx)
                 .id(id)
                 .test_support()
                 .role(Role::Group)
-                .aria_label(text.clone())
-                .text_size(typography::SMALL.size)
-                .line_height(typography::SMALL.line_height)
-                .text_color(Palette::of(cx).text.muted)
-                .child(text.clone().test_text(text)),
+                .aria_label(line.text.clone()),
         )
     }))
 }

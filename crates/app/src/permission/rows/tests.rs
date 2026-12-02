@@ -1,5 +1,6 @@
 use super::*;
 
+mod symbols;
 mod words;
 
 #[test]
@@ -160,11 +161,7 @@ fn a_word_made_only_of_look_alikes_is_marked() {
         assert_eq!(marks, expected, "{source}");
         assert_eq!(count, expected.chars().count(), "{source}");
         let notes = Notes::new(source);
-        assert_eq!(
-            notes.scripts().collect::<Vec<_>>(),
-            ["Cyrillic"],
-            "{source}"
-        );
+        assert_eq!(notes.kinds().collect::<Vec<_>>(), ["Cyrillic"], "{source}");
     }
 }
 
@@ -186,7 +183,7 @@ fn ordinary_text_in_other_scripts_stays_unmarked() {
 fn the_note_names_each_marked_script() {
     let notes = Notes::new("p\u{430}ypal.com 1\u{2113} \u{3bd}\u{3b1}");
     assert_eq!(
-        notes.scripts().collect::<Vec<_>>(),
+        notes.kinds().collect::<Vec<_>>(),
         ["Cyrillic", "symbols", "Greek"]
     );
 }
@@ -239,33 +236,25 @@ fn false_marks_on_common_words_are_measured() {
     );
 }
 
-fn prose(source: &str) -> Notes {
-    Notes::with_prose(source, std::slice::from_ref(&(0..source.len())))
-}
-
-/// Only text known to be prose (the body of a file edit) has the
-/// exemption; the same text as a command or path is marked.
+/// No text has an exemption: a one-letter word that reads as ASCII is
+/// marked even inside running text of its own script, in a command or in
+/// the body of an edit alike.
 #[test]
-fn a_one_letter_word_in_prose_of_its_script_is_not_marked() {
-    for source in [
-        "Исправить поиск с кэшем",
-        "git commit -m 'Исправить поиск с кэшем'",
-        "поиск а потом",
-        "так а потом",
-        "Исправить поиск с кэшем.",
-        "поиск с",
-        "поиск с, кэш",
-        "поиск с» кэш",
-        "Виправити пошук і додати тест",
-        "είναι ο φίλος",
+fn a_one_letter_look_alike_word_is_marked_in_any_text() {
+    for (source, expected) in [
+        ("Исправить поиск с кэшем", "с"),
+        ("git commit -m 'Исправить поиск с кэшем'", "с"),
+        ("поиск а потом", "а"),
+        ("так а потом", "а"),
+        ("Исправить поиск с кэшем.", "с"),
+        ("поиск с, кэш", "с"),
+        ("Виправити пошук і додати тест", "і"),
+        ("είναι ο φίλος", "ο"),
     ] {
-        let notes = prose(source);
-        assert_eq!(notes.marked_count, 0, "{source}");
-        // The folded one-line preview shows the text itself.
-        assert!(!notes.needs_full_review(), "{source}");
-        let executed = Notes::new(source);
-        assert!(executed.marked_count > 0, "{source}");
-        assert!(executed.needs_full_review(), "{source}");
+        let notes = Notes::new(source);
+        assert_eq!(marked(source), (expected.to_owned(), 1), "{source}");
+        // The folded one-line preview sends the reader to the full input.
+        assert!(notes.needs_full_review(), "{source}");
     }
 }
 
@@ -275,18 +264,10 @@ fn a_one_letter_file_name_in_a_command_is_marked() {
     let source = "stat поиск \u{430};";
     assert_eq!(marked(source), ("\u{430}".to_owned(), 1));
     assert!(Notes::new(source).needs_full_review());
-    // A prose range elsewhere in the text does not reach it.
-    let notes = Notes::with_prose(source, std::slice::from_ref(&(0..4)));
-    assert_eq!(notes.marked_count, 1);
-    // Only a prose range around it would.
-    assert_eq!(
-        Notes::with_prose(source, std::slice::from_ref(&(5..source.len()))).marked_count,
-        0
-    );
 }
 
 #[test]
-fn a_one_letter_look_alike_outside_running_text_is_marked() {
+fn a_look_alike_word_beside_anything_is_marked() {
     for (source, expected) in [
         ("rm -r \u{430}", "\u{430}"),
         ("ls -\u{430}", "\u{430}"),
@@ -334,102 +315,7 @@ fn a_one_letter_look_alike_outside_running_text_is_marked() {
         assert_eq!(marks, expected, "{source:?}");
         assert_eq!(count, expected.chars().count(), "{source:?}");
         assert!(notes.needs_full_review(), "{source:?}");
-        // Not running text, so prose marks it too.
-        let in_prose = prose(source);
-        let prose_marks: String = in_prose.marks(0).map(|r| &source[r.clone()]).collect();
-        assert_eq!(prose_marks, expected, "prose {source:?}");
-        assert!(in_prose.needs_full_review(), "prose {source:?}");
     }
-}
-
-/// The same word sets inside generated sentences of their own script, as
-/// the prose of a file edit; the executed rate is printed beside it.
-#[test]
-#[expect(clippy::print_stdout, reason = "prints the measured false-mark rate")]
-fn false_marks_in_generated_sentences_are_measured() {
-    let mut report = Vec::new();
-    let mut differ = Vec::new();
-    for (language, words, expected) in [
-        (
-            "Russian",
-            words::RUSSIAN,
-            &[
-                "а", "гора", "его", "о", "об", "оса", "с", "сера", "со", "сор", "у", "ухо",
-            ][..],
-        ),
-        ("Ukrainian", words::UKRAINIAN, &["гора", "рух", "у", "і"]),
-        (
-            "Greek",
-            words::GREEK,
-            &["για", "να", "ναι", "ο", "οι", "σου"],
-        ),
-        ("Armenian", words::ARMENIAN, &["այո", "այս", "հաց", "ու"]),
-    ] {
-        let words: Vec<_> = words
-            .split_whitespace()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut seed: u64 = 0x5eed;
-        let mut next = |bound: usize| {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) as usize % bound
-        };
-        let (mut occurrences, mut marked_occurrences, mut marked_sentences) = (0, 0, 0);
-        let (mut one_letter, mut one_letter_marked) = (0, 0);
-        let mut executed_marked = 0;
-        let mut marked_words = std::collections::BTreeSet::new();
-        const SENTENCES: usize = 2000;
-        for _ in 0..SENTENCES {
-            let mut sentence = String::new();
-            let mut ranges = Vec::new();
-            for index in 0..6 + next(5) {
-                if index > 0 {
-                    sentence.push(' ');
-                }
-                let word = words[next(words.len())];
-                ranges.push((sentence.len()..sentence.len() + word.len(), word));
-                sentence.push_str(word);
-            }
-            sentence.push('.');
-            let notes = prose(&sentence);
-            executed_marked += usize::from(Notes::new(&sentence).marked_count > 0);
-            marked_sentences += usize::from(notes.marked_count > 0);
-            for (range, word) in ranges {
-                occurrences += 1;
-                let single = word.chars().count() == 1;
-                one_letter += usize::from(single);
-                if notes
-                    .marks(range.start)
-                    .next()
-                    .is_some_and(|mark| mark.start < range.end)
-                {
-                    marked_occurrences += 1;
-                    one_letter_marked += usize::from(single);
-                    marked_words.insert(word);
-                }
-            }
-        }
-        report.push(format!(
-            "{language}: {:.1}% of word occurrences and {:.1}% of {SENTENCES} sentences marked; \
-             one-letter words {one_letter_marked} of {one_letter} marked; as executed text \
-             {:.1}% of sentences marked; marked words {marked_words:?}",
-            marked_occurrences as f64 * 100. / occurrences as f64,
-            marked_sentences as f64 * 100. / SENTENCES as f64,
-            executed_marked as f64 * 100. / SENTENCES as f64,
-        ));
-        if marked_words.into_iter().collect::<Vec<_>>() != expected {
-            differ.push(language);
-        }
-    }
-    println!("{}", report.join("\n"));
-    assert!(
-        differ.is_empty(),
-        "{differ:?} differ:\n{}",
-        report.join("\n")
-    );
 }
 
 #[test]

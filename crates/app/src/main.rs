@@ -72,6 +72,7 @@ fn main() {
                 | "check-conversation-controls"
                 | "check-shell"
                 | "check-charts"
+                | "preferences-crash-child"
         )
     {
         // A lossy copy cannot panic on an argument that is not UTF-8.

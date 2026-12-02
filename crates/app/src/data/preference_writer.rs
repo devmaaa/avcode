@@ -3,6 +3,12 @@
 //! the order changes were made (write, sync, rename), and answers flushes.
 //! A failed write is reported once until a write succeeds again. Dropping
 //! the writer never waits for it: a stuck disk cannot hold the window.
+//!
+//! A critical change (one that decides what runs: an installation pin, the
+//! harness chosen for a folder) is pending until written. Before writing
+//! it, the writer leaves a marker beside the file naming the change, and
+//! removes it once the file is written; a marker found at the next start
+//! means the process ended mid-save, and Settings says so once.
 
 use std::future::Future;
 use std::io;
@@ -32,6 +38,15 @@ struct State {
     unreported: Option<String>,
     reporter: Option<Waker>,
     stop: bool,
+    /// The newest critical change handed over, by number and name.
+    critical: Option<(u64, &'static str)>,
+    /// The highest change number written successfully.
+    committed: u64,
+    /// The marker from an earlier run was seen: remove it.
+    forget_marker: bool,
+    /// This run wrote the marker; a marker from an earlier run stays until
+    /// it has been told.
+    marked: bool,
 }
 
 struct Shared {
@@ -62,9 +77,36 @@ impl PreferenceWriter {
     }
 
     pub(crate) fn save(&self, text: String) {
+        self.hand_over(text, None);
+    }
+
+    /// Hands over a change that decides what runs, named for the person.
+    pub(crate) fn save_critical(&self, text: String, what: &'static str) {
+        self.hand_over(text, Some(what));
+    }
+
+    fn hand_over(&self, text: String, critical: Option<&'static str>) {
         let mut state = self.0.lock();
         state.latest = Some(text);
         state.asked += 1;
+        if let Some(what) = critical {
+            state.critical = Some((state.asked, what));
+        }
+        self.0.wake.notify_all();
+    }
+
+    /// The critical change not yet written, if any.
+    pub(crate) fn unsaved_critical(&self) -> Option<&'static str> {
+        let state = self.0.lock();
+        state
+            .critical
+            .filter(|(asked, _)| *asked > state.committed)
+            .map(|(_, what)| what)
+    }
+
+    /// The earlier run's marker was told: the writer removes it.
+    pub(crate) fn forget_marker(&self) {
+        self.0.lock().forget_marker = true;
         self.0.wake.notify_all();
     }
 
@@ -117,17 +159,50 @@ impl Future for Failures {
     }
 }
 
+/// The marker beside the preferences file naming a critical change being
+/// saved.
+pub(crate) fn marker_path(path: &std::path::Path) -> PathBuf {
+    path.with_extension("pending")
+}
+
 fn run(path: &std::path::Path, shared: &Shared) {
+    let marker = marker_path(path);
     let mut state = shared.lock();
     loop {
+        if std::mem::take(&mut state.forget_marker)
+            && state
+                .critical
+                .is_none_or(|(asked, _)| asked <= state.committed)
+        {
+            let _ = std::fs::remove_file(&marker);
+        }
         if let Some(text) = state.latest.take() {
             let written = state.asked;
+            let critical = state
+                .critical
+                .filter(|(asked, _)| *asked > state.committed)
+                .map(|(_, what)| what);
             drop(state);
+            if let Some(what) = critical {
+                match super::write_atomically(&marker, what) {
+                    Ok(()) => shared.lock().marked = true,
+                    Err(error) => {
+                        log::warn!("could not mark a critical preference as pending: {error}");
+                    }
+                }
+            }
             #[cfg(feature = "snapshots")]
             drop(STALL.lock().unwrap_or_else(PoisonError::into_inner));
             let result = super::write_atomically(path, &text);
             state = shared.lock();
             state.written = written;
+            if result.is_ok() {
+                state.committed = written;
+                if state.marked && state.critical.is_none_or(|(asked, _)| asked <= written) {
+                    state.marked = false;
+                    let _ = std::fs::remove_file(&marker);
+                }
+            }
             settle(&mut state, &result);
             continue;
         }
@@ -219,6 +294,41 @@ mod tests {
             matches!(Pin::new(&mut failures).poll(&mut cx), Poll::Ready(Some(_))),
             "a new failure after a success is told again"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_critical_change_is_pending_until_written_and_marked_meanwhile() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("preferences");
+        let writer = PreferenceWriter::start(path.clone())?;
+        writer.save_critical("a pin".into(), "an installation pin");
+        writer.ask_flush().wait().unwrap()?;
+        assert_eq!(
+            writer.unsaved_critical(),
+            None,
+            "written: no longer pending"
+        );
+        assert!(!marker_path(&path).exists(), "the marker goes once written");
+        // A marker left by an earlier run stays until it has been told.
+        std::fs::write(marker_path(&path), "an installation pin")?;
+        writer.save("ordinary".into());
+        writer.ask_flush().wait().unwrap()?;
+        assert!(marker_path(&path).exists());
+        writer.forget_marker();
+        writer.save("ordinary again".into());
+        writer.ask_flush().wait().unwrap()?;
+        assert!(!marker_path(&path).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_critical_change_stays_pending() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let writer = PreferenceWriter::start(directory.path().join("gone").join("preferences"))?;
+        writer.save_critical("a pin".into(), "an installation pin");
+        assert!(writer.ask_flush().wait().unwrap().is_err());
+        assert_eq!(writer.unsaved_critical(), Some("an installation pin"));
         Ok(())
     }
 

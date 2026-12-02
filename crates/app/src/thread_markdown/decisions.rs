@@ -1,12 +1,20 @@
 //! Permission requests and questions in the copied text, in the words the
 //! conversation uses: a request still waiting is written as waiting, one
-//! left when its turn ended says so, and a settled one says how.
+//! left when its turn ended says so, and a settled one says how. Each is
+//! written with what the person was shown to decide on: a permission's
+//! typed target and offered choices, a question's title, header, text and
+//! offered options. A question's state is its own: without a saved
+//! resolution it is still waiting, whatever its turn did, because a
+//! question can outlive its turn.
 
 use std::fmt::Write as _;
 
-use avcode_events::{PermissionOption, PermissionOutcome, QuestionOutcome, QuestionRequest};
+use avcode_events::{
+    PermissionOption, PermissionOutcome, PermissionTarget, Question, QuestionOutcome,
+    QuestionRequest,
+};
 
-use super::{Scope, inline_code};
+use super::{Scope, fence, inline_code};
 use crate::permission::{self, visible_controls};
 use crate::thread::questions::{answer_text, outcome_label};
 
@@ -20,6 +28,7 @@ pub(super) struct Permission<'a> {
     pub(super) outcome: Option<&'a PermissionOutcome>,
     pub(super) grant: Option<&'a str>,
     pub(super) automatic: Option<&'a permission::AutomaticPermission>,
+    pub(super) target: Option<&'a PermissionTarget>,
 }
 
 pub(super) fn permission(markdown: &mut String, request: &Permission<'_>, scope: Scope) {
@@ -37,6 +46,15 @@ pub(super) fn permission(markdown: &mut String, request: &Permission<'_>, scope:
     if let Some(title) = request.title {
         let _ = writeln!(markdown, "{title}\n");
     }
+    if let Some(target) = request.target {
+        self::target(markdown, target);
+    }
+    let choices: Vec<&str> = permission::offered_choices(request.options)
+        .map(|(_, label)| label)
+        .collect();
+    if !choices.is_empty() {
+        let _ = writeln!(markdown, "Choices offered: {}\n", choices.join(" · "));
+    }
     // As the row says it: a native timeline's request waits until the
     // root settles it; a root one waits while its turn runs.
     let decision = request.outcome.map_or(
@@ -50,6 +68,28 @@ pub(super) fn permission(markdown: &mut String, request: &Permission<'_>, scope:
     let _ = writeln!(markdown, "{decision}\n");
 }
 
+/// The typed target as written by the harness, kept byte for byte.
+fn target(markdown: &mut String, target: &PermissionTarget) {
+    match target {
+        PermissionTarget::CommandLine { command } => {
+            markdown.push_str("Command:\n\n");
+            fence(markdown, "text", command);
+        }
+        PermissionTarget::Path { path } => {
+            let _ = writeln!(markdown, "Path: {}\n", inline_code(path));
+        }
+        PermissionTarget::NetworkHost { host } => {
+            let _ = writeln!(markdown, "Host: {}\n", inline_code(host));
+        }
+        PermissionTarget::Diff { .. } => {
+            markdown.push_str("Change: the edit copied with its tool call.\n\n");
+        }
+        PermissionTarget::Unknown => {
+            markdown.push_str("Target: of a kind avcode does not know; not included.\n\n");
+        }
+    }
+}
+
 pub(super) fn question(
     markdown: &mut String,
     request: &QuestionRequest,
@@ -57,20 +97,44 @@ pub(super) fn question(
     scope: Scope,
 ) {
     let _ = writeln!(markdown, "{} Question\n", scope.heading);
-    let state = outcome.map_or(
-        if scope.native || scope.running {
-            QUESTION_WAITING
-        } else {
-            "Turn ended before an answer"
-        },
-        outcome_label,
-    );
+    let state = outcome.map_or(QUESTION_WAITING, outcome_label);
     let _ = writeln!(markdown, "{state}\n");
+    if let Some(title) = &request.title {
+        let _ = writeln!(markdown, "{}\n", visible_controls(title));
+    }
     for question in &request.questions {
-        let _ = writeln!(markdown, "{}\n", visible_controls(&question.text));
+        asked(markdown, question);
         if let Some(answer) = outcome.and_then(|outcome| answer_text(outcome, Some(&question.key)))
         {
             let _ = writeln!(markdown, "> {answer}\n");
         }
+    }
+}
+
+/// One question as its card shows it: header, text and the offered options
+/// with their descriptions, and whether more than one or a typed answer is
+/// taken.
+fn asked(markdown: &mut String, question: &Question) {
+    if let Some(header) = &question.header {
+        let _ = writeln!(markdown, "**{}**\n", visible_controls(header));
+    }
+    let _ = writeln!(markdown, "{}\n", visible_controls(&question.text));
+    for option in &question.options {
+        let _ = write!(markdown, "- {}", visible_controls(&option.label));
+        if let Some(description) = &option.description {
+            let _ = write!(markdown, ": {}", visible_controls(description));
+        }
+        markdown.push('\n');
+    }
+    if !question.options.is_empty() {
+        markdown.push('\n');
+    }
+    match (question.multi_select, question.free_text) {
+        (true, true) => markdown.push_str("More than one may be chosen, or an answer typed.\n\n"),
+        (true, false) => markdown.push_str("More than one may be chosen.\n\n"),
+        (false, true) if !question.options.is_empty() => {
+            markdown.push_str("An answer may also be typed.\n\n");
+        }
+        _ => {}
     }
 }

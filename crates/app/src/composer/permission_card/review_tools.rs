@@ -43,11 +43,23 @@ pub(super) fn controls(
     )
 }
 
-pub(super) fn notes(source: &Source, form: Fit, scroll: &OpenReview, cx: &App) -> Option<Div> {
+/// The notes under the review. Marks count the review's text and every
+/// exact value the card draws outside it (`ReviewDetails::value_lines`).
+pub(super) fn notes(
+    source: &Source,
+    details: &ReviewDetails,
+    form: Fit,
+    scroll: &OpenReview,
+    cx: &App,
+) -> Option<Div> {
     let rows = scroll.row_count();
     let large = form != Fit::Line && rows > 12;
     let escaped = form != Fit::Line && source.escaped();
-    let marked: usize = source.note_sections().map(|notes| notes.marked_count).sum();
+    let marked: usize = source
+        .note_sections()
+        .map(|notes| notes.marked_count)
+        .chain(details.value_lines().map(|line| line.marked_count))
+        .sum();
     let rtl = source.note_sections().any(|notes| notes.right_to_left);
     let limited = scroll.selection.borrow().copy_limited;
     (large || escaped || limited || marked > 0 || rtl).then(|| {
@@ -77,14 +89,9 @@ pub(super) fn notes(source: &Source, form: Fit, scroll: &OpenReview, cx: &App) -
                 ))
             })
             .when(marked > 0, |note| {
-                let noun = if marked == 1 { "character" } else { "characters" };
                 note.child(review_note(
                     "permission-review-confusables",
-                    format!(
-                        "{} marked {noun} ({}). Underlined characters differ from any Latin letters they resemble.",
-                        crate::thread_index::count(marked),
-                        scripts(source)
-                    ),
+                    crate::permission::value::note(marked, &kinds(source, details)),
                     cx,
                 ))
             })
@@ -94,19 +101,20 @@ pub(super) fn notes(source: &Source, form: Fit, scroll: &OpenReview, cx: &App) -
     })
 }
 
-/// "Cyrillic", "Cyrillic and Greek", "Cyrillic, Greek and symbols".
-fn scripts(source: &Source) -> String {
-    let mut names: Vec<&str> = Vec::new();
-    for name in source.note_sections().flat_map(|notes| notes.scripts()) {
-        if !names.contains(&name) {
-            names.push(name);
+/// What the marks are, in order of first appearance across the review
+/// and the card's exact values.
+fn kinds(source: &Source, details: &ReviewDetails) -> Vec<String> {
+    let mut kinds: Vec<String> = Vec::new();
+    let review = source.note_sections().flat_map(|notes| notes.kinds());
+    let values = details
+        .value_lines()
+        .flat_map(|line| line.kinds.iter().cloned());
+    for kind in review.chain(values) {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
         }
     }
-    match names.split_last() {
-        Some((last, [])) => (*last).to_owned(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => String::new(),
-    }
+    kinds
 }
 
 fn review_note(id: &'static str, text: String, cx: &App) -> impl IntoElement {

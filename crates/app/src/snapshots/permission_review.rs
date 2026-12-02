@@ -19,6 +19,7 @@ mod history;
 mod input;
 mod reads;
 mod unicode;
+mod values;
 mod versions;
 mod withheld;
 
@@ -40,6 +41,7 @@ pub(super) const SCENES: &[&str] = &[
 
 pub(super) fn check() -> Result<()> {
     unicode::check()?;
+    values::check()?;
     reads::check()?;
     held_key()?;
     double_click()?;

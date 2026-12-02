@@ -39,6 +39,40 @@ pub(super) fn protect_unseen(drafts: &Drafts, pending: &Changes) -> io::Result<C
     Ok(writes)
 }
 
+/// Rows of the unsaved-drafts file the store does not hold, as recovery
+/// rows naming their source. A recovery row the store lacks is kept as is.
+pub(super) fn keep_unsaved(
+    drafts: &Drafts,
+    unsaved: &std::collections::BTreeMap<String, String>,
+) -> io::Result<Changes> {
+    let mut serial = last_serial(drafts);
+    let mut writes = Changes::new();
+    for (key, text) in unsaved {
+        let stored = drafts.get(key).map_or("", AsRef::as_ref);
+        if text.is_empty() || stored == text {
+            continue;
+        }
+        if key.starts_with(PREFIX) {
+            writes.insert(key.clone(), text.clone().into());
+            continue;
+        }
+        serial = serial
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("draft recovery IDs are exhausted"))?;
+        writes.insert(format!("{PREFIX}{serial:020}:{key}"), text.clone().into());
+    }
+    Ok(writes)
+}
+
+/// A row that belongs to no thread that exists, or whose kind is unknown.
+fn orphan(key: &str, exists: &impl Fn(&avcode_events::ThreadId) -> bool) -> bool {
+    if key.starts_with(PREFIX) || key == legacy::FIRST_MESSAGE || first::Place::split(key).is_some()
+    {
+        return false;
+    }
+    key.starts_with('\0') || !exists(&avcode_events::ThreadId::new(key))
+}
+
 /// The highest recovery serial in use.
 fn last_serial(drafts: &Drafts) -> u64 {
     rows(drafts)
@@ -68,7 +102,28 @@ impl DraftFile {
     /// Moves a thread's draft into the recovery slot, with the thread as
     /// its source, instead of erasing it.
     pub(crate) fn keep_for_recovery(&mut self, thread: &avcode_events::ThreadId) {
-        let text = self.read(&thread.0);
+        self.keep_row(&thread.0);
+    }
+
+    /// Reconciles draft rows with the threads that exist: a thread's draft
+    /// whose thread is gone (deleted while avcode could not apply it, or
+    /// lost from a list), and a row whose meaning avcode does not know,
+    /// move to the recovery slot. Nothing is deleted or left invisible.
+    pub(crate) fn reconcile_threads(&mut self, exists: impl Fn(&avcode_events::ThreadId) -> bool) {
+        let orphans: Vec<String> = self
+            .drafts
+            .iter()
+            .filter(|(key, value)| !value.is_empty() && orphan(key, &exists))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in orphans {
+            log::info!("Kept a draft with no thread for recovery");
+            self.keep_row(&key);
+        }
+    }
+
+    fn keep_row(&mut self, key: &str) {
+        let text = self.read(key);
         if text.is_empty() {
             return;
         }
@@ -76,9 +131,9 @@ impl DraftFile {
             log::warn!("draft recovery IDs are exhausted; the draft is kept in place");
             return;
         };
-        let kept = format!("{PREFIX}{serial:020}:{}", thread.0);
+        let kept = format!("{PREFIX}{serial:020}:{key}");
         let text: gpui_kit::SharedString = text.to_owned().into();
-        self.write([(kept, text), (thread.0.clone(), "".into())]);
+        self.write([(kept, text), (key.to_owned(), "".into())]);
     }
 
     pub(crate) fn next_recovery(&self, after: Option<&str>) -> Option<Recovery<'_>> {

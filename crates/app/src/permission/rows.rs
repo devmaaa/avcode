@@ -329,6 +329,38 @@ fn wrap_units(source: &str, units: &[Unit], columns: usize, rows: &mut Vec<Row>)
     }
 }
 
+/// The review's spelling of a whole value on one line (line breaks become
+/// `⟨LF⟩`), with the ranges of that spelling whose source is marked.
+pub(crate) fn spelled(source: &str, notes: &Notes) -> (String, Vec<Range<usize>>) {
+    let text = Text::new(source);
+    let Some(units) = &text.0 else {
+        return (source.replace('\n', LINE_BREAK), Vec::new());
+    };
+    let mut spelling = String::with_capacity(source.len());
+    let mut drawn: Vec<Range<usize>> = Vec::new();
+    let mut marks = notes.marks(0).peekable();
+    let mut start = 0;
+    for &unit in units {
+        let piece = at(source, start, unit);
+        let from = spelling.len();
+        spelling.push_str(&piece.display());
+        while marks.peek().is_some_and(|mark| mark.end <= piece.start) {
+            marks.next();
+        }
+        if marks
+            .peek()
+            .is_some_and(|mark| mark.start < piece.start + piece.text.len())
+        {
+            match drawn.last_mut() {
+                Some(previous) if previous.end == from => previous.end = spelling.len(),
+                _ => drawn.push(from..spelling.len()),
+            }
+        }
+        start = unit.end as usize;
+    }
+    (spelling, drawn)
+}
+
 pub(crate) fn window(first: usize, last: usize, margin: usize, count: usize) -> Range<usize> {
     first.saturating_sub(margin).min(count)..last.saturating_add(margin).min(count)
 }

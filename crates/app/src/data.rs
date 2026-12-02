@@ -83,10 +83,22 @@ pub(crate) struct PreferenceFile {
     /// Writes the file off the window's thread; none when the file must
     /// be kept as found (unreadable, or from a newer version).
     writer: Option<PreferenceWriter>,
+    /// A critical change the previous run was saving when it ended, named.
+    earlier_unsaved: Option<String>,
 }
 
 impl PreferenceFile {
     pub(crate) fn open(path: PathBuf) -> Self {
+        let earlier_unsaved = fs::read_to_string(preference_writer::marker_path(&path))
+            .ok()
+            .filter(|what| !what.is_empty() && what.len() < 256);
+        Self {
+            earlier_unsaved,
+            ..Self::read(path)
+        }
+    }
+
+    fn read(path: PathBuf) -> Self {
         let text = (|| {
             let mut text = String::new();
             fs::File::open(&path)?
@@ -105,6 +117,7 @@ impl PreferenceFile {
                 Some(value) => Self {
                     value,
                     writer: writer(path),
+                    earlier_unsaved: None,
                 },
                 None => {
                     log::warn!(
@@ -129,6 +142,31 @@ impl PreferenceFile {
         if let Some(writer) = &self.writer {
             writer.save(self.value.encode());
         }
+    }
+
+    /// Hands over a change that decides what runs: it is pending until
+    /// written, and a quit waits for it.
+    pub(crate) fn save_critical(&self, what: &'static str) {
+        if let Some(writer) = &self.writer {
+            writer.save_critical(self.value.encode(), what);
+        }
+    }
+
+    /// The critical change not yet written, named for the person.
+    pub(crate) fn unsaved_critical(&self) -> Option<&'static str> {
+        self.writer
+            .as_ref()
+            .and_then(PreferenceWriter::unsaved_critical)
+    }
+
+    /// The critical change the previous run did not finish saving, once:
+    /// its marker is then removed.
+    pub(crate) fn take_earlier_unsaved(&mut self) -> Option<String> {
+        let what = self.earlier_unsaved.take()?;
+        if let Some(writer) = &self.writer {
+            writer.forget_marker();
+        }
+        Some(what)
     }
 
     /// Answered once every change so far is written or failed; `None`
@@ -156,7 +194,7 @@ fn writer(path: PathBuf) -> Option<PreferenceWriter> {
         .ok()
 }
 
-fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());

@@ -65,6 +65,14 @@ impl WorkspaceView {
             self.conversation
                 .drafts
                 .reconcile_starts(|id| self.shell.summaries.contains_key(id));
+            if !self.conversation.drafts.unreadable() {
+                // A draft whose thread is gone is offered for recovery.
+                let summaries = &self.shell.summaries;
+                let tabs = &self.tab_indices;
+                self.conversation
+                    .drafts
+                    .reconcile_threads(|id| summaries.contains_key(id) || tabs.contains_key(id));
+            }
             self.watch_draft_save(cx);
         }
         if refresh_form

@@ -15,6 +15,8 @@ use crate::thread_index::title;
 use crate::view::sidebar::tool;
 
 mod delete;
+mod delete_outcome;
+pub(in crate::view) use delete_outcome::UNCONFIRMED;
 pub(in crate::view) mod pending_delete;
 mod stop;
 use delete::deletion;
@@ -335,12 +337,6 @@ impl WorkspaceView {
         }
         self.shell.notice =
             crate::rejection::notice(kind, crate::rejection::Scope::Thread).map(Into::into);
-        if self.shell.deletions.answered(request) {
-            // Refused: the thread stays and its composers open again.
-            self.shell
-                .notice
-                .get_or_insert_with(|| delete::NOT_DELETED.into());
-        }
         self.shell.notice.is_some()
     }
 }

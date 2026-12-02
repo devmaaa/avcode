@@ -250,13 +250,13 @@ impl Row<'_> {
             .into_any_element(),
             Item::ToolServerUnavailable => note::line(
                 note::Kind::new("icons/info.svg", StateKind::Neutral),
-                "This harness could not be given avcode’s tools.",
+                crate::thread_markdown::TOOL_SERVER_UNAVAILABLE,
                 cx,
             )
             .into_any_element(),
             Item::ToolServerPermissionAllowed(tool) => note::line(
                 note::Kind::new("icons/info.svg", StateKind::Neutral),
-                format!("Allowed the harness to call {tool}."),
+                crate::thread_markdown::tool_server_allowed(tool),
                 cx,
             )
             .into_any_element(),

@@ -446,6 +446,63 @@ fn a_draft_kept_for_recovery_leaves_its_thread_and_names_it() -> io::Result<()> 
 }
 
 #[test]
+fn drafts_left_unsaved_at_shutdown_are_offered_at_the_next_start() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let thread = ThreadId::new("thread");
+    let mut drafts = open(&path)?;
+    drafts.set(&thread, "saved earlier");
+    drafts.flush()?;
+    drop(drafts);
+    // The store never saw the newer text: shutdown wrote it beside it.
+    let unsaved = Drafts::from([
+        (thread.0.clone(), "typed before the system quit".into()),
+        ("unchanged".into(), "".into()),
+    ]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    unsaved::write(&path, &unsaved, deadline);
+    assert!(unsaved::path(&path).exists());
+    let drafts = open(&path)?;
+    assert_eq!(
+        drafts.get(&thread),
+        "saved earlier",
+        "the store's row is kept"
+    );
+    let offered = drafts.next_recovery(None).unwrap();
+    assert_eq!(offered.text, "typed before the system quit");
+    assert!(matches!(offered.source, recovery::Source::Thread("thread")));
+    assert!(!unsaved::path(&path).exists(), "removed once offered");
+    Ok(())
+}
+
+#[test]
+fn a_draft_whose_thread_is_gone_or_unknown_is_offered_not_erased() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut drafts = open(&directory.path().join("drafts"))?;
+    drafts.set(&ThreadId::new("listed"), "kept in place");
+    drafts.set(&ThreadId::new("gone"), "deleted while avcode was closed");
+    drafts.write([("\0future-kind".into(), "a row from a newer avcode".into())]);
+    drafts.reconcile_threads(|id| id.as_str() == "listed");
+    assert_eq!(drafts.get(&ThreadId::new("listed")), "kept in place");
+    assert!(drafts.get(&ThreadId::new("gone")).is_empty());
+    let mut offered = Vec::new();
+    let mut after = None;
+    while let Some(found) = drafts.next_recovery(after) {
+        offered.push(found.text.to_owned());
+        after = Some(found.key);
+    }
+    offered.sort();
+    assert_eq!(
+        offered,
+        [
+            "a row from a newer avcode",
+            "deleted while avcode was closed"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn recovery_keeps_multiple_earlier_drafts_and_the_imported_message() -> io::Result<()> {
     let mut rows = Drafts::from([
         (legacy::FIRST_MESSAGE.into(), "imported".into()),

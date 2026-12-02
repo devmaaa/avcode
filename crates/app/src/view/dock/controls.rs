@@ -94,6 +94,7 @@ impl WorkspaceView {
                 .filter(|(_, refusal)| *refusal)
                 .map(|(note, refusal)| (note.into(), refusal)),
             retry_save: tab.failed_to_save(),
+            check_deletion: self.shell.deletions.unconfirmed(&tab.info.id),
             delegation: composer::delegation_controls::render(tab, self, cx),
             deck: self.deck(tab, (width, dock_width), window, cx),
             scrim: dock_height.max(scale::deck::SCRIM),
@@ -285,7 +286,9 @@ impl WorkspaceView {
         let archived = self
             .summary(&tab.info.id)
             .is_some_and(|thread| thread.archived);
-        if self.shell.deletions.includes(&tab.info.id) {
+        if self.shell.deletions.unconfirmed(&tab.info.id) {
+            Some(crate::view::shell::UNCONFIRMED_DELETION.into())
+        } else if self.shell.deletions.includes(&tab.info.id) {
             Some(DELETING.into())
         } else if tab.draft_limit_notice {
             Some(composer::drafts::LIMIT_NOTICE.into())

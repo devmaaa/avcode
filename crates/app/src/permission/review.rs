@@ -1,35 +1,29 @@
 //! Review input comes from the named tool call or from the typed target.
 
-use std::{borrow::Cow, fmt::Write as _, ops::Range};
+use std::{borrow::Cow, fmt::Write as _};
 
 use avcode_events::{PermissionTarget, ToolCall, ToolCallContent};
 
+use super::value::ValueLine;
+
 mod input;
 #[cfg(test)]
-mod prose_tests;
+mod look_alike_tests;
+use input::Shown;
 
 pub(crate) const MISSING_TARGET: &str = "The harness did not say exactly what will run.";
-
-/// Byte ranges of review text known to be prose or file content: the old
-/// and new text of a file edit, which nothing executes or resolves as a
-/// name. Only `diff_target` declares them. Every other field — a command,
-/// its arguments, a path, a host, a folder, a tool name, a delegated
-/// assignment, raw input, tool text, and any kind added later — has none,
-/// so it is read as executed text, where no look-alike goes unmarked.
-pub(crate) type Prose = Vec<Range<usize>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewDetails {
     pub(crate) target: String,
-    pub(crate) target_prose: Prose,
     pub(crate) input: Vec<String>,
-    /// For each part of `input`, its prose ranges; a missing entry has none.
-    pub(crate) input_prose: Vec<Prose>,
     pub(crate) launch: Option<LaunchContext>,
     pub(crate) title: Option<String>,
     pub(crate) requester: Option<String>,
-    pub(crate) folder: Option<String>,
-    pub(crate) scope: Option<String>,
+    /// A grant's folder: an exact value.
+    pub(crate) folder: Option<ValueLine>,
+    /// The grant's words, with its subject and folder as exact values.
+    pub(crate) scope: Option<ValueLine>,
     /// Part of the call's input or proposed change was left out of its log
     /// entry for size, so the review cannot show all of it: the words for
     /// why Allow is off.
@@ -38,9 +32,11 @@ pub(crate) struct ReviewDetails {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaunchContext {
-    pub(crate) summary: String,
+    /// Harness, model (an exact value) and permission mode.
+    pub(crate) summary: ValueLine,
     pub(crate) narrowing: Option<String>,
-    pub(crate) folder: Option<String>,
+    /// The child's working folder, an exact value.
+    pub(crate) folder: Option<ValueLine>,
 }
 
 /// While the saved rest of the input is read back.
@@ -78,54 +74,52 @@ pub(crate) fn review_details(
     let scope = grant_details.as_ref().map(|scope| scope.words(0));
     let typed = typed_target(typed, call);
     let input = call.map_or_else(Vec::new, |call| {
-        full_input(call, typed.as_ref().map(|(typed, _)| typed.as_str()))
+        full_input(
+            call,
+            typed.as_ref().map(|(text, shown)| (text.as_str(), *shown)),
+        )
     });
-    let (target, target_prose) = typed
+    let target = typed
+        .map(|(text, _)| text)
         .or_else(|| call.and_then(call_target))
-        .or_else(|| {
-            grant_details
-                .as_ref()
-                .map(|scope| (scope.subject.clone(), Prose::new()))
-        })
-        .unwrap_or_else(|| (MISSING_TARGET.to_owned(), Prose::new()));
-    let (input, input_prose) = input.into_iter().unzip();
+        .or_else(|| grant_details.as_ref().map(|scope| scope.subject.clone()));
     ReviewDetails {
-        target,
-        target_prose,
+        target: target.unwrap_or_else(|| MISSING_TARGET.to_owned()),
         input,
-        input_prose,
         launch: None,
         title: call.map(|call| visible_label(&call.title).into_owned()),
         requester: None,
-        folder: folder.map(|folder| visible_controls(folder).into_owned()),
+        folder: folder.map(ValueLine::of),
         scope,
         withheld: None,
     }
 }
 
-fn full_input(call: &ToolCall, typed: Option<&str>) -> Vec<(String, Prose)> {
-    let executed = |part| (part, Prose::new());
+/// Everything the call carries beyond the typed target. A part is left out
+/// only when what it is, not just its value, makes it the typed field
+/// (`input::Shown`); any other part is shown.
+fn full_input(call: &ToolCall, typed: Option<(&str, Shown)>) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(typed) = typed {
+    if let Some((text, shown)) = typed {
         if let Some(raw) = &call.raw_input {
-            parts.extend(input::additional(raw, typed).into_iter().map(executed));
+            parts.extend(input::additional(call.kind, raw, text, shown));
         }
-        if let Some(diff) = diff_target(call).filter(|(diff, _)| diff.trim() != typed.trim()) {
+        // A typed edit is this call's own edit, already shown as the target.
+        if shown != Shown::Edit
+            && let Some(diff) = diff_target(call)
+        {
             parts.push(diff);
         }
     }
     if (typed.is_some() || call.raw_input.is_some() || diff_target_present(call))
         && !call.locations.is_empty()
     {
-        parts.extend(
-            locations(call)
-                .filter(|location| Some(location.as_str()) != typed)
-                .map(executed),
-        );
+        // A location is a path: only a typed path can repeat it.
+        let shown_path = typed.and_then(|(text, shown)| (shown == Shown::Path).then_some(text));
+        parts.extend(locations(call).filter(|location| Some(location.as_str()) != shown_path));
     }
-    // Tool text has no known meaning: it is read as executed text.
     parts.extend(call.content.iter().filter_map(|content| match content {
-        ToolCallContent::Text { text } => Some(executed(text.clone())),
+        ToolCallContent::Text { text } => Some(text.clone()),
         _ => None,
     }));
     parts
@@ -173,14 +167,16 @@ pub(super) fn delegation_details(
         }
         _ => None,
     };
-    let model = visible_controls(&request.selection.model);
     let launch = LaunchContext {
-        summary: format!("{harness} · {model} · {mode_label}"),
+        summary: ValueLine::default()
+            .words(&format!("{harness} · "))
+            .value(&request.selection.model)
+            .words(&format!(" · {mode_label}")),
         narrowing,
         folder: request
             .working_directory
             .as_ref()
-            .map(|folder| format!("Folder: {}", visible_controls(folder))),
+            .map(|folder| ValueLine::default().words("Folder: ").value(folder)),
     };
     Some(ReviewDetails {
         target: request
@@ -188,10 +184,7 @@ pub(super) fn delegation_details(
             .as_deref()
             .unwrap_or(MISSING_TARGET)
             .to_owned(),
-        // An assignment is acted on by another agent: executed text.
-        target_prose: Prose::new(),
         input: Vec::new(),
-        input_prose: Vec::new(),
         launch: Some(launch),
         title: Some(visible_label(&request.title).into_owned()),
         requester: None,
@@ -204,62 +197,37 @@ pub(super) fn delegation_details(
 fn typed_target(
     typed: Option<&PermissionTarget>,
     call: Option<&ToolCall>,
-) -> Option<(String, Prose)> {
+) -> Option<(String, Shown)> {
     match typed? {
-        PermissionTarget::CommandLine { command } => Some((command.clone(), Prose::new())),
-        PermissionTarget::Path { path } => Some((path.clone(), Prose::new())),
-        PermissionTarget::NetworkHost { host } => Some((host.clone(), Prose::new())),
+        PermissionTarget::CommandLine { command } => Some((command.clone(), Shown::Command)),
+        PermissionTarget::Path { path } => Some((path.clone(), Shown::Path)),
+        PermissionTarget::NetworkHost { host } => Some((host.clone(), Shown::Host)),
         PermissionTarget::Diff { tool_call } => call
             .filter(|call| &call.id == tool_call)
-            .and_then(diff_target),
+            .and_then(diff_target)
+            .map(|diff| (diff, Shown::Edit)),
         PermissionTarget::Unknown => None,
     }
     .filter(|(target, _)| !target.is_empty())
 }
 
-fn call_target(call: &ToolCall) -> Option<(String, Prose)> {
+fn call_target(call: &ToolCall) -> Option<String> {
     let raw = call
         .raw_input
         .as_deref()
         .filter(|raw| !raw.trim().is_empty() && raw.trim() != "null")
         .map(|raw| input::display(call.kind, raw));
-    if let Some((diff, prose)) = diff_target(call) {
-        let Some(raw) = raw else {
-            return Some((diff, prose));
-        };
-        let shift = raw.len() + 2;
-        let prose = prose
-            .into_iter()
-            .map(|range| range.start + shift..range.end + shift)
-            .collect();
-        return Some((format!("{raw}\n\n{diff}"), prose));
+    if let Some(diff) = diff_target(call) {
+        return Some(raw.map_or_else(|| diff.clone(), |raw| format!("{raw}\n\n{diff}")));
     }
     raw.or_else(|| {
         let paths: Vec<_> = locations(call).collect();
         (!paths.is_empty()).then(|| paths.join("\n"))
     })
-    .map(|target| (target, Prose::new()))
 }
 
-/// Append file content and declare it prose. A line break ends a range, so
-/// a word never takes a neighbour from the next line.
-fn push_prose(target: &mut String, prose: &mut Prose, body: &str) {
-    for line in body.split_inclusive('\n') {
-        let text = line.strip_suffix('\n').unwrap_or(line);
-        let start = target.len();
-        target.push_str(text);
-        if !text.is_empty() {
-            prose.push(start..target.len());
-        }
-        target.push_str(&line[text.len()..]);
-    }
-}
-
-/// The edit as text: its paths and headers are executed text, its old and
-/// new content (and the body of each patch line after its marker) prose.
-fn diff_target(call: &ToolCall) -> Option<(String, Prose)> {
+fn diff_target(call: &ToolCall) -> Option<String> {
     let mut target = String::new();
-    let mut prose = Prose::new();
     for content in &call.content {
         match content {
             ToolCallContent::Diff(diff) => {
@@ -280,27 +248,14 @@ fn diff_target(call: &ToolCall) -> Option<(String, Prose)> {
                     _ => {}
                 }
                 if let Some(patch) = &diff.unified_patch {
-                    let _ = writeln!(target, "{}", diff.path);
-                    for line in patch.split_inclusive('\n') {
-                        let header = line.starts_with("+++") || line.starts_with("---");
-                        match line.strip_prefix(['+', '-', ' ']) {
-                            Some(body) if !header => {
-                                target.push_str(&line[..1]);
-                                push_prose(&mut target, &mut prose, body);
-                            }
-                            _ => target.push_str(line),
-                        }
-                    }
-                    target.push('\n');
+                    let _ = writeln!(target, "{}\n{patch}", diff.path);
                 } else {
-                    let _ = writeln!(target, "{}\nBefore", diff.path);
-                    match &diff.old_text {
-                        Some(old) => push_prose(&mut target, &mut prose, old),
-                        None => target.push_str("(new file)"),
-                    }
-                    target.push_str("\nAfter\n");
-                    push_prose(&mut target, &mut prose, &diff.new_text);
-                    target.push('\n');
+                    let old = diff.old_text.as_deref().unwrap_or("(new file)");
+                    let _ = writeln!(
+                        target,
+                        "{}\nBefore\n{old}\nAfter\n{}",
+                        diff.path, diff.new_text
+                    );
                 }
             }
             ToolCallContent::BinaryDiff { path, .. } => {
@@ -309,7 +264,7 @@ fn diff_target(call: &ToolCall) -> Option<(String, Prose)> {
             _ => {}
         }
     }
-    (!target.is_empty()).then_some((target, prose))
+    (!target.is_empty()).then_some(target)
 }
 
 pub(crate) fn visible_controls(text: &str) -> Cow<'_, str> {
@@ -477,6 +432,17 @@ mod tests {
         call.raw_input = Some(r#"{"file_path":"a.txt"}"#.into());
         let details = review_details(Some(&call), None, Some(&path));
         assert_eq!(details.target, "a.txt");
+        // `file_path` repeats the typed path only in a tool shaped to carry
+        // one; this call is a command, so the field is shown.
+        assert_eq!(
+            details.input,
+            [
+                "{ \"file_path\": \"a.txt\" }",
+                "a.txt\n@@ -10 +10 @@\n-old\n+new\n\n"
+            ]
+        );
+        call.kind = ToolKind::Edit;
+        let details = review_details(Some(&call), None, Some(&path));
         assert_eq!(details.input, ["a.txt\n@@ -10 +10 @@\n-old\n+new\n\n"]);
     }
 

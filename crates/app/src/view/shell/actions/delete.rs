@@ -64,8 +64,6 @@ const NOT_DELETED_FAILED: &str =
     "The thread wasn’t deleted: your drafts couldn’t be saved first. Retry saving your drafts.";
 const NOT_DELETED_LATE: &str =
     "The thread wasn’t deleted: the disk hasn’t saved your drafts yet. Try again in a moment.";
-/// A refused deletion the engine gave no words for.
-pub(in crate::view) const NOT_DELETED: &str = "Couldn’t delete the thread. It is still here.";
 
 fn delete_notice() -> &'static str {
     "Wait for this thread and its child threads to finish or stop them before deleting."
@@ -92,8 +90,9 @@ impl WorkspaceView {
         });
     }
 
-    /// From here until the engine answers, the thread and its children
-    /// are being deleted: their composers are closed and say so.
+    /// From here until the thread list shows the outcome, the thread and
+    /// its children are being deleted: their composers are closed and say
+    /// so ([`super::pending_delete`]).
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ThreadActions::Delete { id, .. }) = &self.shell.actions else {
             return;
@@ -112,16 +111,7 @@ impl WorkspaceView {
         // Text typed up to this moment is saved with the drafts first.
         self.changed_draft(window, cx);
         let wait = self.request_id();
-        let drafts = &self.conversation.drafts;
-        let threads: Vec<_> = details
-            .threads
-            .into_iter()
-            .map(|thread| {
-                let draft = drafts.get(&thread).to_owned().into();
-                (thread, draft)
-            })
-            .collect();
-        self.shell.deletions.begin(wait, threads);
+        self.shell.deletions.begin(wait, details.threads);
         if !self.conversation.drafts.dirty() {
             self.send_deletion(wait, id, cx);
             return;
@@ -152,22 +142,10 @@ impl WorkspaceView {
             request: Some(request),
         }) {
             self.shell.deletions.abandon(wait);
+        } else {
+            self.bound_deletion(wait, cx);
         }
         cx.notify();
-    }
-
-    /// A deletion the engine completed: the composers of threads that
-    /// remain open again.
-    pub(in crate::view) fn deletion_completed(
-        &mut self,
-        event: &avcode_events::EngineEvent,
-    ) -> bool {
-        match event {
-            avcode_events::EngineEvent::CommandCompleted { request } => {
-                self.shell.deletions.answered(*request)
-            }
-            _ => false,
-        }
     }
 
     /// The deletion is not sent: the thread stays, and its composers come

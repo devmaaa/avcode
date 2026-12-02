@@ -9,7 +9,7 @@ use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
 use avcode_engine::{EngineConfig, Script};
-use avcode_events::{DriverSpec, EngineEvent, ThreadId, ThreadInfo, ThreadSummary};
+use avcode_events::{EngineEvent, ThreadId};
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, size};
@@ -158,8 +158,9 @@ fn deletion_answering_late(folder: &Path) -> Result<()> {
     drop(held);
     result?;
     fixture.wait("the late deletion", |view| !view.saved_thread(&id))?;
-    if fixture.read(|view| view.snapshot_recovered(&id)).is_some() {
-        return Err("a draft unchanged since confirming was kept for recovery".into());
+    // The text saved at confirmation stays recoverable after the deletion.
+    if fixture.read(|view| view.snapshot_recovered(&id)).as_deref() != Some(BEFORE) {
+        return Err("the draft saved at confirmation was not kept for recovery".into());
     }
     Ok(())
 }
@@ -205,28 +206,26 @@ fn deletion_never_answering(folder: &Path) -> Result<()> {
 /// The engine refuses: the thread stays and is said to stay.
 fn deletion_refused() -> Result<()> {
     let mut fixture = workspace("delete-refused")?;
-    fixture.wait("the initial list", WorkspaceView::sidebar_idle)?;
-    let ghost = ThreadId::new("not-in-the-engine");
-    let summary = ThreadSummary::new(
-        ThreadInfo {
-            id: ghost.clone(),
-            parent: None,
-            driver: DriverSpec::Codex,
-        },
-        "Only in the window".into(),
-        1,
-    );
+    let id = fixture.start("delete-refused", None)?;
+    fixture.open(&id)?;
+    let request = fixture.update(|view, _, cx| view.snapshot_seed_sent_delete(&id, cx))?;
     fixture.update(|view, window, cx| {
         view.apply_batch(
-            vec![EngineEvent::ThreadSummaryChanged { summary }],
+            vec![EngineEvent::CommandRejected {
+                thread: Some(id.clone()),
+                request: Some(request),
+                kind: avcode_events::RejectionKind::Other,
+                reason: "refused for the check".into(),
+            }],
             window,
             cx,
         );
     })?;
-    fixture.wait("the window's own thread", |view| view.saved_thread(&ghost))?;
-    confirm_delete(&mut fixture, &ghost)?;
-    fixture.wait("the refusal", |view| !view.snapshot_deleting(&ghost))?;
-    if !fixture.read(|view| view.saved_thread(&ghost))
+    // The refusal alone decides nothing; the list asked for now does.
+    fixture.wait("the list after the refusal", |view| {
+        !view.snapshot_deleting(&id)
+    })?;
+    if !fixture.read(|view| view.saved_thread(&id))
         || fixture.read(WorkspaceView::snapshot_shell_notice).is_none()
     {
         return Err("a refused deletion was not told or lost the thread".into());

@@ -6,6 +6,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::{Card, Field, WorkspaceView};
+use crate::permission::value::{self, ValueLine};
 use crate::permission::visible_label;
 use crate::theme::scale::{border, column, control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
@@ -91,6 +92,7 @@ pub(super) fn render(
                 )
             },
         ))
+        .children(option_note(question, cx))
         .children(field.text.as_ref().map(|editor| {
             let label = if question.options.is_empty() {
                 "Your answer"
@@ -117,6 +119,34 @@ pub(super) fn render(
         }))
 }
 
+/// What the underlines in the option labels mean.
+fn option_note(question: &Question, cx: &App) -> Option<impl IntoElement + use<>> {
+    let mut marked = 0;
+    let mut kinds: Vec<String> = Vec::new();
+    for option in &question.options {
+        let line = ValueLine::of(&option.label);
+        marked += line.marked_count;
+        for kind in line.kinds {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+    }
+    (marked > 0).then(|| {
+        let text = value::note(marked, &kinds);
+        div()
+            .id("question-option-confusables")
+            .test_support()
+            .role(Role::Note)
+            .aria_label(text.clone())
+            .min_w_0()
+            .text_size(typography::SMALL.size)
+            .line_height(typography::SMALL.line_height)
+            .text_color(Palette::of(cx).text.muted)
+            .child(text)
+    })
+}
+
 fn required(cx: &App) -> Div {
     div()
         .flex_none()
@@ -137,7 +167,9 @@ fn option_row(
     let palette = Palette::of(cx);
     let (thread, id) = (card.key.0.clone(), card.key.1.clone());
     let element = SharedString::from(format!("question-option-{field}-{option}"));
-    let label = visible_label(&choice.label).into_owned();
+    // The label is returned verbatim as the answer: an exact value.
+    let label_line = ValueLine::of(&choice.label);
+    let label = label_line.text.clone();
     let description = choice
         .description
         .as_deref()
@@ -161,7 +193,7 @@ fn option_row(
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .text_color(palette.text.primary)
-                .child(label)
+                .child(crate::composer::reviewed_value::text(&label_line))
                 .children(description.map(|detail| {
                     div()
                         .text_size(typography::SMALL.size)

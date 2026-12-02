@@ -70,26 +70,23 @@ pub(crate) struct Notes {
     pub(crate) right_to_left: bool,
     pub(crate) marked_count: usize,
     marked: Vec<Range<usize>>,
-    /// The scripts of the marked characters, in order of first appearance.
+    /// The scripts of the marked letters, in order of first appearance.
     scripts: Vec<Script>,
+    /// Each marked digit, punctuation mark or symbol and the ASCII text it
+    /// resembles, in order of first appearance.
+    resembles: Vec<(char, String)>,
 }
 
-impl Notes {
-    /// Marks for text that will be executed or resolved: a command, its
-    /// arguments, a path, a host, a folder, a tool name, or raw input whose
-    /// meaning avcode does not know. Every word whose letters all have
-    /// ASCII look-alikes is marked, whatever stands beside it. The app
-    /// reaches it as `with_prose` with no prose ranges.
-    #[cfg(test)]
-    pub(crate) fn new(text: &str) -> Self {
-        Self::with_prose(text, &[])
-    }
+/// How many look-alike digits, punctuation marks and symbols the note names.
+const NAMED_RESEMBLANCES: usize = 4;
 
-    /// Marks for text whose `prose` ranges are known to be prose or file
-    /// content and are never executed or used as a name: the old and new
-    /// text of a file edit. Only there may a one-letter word inside running
-    /// text of its own script stay unmarked.
-    pub(crate) fn with_prose(text: &str, prose: &[Range<usize>]) -> Self {
+impl Notes {
+    /// Marks for any text a card shows for review or as an exact value.
+    /// Every word whose letters all have ASCII look-alikes is marked, one
+    /// letter or many, whatever stands beside it; so are letters of another
+    /// script inside an ASCII word, and every digit, punctuation mark or
+    /// symbol that resembles ASCII, wherever it stands.
+    pub(crate) fn new(text: &str) -> Self {
         let mut notes = Self::default();
         if text.is_ascii() {
             return notes;
@@ -100,7 +97,9 @@ impl Notes {
             let token = part.trim_end_matches(token_boundary);
             if !token.is_ascii() {
                 let ascii_context = token.bytes().any(|byte| byte.is_ascii_alphanumeric())
-                    || reads_as_ascii_word(text, prose, start, token, &mut confusable);
+                    || token
+                        .split(word_boundary)
+                        .any(|word| reads_as_ascii(word, &mut confusable));
                 let mut offset = start;
                 for word in token.split_inclusive(word_boundary) {
                     if !word.is_ascii() {
@@ -111,6 +110,29 @@ impl Notes {
             }
             start += part.len();
         }
+        let mut looks = std::collections::HashMap::new();
+        for (at, character) in text.char_indices() {
+            if !character.is_ascii()
+                && !character.is_alphabetic()
+                && let Some(ascii) = looks
+                    .entry(character)
+                    .or_insert_with(|| ascii_look_alike(character))
+                    .clone()
+            {
+                notes.add(at..at + character.len_utf8());
+                if notes.resembles.iter().all(|(seen, _)| *seen != character) {
+                    notes.resembles.push((character, ascii));
+                }
+            }
+        }
+        notes.marked.sort_unstable_by_key(|range| range.start);
+        notes.marked.dedup_by(|next, previous| {
+            let joined = previous.end == next.start;
+            if joined {
+                previous.end = next.end;
+            }
+            joined
+        });
         notes
     }
 
@@ -130,11 +152,11 @@ impl Notes {
                 BidiClass::RightToLeft | BidiClass::ArabicLetter
             );
             self.right_to_left |= right_to_left && character.is_alphabetic();
-            if !ascii_context {
+            // Digits, punctuation and symbols have their own pass.
+            if !ascii_context || !character.is_alphabetic() {
                 continue;
             }
             let other_script = ascii_letter
-                && character.is_alphabetic()
                 && !matches!(
                     scripts.get(character),
                     Script::Latin | Script::Common | Script::Inherited
@@ -153,28 +175,37 @@ impl Notes {
         }
     }
 
+    /// Ranges are sorted and joined once all of them are known.
     fn add(&mut self, range: Range<usize>) {
         self.marked_count += 1;
-        if let Some(previous) = self.marked.last_mut()
-            && previous.end == range.start
-        {
-            previous.end = range.end;
-        } else {
-            self.marked.push(range);
-        }
+        self.marked.push(range);
     }
 
-    /// Names for the note under the review: a script's own name, or
-    /// "symbols" and "other Latin forms" for look-alikes that are not
-    /// letters of another script.
-    pub(crate) fn scripts(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.scripts.iter().map(|&script| match script {
-            Script::Common | Script::Inherited => "symbols",
-            Script::Latin => "other Latin forms",
-            script => PropertyNamesLong::<Script>::new()
-                .get(script)
-                .unwrap_or("another script"),
-        })
+    /// What the note under the review names: the script of each marked
+    /// letter ("symbols" and "other Latin forms" for look-alikes that are
+    /// not letters of another script), then what each marked digit,
+    /// punctuation mark or symbol resembles.
+    pub(crate) fn kinds(&self) -> impl Iterator<Item = String> + '_ {
+        let scripts = self.scripts.iter().map(|&script| {
+            match script {
+                Script::Common | Script::Inherited => "symbols",
+                Script::Latin => "other Latin forms",
+                script => PropertyNamesLong::<Script>::new()
+                    .get(script)
+                    .unwrap_or("another script"),
+            }
+            .to_owned()
+        });
+        let named = self.resembles.iter().take(NAMED_RESEMBLANCES);
+        let rest = self.resembles.len().saturating_sub(NAMED_RESEMBLANCES);
+        scripts
+            .chain(named.map(|(character, ascii)| {
+                format!(
+                    "“{character}” (U+{:04X}) looks like “{ascii}”",
+                    u32::from(*character)
+                )
+            }))
+            .chain((rest > 0).then(|| format!("{rest} more look-alike symbols")))
     }
 
     /// Whether a one-line preview must send the reader to the full review.
@@ -202,99 +233,6 @@ fn token_boundary(character: char) -> bool {
         || escaped(character)
 }
 
-/// Whether a word of the token at `start` reads as ASCII, apart from a
-/// one-letter word inside running text of its own script.
-fn reads_as_ascii_word(
-    text: &str,
-    prose: &[Range<usize>],
-    start: usize,
-    token: &str,
-    confusable: &mut std::collections::HashMap<char, bool>,
-) -> bool {
-    let mut at = start;
-    for part in token.split_inclusive(word_boundary) {
-        let word = part.trim_end_matches(word_boundary);
-        let range = at..at + word.len();
-        if reads_as_ascii(word, confusable) {
-            // Only inside one prose range, and only with its own neighbours.
-            // The ranges are sorted and do not overlap.
-            let running = prose
-                .get(prose.partition_point(|prose| prose.end < range.end))
-                .filter(|prose| prose.start <= range.start)
-                .is_some_and(|prose| {
-                    in_running_text(
-                        &text[prose.clone()],
-                        range.start - prose.start..range.end - prose.start,
-                        confusable,
-                    )
-                });
-            if !running {
-                return true;
-            }
-        }
-        at += part.len();
-    }
-    false
-}
-
-/// A one-letter word such as Russian «с» in «поиск с кэшем», in prose. The word
-/// right before it, separated by spaces only, belongs to the same script
-/// and has a letter with no ASCII look-alike; after it comes a space, the
-/// end of the text, or one sentence punctuation mark followed by a space or
-/// the end. `| а поиск`, `а поиск` at the start, `поиск а.сом`, `поиск а/б`
-/// and `rm -r а` stay marked.
-fn in_running_text(
-    text: &str,
-    word: Range<usize>,
-    confusable: &mut std::collections::HashMap<char, bool>,
-) -> bool {
-    let mut letters = text[word.clone()].chars();
-    let Some(letter) = letters.next() else {
-        return false;
-    };
-    if !letters.all(mark) {
-        return false;
-    }
-    let (before, after) = (&text[..word.start], &text[word.end..]);
-    let mut next = after.chars();
-    let ends_like_a_word = match next.next() {
-        None | Some(' ') => true,
-        Some(
-            '.' | ',' | '!' | '?' | ':' | ';' | '\'' | '"' | '\u{bb}' | '\u{201d}' | '\u{2019}'
-            | ')' | ']' | '}',
-        ) => matches!(next.next(), None | Some(' ')),
-        Some(_) => false,
-    };
-    let Some(rest) = before.strip_suffix(' ') else {
-        return false;
-    };
-    let rest = rest.trim_end_matches(' ');
-    let from = rest
-        .char_indices()
-        .rev()
-        .take_while(|&(_, c)| !word_boundary(c))
-        .last()
-        .map_or(rest.len(), |(at, _)| at);
-    let script = CodePointMapData::<Script>::new().get(letter);
-    ends_like_a_word && own_script_word(&rest[from..], script, confusable)
-}
-
-fn own_script_word(
-    word: &str,
-    script: Script,
-    confusable: &mut std::collections::HashMap<char, bool>,
-) -> bool {
-    let scripts = CodePointMapData::<Script>::new();
-    let mut own = false;
-    for c in word.chars().filter(|c| c.is_alphabetic()) {
-        if scripts.get(c) != script {
-            return false;
-        }
-        own |= !*confusable.entry(c).or_insert_with(|| ascii_skeleton(c));
-    }
-    own
-}
-
 /// A word with letters, every one of which has an ASCII look-alike, such
 /// as `ѕһ` in Cyrillic. Real words of that script are marked too, because
 /// they can stand for the ASCII word they resemble.
@@ -305,7 +243,14 @@ fn reads_as_ascii(word: &str, confusable: &mut std::collections::HashMap<char, b
 }
 
 fn ascii_skeleton(character: char) -> bool {
+    ascii_look_alike(character).is_some()
+}
+
+/// The ASCII text a character resembles under the Unicode security
+/// skeleton (UTS #39), if all of it is printable ASCII.
+fn ascii_look_alike(character: char) -> Option<String> {
     let mut bytes = [0; 4];
-    let mut skeleton = unicode_security::skeleton(character.encode_utf8(&mut bytes)).peekable();
-    skeleton.peek().is_some() && skeleton.all(|c| c.is_ascii_graphic())
+    let skeleton: String = unicode_security::skeleton(character.encode_utf8(&mut bytes)).collect();
+    (!skeleton.is_empty() && skeleton.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then_some(skeleton)
 }

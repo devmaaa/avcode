@@ -1,6 +1,7 @@
 //! Workspace navigation and the projection consumed by the sidebar.
 
 mod actions;
+pub(in crate::view) use actions::UNCONFIRMED as UNCONFIRMED_DELETION;
 mod attention;
 mod attention_order;
 pub(super) mod clock;
@@ -99,6 +100,9 @@ pub(super) struct Shell {
     settings_modal: Option<settings_modal::SettingsTab>,
     settings_scroll: ScrollHandle,
     actions: Option<ThreadActions>,
+    /// Said once in Settings: a critical change the previous run did not
+    /// finish saving.
+    pub(super) settings_note: Option<String>,
     /// Deletions confirmed and not yet answered.
     pub(super) deletions: actions::pending_delete::Deletions,
     /// Tells the person when a preferences save fails ([`presentation`]).
@@ -148,6 +152,7 @@ impl Shell {
             actions: None,
             preference_failures: None,
             deletions: Default::default(),
+            settings_note: None,
         }
     }
 
@@ -250,8 +255,13 @@ impl Shell {
                 | preferences::Change::ToggleFolder(_)
                 | preferences::Change::ToggleChildren(_)
         );
+        // A change that decides what runs is pending until written.
+        let critical = change.critical();
         if self.preferences.value.apply(change) {
-            self.preferences.save();
+            match critical {
+                Some(what) => self.preferences.save_critical(what),
+                None => self.preferences.save(),
+            }
             if rebuild {
                 self.rebuild();
             }
@@ -332,18 +342,10 @@ impl WorkspaceView {
         self.shell
             .preference(preferences::Change::ForgetChildren(id.clone()));
         self.unload_tab(id);
-        // A draft that changed after the deletion was confirmed (restored
-        // from disk meanwhile; nothing can be typed) is kept for recovery.
-        let changed = self
-            .shell
-            .deletions
-            .draft_at_confirmation(id)
-            .is_some_and(|before| before != self.conversation.drafts.get(id));
-        if changed {
-            self.conversation.drafts.keep_for_recovery(id);
-        } else {
-            self.conversation.drafts.set(id, "");
-        }
+        // The thread's text is never erased with it: a draft left in its
+        // composer (saved when the deletion was confirmed, or restored
+        // from disk meanwhile) is kept in the recovery slot.
+        self.conversation.drafts.keep_for_recovery(id);
         self.shell.deletions.deleted(id);
         let was_active = self.active.as_ref() == Some(id);
         if was_active {

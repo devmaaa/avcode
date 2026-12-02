@@ -1,16 +1,34 @@
-//! Quitting: a confirmation when work is in progress, then the drafts and
-//! preferences saved within a bound. A quit is never left pending without a
-//! word: past the bound, or on a failed save, the person chooses to keep
-//! avcode open, retry, or quit without saving, and the text stays in memory
-//! meanwhile. A second quit request while one waits brings the same choice.
+//! Quitting: a confirmation when work is in progress, then one tracked
+//! operation through two bounded waits, the drafts' and the preferences'.
+//! It ends the app only when the latest draft revision is saved and no
+//! change that decides what runs is unsaved, or when the person chose to
+//! quit without saving. Past a bound, on a failed save, on text accepted
+//! meanwhile, or on a second quit request, it comes back to one choice:
+//! keep avcode open, retry, or quit without saving; the text stays in
+//! memory throughout. No callback of an earlier phase can end the app: each
+//! checks it still owns the quit ([`WorkspaceView::finish_quit`]).
+//!
+//! Every cooperative way to end the app comes here: the menu, ⌘Q, and
+//! closing the last window ([`crate::startup`]). The termination avcode
+//! cannot refuse goes through [`crate::composer::drafts::DraftFile::save_at_shutdown`].
 
 use std::cell::Cell;
 use std::rc::Rc;
 
+use avcode_events::RequestId;
 use gpui_kit::*;
 
 use super::WorkspaceView;
 use super::draft_saves::{Saved, WRITER_BOUND, Within};
+
+/// Why a quit asks the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    /// The drafts: not saved, or not yet.
+    Drafts(Saved),
+    /// A change that decides what runs is not saved, named.
+    Preference(&'static str),
+}
 
 impl WorkspaceView {
     pub(crate) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -18,8 +36,8 @@ impl WorkspaceView {
             return;
         }
         if self.quit_wait.is_some() {
-            // Asked again while the drafts are being saved: say why it waits.
-            self.draft_save_failed_to_quit(Saved::NotYet, window, cx);
+            // Asked again while the quit waits: say why it waits.
+            self.quit_choice(Reason::Drafts(Saved::NotYet), window, cx);
             return;
         }
         let answer = window.prompt(
@@ -46,7 +64,7 @@ impl WorkspaceView {
         self.save_then_quit(false, window, cx);
     }
 
-    /// Saves every edit, within [`WRITER_BOUND`], then quits. `retry`
+    /// The drafts' phase: saves every edit within [`WRITER_BOUND`]. `retry`
     /// also tries a store that was unreadable at startup again.
     fn save_then_quit(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.new_thread.draft.is_some() {
@@ -56,7 +74,7 @@ impl WorkspaceView {
         }
         let drafts = &self.conversation.drafts;
         if !retry && drafts.unreadable() && drafts.dirty() {
-            self.draft_save_failed_to_quit(Saved::Failed, window, cx);
+            self.quit_choice(Reason::Drafts(Saved::Failed), window, cx);
             return;
         }
         let revision = drafts.revision();
@@ -66,58 +84,85 @@ impl WorkspaceView {
             if view.quit_wait != Some(wait) {
                 return;
             }
-            view.quit_wait = None;
             match after_flush(saved, revision, view.conversation.drafts.revision()) {
-                AfterFlush::Choose(saved) => view.draft_save_failed_to_quit(saved, window, cx),
-                AfterFlush::Quit => view.quit_saved(window, cx),
-                AfterFlush::CheckNewerDraft => view.quit_after_saving(window, cx),
+                AfterFlush::Choose(saved) => view.quit_choice(Reason::Drafts(saved), window, cx),
+                AfterFlush::Quit => view.wait_for_preferences(wait, revision, window, cx),
+                AfterFlush::CheckNewerDraft => view.save_then_quit(retry, window, cx),
             }
         });
         self.save_drafts_within(then, window, cx);
     }
 
-    /// The drafts are saved: the preferences get the same bound, then the
-    /// app quits. A preference not saved in time is the window's size or
-    /// selection, not the person's text, so it never holds the quit.
-    fn quit_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The preferences' phase, still the same quit: it waits for the
+    /// writer within the bound, then [`Self::finish_quit`] decides.
+    fn wait_for_preferences(
+        &mut self,
+        wait: RequestId,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(answer) = self.shell.preferences.ask_flush() else {
-            cx.quit();
+            self.finish_quit(wait, revision, window, cx);
             return;
         };
-        let quit = Rc::new(Cell::new(false));
-        let answered = Rc::clone(&quit);
-        cx.spawn_in(window, async move |_, cx| {
-            if answer.await.is_some_and(|saved| saved.is_err()) {
-                log::warn!("Quitting with the latest preferences unsaved");
-            }
+        let decided = Rc::new(Cell::new(false));
+        let answered = Rc::clone(&decided);
+        cx.spawn_in(window, async move |view, cx| {
+            let _ = answer.await;
             if !answered.replace(true) {
-                let _ = cx.update(|_, cx| cx.quit());
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.finish_quit(wait, revision, window, cx);
+                });
             }
         })
         .detach();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             cx.background_executor().timer(WRITER_BOUND).await;
-            if !quit.replace(true) {
-                log::warn!("Quitting before the preferences were saved");
-                let _ = cx.update(|_, cx| cx.quit());
+            if !decided.replace(true) {
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.finish_quit(wait, revision, window, cx);
+                });
             }
         })
         .detach();
     }
 
-    fn draft_save_failed_to_quit(
+    /// The one place a cooperative quit ends the app. Only the quit that
+    /// still owns `wait` gets here; text accepted meanwhile is saved first,
+    /// and an unsaved change that decides what runs asks the person.
+    fn finish_quit(
         &mut self,
-        saved: Saved,
+        wait: RequestId,
+        revision: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A waiting quit ends here: the person decides what happens next.
+        if self.quit_wait != Some(wait) {
+            return;
+        }
+        let drafts = &self.conversation.drafts;
+        if drafts.revision() != revision || drafts.dirty() {
+            self.save_then_quit(false, window, cx);
+            return;
+        }
+        if let Some(what) = self.shell.preferences.unsaved_critical() {
+            self.quit_choice(Reason::Preference(what), window, cx);
+            return;
+        }
         self.quit_wait = None;
-        let (title, detail) = quit_words(saved);
+        cx.quit();
+    }
+
+    fn quit_choice(&mut self, reason: Reason, window: &mut Window, cx: &mut Context<Self>) {
+        // A waiting quit ends here: the person decides what happens next,
+        // and every callback of the waits it had finds it gone.
+        self.quit_wait = None;
+        let (title, detail) = quit_words(reason);
         let answer = window.prompt(
             PromptLevel::Warning,
-            title,
-            Some(detail),
+            &title,
+            Some(&detail),
             &quit_draft_buttons(),
             cx,
         );
@@ -149,10 +194,22 @@ impl WorkspaceView {
 const QUIT_DRAFT_WARNING: &str = "If you quit without saving, you’ll lose any unsaved draft edits. Keep avcode open to copy them or check that the data folder is writable and has free space.";
 const QUIT_DRAFT_WAITING: &str = "The disk hasn’t answered yet. Your text is kept in avcode while it stays open. If you quit without saving, you’ll lose any unsaved draft edits.";
 
-fn quit_words(saved: Saved) -> (&'static str, &'static str) {
-    match saved {
-        Saved::NotYet => ("Your drafts aren’t saved yet", QUIT_DRAFT_WAITING),
-        Saved::Yes | Saved::Failed => ("Couldn’t save your drafts", QUIT_DRAFT_WARNING),
+fn quit_words(reason: Reason) -> (String, String) {
+    match reason {
+        Reason::Drafts(Saved::NotYet) => (
+            "Your drafts aren’t saved yet".into(),
+            QUIT_DRAFT_WAITING.into(),
+        ),
+        Reason::Drafts(Saved::Yes | Saved::Failed) => (
+            "Couldn’t save your drafts".into(),
+            QUIT_DRAFT_WARNING.into(),
+        ),
+        Reason::Preference(what) => (
+            "A setting isn’t saved yet".into(),
+            format!(
+                "Your change to {what} hasn’t been saved. If you quit without saving, avcode may start with the earlier choice. Keep avcode open, or retry."
+            ),
+        ),
     }
 }
 
@@ -237,5 +294,7 @@ mod tests {
         );
         assert!(QUIT_DRAFT_WARNING.contains("lose any unsaved draft edits"));
         assert!(QUIT_DRAFT_WAITING.contains("kept in avcode"));
+        let (title, detail) = quit_words(Reason::Preference("an installation pin"));
+        assert!(title.contains("setting") && detail.contains("an installation pin"));
     }
 }

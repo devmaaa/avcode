@@ -107,15 +107,14 @@ impl WorkspaceView {
         });
 
         // Quitting must not leave a harness working on the person's files with
-        // nobody watching, and a quit does not reliably drop this view.
+        // nobody watching, and a quit does not reliably drop this view. The
+        // platform's own termination cannot be refused: the drafts get the
+        // writer's bound, then what is unsaved goes to the recovery file.
         let quit = cx.on_app_quit(|this, _| {
-            if this.conversation.drafts.dirty()
-                && let Err(error) = this.conversation.drafts.flush()
-            {
-                log::warn!("Could not save drafts during platform shutdown: {error}");
-            }
+            this.conversation
+                .drafts
+                .save_at_shutdown(draft_saves::WRITER_BOUND);
             this.engine.shutdown();
-            this.conversation.drafts = Default::default();
             async {}
         });
 
@@ -141,13 +140,7 @@ impl WorkspaceView {
         if !checked_harnesses.is_empty() {
             discovery_recheck.started(std::time::Instant::now());
         }
-        let kept_copy_notice = engine.kept_upgrade_copy().map(|copy| {
-            format!(
-                "An older copy of your threads is kept at {}. avcode did not remove it.",
-                copy.display()
-            )
-            .into()
-        });
+        let kept_copy_notice = engine.kept_upgrade_copy_notice().map(Into::into);
         let mut view = Self {
             engine,
             commands: command_delivery::Queue::default(),

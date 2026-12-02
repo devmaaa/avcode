@@ -83,7 +83,9 @@ pub(super) fn review(
                 .as_ref()
                 .map(|scope| super::target::grant_scope(scope, cx)),
         )
-        .children(super::review_tools::notes(&source, form, scroll, cx))
+        .children(super::review_tools::notes(
+            &source, details, form, scroll, cx,
+        ))
         .child(assignment);
     let toggle = (form != Fit::Whole).then(|| {
         let disclosure = disclosure

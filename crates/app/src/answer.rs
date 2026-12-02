@@ -65,6 +65,7 @@ impl<T> Drop for Reply<T> {
 
 impl<T> Answer<T> {
     /// Blocks until answered; `None` when no answer will come.
+    #[cfg(any(test, feature = "snapshots"))]
     pub(crate) fn wait(self) -> Option<T> {
         let mut slot = self.0.lock();
         loop {
@@ -79,6 +80,30 @@ impl<T> Answer<T> {
                 .ready
                 .wait(slot)
                 .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl<T> Answer<T> {
+    /// Blocks until answered or until `deadline`; `None` when no answer
+    /// came in time or none will come. For shutdown, which may not wait
+    /// longer.
+    pub(crate) fn wait_until(self, deadline: std::time::Instant) -> Option<T> {
+        let mut slot = self.0.lock();
+        loop {
+            if let Some(value) = slot.value.take() {
+                return Some(value);
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if slot.closed || left.is_zero() {
+                return None;
+            }
+            slot = self
+                .0
+                .ready
+                .wait_timeout(slot, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 }
@@ -112,6 +137,16 @@ mod tests {
         let (reply, answer) = channel::<u8>();
         drop(reply);
         assert_eq!(answer.wait(), None);
+    }
+
+    #[test]
+    fn a_bounded_wait_ends_without_an_answer() {
+        let (reply, answer) = channel::<u8>();
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(50);
+        assert_eq!(answer.wait_until(deadline), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        drop(reply);
     }
 
     #[test]

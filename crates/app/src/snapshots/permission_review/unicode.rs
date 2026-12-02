@@ -21,8 +21,7 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
         0,
         false,
     ),
-    // «с» is a one-letter word inside a Russian sentence, but a command
-    // is executed text: it is marked (the prose case is `check_edit`).
+    // «с» is a one-letter word that reads as ASCII: marked in any text.
     (
         "cyrillic-sentence",
         "git commit -m 'Исправить поиск с кэшем'",
@@ -195,38 +194,43 @@ fn drawn(fixture: &mut Fixture) -> Result<Drawn> {
     })
 }
 
-/// The body of a file edit is prose: «с» in a Russian sentence there is
-/// not marked, while the same letter as the file's name is.
+/// The checker's script edit, in both forms: an edit can carry a command,
+/// so its body is marked like any reviewed text.
 fn check_edit() -> Result<()> {
-    const SENTENCE: &str = "Исправить поиск с кэшем";
-    let mut call = ToolCall::new(
-        ToolCallId::new("unicode-edit"),
-        "Edit notes",
-        ToolKind::Edit,
-    );
-    call.content.push(ToolCallContent::Diff(Diff {
-        path: "notes/\u{430}".into(),
-        old_text: Some(SENTENCE.into()),
-        new_text: format!("{SENTENCE}."),
-        operation: None,
-        unified_patch: None,
-    }));
-    let mut fixture = fixture_for(call, size(px(1080.), px(760.)), ThemeMode::Light)?;
-    let drawn = drawn(&mut fixture)?;
-    let expected =
-        format!("notes/\u{430}⟨LF⟩\nBefore⟨LF⟩\n{SENTENCE}⟨LF⟩\nAfter⟨LF⟩\n{SENTENCE}.⟨LF⟩\n");
-    if drawn.underlined != 1
-        || !drawn.painted.contains(SENTENCE)
-        || !drawn
-            .warning
-            .as_deref()
-            .is_some_and(|warning| warning.starts_with("1 marked character (Cyrillic)"))
-    {
-        return Err(format!(
-            "the edit painted {:?} with {} underlined clusters and note {:?} (expected about {expected:?})",
-            drawn.painted, drawn.underlined, drawn.warning
-        )
-        .into());
+    const COMMAND: &str = "stat поиск \u{430};";
+    for patch in [None, Some(format!("@@ -1 +1 @@\n+{COMMAND}\n"))] {
+        let form = if patch.is_some() {
+            "patch"
+        } else {
+            "replacement"
+        };
+        let mut call = ToolCall::new(
+            ToolCallId::new("unicode-edit"),
+            "Edit the check script",
+            ToolKind::Edit,
+        );
+        call.content.push(ToolCallContent::Diff(Diff {
+            path: "bin/check.sh".into(),
+            old_text: None,
+            new_text: format!("{COMMAND}\n"),
+            operation: None,
+            unified_patch: patch,
+        }));
+        let mut fixture = fixture_for(call, size(px(1080.), px(760.)), ThemeMode::Light)?;
+        let drawn = drawn(&mut fixture)?;
+        if drawn.underlined != 1
+            || !drawn.painted.contains(COMMAND)
+            || !drawn
+                .warning
+                .as_deref()
+                .is_some_and(|warning| warning.starts_with("1 marked character (Cyrillic)"))
+        {
+            return Err(format!(
+                "the {form} edit painted {:?} with {} underlined clusters and note {:?}",
+                drawn.painted, drawn.underlined, drawn.warning
+            )
+            .into());
+        }
     }
     Ok(())
 }
@@ -285,7 +289,7 @@ pub(super) fn check() -> Result<()> {
         return Err(failures.join("; ").into());
     }
     log::info!(
-        "{} Unicode permission review cases and the edit surface case passed.",
+        "{} Unicode permission review cases and the script edit in both forms passed.",
         CASES.len()
     );
     Ok(())

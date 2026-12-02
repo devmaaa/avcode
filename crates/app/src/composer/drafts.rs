@@ -13,6 +13,7 @@ mod database;
 pub(crate) mod first;
 mod legacy;
 pub(crate) mod recovery;
+mod unsaved;
 mod writer;
 #[cfg(feature = "snapshots")]
 pub(crate) use writer::STALL;
@@ -34,6 +35,8 @@ pub(crate) struct DraftFile {
     revision: u64,
     in_flight: Option<ThreadId>,
     unreadable: bool,
+    /// The store's path, for the unsaved-drafts file at shutdown.
+    path: Option<std::path::PathBuf>,
     /// While a background flush is out: every edit made since it left,
     /// laid again over the rows a reopen returns.
     flushing: Option<Changes>,
@@ -43,6 +46,7 @@ impl DraftFile {
     pub(crate) fn open(path: &Path, lease: DataFolderLease) -> io::Result<Self> {
         let (writer, drafts) = Writer::start(path.to_owned(), Some(lease))?;
         Ok(Self {
+            path: Some(path.to_owned()),
             writer: Some(writer),
             unreadable: drafts.is_none(),
             drafts: drafts.unwrap_or_default(),
@@ -123,6 +127,32 @@ impl DraftFile {
         }
     }
 
+    /// Platform termination, which avcode cannot refuse: waits for the store
+    /// at most `bound`; what is still unsaved is written once to the
+    /// unsaved-drafts file beside the store ([`unsaved`]). Never joins the
+    /// writer.
+    pub(crate) fn save_at_shutdown(&mut self, bound: std::time::Duration) {
+        let deadline = std::time::Instant::now() + bound;
+        let file = std::mem::take(self);
+        let Some(writer) = file.writer else {
+            return;
+        };
+        if !writer.saved(file.revision) {
+            let saved = writer
+                .ask_flush()
+                .ok()
+                .and_then(|answer| answer.wait_until(deadline))
+                .is_some_and(|result| result.is_ok());
+            if !saved {
+                log::warn!("Could not save drafts during platform shutdown");
+                if let Some(store) = &file.path {
+                    unsaved::write(store, &file.drafts, deadline);
+                }
+            }
+        }
+        writer.abandon();
+    }
+
     /// Drops the store without waiting for its writer, which may be stuck
     /// on the disk: for a quit the person chose without saving.
     pub(crate) fn abandon(&mut self) {
@@ -148,9 +178,9 @@ impl DraftFile {
         Ok(true)
     }
 
-    /// Saves on the calling thread, which waits. Only for platform shutdown,
-    /// where nothing else is left to run, and for the tests.
+    /// Saves on the calling thread, which waits: only for the tests.
     /// Returns whether reopening made previously unreadable rows available.
+    #[cfg(test)]
     pub(crate) fn flush(&mut self) -> io::Result<bool> {
         let Some(writer) = &self.writer else {
             return Ok(false);
