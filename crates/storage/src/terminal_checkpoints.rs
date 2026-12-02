@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use avcode_events::{
     NativeSubagentItem, Seq, ThreadEvent, ThreadId, ThreadLogEntry, ToolCallContent, ToolCallId,
 };
-use rusqlite::{Transaction, params};
+use rusqlite::{Row, Transaction, params};
 
 use crate::error::{sqlite_integer, unsigned_integer};
 use crate::{StorageError, Store};
@@ -28,26 +28,42 @@ impl Store {
         thread: &ThreadId,
     ) -> Result<Vec<TerminalCheckpoint>, StorageError> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT scope, tool_id, content, before_seq FROM terminal_checkpoints
-             WHERE thread_id = ?1 AND octet_length(content) <= ?2
+            "SELECT scope, tool_id, CASE WHEN octet_length(content) <= ?2 THEN content END, before_seq
+             FROM terminal_checkpoints WHERE thread_id = ?1
              ORDER BY scope, tool_id",
         )?;
         let mut rows = statement.query(params![thread.as_str(), MAX_ENCODED_BYTES])?;
         let mut checkpoints = Vec::new();
         while let Some(row) = rows.next()? {
             let scope: String = row.get(0)?;
-            let raw = row.get_ref(2)?.as_str().unwrap_or_default();
-            if let Ok(content) = serde_json::from_str(raw) {
-                checkpoints.push(TerminalCheckpoint {
+            let tool: String = row.get(1)?;
+            match decode_checkpoint(row) {
+                Ok((before_seq, content)) => checkpoints.push(TerminalCheckpoint {
                     native: (!scope.is_empty()).then_some(scope),
-                    tool: ToolCallId::new(row.get::<_, String>(1)?),
-                    before_seq: Seq(unsigned_integer(3, row.get(3)?)?),
+                    tool: ToolCallId::new(tool),
+                    before_seq,
                     content,
-                });
+                }),
+                Err(reason) => log::warn!(
+                    "thread {thread}: skipped terminal checkpoint for tool {tool} in scope {scope:?} because {reason}"
+                ),
             }
         }
         Ok(checkpoints)
     }
+}
+
+fn decode_checkpoint(row: &Row<'_>) -> Result<(Seq, Vec<ToolCallContent>), &'static str> {
+    let unreadable = "it could not be decoded";
+    let raw = row.get_ref(2).map_err(|_| unreadable)?;
+    if raw == rusqlite::types::ValueRef::Null {
+        return Err("it exceeds the saved size limit");
+    }
+    let content =
+        serde_json::from_str(raw.as_str().map_err(|_| unreadable)?).map_err(|_| unreadable)?;
+    let before_seq =
+        unsigned_integer(3, row.get(3).map_err(|_| unreadable)?).map_err(|_| unreadable)?;
+    Ok((Seq(before_seq), content))
 }
 
 pub(crate) fn write_latest(

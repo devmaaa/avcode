@@ -9,8 +9,9 @@ use crate::StorageError;
 mod compact;
 mod compaction;
 mod copy_contents;
+pub(crate) mod copy_retirement;
 mod large_rows;
-mod upgrade_copy;
+pub(crate) mod upgrade_copy;
 
 pub(crate) const STARTUP_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 
@@ -38,7 +39,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (14, include_str!("schema/014_stop_requested.sql")),
 ];
 const COMPACT_VERSION: i32 = 15;
-const CURRENT_VERSION: i32 = 16;
+const CHECKPOINT_VERSION: i32 = 16;
+const CURRENT_VERSION: i32 = 17;
 
 #[cfg(test)]
 mod compact_tests;
@@ -95,14 +97,10 @@ pub(crate) fn open(
     if mode != "wal" {
         return Err(StorageError::JournalMode(mode));
     }
-    let can_retire = previous >= COMPACT_VERSION && upgrade_copy::copy_is_present(path);
-    if can_retire {
+    if previous >= COMPACT_VERSION && upgrade_copy::copy_is_present(path) {
         check_links(connection)?;
     }
     compaction::run(connection, path, || notice(None))?;
-    if can_retire {
-        upgrade_copy::retire(path);
-    }
     Ok(())
 }
 
@@ -183,8 +181,12 @@ fn migrate_transaction(
         compact::rebuild(transaction, version >= 6).map_err(schema_error)?;
         transaction.pragma_update(None, "user_version", COMPACT_VERSION)?;
     }
-    if version < CURRENT_VERSION {
+    if version < CHECKPOINT_VERSION {
         transaction.execute_batch(include_str!("schema/016_terminal_checkpoints.sql"))?;
+        transaction.pragma_update(None, "user_version", CHECKPOINT_VERSION)?;
+    }
+    if version < CURRENT_VERSION {
+        transaction.execute_batch(include_str!("schema/017_deleted_thread_sequences.sql"))?;
         transaction.pragma_update(None, "user_version", CURRENT_VERSION)?;
     }
     if version < 4 {
@@ -222,7 +224,7 @@ fn migrate_transaction(
         .map_err(StorageError::from)
         .map_err(schema_error)?;
     transaction
-        .prepare("SELECT id FROM used_thread_ids LIMIT 0")
+        .prepare("SELECT id, deleted_through_seq FROM used_thread_ids LIMIT 0")
         .map_err(StorageError::from)
         .map_err(schema_error)?;
     Ok(())

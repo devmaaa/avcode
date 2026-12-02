@@ -22,7 +22,7 @@ mod tool_payload;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -39,6 +39,7 @@ pub use replay::{
     MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRY_BYTES, MAX_REPLAY_PAGE_BYTES, page_from_entries,
     page_from_indexed_entries,
 };
+pub use schema::copy_retirement::UpgradeCopyRetirement;
 pub use terminal_checkpoints::TerminalCheckpoint;
 pub use thread_log::MAX_PERMISSION_REVIEW_BYTES;
 pub use thread_title::UNTITLED;
@@ -51,6 +52,15 @@ pub use tool_payload::{
 #[derive(Debug)]
 pub struct Store {
     connection: Connection,
+    writable_path: Option<PathBuf>,
+}
+
+/// Gives the location of a copy still present beside the thread database.
+pub fn previous_store_copy(database: &Path) -> Option<PathBuf> {
+    let resolved = database.canonicalize();
+    let database = resolved.as_deref().unwrap_or(database);
+    schema::upgrade_copy::copy_is_present(database)
+        .then(|| schema::upgrade_copy::saved_path(database))
 }
 
 impl Store {
@@ -60,7 +70,10 @@ impl Store {
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.pragma_update(None, "trusted_schema", false)?;
         schema::require_current(&connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            writable_path: None,
+        })
     }
 
     /// Opens or creates a store in an existing directory and upgrades its schema.
@@ -98,6 +111,22 @@ impl Store {
             return Err(StorageError::ReadOnly);
         }
         schema::open(&mut connection, path, notice)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            writable_path: Some(path.to_owned()),
+        })
+    }
+
+    /// Checks the previous store against the saved log before startup repair.
+    pub fn check_upgrade_copy(&self) -> Option<UpgradeCopyRetirement> {
+        schema::copy_retirement::prepare(self.writable_path.as_deref()?, &self.connection)
+    }
+
+    /// After startup repair commits, retire a verified copy or give the path still kept.
+    pub fn finish_upgrade_copy_retirement(
+        &mut self,
+        retirement: UpgradeCopyRetirement,
+    ) -> Option<PathBuf> {
+        retirement.finish(&mut self.connection)
     }
 }

@@ -69,6 +69,7 @@ impl<'a> UpgradeCopy<'a> {
         if !matches!(matches, Ok(true)) {
             return Err(StorageError::UpgradeCopyConflict(self.saved.clone()));
         }
+        super::copy_retirement::keep_for_current_start(self.source, &self.saved)?;
         sync_parent(&self.saved)?;
         log::info!("Previous thread store kept at {}", self.saved.display());
         Ok(())
@@ -111,6 +112,7 @@ impl<'a> UpgradeCopy<'a> {
                 error.into()
             }
         })?;
+        super::copy_retirement::keep_for_current_start(self.source, &self.saved)?;
         #[cfg(test)]
         super::upgrade_tests::interrupt_copy("copy-renamed")?;
         sync_parent(&self.saved)?;
@@ -140,35 +142,8 @@ fn check_copy(source: &Connection, copy: &Connection, old: i32) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn copy_is_present(source: &Path) -> bool {
+pub(crate) fn copy_is_present(source: &Path) -> bool {
     saved_path(source).symlink_metadata().is_ok()
-}
-
-/// Successful current-schema opens may retire the previous generation.
-pub(super) fn retire(source: &Path) {
-    let saved = saved_path(source);
-    if let Err(error) = retire_copy(&saved) {
-        log::warn!(
-            "could not retire the previous thread store at {}: {error}",
-            saved.display()
-        );
-    }
-}
-
-fn retire_copy(saved: &Path) -> Result<(), StorageError> {
-    if regular_file_exists(saved)? {
-        // Only ever remove a checked previous-schema store.
-        let copy = open_snapshot(saved)?;
-        let old = version(&copy)?;
-        if !(1..super::COMPACT_VERSION).contains(&old) {
-            return Err(StorageError::UpgradeCopyConflict(saved.to_owned()));
-        }
-        check_integrity(&copy)?;
-        drop(copy);
-        fs::remove_file(saved)?;
-        sync_parent(saved)?;
-    }
-    Ok(())
 }
 
 fn regular_file_exists(path: &Path) -> Result<bool, StorageError> {
@@ -193,7 +168,7 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn open_snapshot(path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open_snapshot(path: &Path) -> rusqlite::Result<Connection> {
     let uri = format!("{}?immutable=1", sqlite_path(path));
     Connection::open_with_flags(
         uri,
@@ -215,11 +190,11 @@ fn sqlite_path(path: &Path) -> String {
     uri
 }
 
-fn saved_path(path: &Path) -> PathBuf {
+pub(crate) fn saved_path(path: &Path) -> PathBuf {
     sidecar(path, ".before-upgrade")
 }
 
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     name.into()
@@ -233,7 +208,7 @@ fn sync_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn sync_parent(path: &Path) -> io::Result<()> {
+pub(super) fn sync_parent(path: &Path) -> io::Result<()> {
     let directory = path.parent().filter(|path| !path.as_os_str().is_empty());
     File::open(directory.unwrap_or_else(|| Path::new(".")))?.sync_all()
 }

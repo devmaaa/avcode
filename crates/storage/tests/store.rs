@@ -396,7 +396,7 @@ fn migrates_version_one_with_existing_thread_data() {
     let version: i32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
     assert_eq!(
         Store::open(&path).unwrap().last_seq(&id).unwrap(),
         Some(Seq(2))
@@ -420,7 +420,7 @@ fn rejects_newer_schema_and_an_unrelated_database_without_modifying_them() {
         Store::open(&path),
         Err(StorageError::NewerSchema {
             found: 99,
-            supported: 16
+            supported: 17
         })
     ));
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -585,8 +585,12 @@ fn migration_sixteen_keeps_earlier_tool_events_unchanged() {
         .unwrap();
     drop(store);
     let old = Connection::open(&path).unwrap();
-    old.execute_batch("DROP TABLE terminal_checkpoints; PRAGMA user_version = 15;")
-        .unwrap();
+    old.execute_batch(
+        "DROP TABLE terminal_checkpoints;
+         ALTER TABLE used_thread_ids DROP COLUMN deleted_through_seq;
+         PRAGMA user_version = 15;",
+    )
+    .unwrap();
     let saved_frames = |connection: &Connection| {
         let mut query = connection.prepare(
             "SELECT CAST(event_json AS BLOB), codec, decoded_bytes FROM thread_log ORDER BY seq",
@@ -610,4 +614,46 @@ fn migration_sixteen_keeps_earlier_tool_events_unchanged() {
     assert!(upgraded.terminal_checkpoints(&thread).unwrap().is_empty());
     let raw = Connection::open(&path).unwrap();
     assert_eq!(saved_frames(&raw), before);
+}
+
+#[test]
+fn migration_seventeen_keeps_used_ids_and_records_the_log_position_of_new_deletions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("threads.db");
+    let mut store = Store::open(&path).unwrap();
+    let record = thread_record("ongoing");
+    store.create_thread(&record).unwrap();
+    store.append(&record.info.id, &entry(1)).unwrap();
+    drop(store);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "ALTER TABLE used_thread_ids DROP COLUMN deleted_through_seq;
+         INSERT INTO used_thread_ids VALUES ('deleted-in-v16');
+         PRAGMA user_version = 16;",
+    )
+    .unwrap();
+    drop(old);
+
+    let mut upgraded = Store::open(&path).unwrap();
+    let old_id = ThreadId::new("deleted-in-v16");
+    assert!(upgraded.used_thread_id(&old_id).unwrap());
+    assert_eq!(
+        upgraded.read_after(&record.info.id, None).unwrap(),
+        vec![entry(1)]
+    );
+    upgraded
+        .delete_subtree(&record.info.id, &Default::default())
+        .unwrap();
+
+    let raw = Connection::open(&path).unwrap();
+    let deleted_through = |id: &ThreadId| {
+        raw.query_row(
+            "SELECT deleted_through_seq FROM used_thread_ids WHERE id = ?1",
+            [id.as_str()],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(deleted_through(&old_id), None);
+    assert_eq!(deleted_through(&record.info.id), Some(1));
 }

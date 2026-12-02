@@ -64,6 +64,10 @@ impl ThreadProjection {
             .map(|tool| &tool.id)
     }
 
+    pub fn tool_is_active(&self, id: &ToolCallId) -> bool {
+        self.active_tools.iter().any(|tool| &tool.id == id)
+    }
+
     pub fn has_live_turn(&self) -> bool {
         matches!(
             self.activity,

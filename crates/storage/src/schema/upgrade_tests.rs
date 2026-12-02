@@ -17,7 +17,7 @@ fn copy_path(path: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn upgrade_keeps_the_old_store_until_a_later_open() {
+fn upgrade_keeps_the_old_store_until_a_later_successful_load() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("threads.sqlite");
     previous_store(&path);
@@ -63,7 +63,7 @@ fn upgrade_keeps_the_old_store_until_a_later_open() {
         .execute("DELETE FROM thread_log WHERE thread_id = 'missing'", [])
         .unwrap();
     drop(damaged);
-    drop(Store::open(&path).unwrap());
+    open_on_later_start(&path);
     assert!(!copy.exists());
 }
 
@@ -381,4 +381,148 @@ fn oversized_legacy_rows_retain_their_bytes_and_turn_boundaries() {
             .unwrap();
         assert_eq!(bytes, start.as_bytes());
     }
+}
+
+#[test]
+fn an_unrelated_store_keeps_the_copy_after_a_later_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    previous_store(&path);
+    let copy = copy_path(&path);
+    let old_threads = |path: &Path| {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM threads", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(old_threads(&path), 2);
+    drop(Store::open(&path).unwrap());
+    assert!(copy.exists());
+
+    let aside = directory.path().join("aside");
+    std::fs::create_dir(&aside).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let name = format!("threads.sqlite{suffix}");
+        let from = directory.path().join(&name);
+        if from.exists() {
+            std::fs::rename(&from, aside.join(&name)).unwrap();
+        }
+    }
+    let mut unrelated = Store::open(&path).unwrap();
+    let decision = unrelated.check_upgrade_copy().unwrap();
+    assert_eq!(
+        unrelated.finish_upgrade_copy_retirement(decision),
+        Some(copy.clone())
+    );
+    drop(unrelated);
+    assert_eq!(old_threads(&path), 0);
+    open_on_later_start(&path);
+    assert!(copy.exists(), "an unrelated store removed the upgrade copy");
+    assert_eq!(old_threads(&copy), 2);
+}
+
+#[test]
+fn retry_in_the_same_process_keeps_the_upgrade_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    previous_store(&path);
+    finish_load(&path);
+    let copy = copy_path(&path);
+    assert!(copy.exists());
+    finish_load(&path);
+    assert!(copy.exists(), "Try again removed the upgrade copy");
+}
+
+const LATER_OPEN: &str = "AVCODE_TEST_UPGRADE_LATER_OPEN";
+
+#[test]
+fn later_start_child() {
+    if let Some(path) = std::env::var_os(LATER_OPEN) {
+        finish_load(Path::new(&path));
+    }
+}
+
+fn finish_load(path: &Path) {
+    let mut store = Store::open(path).unwrap();
+    store.list_threads().unwrap();
+    if let Some(retirement) = store.check_upgrade_copy() {
+        store.finish_upgrade_copy_retirement(retirement);
+    }
+}
+
+fn open_on_later_start(path: &Path) {
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "schema::upgrade_tests::later_start_child"])
+        .env(LATER_OPEN, path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+}
+
+#[test]
+fn a_deleted_thread_must_have_reached_the_saved_log_position() {
+    for truncate in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("threads.sqlite");
+        previous_store(&path);
+        let mut store = Store::open(&path).unwrap();
+        if truncate {
+            store
+                .connection
+                .execute(
+                    "DELETE FROM thread_log WHERE thread_id = 'child' AND seq = 4",
+                    [],
+                )
+                .unwrap();
+        }
+        let child = ThreadId::new("child");
+        store.delete_subtree(&child, &Default::default()).unwrap();
+        assert!(store.used_thread_id(&child).unwrap());
+        drop(store);
+        open_on_later_start(&path);
+        assert_eq!(copy_path(&path).exists(), truncate);
+    }
+}
+
+#[test]
+fn a_store_behind_the_copy_cannot_use_restart_repair_to_catch_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    previous_store(&path);
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "schema::upgrade_tests::later_start_child"])
+        .env(LATER_OPEN, &path)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    let mut store = Store::open(&path).unwrap();
+    store
+        .connection
+        .execute(
+            "DELETE FROM thread_log WHERE thread_id = 'root' AND seq = 4",
+            [],
+        )
+        .unwrap();
+    let decision = store.check_upgrade_copy().unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO thread_log (thread_id, seq, time_ms, event_json)
+         VALUES ('root', 4, 10, '{\"type\":\"turn_end\",\"reason\":\"interrupted\"}')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        store.finish_upgrade_copy_retirement(decision),
+        Some(copy_path(&path))
+    );
+    drop(store);
+    open_on_later_start(&path);
+    assert!(copy_path(&path).exists());
 }
