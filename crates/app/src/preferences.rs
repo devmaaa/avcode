@@ -75,11 +75,22 @@ impl Change {
     /// pending until written, and a quit waits for it.
     pub(crate) fn critical(&self) -> Option<&'static str> {
         match self {
-            Self::HarnessPin(..) => Some("the installation chosen for a harness"),
-            Self::Started(..) => Some("the harness chosen for a working folder"),
+            Self::HarnessPin(..) => Some(CRITICAL[0]),
+            Self::Started(..) => Some(CRITICAL[1]),
             _ => None,
         }
     }
+}
+
+/// The names of the changes that decide what runs.
+const CRITICAL: [&str; 2] = [
+    "the installation chosen for a harness",
+    "the harness chosen for a working folder",
+];
+
+/// A critical change's name as recorded, if it is one avcode knows.
+pub(crate) fn critical_name(recorded: &str) -> Option<&'static str> {
+    CRITICAL.into_iter().find(|name| *name == recorded)
 }
 
 impl Default for Preferences {

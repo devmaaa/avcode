@@ -72,23 +72,21 @@ impl WorkspaceView {
         };
         let Some(since) = since else { return };
         let now = cx.background_executor().now();
-        if self.permission_availability(&key, since, cx) != Availability::Ready
-            || (!attention && self.dock.measured.settling(now))
-            || self.menu.is_some()
-            || self.new_thread.draft.is_some()
-        {
-            return;
-        }
         let Some(answer) = self.reviewed_permission_answer(&key, &outcome, presented, now) else {
             return;
         };
+        if self.conversation.disconnected
+            || self.menu.is_some()
+            || self.new_thread.draft.is_some()
+            || (matches!(answer, ReviewAnswer::Allow(_))
+                && (self.permission_availability(&key, since, cx) != Availability::Ready
+                    || (!attention && self.dock.measured.settling(now))))
+        {
+            return;
+        }
         let request = self.request_id();
         let reviewed_through = answer.reviewed_through();
-        if !self
-            .permissions
-            .answers
-            .start(key.clone(), since, now, request)
-        {
+        if !self.permissions.answers.start(key.clone(), request) {
             return;
         }
         #[cfg(feature = "snapshots")]

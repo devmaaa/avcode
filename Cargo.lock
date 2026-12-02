@@ -564,6 +564,7 @@ dependencies = [
  "avcode-mcp-bridge",
  "env_logger",
  "gpui-kit",
+ "icu_normalizer",
  "icu_properties",
  "log",
  "markdown",

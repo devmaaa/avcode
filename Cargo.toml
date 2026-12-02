@@ -28,6 +28,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 unicode-security = "0.1.2"
 icu_properties = "2.4"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 # The 1.53 line is a Tokio LTS release (fixes backported until September 2027).
 tokio = { version = "~1.53", default-features = false }

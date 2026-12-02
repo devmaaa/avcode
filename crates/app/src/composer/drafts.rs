@@ -14,6 +14,7 @@ pub(crate) mod first;
 mod legacy;
 pub(crate) mod recovery;
 mod unsaved;
+pub(crate) use unsaved::SETTING as SETTING_ROW;
 mod writer;
 #[cfg(feature = "snapshots")]
 pub(crate) use writer::STALL;
@@ -140,12 +141,24 @@ impl DraftFile {
     /// are written at once to new recovery files beside the store, while
     /// the store saves them too; both get at most `bound`. If the store
     /// saved them in time, the files are removed. Never joins the writer.
-    pub(crate) fn save_at_shutdown(&mut self, bound: std::time::Duration) {
-        let deadline = std::time::Instant::now() + bound;
+    ///
+    /// `setting` is a change that decides what runs, still not written: it
+    /// is recorded at once in its own recovery file, whose paths are
+    /// returned so the caller can remove them if the preferences are
+    /// written within the same deadline.
+    pub(crate) fn save_at_shutdown(
+        &mut self,
+        deadline: std::time::Instant,
+        setting: Option<(String, String)>,
+    ) -> Vec<std::path::PathBuf> {
         let file = std::mem::take(self);
         let Some(writer) = file.writer else {
-            return;
+            return Vec::new();
         };
+        let setting = setting.and_then(|row| {
+            let store = file.path.as_ref()?;
+            unsaved::start_write(store, BTreeMap::from([row]))
+        });
         let saved_revision = writer.saved_revision();
         let rows = unsaved::rows(
             &file
@@ -155,9 +168,15 @@ impl DraftFile {
                 .map(|(key, (value, _))| (key, value))
                 .collect(),
         );
+        let settings = |deadline: std::time::Instant| {
+            setting.and_then(|written| {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                written.recv_timeout(left).ok()
+            })
+        };
         if file.revision <= saved_revision && rows.is_empty() {
             writer.detach();
-            return;
+            return settings(deadline).unwrap_or_default();
         }
         // The files first, so a stalled store cannot use up their time.
         let written = file
@@ -182,6 +201,30 @@ impl DraftFile {
             (false, _) => log::error!("Drafts not saved at shutdown could not be kept"),
         }
         writer.detach();
+        settings(deadline).unwrap_or_default()
+    }
+
+    /// Removes recovery files written at shutdown that turned out unneeded.
+    pub(crate) fn remove_recovery_files(files: &[std::path::PathBuf]) {
+        unsaved::remove(files);
+    }
+
+    /// Settings recorded at a shutdown while still unsaved: each row's key,
+    /// the setting's name and the preferences file that was intended.
+    pub(crate) fn settings_left_at_exit(&self) -> Vec<(String, String, String)> {
+        self.drafts
+            .range(unsaved::SETTING.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(unsaved::SETTING))
+            .filter_map(|(key, intended)| {
+                let what = key.strip_prefix(unsaved::SETTING)?;
+                Some((key.clone(), what.to_owned(), intended.to_string()))
+            })
+            .collect()
+    }
+
+    /// Removes a row once it has been told.
+    pub(crate) fn forget_row(&mut self, key: &str) {
+        self.write([(key.to_owned(), "".into())]);
     }
 
     /// Quit without saving: drops the store without waiting for its

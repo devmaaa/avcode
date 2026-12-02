@@ -19,6 +19,7 @@ pub(crate) struct ReviewDetails {
     pub(crate) input: Vec<String>,
     pub(crate) launch: Option<LaunchContext>,
     pub(crate) title: Option<String>,
+    pub(crate) identity: Option<ValueLine>,
     pub(crate) requester: Option<String>,
     /// A grant's folder: an exact value.
     pub(crate) folder: Option<ValueLine>,
@@ -72,13 +73,22 @@ pub(crate) fn review_details(
         .as_ref()
         .and_then(|scope| scope.folder.as_deref());
     let scope = grant_details.as_ref().map(|scope| scope.words(0));
+    let (identity, request_scope, typed) = match typed {
+        Some(PermissionTarget::Review {
+            description,
+            scope,
+            target,
+        }) => (description.tool(), scope.as_deref(), target.as_deref()),
+        _ => (None, None, typed),
+    };
     let typed = typed_target(typed, call);
-    let input = call.map_or_else(Vec::new, |call| {
+    let mut input = call.map_or_else(Vec::new, |call| {
         full_input(
             call,
             typed.as_ref().map(|(text, shown)| (text.as_str(), *shown)),
         )
     });
+    input.extend(request_scope.map(str::to_owned));
     let target = typed
         .map(|(text, _)| text)
         .or_else(|| call.and_then(call_target))
@@ -88,6 +98,7 @@ pub(crate) fn review_details(
         input,
         launch: None,
         title: call.map(|call| visible_label(&call.title).into_owned()),
+        identity: identity.map(|tool| ValueLine::default().words("Tool · ").value(tool)),
         requester: None,
         folder: folder.map(ValueLine::of),
         scope,
@@ -116,7 +127,14 @@ fn full_input(call: &ToolCall, typed: Option<(&str, Shown)>) -> Vec<String> {
     {
         // A location is a path: only a typed path can repeat it.
         let shown_path = typed.and_then(|(text, shown)| (shown == Shown::Path).then_some(text));
-        parts.extend(locations(call).filter(|location| Some(location.as_str()) != shown_path));
+        parts.extend(
+            call.locations
+                .iter()
+                .filter(|location| {
+                    location.line.is_some() || Some(location.path.as_str()) != shown_path
+                })
+                .map(location_text),
+        );
     }
     parts.extend(call.content.iter().filter_map(|content| match content {
         ToolCallContent::Text { text } => Some(text.clone()),
@@ -134,13 +152,15 @@ fn diff_target_present(call: &ToolCall) -> bool {
     })
 }
 
-fn locations(call: &ToolCall) -> impl Iterator<Item = String> + '_ {
-    call.locations.iter().map(|location| {
-        location.line.map_or_else(
-            || location.path.clone(),
-            |line| format!("{}:{line}", location.path),
-        )
-    })
+/// A location with its path as its own exact value (a JSON string) and its
+/// line, when there is one, as a separately labelled field: `/a:17` and
+/// `/a` at line 17 never read alike, and no path can spell the line field.
+fn location_text(location: &avcode_events::Location) -> String {
+    let path = serde_json::Value::from(location.path.as_str());
+    location.line.map_or_else(
+        || format!("{{ \"path\": {path} }}"),
+        |line| format!("{{ \"path\": {path}, \"line\": {line} }}"),
+    )
 }
 
 pub(super) fn delegation_details(
@@ -184,6 +204,7 @@ pub(super) fn delegation_details(
         input: Vec::new(),
         launch: Some(launch),
         title: Some(visible_label(&request.title).into_owned()),
+        identity: None,
         requester: None,
         folder: None,
         scope: grant.map(|key| super::grant::scope(key).words(0)),
@@ -211,7 +232,7 @@ fn typed_target(
             .filter(|call| &call.id == tool_call)
             .and_then(diff_target)
             .map(|diff| (diff, Shown::Edit)),
-        PermissionTarget::Unknown => None,
+        PermissionTarget::Review { .. } | PermissionTarget::Unknown => None,
     }
     .filter(|(target, _)| !target.is_empty())
 }
@@ -226,7 +247,7 @@ fn call_target(call: &ToolCall) -> Option<String> {
         return Some(raw.map_or_else(|| diff.clone(), |raw| format!("{raw}\n\n{diff}")));
     }
     raw.or_else(|| {
-        let paths: Vec<_> = locations(call).collect();
+        let paths: Vec<_> = call.locations.iter().map(location_text).collect();
         (!paths.is_empty()).then(|| paths.join("\n"))
     })
 }

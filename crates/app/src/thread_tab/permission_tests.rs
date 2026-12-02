@@ -55,7 +55,13 @@ fn evidence(id: &PermissionId, tool: &ToolCallId) -> Vec<ThreadLogEntry> {
                 options: Vec::new(),
                 grant: None,
                 subagent: None,
-                target: None,
+                target: Some(avcode_events::PermissionTarget::Review {
+                    description: avcode_events::PermissionDescription::Described {
+                        tool: "Scripted tool".into(),
+                    },
+                    scope: None,
+                    target: None,
+                }),
             },
         ),
     ]

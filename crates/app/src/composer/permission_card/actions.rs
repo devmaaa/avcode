@@ -1,10 +1,8 @@
 //! The permission card's choices: one primary ("Allow once") with its key
 //! cap, the other allowing choices quiet, the way to the call as a link, and
-//! the refusal set apart at the far end. When the harness offered no refusal
-//! the far end says so in quiet words, and that Stop ends the turn.
+//! the refusal set apart at the far end.
 //!
-//! While a new request settles, the choices keep their own look but take no
-//! input, and rise to full strength over the settling time.
+//! Allow waits for settling while Refuse remains available.
 
 use avcode_events::{
     Command, PermissionId, PermissionOption, PermissionOptionKind, PermissionOutcome, ThreadId,
@@ -19,8 +17,7 @@ use crate::permission::allow_rule::Presented;
 use crate::surface::press::Press;
 use crate::surface::texture_button::{self, Dress, Scale, Tone, texture};
 use crate::surface::{KeyCap, settling};
-use crate::theme::scale::{border, control, dock, radius, request_card, space, typography};
-use crate::theme::tokens::Palette;
+use crate::theme::scale::{border, dock, radius, request_card};
 use crate::thread::Item;
 use crate::thread_tab::ThreadTab;
 use crate::view::WorkspaceView;
@@ -51,12 +48,17 @@ impl Look {
     /// Whether this choice takes no input: the card is not ready, or the
     /// choice would allow a request the permission rule blocks.
     fn blocks(self, kind: PermissionOptionKind) -> bool {
-        self.disabled()
-            || (self.blocked
-                && matches!(
-                    kind,
-                    PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
-                ))
+        if matches!(
+            kind,
+            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+        ) {
+            matches!(
+                self.availability,
+                Availability::Sending | Availability::Resolved
+            )
+        } else {
+            self.disabled() || self.blocked
+        }
     }
 }
 
@@ -79,9 +81,6 @@ pub(super) fn row<'a>(
             _ => allow.push(button),
         }
     }
-    let only_allow = refuse
-        .is_empty()
-        .then(|| only_allow_note(look.key_caps, cx));
     let row = h_flex()
         .w_full()
         .flex_wrap()
@@ -96,8 +95,7 @@ pub(super) fn row<'a>(
                 .flex_none()
                 .ml_auto()
                 .gap(request_card::BAR_GAP)
-                .children(refuse)
-                .children(only_allow),
+                .children(refuse),
         );
     settle(row, thread, id, look, cx)
 }
@@ -111,27 +109,6 @@ fn settle(row: Div, thread: &ThreadId, id: &PermissionId, look: Look, cx: &App) 
         SETTLING_TIME,
         cx,
     )
-}
-
-/// The far end of a request the harness offered no refusal for.
-fn only_allow_note(roomy: bool, cx: &App) -> impl IntoElement {
-    let palette = Palette::of(cx);
-    h_flex()
-        .id("permission-only-allow")
-        .test_support()
-        .role(Role::Note)
-        .aria_label("This request can only be allowed. Stop ends the turn: Command-period.")
-        .min_h(control::BUTTON_SM)
-        .gap(space::XS)
-        .text_size(typography::SMALL.size)
-        .line_height(typography::SMALL.line_height)
-        .text_color(palette.text.muted)
-        .child(if roomy {
-            "Can only be allowed · Stop ends the turn"
-        } else {
-            "Allow only · Stop ends the turn"
-        })
-        .children(roomy.then(|| KeyCap::new("⌘.")))
 }
 
 pub(super) fn show_call(

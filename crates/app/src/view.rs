@@ -113,9 +113,7 @@ impl WorkspaceView {
         // platform's own termination cannot be refused: the drafts get the
         // writer's bound, then what is unsaved goes to the recovery file.
         let quit = cx.on_app_quit(|this, _| {
-            this.conversation
-                .drafts
-                .save_at_shutdown(draft_saves::WRITER_BOUND);
+            this.save_at_shutdown();
             this.engine.shutdown();
             async {}
         });

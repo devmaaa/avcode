@@ -68,6 +68,7 @@ impl WorkspaceView {
     pub(in crate::view) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.shell.dir_picker = None;
         self.shell.settings_modal = Some(SettingsTab::Harnesses);
+        self.tell_settings_left_at_exit();
         cx.notify();
     }
 

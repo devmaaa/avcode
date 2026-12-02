@@ -87,8 +87,8 @@ pub(super) fn a_moved_card_guards_the_previous_paint() -> Result<()> {
     waiting(&mut fixture)?;
     let id = first(&mut fixture)?;
     let captured = fixture
-        .read(|view| view.snapshot_permission_command(PermissionOptionKind::RejectOnce))
-        .ok_or("no settled refusal to capture")?;
+        .read(|view| view.snapshot_permission_command(PermissionOptionKind::AllowOnce))
+        .ok_or("no settled Allow choice to capture")?;
     let view = fixture.view.clone();
     fixture.window(|window, cx| -> Result<()> {
         let measured = view.update(cx, |view, cx| {
@@ -101,7 +101,7 @@ pub(super) fn a_moved_card_guards_the_previous_paint() -> Result<()> {
         if !measured {
             return Err("the front card had no measured bounds".into());
         }
-        let keystroke = Keystroke::parse("cmd-3")?;
+        let keystroke = Keystroke::parse("cmd-1")?;
         window.dispatch_event(
             KeyDownEvent {
                 keystroke,
@@ -114,7 +114,7 @@ pub(super) fn a_moved_card_guards_the_previous_paint() -> Result<()> {
         Ok(())
     })??;
     if fixture.read(|view| view.snapshot_permission_sent(&id)) {
-        return Err("the send guard accepted a refusal after the choices moved".into());
+        return Err("the send guard accepted Allow after the choices moved".into());
     }
     if fixture.read(|view| view.snapshot_permission_key_dispatches()) != 0 {
         return Err("a shortcut reached permission dispatch after the choices moved".into());
@@ -223,14 +223,13 @@ pub(super) fn a_new_front_shortcut_stops_before_dispatch() -> Result<()> {
     fixture.click("permission-next")?;
     fixture.frame()?;
     let count = fixture.read(crate::view::WorkspaceView::snapshot_permission_key_dispatches);
-    press(&mut fixture, &["cmd-3"])?;
+    press(&mut fixture, &["cmd-1"])?;
     if fixture.read(crate::view::WorkspaceView::snapshot_permission_key_dispatches) != count {
         return Err("the new front shortcut reached dispatch during settling".into());
     }
-    fixture.permission_ready()?;
     press(&mut fixture, &["cmd-3"])?;
     if !fixture.read(|view| view.snapshot_permission_sent(&next)) {
-        return Err("the shortcut could not refuse the new front after settling".into());
+        return Err("the shortcut could not refuse the new front during settling".into());
     }
     Ok(())
 }

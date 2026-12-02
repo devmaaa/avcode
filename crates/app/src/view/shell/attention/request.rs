@@ -231,7 +231,8 @@ fn answer_buttons(
                 option.kind,
                 PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
             );
-            let disabled = availability != Availability::Ready || (allowing && blocked);
+            let disabled =
+                unavailable || (allowing && (availability != Availability::Ready || blocked));
             let dim = dim || (disabled && availability != Availability::Settling);
             let thread = entry.key.thread.clone();
             let id = request_id.clone();

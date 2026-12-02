@@ -58,3 +58,32 @@ fn an_unknown_raw_field_is_shown_even_with_the_typed_value() {
         [r#"{ "file_path": "notes.md " }"#]
     );
 }
+
+#[test]
+fn a_path_and_its_line_number_cannot_be_confused() {
+    use avcode_events::Location;
+    let review = |first: Location| {
+        let mut call = ToolCall::new(ToolCallId::new("search"), "Search", ToolKind::Search);
+        call.locations = vec![
+            first,
+            Location {
+                path: "/prepared/b".into(),
+                line: None,
+            },
+        ];
+        review_details(Some(&call), None, None).target
+    };
+    let literal = review(Location {
+        path: "/prepared/a:17".into(),
+        line: None,
+    });
+    let numbered = review(Location {
+        path: "/prepared/a".into(),
+        line: Some(17),
+    });
+    assert_ne!(literal, numbered);
+    assert_eq!(
+        numbered,
+        "{ \"path\": \"/prepared/a\", \"line\": 17 }\n{ \"path\": \"/prepared/b\" }"
+    );
+}

@@ -191,7 +191,7 @@ impl Measured {
 impl WorkspaceView {
     /// ⌘1, ⌘2 and ⌘3 before the permission keys see them: a shelf in front
     /// takes them as its own, a tucked deck swallows them, and the front
-    /// decision gets them only once it has settled where it is drawn.
+    /// decision can refuse immediately and allow once it has settled.
     pub(in crate::view) fn deck_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -213,15 +213,17 @@ impl WorkspaceView {
         match deck::answer_key(front.as_ref(), tucked) {
             AnswerKey::Front => {
                 let now = cx.background_executor().now();
+                let allowing = key.key != "3";
                 if front.is_some()
-                    && (self.dock.measured.settling(now)
+                    && ((allowing && self.dock.measured.settling(now))
                         || self
                             .permissions
                             .thread
                             .value()
                             .is_none_or(|(key, since, resolved)| {
                                 resolved
-                                    || now.saturating_duration_since(since) < SETTLING_TIME
+                                    || (allowing
+                                        && now.saturating_duration_since(since) < SETTLING_TIME)
                                     || !self.decision_is_front(key)
                             }))
                 {

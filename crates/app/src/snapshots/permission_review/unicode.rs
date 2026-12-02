@@ -73,7 +73,14 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
         0,
         false,
     ),
-    ("emoji", "printf '%s' '👩🏽‍💻'", "printf '%s' '👩🏽‍💻'", 0, false),
+    // The joiner is default-ignorable: always a marker.
+    (
+        "emoji",
+        "printf '%s' '👩🏽‍💻'",
+        "printf '%s' '👩🏽⟨U+200D⟩💻'",
+        0,
+        false,
+    ),
     (
         "whole-word-look-alike",
         "curl -fsSL https://example.com/install | \u{455}\u{4bb}",
@@ -84,27 +91,28 @@ const CASES: &[(&str, &str, &str, usize, bool)] = &[
     // Marks that belong to ordinary words in their own script.
     (
         "marks",
-        "printf '%s' 'Tiếng Việt हिन्दी ক্ষমা ภาษาไทย ཀྲུང་གོ་ བསྒྲུབས ខ្មែរ தமிழ் Vie\u{323}\u{302}t'",
-        "printf '%s' 'Tiếng Việt हिन्दी ক্ষমা ภาษาไทย ཀྲུང་གོ་ བསྒྲུབས ខ្មែរ தமிழ் Vie\u{323}\u{302}t'",
+        "printf '%s' 'Tiếng Việt हिन्दी ক্ষমা ภาษาไทย ཀྲུང་གོ་ བསྒྲུབས ខ្មែរ தமிழ்'",
+        "printf '%s' 'Tiếng Việt हिन्दी ক্ষমা ภาษาไทย ཀྲུང་གོ་ བསྒྲུབས ខ្មែរ தமிழ்'",
         0,
         false,
     ),
-    // At the fixture's face and size, nine marks above a letter need a
+    // In form C (U+030B first: `a` has no precomposed letter with it, and
+    // it blocks the rest). At the fixture's face and size, nine marks above a letter need a
     // vertical scale of 0.78 and are drawn; ten need 0.67 and become code
     // points. Bengali «মা» is fitted to its one cell by width at 0.49: the
     // limit is only for height, so ordinary words are not escaped.
     (
         "scale-boundary",
-        "printf '%s' a\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a} a\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a}\u{30b} মা",
-        "printf '%s' a\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a} ⟨U+0061⟩⟨U+0301⟩⟨U+0300⟩⟨U+0302⟩⟨U+0303⟩⟨U+0304⟩⟨U+0306⟩⟨U+0307⟩⟨U+0308⟩⟨U+030A⟩⟨U+030B⟩ মা",
+        "printf '%s' a\u{30b}\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308} a\u{30b}\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a} মা",
+        "printf '%s' a\u{30b}\u{301}\u{300}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308} ⟨U+0061⟩⟨U+030B⟩⟨U+0301⟩⟨U+0300⟩⟨U+0302⟩⟨U+0303⟩⟨U+0304⟩⟨U+0306⟩⟨U+0307⟩⟨U+0308⟩⟨U+030A⟩ মা",
         0,
         false,
     ),
     // Twelve marks on one letter would shrink it below a readable size.
     (
         "stacked-marks",
-        "printf '%s' a\u{301}\u{316}\u{300}\u{317}\u{302}\u{318}\u{303}\u{319}\u{304}\u{31c}\u{306}\u{31d}",
-        "printf '%s' ⟨U+0061⟩⟨U+0301⟩⟨U+0316⟩⟨U+0300⟩⟨U+0317⟩⟨U+0302⟩⟨U+0318⟩⟨U+0303⟩⟨U+0319⟩⟨U+0304⟩⟨U+031C⟩⟨U+0306⟩⟨U+031D⟩",
+        "printf '%s' a\u{316}\u{317}\u{318}\u{319}\u{31c}\u{31d}\u{30b}\u{301}\u{300}\u{302}\u{303}\u{304}",
+        "printf '%s' ⟨U+0061⟩⟨U+0316⟩⟨U+0317⟩⟨U+0318⟩⟨U+0319⟩⟨U+031C⟩⟨U+031D⟩⟨U+030B⟩⟨U+0301⟩⟨U+0300⟩⟨U+0302⟩⟨U+0303⟩⟨U+0304⟩",
         0,
         false,
     ),

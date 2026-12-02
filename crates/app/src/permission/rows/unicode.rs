@@ -4,12 +4,12 @@ use std::ops::Range;
 
 use unicode_security::MixedScript as _;
 
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use icu_properties::{
-    CodePointMapData, CodePointSetData, PropertyNamesLong,
-    props::{BidiClass, ExtendedPictographic, GeneralCategory, Script, VariationSelector},
+    CodePointMapData, PropertyNamesLong,
+    props::{BidiClass, GeneralCategory, Script},
 };
-
-pub(super) const JOINER: char = '\u{200d}';
+use unicode_segmentation::UnicodeSegmentation as _;
 
 fn category(character: char) -> GeneralCategory {
     CodePointMapData::<GeneralCategory>::new().get(character)
@@ -41,35 +41,21 @@ pub(super) fn escaped(character: char) -> bool {
         || character == '\u{fffd}'
 }
 
-pub(super) fn variation(character: char) -> bool {
-    CodePointSetData::new::<VariationSelector>().contains(character)
-}
-
-pub(super) fn joined_emoji(cluster: &str) -> bool {
-    let pictographic = CodePointSetData::new::<ExtendedPictographic>();
-    cluster.contains(JOINER)
-        && cluster.split(JOINER).all(|part| {
-            part.chars()
-                .next()
-                .is_some_and(|c| pictographic.contains(c))
-        })
-}
-
 /// An escape may split a grapheme, such as a stray joiner after a letter.
-/// Marks and selectors stay with their base when the grapheme is drawable.
+/// Marks stay with their base when the grapheme is drawable. Variation
+/// selectors, joiners, tags and every other default-ignorable code point
+/// are always markers: shaping would otherwise hide them.
 pub(super) fn literal_prefix(cluster: &str) -> usize {
-    let joined = joined_emoji(cluster);
-    let mut base = false;
-    for (at, character) in cluster.char_indices() {
-        if escaped(character) {
-            if (variation(character) && base) || (character == JOINER && joined) {
-                continue;
-            }
-            return at;
-        }
-        base |= !mark(character) && character != ' ';
-    }
-    cluster.len()
+    cluster
+        .char_indices()
+        .find(|&(_, character)| escaped(character))
+        .map_or(cluster.len(), |(at, _)| at)
+}
+
+/// Whether a cluster is not in normalisation form C: it would draw like a
+/// different composition of the same letters, so it is spelled out.
+pub(super) fn not_composed(cluster: &str) -> bool {
+    !cluster.is_ascii() && !ComposingNormalizerBorrowed::new_nfc().is_normalized(cluster)
 }
 
 #[derive(Default)]
@@ -82,6 +68,8 @@ pub(crate) struct Notes {
     /// Each marked digit, punctuation mark or symbol and the ASCII text it
     /// resembles, in order of first appearance.
     resembles: Vec<(char, String)>,
+    /// Some cluster is not in normalisation form C and is spelled out.
+    uncomposed: bool,
 }
 
 /// How many look-alike digits, punctuation marks and symbols the note names.
@@ -105,21 +93,23 @@ impl Notes {
             if !token.is_ascii() {
                 // Letters of more than one script in one token (Common,
                 // Inherited and digits do not count) mark every letter that
-                // has an ASCII look-alike, as an ASCII letter beside them does.
+                // has an ASCII look-alike, as an ASCII letter beside them does,
+                // and every letter whose base under a diacritic has one.
+                let mixed = !token
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .collect::<String>()
+                    .as_str()
+                    .is_single_script();
                 let ascii_context = token.bytes().any(|byte| byte.is_ascii_alphanumeric())
-                    || !token
-                        .chars()
-                        .filter(|c| c.is_alphabetic())
-                        .collect::<String>()
-                        .as_str()
-                        .is_single_script()
+                    || mixed
                     || token
                         .split(word_boundary)
                         .any(|word| reads_as_ascii(word, &mut confusable));
                 let mut offset = start;
                 for word in token.split_inclusive(word_boundary) {
                     if !word.is_ascii() {
-                        notes.word(offset, word, ascii_context, &mut confusable);
+                        notes.word(offset, word, (ascii_context, mixed), &mut confusable);
                     }
                     offset += word.len();
                 }
@@ -141,7 +131,23 @@ impl Notes {
                 }
             }
         }
-        notes.marked.sort_unstable_by_key(|range| range.start);
+        // A cluster that is not in form C is spelled out as code points
+        // (`rows::Text`); every character of it is marked and the note
+        // names it.
+        for (at, cluster) in text.grapheme_indices(true) {
+            if not_composed(cluster) {
+                notes.uncomposed = true;
+                for (offset, character) in cluster.char_indices() {
+                    notes.add(at + offset..at + offset + character.len_utf8());
+                }
+            }
+        }
+        // One count per marked character, however many rules mark it.
+        notes
+            .marked
+            .sort_unstable_by_key(|range| (range.start, range.end));
+        notes.marked.dedup();
+        notes.marked_count = notes.marked.len();
         notes.marked.dedup_by(|next, previous| {
             let joined = previous.end == next.start;
             if joined {
@@ -156,7 +162,7 @@ impl Notes {
         &mut self,
         base: usize,
         word: &str,
-        ascii_context: bool,
+        (ascii_context, mixed): (bool, bool),
         confusable: &mut std::collections::HashMap<char, bool>,
     ) {
         let bidi = CodePointMapData::<BidiClass>::new();
@@ -181,6 +187,7 @@ impl Notes {
                 || *confusable
                     .entry(character)
                     .or_insert_with(|| ascii_skeleton(character))
+                || (mixed && base_look_alike(character))
             {
                 self.add(base + at..base + at + character.len_utf8());
                 let script = scripts.get(character);
@@ -191,9 +198,8 @@ impl Notes {
         }
     }
 
-    /// Ranges are sorted and joined once all of them are known.
+    /// Ranges are sorted, counted and joined once all of them are known.
     fn add(&mut self, range: Range<usize>) {
-        self.marked_count += 1;
         self.marked.push(range);
     }
 
@@ -222,6 +228,10 @@ impl Notes {
                 )
             }))
             .chain((rest > 0).then(|| format!("{rest} more look-alike symbols")))
+            .chain(
+                self.uncomposed
+                    .then(|| "letters not in composed form, shown as code points".to_owned()),
+            )
     }
 
     /// Whether a one-line preview must send the reader to the full review.
@@ -256,6 +266,18 @@ fn reads_as_ascii(word: &str, confusable: &mut std::collections::HashMap<char, b
     let mut letters = word.chars().filter(|c| c.is_alphabetic()).peekable();
     letters.peek().is_some()
         && letters.all(|c| *confusable.entry(c).or_insert_with(|| ascii_skeleton(c)))
+}
+
+/// A letter whose base, under its diacritics, is a non-ASCII look-alike of
+/// an ASCII letter: Cyrillic `ӧ` over `о`. A Latin `ö` has an ASCII base.
+fn base_look_alike(character: char) -> bool {
+    let mut bytes = [0; 4];
+    let decomposed =
+        DecomposingNormalizerBorrowed::new_nfd().normalize(character.encode_utf8(&mut bytes));
+    decomposed
+        .chars()
+        .next()
+        .is_some_and(|base| base != character && !base.is_ascii() && ascii_skeleton(base))
 }
 
 fn ascii_skeleton(character: char) -> bool {

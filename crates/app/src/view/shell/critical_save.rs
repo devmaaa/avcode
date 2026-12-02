@@ -18,6 +18,9 @@ pub(crate) enum State {
     Saving,
     Saved,
     NotSaved(String),
+    /// Still not written when the platform ended avcode last time; the
+    /// value now in use is the earlier one. Told once, in Settings.
+    LostAtExit,
 }
 
 pub(in crate::view) struct CriticalSave {
@@ -37,9 +40,16 @@ impl WorkspaceView {
         }
     }
 
-    /// Retry: writes the unsaved critical change again.
+    /// Retry: writes the unsaved critical change again. A value already on
+    /// disk (a later save wrote the whole file) is reported saved.
     pub(crate) fn retry_critical_save(&mut self, cx: &mut Context<Self>) {
         let Some(what) = self.shell.preferences.unsaved_critical() else {
+            if let Some(save) = &mut self.shell.critical
+                && matches!(save.state, State::NotSaved(_))
+            {
+                save.state = State::Saved;
+                cx.notify();
+            }
             return;
         };
         self.shell.preferences.retry_critical();
@@ -80,6 +90,37 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Settings opens: a critical change recorded at the last shutdown as
+    /// still unsaved is told once, unless the file holds it after all.
+    pub(in crate::view) fn tell_settings_left_at_exit(&mut self) {
+        let current = self.shell.preferences.value.encode();
+        for (key, what, intended) in self.conversation.drafts.settings_left_at_exit() {
+            self.conversation.drafts.forget_row(&key);
+            if intended == current {
+                continue;
+            }
+            if let Some(what) = crate::preferences::critical_name(&what) {
+                self.shell.critical = Some(CriticalSave {
+                    what,
+                    state: State::LostAtExit,
+                    _answer: None,
+                });
+            }
+        }
+    }
+
+    /// Where the save stands, following the file: "not saved" turns to
+    /// saved once any later write has put the value on disk.
+    pub(in crate::view) fn critical_state(&self) -> Option<State> {
+        let save = self.shell.critical.as_ref()?;
+        Some(match &save.state {
+            State::NotSaved(_) if self.shell.preferences.unsaved_critical().is_none() => {
+                State::Saved
+            }
+            state => state.clone(),
+        })
+    }
+
     /// The save's line: in Settings always, elsewhere while it is saving
     /// or not saved.
     pub(in crate::view) fn critical_save_line(
@@ -89,7 +130,7 @@ impl WorkspaceView {
     ) -> Option<AnyElement> {
         let save = self.shell.critical.as_ref()?;
         let palette = Palette::of(cx);
-        let (text, tone, retry) = match &save.state {
+        let (text, tone, retry) = match &self.critical_state()? {
             State::Saving => (
                 format!("Saving {}…", save.what),
                 StateKind::Attention,
@@ -99,6 +140,15 @@ impl WorkspaceView {
                 (format!("Saved {}.", save.what), StateKind::Success, false)
             }
             State::Saved => return None,
+            State::LostAtExit if in_settings => (
+                format!(
+                    "Your last change to {} wasn’t saved before avcode closed. The setting below is the one in use; choose it again if it isn’t what you want.",
+                    save.what
+                ),
+                StateKind::Attention,
+                false,
+            ),
+            State::LostAtExit => return None,
             State::NotSaved(reason) => (
                 format!("Not saved: {}. {reason}.", save.what),
                 StateKind::Failure,

@@ -72,6 +72,7 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
         shell::writer_waits::check()?;
         shell::outcomes::check()?;
         shell::recovery_checks::check()?;
+        shell::setting_checks::check()?;
         shell::verify_edges()?;
         shell::sidebar_controls()?;
         return shell::keyboard();

@@ -79,6 +79,21 @@ fn target(markdown: &mut String, target: &PermissionTarget) {
         PermissionTarget::Diff { .. } => {
             markdown.push_str("Change: the edit copied with its tool call.\n\n");
         }
+        PermissionTarget::Review {
+            description,
+            scope,
+            target: inner,
+        } => {
+            if let Some(tool) = description.tool() {
+                exact::line(markdown, "Tool: ", tool);
+            }
+            if let Some(scope) = scope {
+                let _ = writeln!(markdown, "{scope}\n");
+            }
+            if let Some(inner) = inner {
+                self::target(markdown, inner);
+            }
+        }
         PermissionTarget::Unknown => {
             markdown.push_str("Target: of a kind avcode does not know; not included.\n\n");
         }

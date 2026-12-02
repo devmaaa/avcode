@@ -17,7 +17,9 @@ use super::{Fixture, Result};
 mod assignment;
 mod history;
 mod input;
+mod pictures;
 mod reads;
+mod refusals;
 mod unicode;
 mod values;
 mod versions;
@@ -40,9 +42,11 @@ pub(super) const SCENES: &[&str] = &[
 ];
 
 pub(super) fn check() -> Result<()> {
+    pictures::check()?;
     unicode::check()?;
     values::check()?;
     reads::check()?;
+    refusals::check()?;
     held_key()?;
     double_click()?;
     attention_order()?;

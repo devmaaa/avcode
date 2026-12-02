@@ -98,12 +98,22 @@ impl WorkspaceView {
 
     /// Where the newest change that decides what runs stands.
     pub(crate) fn snapshot_critical_save(&self) -> Option<crate::view::CriticalState> {
-        self.shell.critical.as_ref().map(|save| save.state.clone())
+        self.critical_state()
     }
 
     /// The change that decides what runs not yet saved, named.
     pub(crate) fn snapshot_unsaved_setting(&self) -> Option<&'static str> {
         self.shell.preferences.unsaved_critical()
+    }
+
+    pub(crate) fn snapshot_close_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_settings_modal(cx);
+    }
+
+    /// Clears the critical save's line, as a new session would start.
+    pub(crate) fn snapshot_clear_critical(&mut self, cx: &mut Context<Self>) {
+        self.shell.critical = None;
+        cx.notify();
     }
 
     pub(crate) fn snapshot_open_settings(&mut self, cx: &mut Context<Self>) {
@@ -112,9 +122,7 @@ impl WorkspaceView {
 
     /// The platform's own termination path, as at logout.
     pub(crate) fn snapshot_shutdown_drafts(&mut self) {
-        self.conversation
-            .drafts
-            .save_at_shutdown(crate::view::draft_saves::WRITER_BOUND);
+        self.save_at_shutdown();
     }
 
     pub(crate) fn snapshot_deleting(&self, thread: &ThreadId) -> bool {

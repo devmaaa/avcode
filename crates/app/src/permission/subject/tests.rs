@@ -36,6 +36,23 @@ fn waiting_with_grant(
     native: bool,
     grant: Option<&str>,
 ) -> Thread {
+    let target = Some(PermissionTarget::Review {
+        description: PermissionDescription::Described {
+            tool: "Prepared tool".into(),
+        },
+        scope: None,
+        target: target.map(Box::new),
+    });
+    waiting_with_contract(call, extra, target, native, grant)
+}
+
+pub(super) fn waiting_with_contract(
+    call: ToolCall,
+    extra: Vec<ThreadEvent>,
+    target: Option<PermissionTarget>,
+    native: bool,
+    grant: Option<&str>,
+) -> Thread {
     let mut thread = Thread::new(ThreadId::new(ID));
     apply(
         &mut thread,
@@ -73,52 +90,6 @@ fn waiting_with_grant(
 
 pub(super) fn facts(thread: &Thread, loaded: Option<&FullInput>) -> Review {
     review(thread, &PermissionId::new(ID), History::Current, loaded).unwrap()
-}
-
-#[test]
-fn required_input_is_checked_against_what_the_review_can_show() {
-    use ToolKind::{Edit, Execute, Fetch, Other, Read};
-    let host = || {
-        Some(PermissionTarget::NetworkHost {
-            host: "example.test".into(),
-        })
-    };
-    let path = || {
-        Some(PermissionTarget::Path {
-            path: "notes.txt".into(),
-        })
-    };
-    let now = Instant::now();
-    for (kind, target, raw, blocked) in [
-        (Execute, None, None, true),
-        (Execute, host(), None, true),
-        (
-            Execute,
-            host(),
-            Some(r#"{"command":"curl example.test"}"#),
-            false,
-        ),
-        (Execute, host(), Some("{}"), true),
-        (Read, None, None, true),
-        (Read, path(), None, false),
-        (Edit, path(), None, true),
-        (Other, None, None, true),
-        (Other, None, Some(r#"{"query":"test"}"#), false),
-        (Fetch, host(), None, false),
-    ] {
-        let mut call = ToolCall::new(ToolCallId::new(ID), "Tool", kind);
-        call.raw_input = raw.map(str::to_owned);
-        let thread = waiting(call, Vec::new(), target.clone(), false);
-        let review = facts(&thread, None);
-        assert_eq!(
-            review.blocked(
-                review.present(None, Presentation::new(true, true), now),
-                now + SETTLING_TIME
-            ),
-            blocked.then_some(Blocked::CallUndescribed),
-            "{kind:?} {target:?} {raw:?}"
-        );
-    }
 }
 
 #[test]
@@ -366,7 +337,13 @@ fn a_thread_grant_names_its_key_and_counts_only_other_matching_waiting_requests(
                 }],
                 grant: Some(grant.into()),
                 subagent: None,
-                target: None,
+                target: Some(PermissionTarget::Review {
+                    description: PermissionDescription::Described {
+                        tool: "Prepared tool".into(),
+                    },
+                    scope: None,
+                    target: None,
+                }),
             },
         );
     }

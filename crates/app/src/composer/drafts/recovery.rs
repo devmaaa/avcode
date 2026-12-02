@@ -52,6 +52,11 @@ pub(super) fn keep_unsaved(
         if text.is_empty() {
             continue;
         }
+        // A setting left unsaved keeps its own row, told once in Settings.
+        if key.starts_with(super::unsaved::SETTING) {
+            writes.insert(key.clone(), text.clone().into());
+            continue;
+        }
         // A recovery row keeps its own source.
         let source = recovery_source(key).unwrap_or(key);
         serial = serial
@@ -73,6 +78,7 @@ fn recovery_source(key: &str) -> Option<&str> {
 fn orphan(key: &str, exists: &impl Fn(&avcode_events::ThreadId) -> bool) -> bool {
     if key.starts_with(PREFIX)
         || key.starts_with(super::unsaved::IMPORTED)
+        || key.starts_with(super::unsaved::SETTING)
         || key == legacy::FIRST_MESSAGE
         || first::Place::split(key).is_some()
     {

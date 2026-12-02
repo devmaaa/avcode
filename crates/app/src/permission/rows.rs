@@ -16,6 +16,8 @@ use unicode_width::UnicodeWidthStr as _;
 /// The longest escape is ⟨U+10FFFF⟩.
 pub(crate) const MAX_CELLS: usize = 10;
 const LINE_BREAK: &str = "⟨LF⟩";
+/// How an empty value is spelled, so it never draws like a blank one.
+const EMPTY: &str = "⟨empty⟩";
 const LINE_BREAK_CELLS: usize = 4;
 // A single grapheme can have arbitrarily many overlaid marks. Expose the
 // scalars if the cluster would make a terminal-style line unreadable.
@@ -71,12 +73,24 @@ pub(crate) struct Text(Option<Vec<Unit>>);
 
 impl Text {
     pub(crate) fn new(source: &str) -> Self {
-        if source.is_ascii() && !source.bytes().any(|b| (b < b' ' && b != b'\n') || b == 127) {
+        // Leading and trailing white space is named, so a value padded with
+        // spaces never draws like one without. Line breaks have markers.
+        let lead = source.len() - source.trim_start_matches(char::is_whitespace).len();
+        let trail = source.trim_end_matches(char::is_whitespace).len();
+        if source.is_ascii()
+            && !source.bytes().any(|b| (b < b' ' && b != b'\n') || b == 127)
+            && !source[..lead].contains(' ')
+            && !source[trail..].contains(' ')
+        {
             return Self(None);
         }
         let mut units = Vec::new();
         for (at, cluster) in source.grapheme_indices(true) {
-            push_cluster(&mut units, at, cluster);
+            if (at < lead || at >= trail) && !cluster.contains('\n') {
+                push_escapes(&mut units, at, cluster);
+            } else {
+                push_cluster(&mut units, at, cluster);
+            }
         }
         Self(Some(units))
     }
@@ -203,7 +217,9 @@ fn at(source: &str, start: usize, unit: Unit) -> Piece<'_> {
 }
 
 fn push_cluster(units: &mut Vec<Unit>, mut start: usize, mut cluster: &str) {
-    if cluster.len() > MAX_CLUSTER_BYTES {
+    // A cluster not in form C would draw like another composition of the
+    // same letters: spell it out (`Notes` marks and names it).
+    if cluster.len() > MAX_CLUSTER_BYTES || unicode::not_composed(cluster) {
         push_escapes(units, start, cluster);
         return;
     }
@@ -342,6 +358,13 @@ pub(crate) struct Spelled {
 /// The review's spelling of a whole value on one line (line breaks become
 /// `⟨LF⟩`), with its marked and marker ranges.
 pub(crate) fn spelled(source: &str, notes: &Notes) -> Spelled {
+    if source.is_empty() {
+        return Spelled {
+            text: EMPTY.to_owned(),
+            marks: Vec::new(),
+            markers: std::iter::once(0..EMPTY.len()).collect(),
+        };
+    }
     let text = Text::new(source);
     let Some(units) = &text.0 else {
         let mut markers = Vec::new();

@@ -104,7 +104,7 @@ fn review_zones(fixture: &mut Fixture) -> Result<Vec<Option<Bounds<Pixels>>>> {
     })
 }
 
-pub(super) fn attention_refuses_only_after_choices_settle() -> Result<()> {
+pub(super) fn attention_refuses_while_moved_choices_settle() -> Result<()> {
     let mut fixture = Fixture::with_config(
         super::review_scroll::configured(),
         size(px(1080.), px(760.)),
@@ -165,13 +165,8 @@ pub(super) fn attention_refuses_only_after_choices_settle() -> Result<()> {
         .ok_or("the resize did not move a visible refusal")?;
     let (id, button) = &requests[moved];
     fixture.click(button.clone())?;
-    if fixture.read(|view| view.snapshot_permission_sent(id)) {
-        return Err("Needs you refused immediately after a choice moved".into());
-    }
-    fixture.permission_ready()?;
-    fixture.click(button.clone())?;
     if !fixture.read(|view| view.snapshot_permission_sent(id)) {
-        return Err("Needs you could not refuse after the moved choice settled".into());
+        return Err("Needs you could not refuse while the moved choice was settling".into());
     }
     Ok(())
 }

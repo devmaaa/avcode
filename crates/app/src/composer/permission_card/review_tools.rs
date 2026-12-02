@@ -27,7 +27,12 @@ pub(super) fn controls(
     let scroll = scroll.clone();
     // Copy takes the reviewed text's original bytes. Values drawn on their
     // own lines (a model, a folder, a grant) are not in it: say so.
-    let (label, spoken) = if details.value_lines().next().is_some() {
+    let (label, spoken) = if details.identity.is_some() {
+        (
+            "Copy input",
+            "Copy the permission input. Separate tool, model, folder and grant lines are outside the copied input.",
+        )
+    } else if details.value_lines().next().is_some() {
         (
             "Copy input",
             "Copy the permission input; the model, folder and grant lines are not included",

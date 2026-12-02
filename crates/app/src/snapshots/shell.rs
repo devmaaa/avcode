@@ -21,6 +21,7 @@ pub(super) mod outcomes;
 pub(super) mod recovery_checks;
 mod regressions;
 mod scroll;
+pub(super) mod setting_checks;
 mod sidebar_controls;
 pub(super) mod writer_waits;
 

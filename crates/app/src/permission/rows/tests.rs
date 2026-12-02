@@ -55,7 +55,8 @@ fn row_ranges_reconstruct_every_original_byte() {
 
 #[test]
 fn clusters_keep_their_base_and_source_width() {
-    let source = "a\u{301} 한 資 👩🏽‍💻 α Ж";
+    // `q́` has no precomposed form, so it is in form C and drawn whole.
+    let source = "q\u{301} 한 資 👩🏽 α Ж";
     let text = Text::new(source);
     let rows = text.wrap(source, 40);
     let pieces: Vec<_> = text
@@ -63,10 +64,10 @@ fn clusters_keep_their_base_and_source_width() {
         .map(|piece| (piece.text, piece.cells))
         .collect();
     for expected in [
-        ("a\u{301}", 1),
+        ("q\u{301}", 1),
         ("한", 2),
         ("資", 2),
-        ("👩🏽‍💻", 2),
+        ("👩🏽", 2),
         ("α", 1),
         ("Ж", 1),
     ] {
@@ -77,7 +78,9 @@ fn clusters_keep_their_base_and_source_width() {
 
 #[test]
 fn an_unreadable_stack_of_marks_is_drawn_as_code_points() {
-    let source = "a\u{301}\u{316}\u{300} e\u{301}";
+    // In form C: `a` takes no precomposed letter with U+030B, which blocks
+    // the marks after it, and `q́` has none.
+    let source = "a\u{316}\u{30b}\u{301} q\u{301}";
     let text = Text::new(source);
     // The face decides; here it refuses every stack of marks.
     let fallback = text
@@ -87,7 +90,7 @@ fn an_unreadable_stack_of_marks_is_drawn_as_code_points() {
         .unwrap();
     assert_eq!(
         fallback.display(source),
-        "⟨U+0061⟩⟨U+0301⟩⟨U+0316⟩⟨U+0300⟩ e\u{301}"
+        "⟨U+0061⟩⟨U+0316⟩⟨U+030B⟩⟨U+0301⟩ q\u{301}"
     );
     let rows = fallback.wrap(source, MAX_CELLS);
     let recovered: String = rows.iter().map(|row| &source[row.source.clone()]).collect();
@@ -107,7 +110,51 @@ fn invisibles_and_absent_glyphs_have_explicit_code_points() {
         "⟨U+0416⟩x⟨TAB⟩⟨U+202E⟩⟨U+2066⟩⟨U+00AD⟩⟨U+2060⟩⟨U+FEFF⟩⟨U+E0061⟩⟨U+0378⟩⟨U+E000⟩⟨U+FDD0⟩⟨U+FFFD⟩⟨U+2028⟩⟨U+2029⟩⟨U+00A0⟩ y⟨U+200D⟩x"
     );
     assert_eq!(Text::new("\u{fe0f}").display("\u{fe0f}"), "⟨U+FE0F⟩");
-    assert_eq!(Text::new("✌️").display("✌️"), "✌️");
+    // Every default-ignorable code point is a marker, even in an emoji.
+    assert_eq!(Text::new("✌️").display("✌️"), "✌⟨U+FE0F⟩");
+    assert_eq!(Text::new("👩🏽‍💻").display("👩🏽‍💻"), "👩🏽⟨U+200D⟩💻");
+}
+
+#[test]
+fn what_shaping_hides_is_spelled_out() {
+    for (source, drawn) in [
+        // Precomposed against decomposed: only form C draws as letters.
+        ("r\u{e9}sum\u{e9}", "r\u{e9}sum\u{e9}"),
+        (
+            "re\u{301}sume\u{301}",
+            "r⟨U+0065⟩⟨U+0301⟩sum⟨U+0065⟩⟨U+0301⟩",
+        ),
+        ("\u{212b}", "⟨U+212B⟩"),
+        // Ignorables are markers, even a variation selector after a letter.
+        ("one\u{fe0e} place", "one⟨U+FE0E⟩ place"),
+        // Leading and trailing white space is named; inner spaces stay.
+        (" one place\u{3000}", "⟨U+0020⟩one place⟨U+3000⟩"),
+        ("\t \n", "⟨TAB⟩⟨U+0020⟩⟨LF⟩"),
+    ] {
+        assert_eq!(
+            Text::new(source).display(source),
+            drawn.replace("⟨LF⟩", "⟨LF⟩\n"),
+            "{source:?}"
+        );
+    }
+    let notes = Notes::new("re\u{301}sume\u{301}");
+    assert_eq!(notes.marked_count, 4);
+    assert_eq!(
+        notes.kinds().collect::<Vec<_>>(),
+        ["letters not in composed form, shown as code points"]
+    );
+    assert_eq!(Notes::new("r\u{e9}sum\u{e9}").marked_count, 0);
+}
+
+#[test]
+fn a_look_alike_under_a_diacritic_is_marked_beside_another_script() {
+    // The checker's pair: Cyrillic `ӧ` (over `о`) against Latin `ö`.
+    assert_eq!(marked("\u{65b0}\u{4e7}"), ("\u{4e7}".to_owned(), 1));
+    assert_eq!(marked("\u{65b0}\u{f6}"), (String::new(), 0));
+    // A single-script word keeps the whole-word rule: Russian `её` and
+    // Greek `όχι` are not marked for their accents.
+    assert_eq!(marked("её").1, 0);
+    assert_eq!(marked("όχι").1, 0);
 }
 
 #[test]

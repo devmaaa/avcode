@@ -85,7 +85,7 @@ pub(super) fn check() -> Result<()> {
         third_pass::check,
         second_pass::find_reveals_the_line_above_the_dock,
         second_pass::long_assignment_settles,
-        second_pass::attention_refuses_only_after_choices_settle,
+        second_pass::attention_refuses_while_moved_choices_settle,
         second_pass::reading_survives_resize_draft_and_pager,
         second_pass::draft_paints_inside_its_editor,
         second_pass::the_revealed_well_stays_above_the_dock,
@@ -184,8 +184,12 @@ pub(super) fn add_request(
         vec![
             ThreadEvent::ToolCall(call),
             ThreadEvent::PermissionRequest {
-                target: Some(PermissionTarget::CommandLine {
-                    command: command.into(),
+                target: Some(PermissionTarget::Review {
+                    description: avcode_events::PermissionDescription::Prepared,
+                    scope: None,
+                    target: Some(Box::new(PermissionTarget::CommandLine {
+                        command: command.into(),
+                    })),
                 }),
                 id: id.clone(),
                 tool_call: tool,

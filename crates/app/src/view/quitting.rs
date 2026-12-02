@@ -21,13 +21,14 @@ use gpui_kit::*;
 use super::WorkspaceView;
 use super::draft_saves::{Saved, WRITER_BOUND, Within};
 
-/// Why a quit asks the person.
+/// What a quit asks about: what is actually unsaved, drafts, a named
+/// setting, or both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reason {
-    /// The drafts: not saved, or not yet.
-    Drafts(Saved),
-    /// A change that decides what runs is not saved, named.
-    Preference(&'static str),
+struct Reason {
+    /// The drafts: not saved, or not yet; none when they are saved.
+    drafts: Option<Saved>,
+    /// A change that decides what runs, not saved, named.
+    setting: Option<&'static str>,
 }
 
 impl WorkspaceView {
@@ -36,8 +37,9 @@ impl WorkspaceView {
             return;
         }
         if self.quit_wait.is_some() {
-            // Asked again while the quit waits: say why it waits.
-            self.quit_choice(Reason::Drafts(Saved::NotYet), window, cx);
+            // Asked again while the quit waits: say what it waits for.
+            let drafts = self.conversation.drafts.dirty().then_some(Saved::NotYet);
+            self.quit_choice(drafts, window, cx);
             return;
         }
         let answer = window.prompt(
@@ -74,7 +76,7 @@ impl WorkspaceView {
         }
         let drafts = &self.conversation.drafts;
         if !retry && drafts.unreadable() && drafts.dirty() {
-            self.quit_choice(Reason::Drafts(Saved::Failed), window, cx);
+            self.quit_choice(Some(Saved::Failed), window, cx);
             return;
         }
         let revision = drafts.revision();
@@ -85,7 +87,7 @@ impl WorkspaceView {
                 return;
             }
             match after_flush(saved, revision, view.conversation.drafts.revision()) {
-                AfterFlush::Choose(saved) => view.quit_choice(Reason::Drafts(saved), window, cx),
+                AfterFlush::Choose(saved) => view.quit_choice(Some(saved), window, cx),
                 AfterFlush::Quit => view.wait_for_preferences(wait, revision, window, cx),
                 AfterFlush::CheckNewerDraft => view.save_then_quit(retry, window, cx),
             }
@@ -146,15 +148,47 @@ impl WorkspaceView {
             self.save_then_quit(false, window, cx);
             return;
         }
-        if let Some(what) = self.shell.preferences.unsaved_critical() {
-            self.quit_choice(Reason::Preference(what), window, cx);
+        if self.shell.preferences.unsaved_critical().is_some() {
+            self.quit_choice(None, window, cx);
             return;
         }
         self.quit_wait = None;
         cx.quit();
     }
 
-    fn quit_choice(&mut self, reason: Reason, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks the person, naming what is unsaved: `drafts` as the drafts'
+    /// phase found them, and any setting still not written.
+    /// The platform's own termination, which avcode cannot refuse: the
+    /// drafts and a critical setting still saving get the same bounded
+    /// wait, in parallel. The setting's intent is recorded at once in a
+    /// recovery file beside the drafts, removed if the setting is written
+    /// in time; otherwise the next start says so once in Settings.
+    pub(super) fn save_at_shutdown(&mut self) {
+        let deadline = std::time::Instant::now() + WRITER_BOUND;
+        let preferences = &self.shell.preferences;
+        let pending = preferences
+            .unsaved_critical()
+            .map(|what| (what, preferences.ask_flush()));
+        let intent = pending.as_ref().map(|(what, _)| {
+            let key = format!("{}{what}", crate::composer::drafts::SETTING_ROW);
+            (key, preferences.value.encode())
+        });
+        let files = self.conversation.drafts.save_at_shutdown(deadline, intent);
+        if let Some((_, answer)) = pending {
+            let _ = answer.and_then(|answer| answer.wait_until(deadline));
+            if self.shell.preferences.unsaved_critical().is_none() {
+                crate::composer::drafts::DraftFile::remove_recovery_files(&files);
+            } else {
+                log::warn!("A setting was not written before shutdown; the next start says so");
+            }
+        }
+    }
+
+    fn quit_choice(&mut self, drafts: Option<Saved>, window: &mut Window, cx: &mut Context<Self>) {
+        let reason = Reason {
+            drafts,
+            setting: self.shell.preferences.unsaved_critical(),
+        };
         // A waiting quit ends here: the person decides what happens next,
         // and every callback of the waits it had finds it gone.
         self.quit_wait = None;
@@ -199,20 +233,38 @@ const QUIT_DRAFT_WARNING: &str = "If you quit without saving, you’ll lose any 
 const QUIT_DRAFT_WAITING: &str = "The disk hasn’t answered yet. Your text is kept in avcode while it stays open. If you quit without saving, you’ll lose any unsaved draft edits.";
 
 fn quit_words(reason: Reason) -> (String, String) {
-    match reason {
-        Reason::Drafts(Saved::NotYet) => (
+    let setting = |what: &str| {
+        format!(
+            "Your change to {what} hasn’t been saved. If you quit without saving, avcode may start with the earlier choice."
+        )
+    };
+    match (reason.drafts, reason.setting) {
+        (Some(Saved::NotYet), None) => (
             "Your drafts aren’t saved yet".into(),
             QUIT_DRAFT_WAITING.into(),
         ),
-        Reason::Drafts(Saved::Yes | Saved::Failed) => (
+        (Some(Saved::Yes | Saved::Failed), None) => (
             "Couldn’t save your drafts".into(),
             QUIT_DRAFT_WARNING.into(),
         ),
-        Reason::Preference(what) => (
+        (None, Some(what)) => (
             "A setting isn’t saved yet".into(),
-            format!(
-                "Your change to {what} hasn’t been saved. If you quit without saving, avcode may start with the earlier choice. Keep avcode open, or retry."
-            ),
+            format!("{} Keep avcode open, or retry.", setting(what)),
+        ),
+        (Some(drafts), Some(what)) => {
+            let first = match drafts {
+                Saved::NotYet => QUIT_DRAFT_WAITING,
+                Saved::Yes | Saved::Failed => QUIT_DRAFT_WARNING,
+            };
+            (
+                "Your drafts and a setting aren’t saved".into(),
+                format!("{first} {}", setting(what)),
+            )
+        }
+        (None, None) => (
+            "avcode is still saving".into(),
+            "Your drafts are saved; avcode is finishing writing its settings. Keep avcode open a moment, or retry."
+                .into(),
         ),
     }
 }
@@ -298,7 +350,26 @@ mod tests {
         );
         assert!(QUIT_DRAFT_WARNING.contains("lose any unsaved draft edits"));
         assert!(QUIT_DRAFT_WAITING.contains("kept in avcode"));
-        let (title, detail) = quit_words(Reason::Preference("an installation pin"));
+        let setting = Some("an installation pin");
+        let (title, detail) = quit_words(Reason {
+            drafts: None,
+            setting,
+        });
         assert!(title.contains("setting") && detail.contains("an installation pin"));
+        assert!(
+            !detail.contains("draft"),
+            "a setting alone does not mention drafts"
+        );
+        let (title, detail) = quit_words(Reason {
+            drafts: Some(Saved::NotYet),
+            setting,
+        });
+        assert!(title.contains("drafts and a setting"));
+        assert!(detail.contains("draft edits") && detail.contains("an installation pin"));
+        let (_, detail) = quit_words(Reason {
+            drafts: Some(Saved::NotYet),
+            setting: None,
+        });
+        assert!(!detail.contains("change to"));
     }
 }

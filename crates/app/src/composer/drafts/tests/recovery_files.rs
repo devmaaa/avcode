@@ -163,3 +163,55 @@ fn quitting_without_saving_writes_nothing_queued() -> io::Result<()> {
     assert_eq!(saved, 0);
     Ok(())
 }
+
+#[test]
+fn a_write_cut_short_before_its_link_is_still_found() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    drop(open(&path)?);
+    // Whole: written and synced, the link never made.
+    let whole = directory.path().join("drafts.unsaved-1-1-0.writing");
+    fs::write(
+        &whole,
+        br#"{"thread":"complete text written before the deadline"}"#,
+    )?;
+    // Partial: the write itself was cut.
+    let partial = directory.path().join("drafts.unsaved-2-1-0.writing");
+    let bytes = br#"{"thread":"cut in the mid"#;
+    fs::write(&partial, bytes)?;
+    let drafts = open(&path)?;
+    assert_eq!(
+        offered(&drafts),
+        ["complete text written before the deadline"]
+    );
+    assert!(!whole.exists(), "imported and removed");
+    let kept = directory
+        .path()
+        .join("drafts.unsaved-2-1-0.writing.damaged");
+    assert_eq!(fs::read(&kept)?, bytes, "the partial file is untouched");
+    assert_eq!(drafts.damaged_recovery(), [kept]);
+    drop(drafts);
+    // Read exactly once: put back, it is not offered again.
+    fs::write(
+        &whole,
+        br#"{"thread":"complete text written before the deadline"}"#,
+    )?;
+    let drafts = open(&path)?;
+    assert_eq!(offered(&drafts).len(), 1);
+    assert!(!whole.exists());
+    Ok(())
+}
+
+#[test]
+fn a_staging_copy_beside_its_linked_file_is_read_once() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    drop(open(&path)?);
+    let text = br#"{"thread":"linked, staging removal cut"}"#;
+    fs::write(directory.path().join("drafts.unsaved-3-1-0"), text)?;
+    fs::write(directory.path().join("drafts.unsaved-3-1-0.writing"), text)?;
+    let drafts = open(&path)?;
+    assert_eq!(offered(&drafts), ["linked, staging removal cut"]);
+    assert!(unsaved::files(&path).is_empty());
+    Ok(())
+}

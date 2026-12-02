@@ -13,7 +13,9 @@
 //! source and are never matched to a live thread, so a file from another
 //! store is still offered as the person's text. A file that cannot be read
 //! or is over the size limit is kept untouched under a name ending in
-//! `.damaged`, and the window says where it is.
+//! `.damaged`, and the window says where it is. A file whose write was cut
+//! short before it was put in place (still named `….writing`) is read the
+//! same way: imported once when whole, kept and named when partial.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,8 +33,14 @@ use super::{Drafts, apply_changes, database, recovery, writer::Changes};
 /// 1 MiB, so drafts beyond it go to further files.
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const DAMAGED: &str = ".damaged";
+/// The name a recovery file is written under until it is synced.
+const STAGING: &str = ".writing";
 /// The draft row recording that a recovery file was imported.
 pub(super) const IMPORTED: &str = "\0imported:";
+/// A recovery row recording a change that decides what runs, still not
+/// written when the platform ended avcode: the setting's name after the
+/// prefix, the intended preferences file as its text.
+pub(crate) const SETTING: &str = "\0setting:";
 
 /// Starts writing `rows` to new recovery files beside `store` on their own
 /// thread. The answer lists the files written, once each is synced and in
@@ -98,7 +106,7 @@ fn write_new(store: &Path, index: usize, text: &str) -> io::Result<PathBuf> {
         .map_or(0, |time| time.as_nanos());
     let name = format!("{}-{nonce}-{}-{index}", prefix(store), std::process::id());
     let file = store.with_file_name(&name);
-    let staging = store.with_file_name(format!("{name}.writing"));
+    let staging = store.with_file_name(format!("{name}{STAGING}"));
     let mut opened = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -135,7 +143,15 @@ fn listed(store: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) || name.ends_with(".writing") {
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        // A write cut short before its link: read like any recovery file,
+        // unless the link was made and only its removal was cut short.
+        if let Some(linked) = name.strip_suffix(STAGING)
+            && folder.join(linked).exists()
+        {
+            let _ = fs::remove_file(entry.path());
             continue;
         }
         if name.ends_with(DAMAGED) {
@@ -163,9 +179,11 @@ pub(super) fn import(store: &Path, connection: &mut Connection, drafts: &mut Dra
     let (waiting, mut damaged) = listed(store);
     let mut imported = Imported::default();
     for file in waiting {
-        let id = file
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        // One id for a file and its unlinked staging copy: read once.
+        let id = file.file_name().map_or_else(String::new, |name| {
+            let name = name.to_string_lossy();
+            name.strip_suffix(STAGING).unwrap_or(&name).to_owned()
+        });
         let record = format!("{IMPORTED}{id}");
         if drafts.contains_key(&record) {
             // Imported before; only its removal failed.

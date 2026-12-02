@@ -183,6 +183,8 @@ mod grant;
 mod review;
 pub(crate) mod rows;
 pub(crate) mod scroll;
+#[cfg(test)]
+mod seen_tests;
 pub(crate) mod selection;
 pub(crate) mod subject;
 pub(crate) mod value;

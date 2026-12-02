@@ -70,7 +70,8 @@ pub(super) const TYPOGRAPHY: &[(char, bool)] = &[
     ('\u{2014}', false), // — em dash
     ('\u{2026}', true),  // …
     ('\u{00b7}', false), // ·
-    ('\u{0387}', false), // · Greek ano teleia
+    // Greek ano teleia: form C turns it into U+00B7, so it is spelled out.
+    ('\u{0387}', true),
     ('\u{037e}', true),  // ; Greek question mark
     ('\u{00a0}', false), // no-break space
     ('\u{202f}', false), // narrow no-break space

@@ -149,8 +149,7 @@ pub(super) fn behind_answers_nothing() -> Result<()> {
     if front(&mut fixture) != Some(Card::Decision(DecisionId::Permission(second.clone()))) {
         return Err("the peek strip did not bring its card to the front".into());
     }
-    fixture.click("permission-strip-behind-deny")?;
-    press(&mut fixture, &["cmd-1", "cmd-3"])?;
+    press(&mut fixture, &["cmd-1"])?;
     if sent(&mut fixture, &second) {
         return Err("a shortcut answered a card that had just come to the front".into());
     }
@@ -388,8 +387,12 @@ fn tall_request(fixture: &mut Fixture, input: &str) -> Result<PermissionId> {
         vec![
             ThreadEvent::ToolCall(call),
             ThreadEvent::PermissionRequest {
-                target: Some(PermissionTarget::CommandLine {
-                    command: "make release".into(),
+                target: Some(PermissionTarget::Review {
+                    description: avcode_events::PermissionDescription::Prepared,
+                    scope: None,
+                    target: Some(Box::new(PermissionTarget::CommandLine {
+                        command: "make release".into(),
+                    })),
                 }),
                 id: id.clone(),
                 tool_call: tool,

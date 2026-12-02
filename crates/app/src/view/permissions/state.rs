@@ -46,17 +46,11 @@ impl Answers {
         }
     }
 
-    pub(super) fn start(
-        &mut self,
-        key: Key,
-        presented: Instant,
-        now: Instant,
-        request: RequestId,
-    ) -> bool {
-        if self.availability(&key, presented, now) != Availability::Ready {
+    pub(super) fn start(&mut self, key: Key, request: RequestId) -> bool {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(key) else {
             return false;
-        }
-        self.0.insert(key, request);
+        };
+        entry.insert(request);
         true
     }
 
@@ -143,8 +137,6 @@ impl ThreadCard {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn key(id: &str) -> Key {
@@ -152,35 +144,18 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_waits_for_the_full_visible_interval() {
-        let shown = Instant::now();
-        let mut answers = Answers::default();
-        assert!(!answers.start(key("first"), shown, shown, RequestId(1)));
-        assert!(answers.start(key("first"), shown, shown + SETTLING_TIME, RequestId(2),));
-    }
-
-    #[test]
-    fn answers_require_the_full_visible_interval_and_the_matching_rejection() {
+    fn a_refusal_can_send_during_settling_but_cannot_send_twice() {
         let first = key("first");
         let second = key("second");
         let shown = Instant::now();
         let ready = shown + SETTLING_TIME;
         let mut answers = Answers::default();
-        for (elapsed, request, sent) in [
-            (Duration::ZERO, RequestId(1), false),
-            (
-                SETTLING_TIME - Duration::from_millis(1),
-                RequestId(1),
-                false,
-            ),
-            (SETTLING_TIME, RequestId(1), true),
-            (SETTLING_TIME, RequestId(2), false),
-        ] {
-            assert_eq!(
-                answers.start(first.clone(), shown, shown + elapsed, request),
-                sent
-            );
-        }
+        assert_eq!(
+            answers.availability(&first, shown, shown),
+            Availability::Settling
+        );
+        assert!(answers.start(first.clone(), RequestId(1)));
+        assert!(!answers.start(first.clone(), RequestId(2)));
         assert_eq!(answers.reject(None, RequestId(2)), None);
         assert_eq!(
             answers.availability(&first, shown, ready),
@@ -194,7 +169,7 @@ mod tests {
             answers.reject(Some(&first.thread), RequestId(1)),
             Some(first.clone())
         );
-        assert!(answers.start(first.clone(), shown, ready, RequestId(3)));
+        assert!(answers.start(first.clone(), RequestId(3)));
         answers.resolve(&first);
         assert_eq!(answers.reject(None, RequestId(3)), None);
     }

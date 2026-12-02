@@ -153,6 +153,13 @@ pub(crate) fn review_in(
                 .map(|requester| detail_line(format!("Requested by {requester}"), cx)),
         )
         .children(details.title.as_ref().map(|title| harness_title(title, cx)))
+        .children(details.identity.as_ref().map(|line| {
+            value_line(line, typography::CAPTION, cx)
+                .id("permission-tool-identity")
+                .test_support()
+                .role(Role::Group)
+                .aria_label(line.text.clone())
+        }))
         .children(
             details
                 .launch

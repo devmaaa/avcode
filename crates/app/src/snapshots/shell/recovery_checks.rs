@@ -23,7 +23,7 @@ use crate::view::WorkspaceView;
 
 /// The hidden command a check starts as a separate process.
 pub(crate) const CHILD: &str = "recovery-check-child";
-const CHILD_EXIT: i32 = 42;
+pub(super) const CHILD_EXIT: i32 = 42;
 
 pub(crate) fn check() -> Result<()> {
     let unique = std::time::SystemTime::now()
@@ -83,6 +83,9 @@ fn exit_after_shutdown(folder: &Path) -> Result<()> {
 /// store's writer held, runs the shutdown callback, and ends at once.
 pub(crate) fn child(mut args: impl Iterator<Item = String>) -> Result<()> {
     let folder = PathBuf::from(args.next().ok_or("missing scratch folder")?);
+    if let Some(case) = args.next() {
+        return super::setting_checks::child(&folder, &case);
+    }
     let (mut fixture, _) = workspace(&folder, false)?;
     let _held = crate::composer::drafts::STALL
         .lock()
@@ -93,7 +96,7 @@ pub(crate) fn child(mut args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// A prompt that a check answers by hand.
-struct Prompt(FocusHandle);
+pub(super) struct Prompt(FocusHandle);
 
 impl gpui_kit::Focusable for Prompt {
     fn focus_handle(&self, _: &gpui_kit::App) -> FocusHandle {
@@ -109,10 +112,10 @@ impl Render for Prompt {
     }
 }
 
-type Prompts = Rc<RefCell<Vec<(String, Entity<Prompt>)>>>;
+pub(super) type Prompts = Rc<RefCell<Vec<(String, Entity<Prompt>)>>>;
 
 /// Every prompt the window shows from here, with its title.
-fn prompts(fixture: &mut Fixture) -> Prompts {
+pub(super) fn prompts(fixture: &mut Fixture) -> Prompts {
     let shown: Prompts = Rc::default();
     let copy = Rc::clone(&shown);
     fixture.cx.update(|cx| {
@@ -126,7 +129,7 @@ fn prompts(fixture: &mut Fixture) -> Prompts {
 }
 
 /// Answers the newest prompt with the button at `choice`.
-fn answer(fixture: &mut Fixture, shown: &Prompts, choice: usize) -> Result<String> {
+pub(super) fn answer(fixture: &mut Fixture, shown: &Prompts, choice: usize) -> Result<String> {
     let (title, view) = shown.borrow_mut().pop().ok_or("no prompt was shown")?;
     fixture
         .cx
@@ -205,12 +208,12 @@ fn refusal_then_lag(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-fn pin(fixture: &mut Fixture, path: &str) -> Result<()> {
+pub(super) fn pin(fixture: &mut Fixture, path: &str) -> Result<()> {
     let change = Change::HarnessPin(Harness::Codex, Some(path.into()));
     fixture.update(|view, _, cx| view.snapshot_change_setting(change, cx))
 }
 
-fn critical(fixture: &mut Fixture) -> Option<crate::view::CriticalState> {
+pub(super) fn critical(fixture: &mut Fixture) -> Option<crate::view::CriticalState> {
     fixture.read(WorkspaceView::snapshot_critical_save)
 }
 

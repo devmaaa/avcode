@@ -79,6 +79,7 @@ impl super::ReviewDetails {
             .iter()
             .flat_map(|launch| std::iter::once(&launch.summary).chain(launch.folder.as_ref()));
         launch
+            .chain(self.identity.as_ref())
             .chain(self.folder.as_ref())
             .chain(self.scope.as_ref())
     }

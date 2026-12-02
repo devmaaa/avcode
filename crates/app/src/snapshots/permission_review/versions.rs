@@ -337,7 +337,11 @@ fn changed_evidence(
         options: pending.options,
         grant: Some("ls".into()),
         subagent: None,
-        target: None,
+        target: Some(avcode_events::PermissionTarget::Review {
+            description: avcode_events::PermissionDescription::Prepared,
+            scope: None,
+            target: None,
+        }),
     };
     EngineEvent::PermissionReview {
         thread: thread.clone(),
