@@ -40,6 +40,7 @@ fn work(id: ThreadId, seq: Seq) -> (Append, oneshot::Receiver<Result<(), LogErro
         Append {
             thread: id,
             entries,
+            checkpoints: Vec::new(),
             live: true,
             end: None,
             ack,

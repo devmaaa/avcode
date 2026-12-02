@@ -1,6 +1,8 @@
 //! Records command text as edits and retains a bounded fallback at settlement.
 
-use avcode_events::{ToolCallContent, ToolCallId, ToolKind};
+use avcode_events::{
+    ThreadEvent, ToolCallContent, ToolCallId, ToolCallUpdate, ToolKind, ToolOutputRetention,
+};
 use serde_json::Value;
 
 use crate::driver::tool_output::ProgressBudget;
@@ -35,6 +37,13 @@ impl Tools {
                 &new,
                 &mut result.events,
             );
+        }
+        if let Some(content) = output.retained()
+            && !new.is_empty()
+        {
+            let mut update = ToolCallUpdate::new(id.clone());
+            update.retention = Some(ToolOutputRetention::Terminal(content));
+            result.events.push(ThreadEvent::ToolCallUpdate(update));
         }
         result
     }

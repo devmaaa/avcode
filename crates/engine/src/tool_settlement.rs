@@ -1,28 +1,53 @@
 //! Records the outcome of tool calls that a harness left open.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use avcode_events::{NativeSubagentItem, StopReason, ThreadEvent, ToolCallUpdate, ToolStatus};
+use avcode_events::{
+    NativeSubagentItem, StopReason, ThreadEvent, ToolCallContent, ToolCallUpdate,
+    ToolOutputRetention, ToolStatus,
+};
+use avcode_storage::TerminalCheckpoint;
+
+use crate::thread_log::retained_output::tool_update;
 
 #[derive(Default)]
-pub(crate) struct OpenTools(HashMap<(Option<String>, String), usize>, usize);
+pub(crate) struct OpenTools(HashMap<(Option<String>, String), OpenTool>, usize);
+
+struct OpenTool {
+    order: usize,
+    terminal: Option<Vec<ToolCallContent>>,
+    edit: Option<Arc<ToolCallUpdate>>,
+}
 
 impl OpenTools {
     pub(crate) fn observe(&mut self, event: &ThreadEvent) {
         match event {
-            ThreadEvent::ToolCall(call) => self.mark(None, &call.id.0, Some(call.status)),
-            ThreadEvent::ToolCallUpdate(update) => self.mark(None, &update.id.0, update.status),
-            ThreadEvent::NativeSubagentEntry { id, item, .. } => match item {
-                NativeSubagentItem::ToolCall(call) => {
-                    self.mark(Some(id), &call.id.0, Some(call.status));
-                }
-                NativeSubagentItem::ToolCallUpdate(update) => {
-                    self.mark(Some(id), &update.id.0, update.status);
-                }
-                _ => {}
-            },
+            ThreadEvent::ToolCall(call) => self.start(None, &call.id.0, call.status),
+            ThreadEvent::NativeSubagentEntry {
+                id,
+                item: NativeSubagentItem::ToolCall(call),
+                ..
+            } => {
+                self.start(Some(id), &call.id.0, call.status);
+            }
             _ => {}
         }
+        if let Some((native, update)) = tool_update(event) {
+            let status = update
+                .status
+                .or_else(|| update.retention.is_some().then_some(ToolStatus::InProgress));
+            self.mark(native, &update.id.0, status);
+            let key = (native.map(str::to_owned), update.id.0.clone());
+            if let Some(tool) = self.0.get_mut(&key) {
+                tool.observe(update);
+            }
+        }
+    }
+
+    fn start(&mut self, native: Option<&str>, id: &str, status: ToolStatus) {
+        self.0.remove(&(native.map(str::to_owned), id.to_owned()));
+        self.mark(native, id, Some(status));
     }
 
     fn mark(&mut self, native: Option<&str>, id: &str, status: Option<ToolStatus>) {
@@ -33,8 +58,23 @@ impl OpenTools {
         if status.is_finished() {
             self.0.remove(&key);
         } else {
-            self.0.entry(key).or_insert(self.1);
+            self.0.entry(key).or_insert(OpenTool {
+                order: self.1,
+                terminal: None,
+                edit: None,
+            });
             self.1 += 1;
+        }
+    }
+
+    pub(crate) fn recover(&mut self, checkpoint: TerminalCheckpoint) {
+        self.mark(
+            checkpoint.native.as_deref(),
+            &checkpoint.tool.0,
+            Some(ToolStatus::InProgress),
+        );
+        if let Some(tool) = self.0.get_mut(&(checkpoint.native, checkpoint.tool.0)) {
+            tool.terminal = Some(checkpoint.content);
         }
     }
 
@@ -50,10 +90,14 @@ impl OpenTools {
 
     pub(crate) fn settle(self, reason: StopReason) -> impl Iterator<Item = ThreadEvent> {
         let mut open: Vec<_> = self.0.into_iter().collect();
-        open.sort_unstable_by_key(|(_, order)| *order);
-        open.into_iter().map(move |((native, id), _)| {
-            let update = ToolCallUpdate::new(avcode_events::ToolCallId::new(id))
+        open.sort_unstable_by_key(|(_, tool)| tool.order);
+        open.into_iter().map(move |((native, id), tool)| {
+            let mut update = tool
+                .edit
+                .map(Arc::unwrap_or_clone)
+                .unwrap_or_else(|| ToolCallUpdate::new(avcode_events::ToolCallId::new(id)))
                 .status(status_on_end(reason));
+            update.content = update.content.or(tool.terminal);
             match native {
                 Some(id) => ThreadEvent::NativeSubagentEntry {
                     id,
@@ -63,6 +107,24 @@ impl OpenTools {
                 None => ThreadEvent::ToolCallUpdate(update),
             }
         })
+    }
+}
+
+impl OpenTool {
+    fn observe(&mut self, update: &ToolCallUpdate) {
+        match &update.retention {
+            Some(ToolOutputRetention::Terminal(content)) => self.terminal = Some(content.clone()),
+            Some(ToolOutputRetention::Edit(edit)) => self.edit = Some(edit.clone()),
+            None if self.edit.as_ref().is_some_and(|edit| {
+                edit.content == update.content
+                    && edit.raw_input == update.raw_input
+                    && edit.raw_output == update.raw_output
+            }) =>
+            {
+                self.edit = None;
+            }
+            None => {}
+        }
     }
 }
 

@@ -44,27 +44,33 @@ pub(super) fn spawn(
     (id, resume): (&str, bool),
     tool_server: Option<(&crate::tool_server::Registration, &std::path::Path)>,
 ) -> Result<(Process, Reader), ProcessError> {
-    Process::launch(groups, config.launch.as_ref(), &config.executable, |plan| {
-        let mut command = launch_command(config, directory, plan);
-        command
-            .args(ARGS)
-            .args(["--permission-mode", mode.argument()]);
-        if let Some((registration, config)) = tool_server {
-            // dontAsk can deny tools before it sends any permission callback.
+    Process::launch(
+        groups,
+        avcode_events::Harness::ClaudeCode,
+        config.launch.as_ref(),
+        &config.executable,
+        |plan| {
+            let mut command = launch_command(config, directory, plan);
             command
-                .arg("--mcp-config")
-                .arg(config)
-                .arg("--allowedTools")
-                .args(registration.claude_tool_names());
-        }
-        if resume {
-            // The equals form keeps a saved value from being parsed as a flag.
-            command.arg(format!("--resume={id}"));
-        } else {
-            command.args(["--session-id", id]);
-        }
-        command
-    })
+                .args(ARGS)
+                .args(["--permission-mode", mode.argument()]);
+            if let Some((registration, config)) = tool_server {
+                // dontAsk can deny tools before it sends any permission callback.
+                command
+                    .arg("--mcp-config")
+                    .arg(config)
+                    .arg("--allowedTools")
+                    .args(registration.claude_tool_names());
+            }
+            if resume {
+                // The equals form keeps a saved value from being parsed as a flag.
+                command.arg(format!("--resume={id}"));
+            } else {
+                command.args(["--session-id", id]);
+            }
+            command
+        },
+    )
 }
 
 fn launch_command(

@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use avcode_events::{NativeSubagentItem, NativeTimelineGapReason, SubagentStatus, ThreadEvent};
+use avcode_events::{
+    NativeSubagentItem, NativeTimelineGapReason, SubagentStatus, ThreadEvent, ToolStatus,
+};
 use serde_json::Value;
 
 use super::{Shape, Translator, Update};
@@ -30,6 +32,22 @@ pub(in crate::acp) struct Activity {
 }
 
 impl Subagents {
+    pub(in crate::acp) fn settle_tool_output(
+        &mut self,
+        status: Option<ToolStatus>,
+    ) -> Vec<ThreadEvent> {
+        self.children
+            .iter_mut()
+            .flat_map(|(id, child)| {
+                child
+                    .translator
+                    .settle_tool_output(status)
+                    .into_iter()
+                    .filter_map(|event| native_tool_event(id, event))
+            })
+            .collect()
+    }
+
     pub(in crate::acp) fn running(&self) -> Vec<String> {
         self.children
             .iter()
@@ -133,6 +151,20 @@ impl Subagents {
         if agent.patch(shape, update) || first {
             out.events.push(agent.event(root, id));
         }
+        if update["state"]["state"] == "idle" {
+            let status = if agent.status == SubagentStatus::Cancelled {
+                ToolStatus::Stopped
+            } else {
+                ToolStatus::Unresolved
+            };
+            out.events.extend(
+                agent
+                    .translator
+                    .settle_tool_output(Some(status))
+                    .into_iter()
+                    .filter_map(|event| native_tool_event(id, event)),
+            );
+        }
         if update["state"]["state"] == "idle" && update["state"]["stopReason"] == "cancelled" {
             out.cancelled = Some(id.to_owned());
         }
@@ -203,6 +235,14 @@ impl Subagents {
             });
         }
     }
+}
+
+fn native_tool_event(id: &str, event: ThreadEvent) -> Option<ThreadEvent> {
+    Some(ThreadEvent::NativeSubagentEntry {
+        id: id.to_owned(),
+        item: NativeSubagentItem::from_event(event)?,
+        owning_turn_start: None,
+    })
 }
 
 impl Child {

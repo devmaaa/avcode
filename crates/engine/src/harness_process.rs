@@ -26,7 +26,8 @@ use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use avcode_discovery::{LaunchFailure, inherited_variables};
+use avcode_discovery::{LaunchFailure, inherited_variables_for};
+use avcode_events::Harness;
 
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
@@ -107,6 +108,7 @@ impl ProcessError {
 impl Process {
     pub(crate) fn launch(
         groups: &ProcessGroups,
+        harness: Harness,
         guard: Option<&LaunchGuard>,
         selected: &std::path::Path,
         command_for: impl FnOnce(Option<&LaunchPlan>) -> Command,
@@ -119,7 +121,7 @@ impl Process {
                 .map_err(ProcessError::Launch)?,
             None => {
                 let mut command = command_for(None);
-                inherit_launch_settings(&mut command);
+                inherit_launch_settings(&mut command, harness);
                 Self::spawn(groups, &mut command)
             }
         }
@@ -374,13 +376,13 @@ impl Utf8Notices {
     }
 }
 
-fn inherit_launch_settings(command: &mut Command) {
+fn inherit_launch_settings(command: &mut Command, harness: Harness) {
     let overrides = command
         .as_std()
         .get_envs()
         .map(|(name, value)| (name.to_owned(), value.map(std::ffi::OsStr::to_owned)))
         .collect::<Vec<_>>();
-    command.env_clear().envs(inherited_variables());
+    command.env_clear().envs(inherited_variables_for(harness));
     for (name, value) in overrides {
         if let Some(value) = value {
             command.env(name, value);

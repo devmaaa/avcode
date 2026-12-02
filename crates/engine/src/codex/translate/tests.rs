@@ -7,6 +7,7 @@ use avcode_events::{
 use serde_json::json;
 
 mod edge;
+mod retained_output;
 
 const ANSWER: &str = include_str!("../../../tests/recorded-sessions/codex/answer.ndjson");
 const TOOLS: &str = include_str!("../../../tests/recorded-sessions/codex/tools.ndjson");

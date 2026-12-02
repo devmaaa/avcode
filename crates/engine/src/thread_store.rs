@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use avcode_events::{EngineEvent, ReplayPage, RequestId, Seq, ThreadId, ThreadLogEntry};
-use avcode_storage::{ThreadChange, ThreadRecord};
+use avcode_storage::{TerminalCheckpoint, ThreadChange, ThreadRecord};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::event_delivery::EventSender;
@@ -56,6 +56,7 @@ enum Work {
 struct Append {
     thread: ThreadId,
     entries: Vec<ThreadLogEntry>,
+    checkpoints: Vec<TerminalCheckpoint>,
     live: bool,
     end: Option<TurnEndCommit>,
     ack: oneshot::Sender<Result<(), LogError>>,
@@ -249,7 +250,17 @@ impl ThreadStore {
         entries: &[ThreadLogEntry],
         live: bool,
     ) -> Result<(), LogError> {
-        self.append(thread, entries, live, None).await
+        self.append(thread, entries, Vec::new(), live, None).await
+    }
+
+    pub(crate) async fn append_with_checkpoints(
+        &self,
+        thread: &ThreadId,
+        entries: &[ThreadLogEntry],
+        checkpoints: Vec<TerminalCheckpoint>,
+        live: bool,
+    ) -> Result<(), LogError> {
+        self.append(thread, entries, checkpoints, live, None).await
     }
 
     pub(crate) async fn append_end(
@@ -259,18 +270,25 @@ impl ThreadStore {
         live: bool,
         end: TurnEndCommit,
     ) -> Result<(), LogError> {
-        self.append(thread, std::slice::from_ref(entry), live, Some(end))
-            .await
+        self.append(
+            thread,
+            std::slice::from_ref(entry),
+            Vec::new(),
+            live,
+            Some(end),
+        )
+        .await
     }
 
     async fn append(
         &self,
         thread: &ThreadId,
         entries: &[ThreadLogEntry],
+        checkpoints: Vec<TerminalCheckpoint>,
         live: bool,
         end: Option<TurnEndCommit>,
     ) -> Result<(), LogError> {
-        if entries.is_empty() {
+        if entries.is_empty() && (checkpoints.is_empty() || !self.durable) {
             return Ok(());
         }
         if !self.durable {
@@ -293,6 +311,7 @@ impl ThreadStore {
             Work::Append(Append {
                 thread: thread.clone(),
                 entries: entries.to_vec(),
+                checkpoints,
                 live,
                 end,
                 ack,

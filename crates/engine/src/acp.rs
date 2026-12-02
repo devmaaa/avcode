@@ -490,12 +490,6 @@ impl AcpSession {
         let questions_settled = exchange.close_questions().await.is_ok();
         let written = exchange.finish_writes().await;
         exchange.emit_usage();
-        live.translator = exchange.into_translator(
-            result
-                .as_ref()
-                .is_ok_and(|reason| *reason != StopReason::Cancelled),
-            turn,
-        );
         let result = result.and_then(|reason| written.map(|()| reason));
         let keep = questions_settled
             && result.is_ok()
@@ -505,6 +499,12 @@ impl AcpSession {
                 })
                 .await
                 .is_ok();
+        live.translator = exchange.into_translator(
+            keep && result
+                .as_ref()
+                .is_ok_and(|reason| *reason != StopReason::Cancelled),
+            turn,
+        );
         if !keep {
             for event in live
                 .subagents

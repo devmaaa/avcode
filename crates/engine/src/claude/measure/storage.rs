@@ -22,7 +22,7 @@ use crate::thread_store::{StorageConfig, ThreadStore};
 use super::records::{Converter, Event, Records};
 
 pub use queries::{Page, replay_turns};
-pub use system::process_memory;
+pub use system::{process_footprint, process_memory};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

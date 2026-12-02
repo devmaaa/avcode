@@ -10,6 +10,8 @@ mod management;
 mod model_choice;
 #[path = "handle/modes.rs"]
 mod modes;
+#[path = "handle/receipts.rs"]
+mod receipts;
 #[path = "handle/rejections.rs"]
 mod rejections;
 

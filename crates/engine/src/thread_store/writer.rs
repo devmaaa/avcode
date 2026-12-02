@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avcode_events::{Seq, ThreadActivity, ThreadEvent, ThreadLogEntry, ToolCallId};
-use avcode_storage::{StorageError, Store, ThreadProjection, ThreadRecord};
+use avcode_storage::{StorageError, Store, TerminalCheckpoint, ThreadProjection, ThreadRecord};
 use tokio::sync::mpsc;
 
 use crate::event_delivery::EventSender;
@@ -15,6 +15,7 @@ use crate::harness_process::{ProcessJournal, RestartRecovery};
 use crate::thread_log::LogError;
 use crate::thread_log::recording::now_ms;
 use crate::thread_recovery::interrupted_entries;
+use crate::tool_settlement::OpenTools;
 
 use super::backend::{Backend, MemoryThreads, Tables};
 use super::opening::{DataFolderLease, DatabaseOpenError, StorageUpgradeNotice, lock_database};
@@ -121,10 +122,10 @@ fn load(
     mut upgrade: Option<StorageUpgradeNotice>,
 ) -> Result<(Backend, SavedThreads), StorageError> {
     let mut store = retry_locked(|| {
-        Store::open_with_upgrade_notice(path, || {
+        Store::open_with_upgrade_notice(path, |copy| {
             log::info!("Upgrading the thread database");
             if let Some(notice) = upgrade.take() {
-                notice.send();
+                notice.send(copy);
             }
         })
     })?;
@@ -137,6 +138,7 @@ fn load(
         let notice = restart_notice(journal, &record);
         let background: Vec<_> = record.projection.background_tools().cloned().collect();
         let id = record.info.id;
+        let checkpoints = retry_locked(|| store.terminal_checkpoints(&id))?;
         if record.projection.archived {
             archived.insert(id.clone());
         }
@@ -147,7 +149,7 @@ fn load(
                 record.projection.pending_permissions,
                 record.projection.pending_questions,
                 &open,
-                background,
+                (background, checkpoints),
                 last,
                 now_ms(),
             );
@@ -184,9 +186,16 @@ fn load(
             || !record.projection.pending_questions.is_empty()
             || !record.projection.pending_permissions.is_empty()
             || !background.is_empty()
+            || !checkpoints.is_empty()
         {
             let last = retry_locked(|| store.last_seq(&id))?;
-            let entries = recover_idle(record.projection, background, notice, last, now_ms());
+            let entries = recover_idle(
+                record.projection,
+                (background, checkpoints),
+                notice,
+                last,
+                now_ms(),
+            );
             repairs.push((id.clone(), entries));
         }
         ids.push(id);
@@ -208,7 +217,7 @@ fn load(
 
 fn recover_idle(
     projection: ThreadProjection,
-    background: Vec<ToolCallId>,
+    (background, checkpoints): (Vec<ToolCallId>, Vec<TerminalCheckpoint>),
     notice: Option<&str>,
     last: Option<Seq>,
     time_ms: u64,
@@ -231,11 +240,16 @@ fn recover_idle(
                 outcome: avcode_events::PermissionOutcome::Cancelled,
                 by: avcode_events::PermissionResolver::Person,
             });
-    let settled = background.into_iter().map(|id| {
-        ThreadEvent::ToolCallUpdate(
-            avcode_events::ToolCallUpdate::new(id).status(avcode_events::ToolStatus::Unresolved),
-        )
-    });
+    let mut tools = OpenTools::default();
+    for id in background {
+        tools.observe(&ThreadEvent::ToolCallUpdate(
+            avcode_events::ToolCallUpdate::new(id).status(avcode_events::ToolStatus::Background),
+        ));
+    }
+    for checkpoint in checkpoints {
+        tools.recover(checkpoint);
+    }
+    let settled = tools.settle(avcode_events::StopReason::Interrupted);
     let notice = notice.map(|text| ThreadEvent::EngineNotice { text: text.into() });
     questions
         .chain(permissions)
@@ -297,13 +311,13 @@ fn collect_batch(
     inbox: &mut mpsc::Receiver<Work>,
     deferred: &mut Option<Work>,
 ) -> Vec<Append> {
-    let mut count = first.entries.len();
+    let mut count = append_count(&first);
     let mut batch = vec![first];
     // Group only the appends already queued. Other operations are barriers.
     while count < MAX_APPEND_BATCH {
         match inbox.try_recv() {
-            Ok(Work::Append(append)) if count + append.entries.len() <= MAX_APPEND_BATCH => {
-                count += append.entries.len();
+            Ok(Work::Append(append)) if count + append_count(&append) <= MAX_APPEND_BATCH => {
+                count += append_count(&append);
                 batch.push(append);
             }
             Ok(other) => {
@@ -314,6 +328,10 @@ fn collect_batch(
         }
     }
     batch
+}
+
+fn append_count(append: &Append) -> usize {
+    append.entries.len() + append.checkpoints.len()
 }
 
 fn commit(backend: &mut Backend, batch: Vec<Append>) {
@@ -357,8 +375,18 @@ fn append(backend: &mut Backend, batch: &[Append]) -> Result<(), StorageError> {
         .flat_map(|item| item.entries.iter().map(|entry| (&item.thread, entry)))
         .collect();
     let before = backend.before_append(entries.iter().copied());
+    let checkpoints: Vec<_> = batch
+        .iter()
+        .flat_map(|item| {
+            item.checkpoints
+                .iter()
+                .map(|checkpoint| (&item.thread, checkpoint))
+        })
+        .collect();
     let mut previews = match &mut backend.tables {
-        Tables::Disk(store) => retry_locked(|| store.append_batch_with_previews(&entries))?,
+        Tables::Disk(store) => {
+            retry_locked(|| store.append_with_checkpoints(&entries, &checkpoints))?
+        }
         Tables::Memory(_) => Vec::new(),
     }
     .into_iter();

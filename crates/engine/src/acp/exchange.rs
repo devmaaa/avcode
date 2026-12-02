@@ -94,6 +94,8 @@ impl<'a> Exchange<'a> {
     }
 
     pub(super) fn into_translator(mut self, keep: bool, turn: &Turn) -> Translator {
+        turn.emit_frame(self.translator.settle_tool_output(None));
+        turn.emit_frame(self.subagents.settle_tool_output(None));
         if keep {
             for event in self.translator.mark_background() {
                 turn.emit(event);
@@ -104,8 +106,6 @@ impl<'a> Exchange<'a> {
                 turn.emit(ThreadEvent::NativeWorkContinues { ids: ids.clone() });
                 turn.keep_native_tools_open(ids);
             }
-        } else {
-            turn.emit_frame(self.translator.settle_tool_output(None));
         }
         self.translator
     }

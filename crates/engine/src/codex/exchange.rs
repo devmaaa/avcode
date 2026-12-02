@@ -197,6 +197,15 @@ impl Exchange<'_> {
             self.connection.retired.remember(self.translator, self.turn);
         } else {
             use avcode_events::NativeTimelineGapReason::DriverDisconnected;
+            let reason = if matches!(result, Ok(StopReason::Cancelled))
+                || should_interrupt(turn, self.limits.mode)
+            {
+                StopReason::Cancelled
+            } else {
+                StopReason::Failed
+            };
+            self.turn
+                .emit_frame(self.translator.finish_disconnected(reason));
             self.connection.drain_late(self.turn);
             for event in self.connection.retired.settle_background() {
                 self.turn.emit(event);

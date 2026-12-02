@@ -191,4 +191,15 @@ mod tests {
             json!(["turn/diff/updated"])
         );
     }
+    #[test]
+    fn version_floor_is_checked_at_the_handshake() {
+        for (version, accepted) in crate::harness_version::CODEX_VERSIONS {
+            let result = json!({"userAgent": format!("codex_cli_rs/{version} (stand-in)")});
+            assert_eq!(
+                require_turn_identity(&result).is_ok(),
+                accepted == Some(true),
+                "{version}"
+            );
+        }
+    }
 }

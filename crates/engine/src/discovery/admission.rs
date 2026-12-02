@@ -143,7 +143,7 @@ fn select(
         .zip(&checked.evidence)
         .enumerate()
     {
-        let outcome = plan(installation, evidence, || {
+        let outcome = plan(harness, installation, evidence, || {
             search
                 .launch_variables(harness, &installation.executable)
                 .ok()
@@ -172,12 +172,20 @@ fn select(
 }
 
 fn plan(
+    harness: Harness,
     installation: &Installation,
     evidence: &InstallationEvidence,
     variables: impl FnOnce() -> Option<Vec<(OsString, OsString)>>,
 ) -> Result<LaunchPlan, Unavailable> {
-    if matches!(installation.version, VersionState::UpdateNeeded { .. }) {
-        return Err(Unavailable::Launch(LaunchFailure::UpdateNeeded));
+    if let VersionState::UpdateNeeded { version, .. } = &installation.version {
+        return Err(
+            if harness == Harness::Codex && crate::harness_version::codex_floor_prerelease(version)
+            {
+                Unavailable::CodexFloorPrerelease
+            } else {
+                Unavailable::Launch(LaunchFailure::UpdateNeeded)
+            },
+        );
     }
     if let Some(failure) = evidence.launch_failure {
         return Err(Unavailable::Launch(failure));

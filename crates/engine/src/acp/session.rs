@@ -26,7 +26,7 @@ impl DriverSession for AcpSession {
 
     fn stop_idle(&mut self) -> BoxFuture<'_, Option<Vec<ThreadEvent>>> {
         Box::pin(async move {
-            let live = self.live.take()?;
+            let mut live = self.live.take()?;
             let _ = tokio::time::timeout(
                 self.cancel_grace,
                 live.connection.send(protocol::cancel(&live.session)),

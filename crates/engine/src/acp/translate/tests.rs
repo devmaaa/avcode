@@ -4,6 +4,8 @@ use serde_json::json;
 
 use super::*;
 
+mod retained_output;
+
 #[test]
 fn native_timelines_require_an_announcement_and_preserve_child_state() {
     use avcode_events::{NativeSubagentItem, SubagentStatus};
@@ -399,7 +401,7 @@ fn a_second_announcement_replaces_even_an_unfinished_acp_call() {
     });
     assert!(matches!(
         translator.tool_update(&mut shape, &first),
-        Some(ThreadEvent::ToolCall(_))
+        Some(Update::Event(ThreadEvent::ToolCall(_)))
     ));
     let (event, _, details) = translator.permission_tool(&mut shape, &second).unwrap();
     assert!(matches!(event, ThreadEvent::ToolCall(call)

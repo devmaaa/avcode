@@ -180,10 +180,14 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn disconnected_events(&self) -> Vec<ThreadEvent> {
+    pub(super) fn disconnected_events(&mut self) -> Vec<ThreadEvent> {
         let mut events = self
             .subagents
             .incomplete(NativeTimelineGapReason::DriverDisconnected);
+        events.extend(
+            self.subagents
+                .settle_tool_output(Some(ToolStatus::Unresolved)),
+        );
         events.extend(
             self.translator
                 .settle_tool_output(Some(ToolStatus::Unresolved)),

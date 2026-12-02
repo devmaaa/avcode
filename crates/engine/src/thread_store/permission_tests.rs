@@ -65,3 +65,62 @@ async fn a_cancelled_page_cannot_queue_its_retry_ahead_of_a_write() {
     assert_eq!(observed.recv().await, Some("write"));
     assert_eq!(observed.recv().await, Some("retry"));
 }
+
+#[tokio::test]
+async fn invalid_saved_input_cannot_be_issued_as_permission_evidence() {
+    use avcode_events::{ThreadEvent, ToolCall, ToolCallId, ToolKind};
+    use avcode_storage::Store;
+    use rusqlite::Connection;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    let id = ThreadId::new("root");
+    let mut storage = Store::open(&path).unwrap();
+    let raw = Connection::open(&path).unwrap();
+    raw.execute(
+        r#"INSERT INTO threads (id, title, driver_json, created_at_ms, updated_at_ms)
+           VALUES ('root', 'Review', '{"driver":"scripted","script":"tour"}', 1, 1)"#,
+        [],
+    )
+    .unwrap();
+    let mut call = ToolCall::new(ToolCallId::new("tool"), "Review", ToolKind::Execute);
+    call.raw_input = Some("x".repeat(70_000));
+    storage
+        .append(
+            &id,
+            &ThreadLogEntry {
+                seq: Seq::FIRST,
+                time_ms: 1,
+                event: ThreadEvent::ToolCall(call),
+            },
+        )
+        .unwrap();
+    drop(storage);
+
+    let (events, _reader) = crate::event_delivery::channel();
+    let (store, _, _worker) = ThreadStore::start(StorageConfig::Disk(path), events).unwrap();
+    assert_eq!(
+        store
+            .read_permission_entries(id.clone(), vec![Seq::FIRST])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        raw.execute(
+            "UPDATE tool_payloads SET event_json = '{invalid', codec = 0, decoded_bytes = NULL",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    let error = store
+        .read_permission_entries(id, vec![Seq::FIRST])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "a permission evidence entry could not be verified"
+    );
+}

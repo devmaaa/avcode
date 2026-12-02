@@ -98,7 +98,9 @@ impl PendingPermissions {
         let mut events: Vec<_> = change.into_iter().collect();
         let mut replies = Vec::new();
         for pending in std::mem::take(&mut self.0) {
-            if let Some((outcome, by)) = pending.decision(mode) {
+            if let Some((outcome, by)) = pending.decision(mode)
+                && !(log.permission_edit_changed(&pending.id) && pending.grants(&outcome))
+            {
                 events.push(pending.resolution(&outcome, by));
                 replies.push((pending.reply, outcome));
             } else {
@@ -266,6 +268,11 @@ fn refuses(details: &PermissionDetails, mode: &ThreadMode) -> bool {
 }
 
 impl PendingPermission {
+    fn grants(&self, outcome: &PermissionOutcome) -> bool {
+        matches!(outcome, PermissionOutcome::Selected { option } if self.options.iter()
+            .any(|offered| offered.id == *option && offered.kind == PermissionOptionKind::AllowOnce))
+    }
+
     fn decision(&self, thread: &ThreadMode) -> Option<(PermissionOutcome, PermissionResolver)> {
         let mode = known(thread.effective().min(thread.limit()));
         let kind = self.details.kind;

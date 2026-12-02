@@ -288,6 +288,7 @@ enum Unavailable {
     DiscoveryFailed(DiscoveryFailure),
     InvalidPath,
     InvalidPin,
+    CodexFloorPrerelease,
     Launch(LaunchFailure),
 }
 
@@ -307,6 +308,7 @@ impl Unavailable {
         matches!(
             self,
             Self::Launch(LaunchFailure::UpdateNeeded | LaunchFailure::UnsupportedCommand)
+                | Self::CodexFloorPrerelease
                 | Self::LoginIndeterminate(ProbeFailure::UnsupportedProtocolVersion { .. })
         )
     }
@@ -361,6 +363,13 @@ impl fmt::Display for DiscoveryUnavailable {
                 "Could not prepare the executable search path for {name}."
             ),
             Unavailable::InvalidPin => write!(f, "Could not check the pinned {name} executable."),
+            Unavailable::CodexFloorPrerelease => {
+                let floor = crate::harness_version::MIN_CODEX_VERSION;
+                write!(
+                    f,
+                    "This is a pre-release build of Codex v{floor}, the oldest release avcode can verify. Install a released Codex CLI v{floor} or later alongside it, or a build of a later version. Sign in, then refresh. Discovery selects a ready installation automatically when no installation is pinned."
+                )
+            }
             Unavailable::Launch(reason) => write!(f, "{name}: {reason}"),
         }
     }

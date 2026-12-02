@@ -134,7 +134,7 @@ impl Translator {
                 if let Some(plan) = self.checklist(shape, value) {
                     plan?
                 } else {
-                    self.tool_update(shape, value)?
+                    return self.tool_update(shape, value);
                 }
             }
             Some("plan") => {

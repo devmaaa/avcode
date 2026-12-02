@@ -15,9 +15,10 @@ mod recheck_tests;
 #[path = "permission_review/tests.rs"]
 mod tests;
 
+use super::super::retained_output::tool_update;
 use avcode_events::{
     DelegationId, NativeSubagentItem, PermissionId, PermissionOptionKind, Seq, SubagentStatus,
-    ThreadEvent, ThreadLogEntry, ToolCallId,
+    ThreadEvent, ThreadLogEntry, ToolCallId, ToolOutputRetention,
 };
 
 #[derive(Default)]
@@ -46,12 +47,34 @@ struct Review {
     latest: Seq,
     sources: Sources,
     uncertain: bool,
+    edit_changed: bool,
     scope_start: Seq,
     closed: bool,
     issued: Option<Seq>,
 }
 
 impl Reviews {
+    pub(super) fn observe_deferred_edit(&mut self, event: &ThreadEvent) {
+        let Some((native, update)) = tool_update(event) else {
+            return;
+        };
+        if !matches!(update.retention, Some(ToolOutputRetention::Edit(_))) {
+            return;
+        }
+        for review in self.waiting.values_mut() {
+            if review.owner.as_deref() == native && review.tool == update.id {
+                review.edit_changed = true;
+                review.issued = None;
+            }
+        }
+    }
+
+    pub(super) fn edit_changed(&self, id: &PermissionId) -> bool {
+        self.waiting
+            .get(id)
+            .is_some_and(|review| review.edit_changed)
+    }
+
     pub(super) fn turn_started(&mut self, start: Seq) {
         if self.opening == Some(start) {
             return;
@@ -133,6 +156,7 @@ impl Reviews {
                         latest: seq,
                         sources,
                         uncertain: self.turnover.is_some_and(|at| at >= scope_start),
+                        edit_changed: false,
                         scope_start,
                         closed: native.is_some_and(|(_, closed)| *closed),
                         issued: None,
@@ -352,6 +376,7 @@ impl Reviews {
             .copied();
         let known = !review.closed
             && !review.uncertain
+            && !review.edit_changed
             && review.sources.complete()
             && self.ambiguity.max(scoped_gap).is_none_or(|gap| gap < first);
         let other_waiting = review.grant.as_ref().map_or(0, |grant| {
@@ -423,6 +448,7 @@ impl Reviews {
         };
         self.waiting.get(id).is_some_and(|review| {
             !review.closed
+                && !review.edit_changed
                 && review.issued == Some(version)
                 && self.revision(id, review.requested) == Some(version)
         })

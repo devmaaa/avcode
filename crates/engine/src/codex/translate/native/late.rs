@@ -6,6 +6,22 @@ use serde_json::Value;
 use super::{Translation, Translator, child_method, identity, thread_parent};
 
 impl Translator {
+    pub(in crate::codex) fn finish_disconnected(
+        &mut self,
+        reason: avcode_events::StopReason,
+    ) -> Vec<ThreadEvent> {
+        let status = crate::tool_settlement::status_on_end(reason);
+        let mut out = self.root.tools.finish_output(status, &[]);
+        for (id, child) in &mut self.native.children {
+            for turn in child.turns.values_mut() {
+                let mut settled = turn.activity.tools.finish_output(status, &[]);
+                settled.tag(id);
+                out.append(settled);
+            }
+        }
+        out.events
+    }
+
     pub(in crate::codex) fn late_notification(
         &mut self,
         method: &str,

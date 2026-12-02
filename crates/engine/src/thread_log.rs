@@ -4,6 +4,7 @@
 //! uses it when no SQLite file was configured.
 
 pub(crate) mod recording;
+pub(crate) mod retained_output;
 
 use std::fmt;
 

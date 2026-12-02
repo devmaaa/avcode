@@ -1,13 +1,14 @@
 //! Preserves driver output ordering across append batches.
 
-use avcode_events::ThreadEvent;
+use avcode_events::{ThreadEvent, ToolOutputRetention};
 use tokio::sync::mpsc;
 
 use crate::driver::TurnOutput;
 use crate::driver::output_budget::Reservation;
+use crate::thread_log::retained_output::tool_update;
 use crate::thread_store::MAX_APPEND_BATCH;
 
-/// Holds one lookahead so a chunk batch cannot pass other driver output.
+/// Holds one lookahead so a batch cannot pass other driver output.
 pub(super) struct OutputQueue {
     pub(super) inbox: mpsc::UnboundedReceiver<TurnOutput>,
     pub(super) deferred: Option<TurnOutput>,
@@ -25,19 +26,18 @@ impl OutputQueue {
         self.deferred.take().or_else(|| self.inbox.try_recv().ok())
     }
 
-    pub(super) fn ready_chunks(
+    pub(super) fn ready_batch(
         &mut self,
         first: ThreadEvent,
     ) -> (Vec<ThreadEvent>, Vec<Reservation>) {
-        let mut chunks = vec![first];
+        let mut batch = vec![first];
         let mut reservations = Vec::new();
-        // Batch only consecutive chunks already waiting. Leave other kinds
-        // of output in order and never delay a chunk to fill a batch.
-        while chunks.len() < MAX_APPEND_BATCH {
+        // Batch only consecutive output already waiting. Keep other kinds in order.
+        while batch.len() < MAX_APPEND_BATCH {
             match self.inbox.try_recv() {
-                Ok(TurnOutput::Event(event)) if is_chunk(&event) => chunks.push(event),
-                Ok(TurnOutput::BoundedEvent(event, reservation)) if is_chunk(&event) => {
-                    chunks.push(event);
+                Ok(TurnOutput::Event(event)) if batchable(&event) => batch.push(event),
+                Ok(TurnOutput::BoundedEvent(event, reservation)) if batchable(&event) => {
+                    batch.push(event);
                     reservations.push(reservation);
                 }
                 Ok(other) => {
@@ -47,11 +47,11 @@ impl OutputQueue {
                 Err(_) => break,
             }
         }
-        (chunks, reservations)
+        (batch, reservations)
     }
 }
 
-pub(super) fn is_chunk(event: &ThreadEvent) -> bool {
+pub(super) fn batchable(event: &ThreadEvent) -> bool {
     matches!(
         event,
         ThreadEvent::MessageChunk { .. }
@@ -62,5 +62,7 @@ pub(super) fn is_chunk(event: &ThreadEvent) -> bool {
                     | avcode_events::NativeSubagentItem::ThoughtChunk { .. },
                 ..
             }
-    )
+    ) || tool_update(event).is_some_and(|(_, update)| {
+        matches!(update.retention, Some(ToolOutputRetention::Terminal(_)))
+    })
 }

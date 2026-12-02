@@ -109,3 +109,34 @@ fn fallback_can_find_an_evicted_announcement_and_a_gap_blocks_its_review() {
     reviews.issued(&id, version);
     assert!(!reviews.current(&id, Some(Seq(516)), false));
 }
+
+#[test]
+fn a_new_deferred_version_invalidates_only_existing_reviews_of_that_tool() {
+    let mut reviews = Reviews::default();
+    let id = PermissionId::new("permission");
+    reviews.observe(&entry(1, call("tool")));
+    reviews.observe(&entry(2, request()));
+    reviews.issued(&id, Some(Seq(2)));
+    assert!(reviews.current(&id, Some(Seq(2)), false));
+
+    let next = ToolCallUpdate::new(ToolCallId::new("tool"));
+    let mut deferred = next.clone();
+    deferred.retention = Some(ToolOutputRetention::Edit(std::sync::Arc::new(next)));
+    reviews.observe_deferred_edit(&ThreadEvent::ToolCallUpdate(deferred));
+    assert!(reviews.edit_changed(&id));
+    assert!(!reviews.current(&id, Some(Seq(2)), false));
+    assert_eq!(reviews.evidence(&id, Seq(2)).unwrap().1, None);
+
+    let mut new_request = request();
+    let ThreadEvent::PermissionRequest { id: new_id, .. } = &mut new_request else {
+        panic!("expected a permission request");
+    };
+    *new_id = PermissionId::new("new permission");
+    let new_id = new_id.clone();
+    reviews.observe(&entry(3, new_request));
+    let version = reviews.evidence(&new_id, Seq(3)).unwrap().1;
+    reviews.issued(&new_id, version);
+    assert_eq!(version, Some(Seq(3)));
+    assert!(reviews.current(&new_id, version, false));
+    assert!(!reviews.current(&id, Some(Seq(2)), false));
+}

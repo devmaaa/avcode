@@ -135,6 +135,10 @@ impl ThreadLogRecorder {
             && self.reviews.current(id, reviewed_through, granting)
     }
 
+    pub(crate) fn permission_edit_changed(&self, id: &PermissionId) -> bool {
+        self.reviews.edit_changed(id)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn fixture_permission_version(
         &mut self,
@@ -357,7 +361,7 @@ impl ThreadLogRecorder {
         Ok(())
     }
 
-    pub(crate) fn batches_chunks(&self) -> bool {
+    pub(crate) fn batches_output(&self) -> bool {
         self.store.is_durable()
     }
 
@@ -373,21 +377,28 @@ impl ThreadLogRecorder {
         let mut seq = self.next_seq;
         let time_ms = now_ms();
         let mut entries = Vec::with_capacity(events.len());
-        for event in events
-            .into_iter()
-            .flat_map(|event| self.native.attribute(event))
-        {
-            chunks::split(event, |event| {
-                let entry = ThreadLogEntry {
-                    seq,
-                    time_ms,
-                    event,
-                };
-                seq = seq.next();
-                entries.push(entry);
-            });
+        let mut checkpoints = Vec::new();
+        for mut event in events {
+            self.reviews.observe_deferred_edit(&event);
+            let (visible, checkpoint) = super::retained_output::separate(&mut event, seq);
+            checkpoints.extend(checkpoint);
+            if visible {
+                for event in self.native.attribute(event) {
+                    chunks::split(event, |event| {
+                        let entry = ThreadLogEntry {
+                            seq,
+                            time_ms,
+                            event,
+                        };
+                        seq = seq.next();
+                        entries.push(entry);
+                    });
+                }
+            }
         }
-        self.store.append_batch(&self.id, &entries, live).await?;
+        self.store
+            .append_with_checkpoints(&self.id, &entries, checkpoints, live)
+            .await?;
         self.reviews.observe_entries(&entries);
         if let Some(model) = last_reported_model(entries.iter().rev()) {
             self.reported_model = model;

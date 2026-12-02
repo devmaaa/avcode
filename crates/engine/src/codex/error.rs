@@ -115,9 +115,10 @@ impl Error {
             Self::ReaderStopped => "The Codex output reader stopped.".into(),
             Self::Timeout(method) => format!("Codex did not respond to {method} in time."),
             Self::Protocol(method) => format!("Codex returned an invalid response to {method}."),
-            Self::UnsupportedVersion => {
-                "avcode needs Codex 0.171.0 or later to verify turn ownership. Update the Codex CLI and resend your message.".into()
-            }
+            Self::UnsupportedVersion => format!(
+                "To verify turn ownership, avcode needs released Codex v{0} or a build of a later version. Update the Codex CLI and resend your message.",
+                crate::harness_version::MIN_CODEX_VERSION
+            ),
             Self::ToolServerUnsupported => "Codex rejected the local tool server registration.".into(),
             Self::ChoiceRejected => "Codex rejected the chosen model or reasoning level.".into(),
             Self::AlreadyRunning => {

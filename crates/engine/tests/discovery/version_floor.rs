@@ -99,3 +99,39 @@ async fn a_refresh_can_reject_a_prompt_before_the_thread_saves_it() {
     );
     assert!(!fixture.root.path().join("launches").exists());
 }
+
+#[tokio::test]
+async fn a_floor_prerelease_gives_its_reason_and_a_released_installation_is_preferred() {
+    use avcode_events::{HarnessSet, Readiness};
+
+    let fixture = Fixture::new();
+    let first = fixture.executable(
+        "bin/codex",
+        "case \"$*\" in --version) echo 'codex-cli 0.171.0-alpha.13.2';; 'login status') echo 'Logged in using ChatGPT';; *) exit 90;; esac",
+    );
+    let later = fixture.root.path().join("later");
+    fs::create_dir(&later).unwrap();
+    let mut probes = fixture.probes();
+    probes.path.push(later);
+    let inputs = DiscoveryEnvironment::new(probes).checking(HarnessSet::CODEX_ONLY);
+    let (engine, mut events) = start(EngineConfig::default().discovery(inputs)).unwrap();
+
+    let found = completed(&mut events).await;
+    let Readiness::UpdateNeeded { reason } = found[1].readiness() else {
+        panic!("the floor pre-release should be refused");
+    };
+    assert!(reason.contains("pre-release"), "{reason}");
+    assert!(reason.contains("0.171.0"), "{reason}");
+    assert!(reason.contains("automatically"), "{reason}");
+
+    let released = fixture.executable(
+        "later/codex",
+        "case \"$*\" in --version) echo 'codex-cli 0.171.0';; 'login status') echo 'Logged in using ChatGPT';; *) exit 90;; esac",
+    );
+    engine.send(Command::DiscoverHarnesses).unwrap();
+    let found = completed(&mut events).await;
+    let codex = &found[1];
+    assert_eq!(codex.installations[0].executable, first);
+    assert_eq!(codex.preferred().unwrap().executable, released);
+    assert!(codex.readiness().ready());
+}

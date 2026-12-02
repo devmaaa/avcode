@@ -7,8 +7,9 @@ use avcode_events::{
 use serde_json::Value;
 
 use crate::driver::PermissionDetails;
+use crate::driver::tool_output::EditProgress;
 
-use super::{Shape, Translator, block_text, command};
+use super::{Shape, Translator, Update, block_text, command};
 
 const MAX_TOOLS: usize = 128;
 
@@ -18,6 +19,57 @@ pub(super) struct ToolState {
     status: Option<ToolStatus>,
     announced: bool,
     command: command::Output,
+    edit: EditProgress,
+    structured_edit: bool,
+}
+
+impl ToolState {
+    fn retain_edit(&mut self, update: &mut ToolCallUpdate, intermediate: bool, initial: bool) {
+        self.structured_edit |= self.permission.kind == ToolKind::Edit
+            || update
+                .content
+                .iter()
+                .flatten()
+                .any(|item| matches!(item, ToolCallContent::Diff(_)));
+        if !intermediate || update.status.is_some_and(ToolStatus::is_finished) {
+            if let Some(pending) = self.edit.take() {
+                update.content = update.content.take().or(pending.content);
+                update.raw_input = update.raw_input.take().or(pending.raw_input);
+                update.raw_output = update.raw_output.take().or(pending.raw_output);
+                update.locations = update.locations.take().or(pending.locations);
+                update.title = update.title.take().or(pending.title);
+                update.kind = update.kind.or(pending.kind);
+            }
+            return;
+        }
+        if !self.structured_edit {
+            return;
+        }
+        let mut evidence = ToolCallUpdate::new(update.id.clone());
+        evidence.content = update.content.take();
+        evidence.raw_input = update.raw_input.take();
+        evidence.raw_output = update.raw_output.take();
+        evidence.locations = update.locations.take();
+        if !initial {
+            evidence.title = update.title.take();
+            evidence.kind = update.kind.take();
+        }
+        if evidence == ToolCallUpdate::new(evidence.id.clone()) {
+            return;
+        }
+        let evidence = self.edit.update(evidence);
+        if evidence.retention.is_some() && update.status == self.status {
+            update.status = None;
+        }
+        update.content = evidence.content;
+        update.raw_input = evidence.raw_input;
+        update.raw_output = evidence.raw_output;
+        update.locations = evidence.locations;
+        update.title = evidence.title.or(update.title.take());
+        update.kind = evidence.kind.or(update.kind);
+        update.payload.edit_versions_omitted = evidence.payload.edit_versions_omitted;
+        update.retention = evidence.retention;
+    }
 }
 
 impl Translator {
@@ -48,19 +100,22 @@ impl Translator {
     }
 
     pub(in crate::acp) fn settle_tool_output(
-        &self,
+        &mut self,
         status: Option<ToolStatus>,
     ) -> Vec<ThreadEvent> {
-        self.running_tools()
-            .into_iter()
-            .filter_map(|id| {
-                let content = self.tools.get(&id)?.command.retained();
-                if status.is_none() && content.is_none() {
+        self.tools
+            .iter_mut()
+            .filter(|(_, state)| state.status.is_none_or(|status| !status.is_finished()))
+            .filter_map(|(id, state)| {
+                let content = state.command.retained();
+                let pending = state.edit.take();
+                if status.is_none() && content.is_none() && pending.is_none() {
                     return None;
                 }
-                let mut update = ToolCallUpdate::new(id);
+                let mut update = pending.unwrap_or_else(|| ToolCallUpdate::new(id.clone()));
                 update.status = status;
-                update.content = content;
+                update.content = update.content.or(content);
+                state.status = status.or(state.status);
                 Some(ThreadEvent::ToolCallUpdate(update))
             })
             .collect()
@@ -87,17 +142,25 @@ impl Translator {
             return None;
         }
         tool.status = Some(ToolStatus::Declined);
-        Some(ThreadEvent::ToolCallUpdate(
-            ToolCallUpdate::new(id).status(ToolStatus::Declined),
-        ))
+        let mut update = tool.edit.take().unwrap_or_else(|| ToolCallUpdate::new(id));
+        update.status = Some(ToolStatus::Declined);
+        update.content = update.content.or_else(|| tool.command.retained());
+        Some(ThreadEvent::ToolCallUpdate(update))
     }
 
-    pub(super) fn tool_update(&mut self, shape: &mut Shape, value: &Value) -> Option<ThreadEvent> {
+    pub(super) fn tool_update(&mut self, shape: &mut Shape, value: &Value) -> Option<Update> {
         let update = fields(shape, value)?;
         let start = value["sessionUpdate"] == "tool_call";
         let current = self.tools.get(&update.id).and_then(|tool| tool.status);
-        let event = self.record(update, value, start);
-        if let ThreadEvent::ToolCallUpdate(update) = &event
+        let (event, deferred) = self.record(update, value, start, false);
+        if let Some(deferred) = deferred {
+            return Some(Update::Addressed {
+                item: event,
+                chunk: ThreadEvent::ToolCallUpdate(deferred),
+            });
+        }
+        let mut event = event;
+        if let ThreadEvent::ToolCallUpdate(update) = &mut event
             && command::output_only(value)
             && update.status.or(current) == current
             && update.content.is_none()
@@ -105,9 +168,10 @@ impl Translator {
             && update.progress.is_none()
             && update.raw_output.is_none()
         {
-            return None;
+            update.retention.as_ref()?;
+            update.status = None;
         }
-        Some(event)
+        Some(Update::Event(event))
     }
 
     pub(in crate::acp) fn permission_tool(
@@ -124,13 +188,19 @@ impl Translator {
         if finished {
             self.tools.remove(&id);
         }
-        let event = self.record(update, value, value["sessionUpdate"] == "tool_call");
+        let (event, _) = self.record(update, value, value["sessionUpdate"] == "tool_call", true);
         let mut details = self.tools.get(&id)?.permission.clone();
         details.target = permission_target(value, details.kind);
         Some((event, id, details))
     }
 
-    fn record(&mut self, mut update: ToolCallUpdate, value: &Value, start: bool) -> ThreadEvent {
+    fn record(
+        &mut self,
+        mut update: ToolCallUpdate,
+        value: &Value,
+        start: bool,
+        permission: bool,
+    ) -> (ThreadEvent, Option<ToolCallUpdate>) {
         let repeated = start
             && self
                 .tools
@@ -178,22 +248,36 @@ impl Translator {
             (!late_start).then_some(&mut state.command),
             new,
         );
+        let open = state.status.is_none_or(|status| !status.is_finished());
+        if open {
+            state.retain_edit(&mut update, !permission, new);
+        } else {
+            update.retention = None;
+        }
         state.status = update.status.or(state.status);
         if new {
-            ThreadEvent::ToolCall(ToolCall {
-                id: update.id,
-                title: update.title.unwrap_or_else(|| "Tool call".into()),
-                kind: update.kind.unwrap_or_default(),
-                status: update.status.unwrap_or_default(),
-                progress: update.progress,
-                content: update.content.unwrap_or_default(),
-                locations: update.locations.unwrap_or_default(),
-                raw_input: update.raw_input,
-                raw_output: update.raw_output,
-                payload: update.payload,
-            })
+            let deferred = update.retention.take().map(|retention| {
+                let mut carrier = ToolCallUpdate::new(update.id.clone());
+                carrier.retention = Some(retention);
+                carrier
+            });
+            (
+                ThreadEvent::ToolCall(ToolCall {
+                    id: update.id,
+                    title: update.title.unwrap_or_else(|| "Tool call".into()),
+                    kind: update.kind.unwrap_or_default(),
+                    status: update.status.unwrap_or_default(),
+                    progress: update.progress,
+                    content: update.content.unwrap_or_default(),
+                    locations: update.locations.unwrap_or_default(),
+                    raw_input: update.raw_input,
+                    raw_output: update.raw_output,
+                    payload: update.payload,
+                }),
+                deferred,
+            )
         } else {
-            ThreadEvent::ToolCallUpdate(update)
+            (ThreadEvent::ToolCallUpdate(update), None)
         }
     }
 }
@@ -268,6 +352,7 @@ fn fields(shape: &mut Shape, value: &Value) -> Option<ToolCallUpdate> {
             .filter(|value| !value.is_null())
             .map(Value::to_string),
         payload: Default::default(),
+        retention: None,
     })
 }
 

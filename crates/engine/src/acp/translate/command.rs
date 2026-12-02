@@ -1,9 +1,11 @@
 //! Antigravity's command input and output aliases inside ACP tool calls.
 
-use avcode_events::{TerminalPatch, ToolCallContent, ToolCallUpdate, ToolKind, ToolStatus};
+use avcode_events::{
+    TerminalPatch, ToolCallContent, ToolCallUpdate, ToolKind, ToolOutputRetention, ToolStatus,
+};
 use serde_json::Value;
 
-use crate::driver::tool_output::{PATCH_BYTES, ProgressBudget};
+use crate::driver::tool_output::{OUTPUT_CAPPED, PATCH_BYTES, ProgressBudget};
 use crate::event_delivery::serialized_size;
 
 pub(super) const UNAVAILABLE: &str = "Terminal output is unavailable in avcode.";
@@ -137,6 +139,7 @@ impl Output {
         }
         if self.progress.capped() {
             self.preserve_terminal(update);
+            self.checkpoint(update);
             return;
         }
         let snapshot = reported.get(self.preview_offset..).unwrap_or(reported);
@@ -165,11 +168,17 @@ impl Output {
             update.terminal_patch = None;
             self.cap_preview(update);
             self.preserve_terminal(update);
+            self.checkpoint(update);
             return;
         }
         if length < change.len() {
             self.cap_preview(update);
+            self.checkpoint(update);
         }
+    }
+
+    fn checkpoint(&self, update: &mut ToolCallUpdate) {
+        update.retention = self.retained().map(ToolOutputRetention::Terminal);
     }
 
     fn preserve_terminal(&self, update: &mut ToolCallUpdate) {
@@ -184,7 +193,7 @@ impl Output {
     fn cap_preview(&mut self, update: &mut ToolCallUpdate) {
         self.progress.mark_capped();
         self.preview.clear();
-        update.progress = Some("avcode reached the live output limit. The ending will show how much output was omitted.".into());
+        update.progress = Some(OUTPUT_CAPPED.into());
     }
 
     fn apply_content(&mut self, content: &mut Vec<ToolCallContent>, bytes: Option<&str>) {

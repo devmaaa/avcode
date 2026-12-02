@@ -14,6 +14,8 @@ mod retained_output;
 mod opening;
 #[path = "persistence/projection_rows.rs"]
 mod projection_rows;
+#[path = "persistence/terminal_recovery.rs"]
+mod terminal_recovery;
 
 fn seed_thread(store: &mut Store, name: &str) -> ThreadId {
     let record = new_record(name);

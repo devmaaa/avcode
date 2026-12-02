@@ -1,6 +1,6 @@
 //! Records the translated events owned by the driver.
 
-use super::output_queue::is_chunk;
+use super::output_queue::batchable;
 use super::{EngineMessageSource, LogError, OutputQueue, RunningTurn, ThreadEvent};
 
 impl RunningTurn<'_> {
@@ -31,8 +31,8 @@ impl RunningTurn<'_> {
                 "thread {}: a driver tried to write a reserved thread event",
                 self.log.id
             ),
-            event if is_chunk(&event) && self.log.batches_chunks() => {
-                let (batch, _reservations) = queue.ready_chunks(event);
+            event if batchable(&event) && self.log.batches_output() => {
+                let (batch, _reservations) = queue.ready_batch(event);
                 for event in &batch {
                     self.capture(event);
                 }

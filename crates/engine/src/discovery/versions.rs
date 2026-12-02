@@ -46,7 +46,7 @@ impl Versions {
     }
 }
 
-pub(super) fn check_floors(inspected: &mut [InspectedHarness; 3]) {
+pub(super) fn check_floors(inspected: &mut [InspectedHarness]) {
     for entry in inspected {
         let (minimum, check): (&str, fn(&str) -> Option<bool>) = match entry.report.harness {
             Harness::ClaudeCode => (MIN_CLAUDE_VERSION, |version| {

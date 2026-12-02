@@ -92,8 +92,12 @@ impl AcpConfig {
         folder: &Path,
         groups: &ProcessGroups,
     ) -> Result<connection::Connection, Error> {
-        let (process, reader) =
-            Process::launch(groups, self.launch.as_ref(), &self.executable, |plan| {
+        let (process, reader) = Process::launch(
+            groups,
+            avcode_events::Harness::Antigravity,
+            self.launch.as_ref(),
+            &self.executable,
+            |plan| {
                 let mut command =
                     Command::new(plan.map_or(&self.executable, |plan| &plan.executable));
                 if let Some(plan) = plan {
@@ -101,7 +105,8 @@ impl AcpConfig {
                 }
                 command.args(self.harness.args).current_dir(folder);
                 command
-            })?;
+            },
+        )?;
         Ok(connection::Connection::new(process, reader))
     }
 }

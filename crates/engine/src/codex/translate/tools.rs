@@ -10,6 +10,7 @@ use avcode_events::{
 use serde_json::{Value, json};
 
 use crate::driver::PermissionDetails;
+use crate::driver::tool_output::EditProgress;
 use crate::permission_target as target;
 
 use super::super::approval::Kind;
@@ -19,6 +20,7 @@ use super::{Translation, field, presentation};
 
 mod commands;
 mod plan_output;
+mod settlement;
 
 use commands::CommandOutput;
 use plan_output::PlanOutput;
@@ -34,6 +36,7 @@ pub(super) struct Tools {
     next_order: usize,
     commands: HashMap<ToolCallId, CommandOutput>,
     pending_edits: HashMap<ToolCallId, Vec<String>>,
+    edit_progress: HashMap<ToolCallId, EditProgress>,
     plans: HashMap<ToolCallId, PlanOutput>,
     denied: HashMap<ToolCallId, String>,
     mcp: HashSet<ToolCallId>,
@@ -48,17 +51,18 @@ impl Tools {
             return Translation::notice("ignored an unrecognized thread item type");
         };
         call.status = status(item, finished);
-        if field(item, "type") == "fileChange" {
-            self.track_edits(&id, &item["changes"], finished);
-        }
+        let file_change = field(item, "type") == "fileChange";
         call.content = match field(item, "type") {
             "commandExecution" => self.command(&id, item, call.status.is_finished()),
-            "fileChange" => diffs::changes(&item["changes"]).0,
+            "fileChange" => Vec::new(),
             "webSearch" => presentation::search_results(&item["results"]),
             "imageGeneration" => presentation::image_result(item),
             "dynamicToolCall" => presentation::dynamic_result(&item["contentItems"]),
             _ => generic_content(item),
         };
+        let deferred = file_change
+            .then(|| self.file_snapshot(&mut call, &item["changes"]))
+            .flatten();
         if let Some(reason) = self.denied.get(&id) {
             call.status = ToolStatus::Declined;
             call.content.push(ToolCallContent::Text {
@@ -86,7 +90,11 @@ impl Tools {
         } else {
             ThreadEvent::ToolCallUpdate(update(call))
         };
-        Translation::with(event)
+        let mut result = Translation::with(event);
+        result
+            .events
+            .extend(deferred.map(ThreadEvent::ToolCallUpdate));
+        result
     }
 
     pub(super) fn keep_commands(mut self, ids: &[ToolCallId]) -> Self {
@@ -117,6 +125,7 @@ impl Tools {
         self.active.remove(id);
         self.commands.remove(id);
         self.pending_edits.remove(id);
+        self.edit_progress.remove(id);
         self.plans.remove(id);
         self.denied.remove(id);
         self.mcp.remove(id);
@@ -132,6 +141,9 @@ impl Tools {
     }
 
     pub(super) fn patch(&mut self, id: ToolCallId, changes: &Value) -> Translation {
+        if self.settled.contains(&id) || self.denied.contains_key(&id) {
+            return Translation::default();
+        }
         self.track_edits(&id, changes, false);
         let (content, locations) = diffs::changes(changes);
         let mut result = Translation::default();
@@ -139,7 +151,13 @@ impl Tools {
         let mut update = ToolCallUpdate::new(id).content(content);
         update.locations = Some(locations);
         update.raw_input = diffs::raw_patch(changes);
+        let update = self
+            .edit_progress
+            .entry(update.id.clone())
+            .or_default()
+            .update(update);
         result.events.push(ThreadEvent::ToolCallUpdate(update));
+        result.tool_progress = true;
         result
     }
 
@@ -189,11 +207,19 @@ impl Tools {
         let mut result = Translation::default();
         self.ensure(&id, "Codex automatic review", ToolKind::Other, &mut result);
         self.active.remove(&id);
-        result.events.push(ThreadEvent::ToolCallUpdate(
-            ToolCallUpdate::new(id)
-                .status(ToolStatus::Declined)
-                .content(vec![ToolCallContent::Text { text: rationale }]),
-        ));
+        let retained = self.retained_command(&id);
+        let mut update = self
+            .edit_progress
+            .remove(&id)
+            .and_then(|mut edit| edit.take())
+            .unwrap_or_else(|| ToolCallUpdate::new(id));
+        update.status = Some(ToolStatus::Declined);
+        update.content = update.content.or(retained);
+        update
+            .content
+            .get_or_insert_with(Vec::new)
+            .push(ToolCallContent::Text { text: rationale });
+        result.events.push(ThreadEvent::ToolCallUpdate(update));
         result
     }
 
@@ -206,7 +232,16 @@ impl Tools {
         let mut result = Translation::default();
         let details = match kind {
             Kind::Command(_) => self.command_approval(id, params, &mut result),
-            Kind::FileChange => self.file_approval(id, params)?,
+            Kind::FileChange => {
+                let details = self.file_approval(id, params)?;
+                result.events.extend(
+                    self.edit_progress
+                        .get_mut(id)
+                        .and_then(EditProgress::take)
+                        .map(ThreadEvent::ToolCallUpdate),
+                );
+                details
+            }
             Kind::AdditionalPermissions => {
                 self.ensure(
                     id,
@@ -317,6 +352,40 @@ impl Tools {
         }
     }
 
+    fn file_snapshot(&mut self, call: &mut ToolCall, changes: &Value) -> Option<ToolCallUpdate> {
+        let finished = call.status.is_finished();
+        self.track_edits(&call.id, changes, finished);
+        call.content = diffs::changes(changes).0;
+        if !finished {
+            if call.content.is_empty() {
+                return None;
+            }
+            let mut update =
+                ToolCallUpdate::new(call.id.clone()).content(std::mem::take(&mut call.content));
+            update.raw_input = call.raw_input.take();
+            update.locations = Some(std::mem::take(&mut call.locations));
+            let mut allowed = self
+                .edit_progress
+                .entry(call.id.clone())
+                .or_default()
+                .update(update);
+            call.apply(&allowed);
+            allowed.payload.edit_versions_omitted = false;
+            return allowed.retention.is_some().then_some(allowed);
+        }
+        let pending = self
+            .edit_progress
+            .remove(&call.id)
+            .and_then(|mut edit| edit.take());
+        if changes.as_array().is_none_or(|changes| changes.is_empty()) {
+            call.raw_input = None;
+            if let Some(pending) = pending {
+                call.apply(&pending);
+            }
+        }
+        None
+    }
+
     fn ensure(&mut self, id: &ToolCallId, title: &str, kind: ToolKind, result: &mut Translation) {
         self.track_open(id);
         if self.announced.insert(id.clone()) {
@@ -336,29 +405,6 @@ impl Tools {
             self.next_order += 1;
             self.next_order
         });
-    }
-
-    pub(super) fn finish(&mut self, status: ToolStatus) -> Translation {
-        let mut active: Vec<_> = self.active.drain().collect();
-        active.sort_unstable_by_key(|(_, order)| *order);
-        let events = active
-            .into_iter()
-            .map(|(id, _)| {
-                self.settled.insert(id.clone());
-                let content = self
-                    .commands
-                    .remove(&id)
-                    .and_then(|output| output.retained())
-                    .or_else(|| self.plans.remove(&id).and_then(|plan| plan.retained()));
-                let mut update = ToolCallUpdate::new(id).status(status);
-                update.content = content;
-                ThreadEvent::ToolCallUpdate(update)
-            })
-            .collect();
-        Translation {
-            events,
-            ..Translation::default()
-        }
     }
 }
 
@@ -500,6 +546,7 @@ fn update(call: ToolCall) -> ToolCallUpdate {
         locations: (!call.locations.is_empty()).then_some(call.locations),
         raw_input: call.raw_input,
         raw_output: call.raw_output,
+        payload: call.payload,
         ..ToolCallUpdate::new(call.id)
     }
 }

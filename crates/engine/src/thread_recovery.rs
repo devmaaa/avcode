@@ -48,7 +48,7 @@ pub(crate) fn interrupted_entries(
     permissions: Vec<PendingPermissionSummary>,
     questions: Vec<PendingQuestionSummary>,
     open: &[ThreadLogEntry],
-    background: Vec<ToolCallId>,
+    (background, checkpoints): (Vec<ToolCallId>, Vec<avcode_storage::TerminalCheckpoint>),
     last: Option<Seq>,
     time_ms: u64,
 ) -> Vec<ThreadLogEntry> {
@@ -71,6 +71,9 @@ pub(crate) fn interrupted_entries(
     }
     for entry in open {
         tools.observe(&entry.event);
+    }
+    for checkpoint in checkpoints {
+        tools.recover(checkpoint);
     }
     pending
         .into_iter()

@@ -69,3 +69,32 @@ pub fn process_memory() -> io::Result<(u64, u64)> {
 pub fn process_memory() -> io::Result<(u64, u64)> {
     Err(io::Error::other("real session measurements require macOS"))
 }
+
+/// The process's physical footprint in bytes, as Activity Monitor shows it:
+/// unlike resident size it keeps counting pages the system compressed, so
+/// memory a process holds but no longer touches stays in it.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_footprint() -> io::Result<u64> {
+    use std::mem::MaybeUninit;
+
+    let mut usage = MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: RUSAGE_INFO_V2 writes one rusage_info_v2 into the buffer.
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            usage.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The call reported that the kernel filled the buffer.
+    Ok(unsafe { usage.assume_init() }.ri_phys_footprint)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_footprint() -> io::Result<u64> {
+    Err(io::Error::other("real session measurements require macOS"))
+}

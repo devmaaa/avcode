@@ -20,17 +20,17 @@ pub struct DataFolderLease {
 
 /// A single progress notification while the engine is opening its thread store.
 #[derive(Debug)]
-pub struct StorageUpgradeNotice(oneshot::Sender<()>);
+pub struct StorageUpgradeNotice(oneshot::Sender<Option<PathBuf>>);
 
 impl StorageUpgradeNotice {
-    /// Returns the notification sender and a future that resolves to whether an upgrade began.
-    pub fn channel() -> (Self, impl Future<Output = bool>) {
+    /// The notified path names the previous-schema copy, when saving one.
+    pub fn channel() -> (Self, oneshot::Receiver<Option<PathBuf>>) {
         let (sender, receiver) = oneshot::channel();
-        (Self(sender), async move { receiver.await.is_ok() })
+        (Self(sender), receiver)
     }
 
-    pub(super) fn send(self) {
-        let _ = self.0.send(());
+    pub(super) fn send(self, copy: Option<&Path>) {
+        let _ = self.0.send(copy.map(Path::to_owned));
     }
 }
 
@@ -42,6 +42,8 @@ pub enum DatabaseOpenFailure {
     Locked,
     NewerSchema { found: i32, supported: i32 },
     Damaged,
+    DiskFull { additional_bytes: u64 },
+    UpgradeCopyConflict,
     LocationUnavailable,
 }
 
@@ -68,7 +70,15 @@ impl DatabaseOpenError {
     }
 
     pub(super) fn storage(path: &Path, cause: StorageError) -> Self {
+        if let Some(additional_bytes) = cause.additional_space_to_open() {
+            return Self::new(
+                path,
+                DatabaseOpenFailure::DiskFull { additional_bytes },
+                cause,
+            );
+        }
         let kind = match cause {
+            StorageError::UpgradeCopyConflict(_) => DatabaseOpenFailure::UpgradeCopyConflict,
             StorageError::Locked(_) => DatabaseOpenFailure::Locked,
             StorageError::NewerSchema { found, supported } => {
                 DatabaseOpenFailure::NewerSchema { found, supported }
@@ -100,8 +110,7 @@ impl std::error::Error for DatabaseOpenError {
 }
 
 pub(super) fn lock_database(path: &Path) -> Result<(PathBuf, DataFolderLease), DatabaseOpenError> {
-    let unavailable =
-        |error| DatabaseOpenError::new(path, DatabaseOpenFailure::LocationUnavailable, error);
+    let unavailable = |error| DatabaseOpenError::storage(path, StorageError::Io(error));
     let path = canonical_database_path(path).map_err(unavailable)?;
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
@@ -191,4 +200,28 @@ fn a_child_retaining_the_descriptor_cannot_delay_reopening() {
     assert_eq!(ready, "ready\n");
     killed.unwrap();
     assert!(reopened.is_ok(), "{reopened:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn disk_full_keeps_the_required_space_at_the_startup_boundary() {
+    let path = Path::new("threads.sqlite");
+    for cause in [
+        StorageError::InsufficientSpace {
+            additional_bytes: 123_456,
+        },
+        StorageError::Io(io::ErrorKind::StorageFull.into()),
+        StorageError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        )),
+    ] {
+        let additional_bytes = cause.additional_space_to_open().unwrap();
+        let error = DatabaseOpenError::storage(path, cause);
+        assert_eq!(
+            error.kind,
+            DatabaseOpenFailure::DiskFull { additional_bytes }
+        );
+        assert_eq!(error.path, path);
+    }
 }

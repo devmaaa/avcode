@@ -1,11 +1,12 @@
 //! The driver's output and silence clock share one hold.
 
-use avcode_events::ThreadEvent;
+use avcode_events::{ThreadEvent, ToolOutputRetention};
 use tokio::time::Instant;
 
 use super::output_budget::{Charge, SAVING_NOTICE_DELAY};
 use super::{Turn, TurnOutput};
 use crate::event_delivery::serialized_size;
+use crate::thread_log::retained_output::tool_update;
 
 impl Turn {
     /// Wait before reading the next frame, alongside the exchange's control
@@ -78,7 +79,7 @@ impl Turn {
                 break;
             }
             let output = if let Some(budget) = &self.output_budget {
-                let size = serialized_size(&event);
+                let size = serialized_size(&event) + retained_size(&event);
                 frame = frame.add(size);
                 if budget.frame_exceeds_cap(frame) {
                     if budget.note_incomplete() {
@@ -108,5 +109,16 @@ impl Turn {
             .send(TurnOutput::Event(ThreadEvent::EngineNotice {
                 text: text.to_owned(),
             }));
+    }
+}
+
+fn retained_size(event: &ThreadEvent) -> usize {
+    let Some((_, update)) = tool_update(event) else {
+        return 0;
+    };
+    match &update.retention {
+        Some(ToolOutputRetention::Terminal(content)) => serialized_size(content),
+        Some(ToolOutputRetention::Edit(edit)) => serialized_size(edit.as_ref()),
+        None => 0,
     }
 }

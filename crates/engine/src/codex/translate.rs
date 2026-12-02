@@ -364,6 +364,15 @@ impl Activity {
         }
         result.append(self.compaction.finish(reason));
         result.append(self.text.finish());
+        let background = if reason == StopReason::Cancelled {
+            Vec::new()
+        } else {
+            self.background.ids()
+        };
+        result.append(
+            self.tools
+                .finish_output(crate::tool_settlement::status_on_end(reason), &background),
+        );
         if matches!(
             reason,
             StopReason::ContextWindowExceeded | StopReason::Refusal

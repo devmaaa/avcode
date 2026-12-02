@@ -2,6 +2,8 @@
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+#[path = "discovery/codex_only_launch.rs"]
+mod codex_only_launch;
 #[path = "discovery/first_run.rs"]
 mod first_run;
 #[path = "discovery/identity.rs"]

@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use avcode_discovery::launch_setting_allowed;
+use avcode_events::Harness;
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -57,10 +59,13 @@ impl Connection {
         directory: &Path,
         groups: &ProcessGroups,
     ) -> Result<Self, Error> {
-        let (process, reader) =
-            Process::launch(groups, config.launch.as_ref(), &config.executable, |plan| {
-                launch_command(config, directory, plan)
-            })?;
+        let (process, reader) = Process::launch(
+            groups,
+            Harness::Codex,
+            config.launch.as_ref(),
+            &config.executable,
+            |plan| launch_command(config, directory, plan),
+        )?;
         let (attachments, receive) = mpsc::channel(1);
         let (failed, terminal) = watch::channel(None);
         let (read_frame, activity) = watch::channel(());
@@ -186,7 +191,12 @@ fn launch_command(config: &CodexConfig, directory: &Path, plan: Option<&LaunchPl
         .map(|plan| &plan.variables)
         .or(config.environment.as_ref())
     {
-        command.env_clear().envs(environment.iter().cloned());
+        command.env_clear().envs(
+            environment
+                .iter()
+                .filter(|(name, value)| launch_setting_allowed(Harness::Codex, name, value))
+                .cloned(),
+        );
     }
     for name in SESSION_VARIABLES {
         command.env_remove(name);
