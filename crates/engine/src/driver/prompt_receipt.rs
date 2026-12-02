@@ -31,8 +31,13 @@ impl Turn {
 
     /// Reports proof that the harness could not have decoded this prompt.
     pub(crate) fn prompt_not_written(&self) {
-        if self.wake_receipt {
-            let _ = self.output.send(TurnOutput::PromptNotWritten);
+        self.prompt_not_taken_up();
+    }
+
+    /// Reports proof that the harness did not take up a dispatched prompt.
+    pub(crate) fn prompt_not_taken_up(&self) {
+        if self.wake_receipt || self.reply_receipt {
+            let _ = self.output.send(TurnOutput::PromptNotTakenUp);
         }
     }
 
@@ -51,4 +56,18 @@ impl Turn {
             let _ = self.output.send(TurnOutput::ConfirmedWakeReceipts(ids));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_proven_unwritten_question_answer_reports_that_outcome() {
+    let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (_cancel, cancellation) = tokio::sync::watch::channel(false);
+    let (_mode, permission_mode) = tokio::sync::watch::channel(avcode_events::PermissionMode::Ask);
+    let turn = Turn::new(output, cancellation, permission_mode).with_reply_receipt(true);
+    turn.prompt_not_written();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(TurnOutput::PromptNotTakenUp)
+    ));
 }

@@ -1,12 +1,15 @@
 //! Starts a Codex turn and retains frames until its root identity is confirmed.
 
 use serde_json::Value;
+
+use crate::event_delivery::serialized_size;
+use crate::harness_process::{Writes, with_writer};
 use tokio::time::{Instant, timeout_at};
 
 use super::super::choice;
 use super::{
     Connection, Error, Frames, Message, Notices, RPC_WAIT, Turn, TurnLimits, approval, identity,
-    should_interrupt, startup, stop_requested, translate,
+    next_output, should_interrupt, startup, stop_requested, translate,
 };
 
 pub(in crate::codex) async fn request(
@@ -17,13 +20,22 @@ pub(in crate::codex) async fn request(
     params: Value,
 ) -> Result<Value, Error> {
     let (id, message) = connection.request(method, params);
-    connection.send(message).await?;
-    tokio::time::timeout(
-        RPC_WAIT,
-        wait_response(connection, frames, id, method, None, turn),
-    )
-    .await
-    .map_err(|_| Error::Timeout(method))?
+    let write = connection.send_turn(message, turn.output_budget());
+    let response = wait_response(connection, frames, id, method, None, turn);
+    before_timeout(turn, method, with_writer(write, response)).await
+}
+
+pub(super) async fn before_timeout<T>(
+    turn: &Turn,
+    method: &'static str,
+    reply: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    let deadline = turn.silence_now() + RPC_WAIT;
+    tokio::select! {
+        biased;
+        result = reply => result,
+        () = turn.silence_until(Some(deadline)) => Err(Error::Timeout(method)),
+    }
 }
 
 async fn wait_response(
@@ -35,50 +47,109 @@ async fn wait_response(
     turn: &Turn,
 ) -> Result<Value, Error> {
     let mut notices = Notices::default();
+    let mut writes = Writes::new(
+        connection.process.input.clone(),
+        RPC_WAIT,
+        turn.output_budget(),
+    );
     loop {
-        let message = connection.next(frames).await?;
+        let message = tokio::select! {
+            biased;
+            result = writes.ended() => {
+                result.map_err(Error::from)?;
+                return Err(Error::ReaderStopped);
+            }
+            message = next_output(connection, frames, turn) => message?,
+        };
         match message {
             Message::Response { id: reply, result } if reply == id => {
+                writes.finish().await?;
                 return result.map_err(|error| Error::rpc(method, &error));
             }
             message => {
                 if let Some(early) = &mut early
                     && translate::can_arrive_before_reply(&message, early.thread)
                 {
-                    early.messages.push(message);
-                } else {
-                    match message {
-                        Message::Request { id, method, params } => {
-                            notices.log("declined a server request before a turn was confirmed");
-                            if let Some(event) = super::super::late::outside_notice(&method) {
-                                turn.emit(event);
-                            }
-                            connection
-                                .send(approval::outside_reply(&id, &method, &params))
-                                .await?;
-                        }
-                        Message::Notification { method, params } if method == startup::METHOD => {
-                            connection.startup.pending.push(&params);
-                        }
-                        Message::Notification { method, params }
-                            if method == startup::HOOK_COMPLETED =>
-                        {
-                            connection.startup.pending.push_hook(&params);
-                        }
-                        Message::Notification { .. } => {
-                            notices.log("ignored a notification during setup");
-                        }
-                        Message::Response { .. } => {}
+                    let Some(overflow) = early.retain(message) else {
+                        continue;
+                    };
+                    turn.note_incomplete_output(
+                        "Some Codex output arrived before avcode could verify which turn it belonged to. Its output is incomplete.",
+                    );
+                    if matches!(overflow, Message::Request { .. }) {
+                        setup_message(connection, turn, &writes, &mut notices, overflow)?;
                     }
+                } else {
+                    setup_message(connection, turn, &writes, &mut notices, message)?;
                 }
             }
         }
     }
 }
 
+fn setup_message(
+    connection: &mut Connection,
+    turn: &Turn,
+    writes: &Writes,
+    notices: &mut Notices,
+    message: Message,
+) -> Result<(), Error> {
+    match message {
+        Message::Request { id, method, params } => {
+            notices.log("declined a server request before a turn was confirmed");
+            if let Some(event) = super::super::late::outside_notice(&method) {
+                turn.emit(event);
+            }
+            writes.send(approval::outside_reply(&id, &method, &params))?;
+        }
+        Message::Notification { method, params } if method == startup::METHOD => {
+            connection.startup.pending.push(&params);
+        }
+        Message::Notification { method, params } if method == startup::HOOK_COMPLETED => {
+            connection.startup.pending.push_hook(&params);
+        }
+        Message::Notification { .. } => notices.log("ignored a notification during setup"),
+        Message::Response { .. } => {}
+    }
+    Ok(())
+}
+
 pub(super) struct Early<'a> {
-    pub(super) thread: &'a str,
-    pub(super) messages: &'a mut Vec<Message>,
+    thread: &'a str,
+    messages: &'a mut Vec<Message>,
+    bytes: usize,
+}
+
+impl<'a> Early<'a> {
+    pub(super) fn new(thread: &'a str, messages: &'a mut Vec<Message>) -> Self {
+        let bytes = messages.iter().map(message_size).sum();
+        Self {
+            thread,
+            messages,
+            bytes,
+        }
+    }
+
+    fn retain(&mut self, message: Message) -> Option<Message> {
+        let bytes = message_size(&message);
+        // A frame waiting for identity cannot be saved yet. Keep a bounded
+        // prefix and continue looking for the reply on the same pipe.
+        if self.messages.len() >= 128 || self.bytes.saturating_add(bytes) > 4 * 1024 * 1024 {
+            return Some(message);
+        }
+        self.bytes += bytes;
+        self.messages.push(message);
+        None
+    }
+}
+
+fn message_size(message: &Message) -> usize {
+    match message {
+        Message::Notification { method, params } | Message::Request { method, params, .. } => {
+            method.len().saturating_add(serialized_size(params))
+        }
+        Message::Response { .. } => 0,
+    }
 }
 
 /// Starts the turn. When Codex refuses a request that carries a model
@@ -91,17 +162,16 @@ pub(super) async fn start(
     early: Early<'_>,
     limits: TurnLimits<'_>,
 ) -> Result<(String, Option<Instant>, bool), Error> {
-    let Early { thread, messages } = early;
+    let Early {
+        thread, messages, ..
+    } = early;
     let staged = messages.len();
     let first = start_once(
         connection,
         turn,
         frames,
         params.clone(),
-        Early {
-            thread,
-            messages: &mut *messages,
-        },
+        Early::new(thread, messages),
         limits,
     )
     .await;
@@ -112,10 +182,7 @@ pub(super) async fn start(
             match choice::withdraw(&mut params, turn.model_choice()) {
                 Some(refusal) => {
                     turn.emit(refusal);
-                    let early = Early {
-                        thread,
-                        messages: &mut *messages,
-                    };
+                    let early = Early::new(thread, messages);
                     start_once(connection, turn, frames, params.clone(), early, limits).await
                 }
                 None => first,
@@ -132,12 +199,13 @@ pub(super) async fn start(
             root,
             identity(&params, "clientUserMessageId"),
             messages,
-        );
+        )
+        .await;
     }
     result
 }
 
-fn preserve_owned_notifications(
+async fn preserve_owned_notifications(
     turn: &Turn,
     thread: &str,
     root: &str,
@@ -166,9 +234,8 @@ fn preserve_owned_notifications(
     }
     for message in messages.drain(..) {
         if matches!(message, Message::Notification { .. }) {
-            for event in translator.translate(message).events {
-                turn.emit(event);
-            }
+            turn.output_ready().await;
+            turn.emit_frame(translator.translate(message).events);
         }
     }
 }
@@ -194,26 +261,30 @@ async fn start_once(
                 turn.prompt_not_written();
                 return Err(Error::Timeout("turn/start"));
             }
-            connection.send_turn(message).await.inspect_err(|error| {
-                if matches!(error, Error::Unsent(_)) {
-                    turn.prompt_not_written();
-                }
-            })?;
-            wait_response(connection, frames, id, "turn/start", Some(early), turn).await
+            let write = connection.send_turn(message, turn.output_budget());
+            let write = async {
+                write.await.inspect_err(|error| {
+                    if matches!(error, Error::Unsent(_)) {
+                        turn.prompt_not_written();
+                    }
+                })
+            };
+            let response = wait_response(connection, frames, id, "turn/start", Some(early), turn);
+            with_writer(write, response).await
         };
-        let reply = tokio::time::timeout(RPC_WAIT, reply);
+        let reply = before_timeout(turn, "turn/start", reply);
         tokio::pin!(reply);
         let mut modes = turn.permission_mode_updates();
         tokio::select! {
             biased;
             result = &mut reply => result,
             () = stop_requested(turn, &mut modes, limits.mode) => {
+                turn.allow_stop_output();
                 let deadline = Instant::now() + limits.interrupt_grace;
                 cancel_deadline = Some(deadline);
                 timeout_at(deadline, reply).await.map_err(|_| Error::Timeout("turn/start"))?
             }
-        }
-        .map_err(|_| Error::Timeout("turn/start"))??
+        }?
     };
     let id = identity(&result["turn"], "id").ok_or(Error::Protocol("turn/start"))?;
     // A steer ignores our root id and returns the active turn's root id.

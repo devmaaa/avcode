@@ -34,7 +34,25 @@ enum TurnExit {
     Returned(Result<StopReason, DriverError>),
     ForcedStop,
     UnsupportedMode,
-    OutputLimit,
+    StopOutputLimit,
+}
+
+enum AsyncAnswerReceipt {
+    Unconfirmed,
+    NotSent,
+    Received,
+}
+
+impl AsyncAnswerReceipt {
+    fn notice(&self) -> Option<&'static str> {
+        match self {
+            Self::Unconfirmed => {
+                Some("Codex did not confirm receipt of the saved question answer.")
+            }
+            Self::NotSent => Some("The saved question answer was not sent to Codex."),
+            Self::Received => None,
+        }
+    }
 }
 
 struct RunningTurn<'a> {
@@ -43,7 +61,7 @@ struct RunningTurn<'a> {
     permissions: PendingPermissions,
     questions: PendingQuestions,
     async_questions: &'a mut PendingQuestions,
-    async_answer_received: bool,
+    async_answer_receipt: AsyncAnswerReceipt,
     stop: &'a TurnStop,
     cancel_grace: Duration,
     port: Option<TurnPort>,
@@ -52,7 +70,6 @@ struct RunningTurn<'a> {
     open_tools: OpenTools,
     background: &'a mut BackgroundWork,
     stop_noted: bool,
-    output_budget: OutputBudget,
 }
 
 pub(crate) async fn run(
@@ -77,7 +94,7 @@ pub(crate) async fn run(
     let origin = prompt.origin.clone();
     let output_budget = OutputBudget::default();
     let driver_turn = Turn::new(output_tx, stop.driver_signal(), mode.updates())
-        .with_output_budget(output_budget.clone())
+        .with_output_budget(output_budget)
         .with_wake_receipt(matches!(
             origin,
             Some(EngineMessageSource::DelegationResults { .. })
@@ -93,7 +110,7 @@ pub(crate) async fn run(
         permissions: PendingPermissions::default(),
         questions: PendingQuestions::default(),
         async_questions,
-        async_answer_received: false,
+        async_answer_receipt: AsyncAnswerReceipt::Unconfirmed,
         stop,
         cancel_grace,
         port,
@@ -102,7 +119,6 @@ pub(crate) async fn run(
         open_tools: OpenTools::default(),
         background,
         stop_noted: false,
-        output_budget,
     };
     let exit = {
         let (ended, completion) = oneshot::channel();
@@ -131,15 +147,10 @@ impl RunningTurn<'_> {
         self.stop.finish();
         // Close first to bound the drain even if the driver spawned a reader.
         output.inbox.close();
-        let exit = if self.output_budget.exceeded() {
-            TurnExit::OutputLimit
-        } else {
-            exit
-        };
         self.note_stop().await?;
         let retired = matches!(
             exit,
-            TurnExit::UnsupportedMode | TurnExit::ForcedStop | TurnExit::OutputLimit
+            TurnExit::UnsupportedMode | TurnExit::ForcedStop | TurnExit::StopOutputLimit
         );
         if retired {
             drop(session.take());
@@ -198,7 +209,7 @@ impl RunningTurn<'_> {
     }
 
     fn decisions_closed(&self) -> bool {
-        self.stop.cancelled() || self.output_budget.exceeded()
+        self.stop.cancelled()
     }
 
     async fn apply_policy(&mut self) -> Result<(), LogError> {
@@ -265,14 +276,14 @@ impl RunningTurn<'_> {
                 outcome,
                 reviewed_through,
             } => {
-                self.apply_policy().await?;
-                self.permissions
-                    .answer(self.log, &id, outcome, reviewed_through, self.mode)
+                self.answer_permission(&id, outcome, reviewed_through)
                     .await?;
-                self.apply_policy().await?;
             }
             ThreadAction::AnswerQuestion { id, answer } => {
                 self.answer_question(&id, answer).await?;
+            }
+            ThreadAction::ReadPermissionReview { id, seq } => {
+                self.log.read_permission_review(id, seq).await;
             }
             ThreadAction::Replay { after } => self.log.replay(after).await,
             ThreadAction::SetPermissionMode(requested) => {
@@ -288,6 +299,19 @@ impl RunningTurn<'_> {
         }
         self.log.request = None;
         Ok(())
+    }
+
+    async fn answer_permission(
+        &mut self,
+        id: &avcode_events::PermissionId,
+        outcome: avcode_events::PermissionOutcome,
+        reviewed_through: Option<avcode_events::Seq>,
+    ) -> Result<(), LogError> {
+        self.apply_policy().await?;
+        self.permissions
+            .answer(self.log, id, outcome, reviewed_through, self.mode)
+            .await?;
+        self.apply_policy().await
     }
 
     async fn answer_question(
@@ -362,7 +386,10 @@ impl RunningTurn<'_> {
             }
             TurnOutput::Delegation(invoke) => self.forward_delegation(invoke),
             TurnOutput::PromptAccepted => self.notice_wake(Notice::WakeAccepted),
-            TurnOutput::PromptNotWritten => self.notice_wake(Notice::WakeUnwritten),
+            TurnOutput::PromptNotTakenUp => {
+                self.notice_wake(Notice::WakeNotTakenUp);
+                self.async_answer_receipt = AsyncAnswerReceipt::NotSent;
+            }
             TurnOutput::PromptDispatched(saved) => {
                 self.notice_wake(|origin, wake| Notice::WakeDispatched(origin, wake, saved));
             }
@@ -399,7 +426,9 @@ impl RunningTurn<'_> {
             TurnOutput::AsyncQuestionsClosed => {
                 std::mem::take(self.async_questions).end(self.log).await?;
             }
-            TurnOutput::AsyncAnswerReceived => self.async_answer_received = true,
+            TurnOutput::AsyncAnswerReceived => {
+                self.async_answer_receipt = AsyncAnswerReceipt::Received;
+            }
             TurnOutput::QuestionWithdrawn(key) => {
                 self.questions.withdraw(self.log, &key).await?;
             }
@@ -473,12 +502,10 @@ impl RunningTurn<'_> {
             std::mem::take(self.async_questions).end(self.log).await?;
         }
         if matches!(self.origin, Some(EngineMessageSource::AsyncQuestionAnswer))
-            && !self.async_answer_received
+            && let Some(text) = self.async_answer_receipt.notice()
         {
             self.log
-                .record(ThreadEvent::EngineNotice {
-                    text: "Codex did not confirm receipt of the saved question answer.".into(),
-                })
+                .record(ThreadEvent::EngineNotice { text: text.into() })
                 .await?;
         }
         let (mut reason, detail, mut failure) = match exit {
@@ -491,10 +518,10 @@ impl RunningTurn<'_> {
                 Some(unsupported(self.mode.effective())),
                 None,
             ),
-            TurnExit::OutputLimit => (
-                StopReason::Failed,
+            TurnExit::StopOutputLimit => (
+                StopReason::Cancelled,
                 Some(
-                    "The harness exceeded the translated output limit. Its output is incomplete."
+                    "avcode stopped the harness after its remaining output reached the limit. Its output is incomplete."
                         .into(),
                 ),
                 None,

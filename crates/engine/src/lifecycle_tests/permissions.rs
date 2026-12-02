@@ -336,21 +336,34 @@ async fn thread_grant_covers_waiting_matches_after_their_count_was_reviewed() {
 
 #[tokio::test]
 async fn a_saved_permission_answer_reports_a_closed_driver_reply() {
-    let (blocked, gate) = gate(|event| {
-        matches!(
-            event,
-            ThreadEvent::PermissionResolved {
-                outcome: PermissionOutcome::Selected { .. },
-                ..
-            }
-        )
-    });
+    check_closed_permission_reply(PermissionOutcome::Selected {
+        option: PermissionOptionId::new("allow"),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_saved_permission_refusal_reports_a_closed_driver_reply() {
+    check_closed_permission_reply(PermissionOutcome::Cancelled).await;
+}
+
+async fn check_closed_permission_reply(outcome: PermissionOutcome) {
+    let expected = outcome.clone();
+    let (blocked, gate) = gate(|event| matches!(event, ThreadEvent::PermissionResolved { .. }));
     let (engine, mut events) = start(make_engine_config().log_store(Arc::new(gate))).unwrap();
     create(&engine, 1, None);
     let thread = started(&mut events, 1).await;
     prompt(&engine, &thread, "drop permission reply", 2);
     let id = pending(&mut events).await;
-    answer(&engine, &thread, id.clone(), 3);
+    engine
+        .send(Command::AnswerPermission {
+            reviewed_through: None,
+            thread: thread.clone(),
+            id: id.clone(),
+            request: Some(RequestId(3)),
+            outcome,
+        })
+        .unwrap();
     let release = blocked.entered().await;
     stop(&engine, &thread, 4);
     within(async {
@@ -364,14 +377,15 @@ async fn a_saved_permission_answer_reports_a_closed_driver_reply() {
     let entries = replay(&engine, &mut events, &thread, None).await;
     assert!(entries.iter().any(|entry| matches!(
         &entry.event,
-        ThreadEvent::PermissionResolved { id: saved, outcome: PermissionOutcome::Selected { .. }, .. }
-            if saved == &id
+        ThreadEvent::PermissionResolved { id: saved, outcome, .. }
+            if saved == &id && outcome == &expected
     )));
     let notice = format!(
         "Permission answer {} was saved but could not reach the harness.",
         id.0
     );
     assert!(entries.iter().any(|entry| matches!(
-        &entry.event, ThreadEvent::EngineNotice { text } if text == &notice
+        &entry.event, ThreadEvent::EngineNotice { text }
+            if text.starts_with(&notice) && text.contains("may still be waiting")
     )));
 }

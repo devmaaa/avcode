@@ -280,6 +280,7 @@ impl CodexSession {
 
     async fn run(&mut self, prompt: Prompt, turn: Turn) -> Result<StopReason, Error> {
         if turn.is_cancelled() {
+            turn.prompt_not_written();
             return Ok(StopReason::Cancelled);
         }
         if matches!(
@@ -287,6 +288,7 @@ impl CodexSession {
             Some(avcode_events::EngineMessageSource::AsyncQuestionAnswer)
         ) {
             let Some((connection, mode)) = self.cached_connection(&turn) else {
+                turn.prompt_not_written();
                 return Err(Error::ReaderStopped);
             };
             return self.exchange(connection, None, mode, &prompt, &turn).await;
@@ -370,12 +372,14 @@ impl CodexSession {
             None => match connection.attach().await {
                 Ok(frames) => frames,
                 Err(error) => {
+                    turn.prompt_not_written();
                     connection.close_reports(turn);
                     return Err(Error::Unsent(Box::new(error)));
                 }
             },
         };
         if turn.is_cancelled() {
+            turn.prompt_not_written();
             if turn.permission_mode() >= previous_mode {
                 self.connection = Some((connection, previous_mode));
             } else {

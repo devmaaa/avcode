@@ -36,8 +36,16 @@ fn gap_default_rate_limits_do_not_borrow_windows_from_another_bucket() {
     );
     let next = push(&mut t, json!({"secondary":{"usedPercent":20}}));
     assert!(
-        matches!(next.events.as_slice(), [ThreadEvent::UsageLimits(limits)] if limits.primary.as_ref().and_then(|window| window.used_percent) == Some(30.0))
+        matches!(next.events.as_slice(), [ThreadEvent::UsageLimits(limits)]
+            if limits.primary.is_none() && limits.secondary.as_ref().and_then(|window| window.used_percent) == Some(20.0))
     );
+    for turn in [&mut t, &mut Translator::new("root".into(), "later".into())] {
+        let empty = push(turn, json!({"limitId":"codex"}));
+        assert_eq!(
+            empty.events,
+            [ThreadEvent::UsageLimits(UsageLimits::default())]
+        );
+    }
 }
 
 #[test]

@@ -13,9 +13,11 @@ use crate::claude::correlation::Ownership;
 use crate::claude::mode::StartupMode;
 use crate::claude::task_completion::TaskCompletion;
 use crate::claude::{protocol, translate::string};
-use crate::harness_process::{Input, MAX_TURN_BYTES, ProcessError};
+use crate::harness_process::{Input, ProcessError};
 
 const MAX_NOTICES: usize = 10;
+
+const MAX_SETUP_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Router {
     input: Input,
@@ -92,7 +94,7 @@ impl Router {
     pub(super) async fn line(&mut self, line: &[u8]) -> Result<RouteStatus, ProcessError> {
         if !self.attached {
             self.startup_bytes += line.len() + 1;
-            if self.startup_bytes > MAX_TURN_BYTES {
+            if self.startup_bytes > MAX_SETUP_BYTES {
                 return Err(ProcessError::SetupBudget);
             }
         }
@@ -102,7 +104,7 @@ impl Router {
         {
             return Ok(RouteStatus::Continue);
         }
-        let ownership = self.classify(value.as_ref(), line.len() + 1).await;
+        let ownership = self.classify(value.as_ref());
         if let Some(value) = &value
             && value["parent_tool_use_id"].is_null()
         {
@@ -140,10 +142,7 @@ impl Router {
             .activity
             .inspect(value, line, &self.session_id, human_open)
         {
-            Attribution::Held => {
-                self.charge_held_output(line.len() + 1).await;
-                Ok(true)
-            }
+            Attribution::Held => Ok(true),
             Attribution::Confirmed(continuation) => {
                 self.clear_early();
                 self.late.offer(LateOutput::Continuation(continuation));
@@ -170,16 +169,6 @@ impl Router {
         }
     }
 
-    async fn charge_held_output(&mut self, bytes: usize) {
-        if let Some(route) = &mut self.route
-            && !route.correlation.ended()
-            && !route.charge(bytes)
-        {
-            self.forward(Frame::BudgetExceeded).await;
-            self.route = None;
-        }
-    }
-
     async fn route_output(
         &mut self,
         ownership: Ownership,
@@ -198,10 +187,7 @@ impl Router {
             }
             Ownership::Owned => self.forward(Frame::Output(line.into())).await,
             Ownership::DidNotStart => self.forward(Frame::DidNotStart).await,
-            Ownership::Acknowledged => {
-                self.clear_early();
-                self.forward(Frame::Acknowledged).await;
-            }
+            Ownership::Queued => self.clear_early(),
             Ownership::Uncertain => self.forward(Frame::PromptUncertain).await,
             Ownership::Started => {
                 self.clear_early();
@@ -237,24 +223,17 @@ impl Router {
         }
     }
 
-    async fn classify(&mut self, value: Option<&Value>, bytes: usize) -> Ownership {
+    fn classify(&mut self, value: Option<&Value>) -> Ownership {
         let Some(route) = &mut self.route else {
             return Ownership::Unowned;
         };
         if !route.writing.load(Ordering::Acquire) {
             return Ownership::Unowned;
         }
-        let was_active = !route.correlation.ended();
-        let ownership = match value {
+        match value {
             Some(value) => route.correlation.frame(value),
             None => route.correlation.untagged(),
-        };
-        if (was_active || ownership == Ownership::Owned) && !route.charge(bytes) {
-            self.forward(Frame::BudgetExceeded).await;
-            self.route = None;
-            return Ownership::Unowned;
         }
-        ownership
     }
 
     async fn control_response(&mut self, value: &Value) -> bool {
@@ -421,6 +400,12 @@ impl Router {
         RouteStatus::Continue
     }
 
+    pub(super) async fn idle_ready(&self) {
+        if self.is_idle() && self.attached {
+            self.late.ready().await;
+        }
+    }
+
     fn is_idle(&self) -> bool {
         self.route
             .as_ref()
@@ -511,13 +496,6 @@ fn reported_mode(payload: &Value) -> Option<&Value> {
         .get("current_permission_mode")
         .or_else(|| payload.get("permissionMode"))
         .or_else(|| payload.get("mode"))
-}
-
-impl Route {
-    fn charge(&mut self, bytes: usize) -> bool {
-        self.bytes += bytes;
-        self.bytes <= MAX_TURN_BYTES
-    }
 }
 
 #[derive(Debug, Default)]

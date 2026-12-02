@@ -13,7 +13,6 @@ pub(super) enum Error {
     Process(Arc<ProcessError>),
     ReaderStopped,
     Timeout(&'static str),
-    TurnBudget,
     Protocol(&'static str),
     UnsupportedVersion,
     ToolServerUnsupported,
@@ -115,7 +114,6 @@ impl Error {
             Self::Process(error) => process_message(&error).into(),
             Self::ReaderStopped => "The Codex output reader stopped.".into(),
             Self::Timeout(method) => format!("Codex did not respond to {method} in time."),
-            Self::TurnBudget => "Codex exceeded the 32 MiB output limit for one turn.".into(),
             Self::Protocol(method) => format!("Codex returned an invalid response to {method}."),
             Self::UnsupportedVersion => {
                 "avcode needs Codex 0.171.0 or later to verify turn ownership. Update the Codex CLI and resend your message.".into()
@@ -334,6 +332,9 @@ fn process_message(error: &ProcessError) -> &'static str {
         }
         ProcessError::Read(_) | ProcessError::Wait(_) => {
             "The Codex process could not be read. Send another message to resume the thread."
+        }
+        ProcessError::Write(write) if write.may_have_written => {
+            "Codex may have received part of a message. avcode closed the connection."
         }
         ProcessError::Encode(_) | ProcessError::Write(_) => {
             "avcode could not send a message to Codex."

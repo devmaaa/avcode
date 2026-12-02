@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::super::{permission, protocol};
-use super::{Connection, Error, Exchange, Id, Inbox, session_id};
+use super::{Error, Exchange, Id, Inbox, session_id};
 use avcode_events::{NativeSubagentItem, ThreadEvent};
 
 impl Exchange<'_> {
@@ -38,12 +38,8 @@ impl Exchange<'_> {
         reply
     }
 
-    pub(super) async fn permission_answer(
-        &mut self,
-        connection: &Connection,
-        answer: permission::Answer,
-    ) -> Result<(), Error> {
-        connection.send(answer.message).await?;
+    pub(super) fn permission_answer(&mut self, answer: permission::Answer) -> Result<(), Error> {
+        self.writes.send(answer.message)?;
         let Some((tool, child)) = answer.declined else {
             return Ok(());
         };

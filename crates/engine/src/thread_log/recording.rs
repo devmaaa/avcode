@@ -20,6 +20,8 @@ mod chunks;
 mod native;
 #[path = "permission_review.rs"]
 mod permission_review;
+#[path = "permission_sources.rs"]
+mod permission_sources;
 
 pub(crate) struct ThreadLogRecorder {
     pub(crate) id: ThreadId,
@@ -129,8 +131,90 @@ impl ThreadLogRecorder {
             && self.reviews.current(id, reviewed_through, granting)
     }
 
+    pub(crate) async fn read_permission_review(&mut self, id: PermissionId, seq: Seq) {
+        let Some(request) = self.request else { return };
+        if let Some(scan) = self.reviews.begin_scan(&id, seq) {
+            self.scan_permission_sources(scan).await;
+        }
+        let Some((addresses, mut version, other_waiting)) = self.reviews.evidence(&id, seq) else {
+            self.reject(
+                RejectionKind::PermissionNotWaiting,
+                "The permission no longer waits.",
+            )
+            .await;
+            return;
+        };
+        let entries = self
+            .store
+            .read_permission_entries(self.id.clone(), addresses)
+            .await;
+        let entries = match entries {
+            Ok((entries, originals_match)) if entries.iter().any(|entry| {
+                entry.seq == seq && matches!(&entry.event, ThreadEvent::PermissionRequest { id: saved, .. } if saved == &id)
+            }) => {
+                if !originals_match {
+                    version = None;
+                }
+                entries
+            }
+            _ => {
+                version = None;
+                Vec::new()
+            }
+        };
+        self.reviews.issued(&id, version);
+        self.publish(EngineEvent::PermissionReview {
+            thread: self.id.clone(),
+            id,
+            seq,
+            request,
+            version,
+            other_waiting,
+            entries,
+        })
+        .await;
+    }
+
+    async fn scan_permission_sources(&mut self, mut scan: permission_review::Scan) {
+        let through = Seq(self.next_seq.0.saturating_sub(1));
+        let mut after = Seq(scan.since.0.saturating_sub(1));
+        let started = std::time::Instant::now();
+        for _ in 0..512 {
+            if started.elapsed() > std::time::Duration::from_secs(2) {
+                break;
+            }
+            let Ok(page) = self
+                .store
+                .read_permission_scan(self.id.clone(), after, through)
+                .await
+            else {
+                break;
+            };
+            for entry in &page.entries {
+                scan.observe(entry);
+            }
+            for gap in &page.gaps {
+                scan.gap(gap.last);
+            }
+            let Some(next) = page
+                .entries
+                .last()
+                .map(|entry| entry.seq)
+                .max(page.gaps.last().map(|gap| gap.last))
+            else {
+                break;
+            };
+            if next >= through {
+                self.reviews.finish_scan(&scan);
+                break;
+            }
+            after = next;
+        }
+    }
+
     pub(crate) async fn record_turn_context(&mut self, start: Seq) -> Result<(), LogError> {
         self.native.turn = Some(start);
+        self.reviews.turn_started(start);
         if self.working_directory.is_some() || self.reported_model.is_some() {
             self.record(ThreadEvent::TurnContext {
                 working_directory: self.working_directory.clone(),

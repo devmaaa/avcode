@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 static HELD: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
+#[derive(Debug)]
 pub(in crate::thread_store) struct OwnerLock {
     path: PathBuf,
     file: Option<File>,

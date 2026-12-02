@@ -21,6 +21,7 @@ impl EngineTask {
             command,
             turn,
             stop_answer,
+            start_id,
         } = incoming;
         let (thread, request, change) = match command {
             Command::RenameThread {
@@ -94,7 +95,11 @@ impl EngineTask {
             Command::ListHarnessCatalogues { request } => {
                 return self.list_catalogues(request).await;
             }
-            command => return self.dispatch_app_command(command, turn, stop_answer).await,
+            command => {
+                return self
+                    .dispatch_turn_command(command, turn, stop_answer, start_id)
+                    .await;
+            }
         };
         if let Err(error) = self.change_thread(&thread, change).await {
             self.reject(Some(thread), request, error).await;
@@ -133,11 +138,12 @@ impl EngineTask {
         Ok(())
     }
 
-    async fn dispatch_app_command(
+    async fn dispatch_turn_command(
         &mut self,
         command: Command,
         turn: Option<TurnStop>,
         stop_answer: StopAnswer,
+        start_id: Option<ThreadId>,
     ) {
         match command {
             Command::StartThread {
@@ -151,6 +157,7 @@ impl EngineTask {
             } => {
                 let start = ThreadStart {
                     request,
+                    id: start_id,
                     driver,
                     parent,
                     working_directory,
@@ -174,6 +181,12 @@ impl EngineTask {
             Command::CancelStartThread { request, .. } => {
                 self.report_stop(None, Some(request), stop_answer).await;
             }
+            command => self.dispatch_thread_command(command).await,
+        }
+    }
+
+    async fn dispatch_thread_command(&mut self, command: Command) {
+        match command {
             Command::AnswerPermission {
                 thread,
                 id,
@@ -207,6 +220,19 @@ impl EngineTask {
                 page,
                 request,
             } => self.replay_thread(thread, after, page, request).await,
+            Command::ReadPermissionReview {
+                thread,
+                id,
+                seq,
+                request,
+            } => {
+                self.forward(
+                    thread,
+                    Some(request),
+                    ThreadAction::ReadPermissionReview { id, seq },
+                )
+                .await;
+            }
             Command::ReadToolContent {
                 thread,
                 seq,

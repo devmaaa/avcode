@@ -161,10 +161,12 @@ fn needs_reopening(action: &ThreadAction) -> Result<bool, Rejection> {
             RejectionKind::NoTurnRunning,
             "no turn is running".into(),
         )),
-        ThreadAction::AnswerPermission { .. } => Err(Rejection(
-            RejectionKind::PermissionNotWaiting,
-            "no permission request is waiting".into(),
-        )),
+        ThreadAction::AnswerPermission { .. } | ThreadAction::ReadPermissionReview { .. } => {
+            Err(Rejection(
+                RejectionKind::PermissionNotWaiting,
+                "no permission request is waiting".into(),
+            ))
+        }
         ThreadAction::AnswerQuestion { .. } => Err(Rejection(
             RejectionKind::QuestionNotWaiting,
             crate::questions::NO_QUESTION.into(),

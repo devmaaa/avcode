@@ -8,10 +8,11 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::driver::{Turn, progress::Progress};
+use crate::harness_process::Writes;
 use crate::question_replies::QuestionReplies;
 
 use super::choice::Choices;
-use super::connection::{CONTROL_WAIT, Connection, Inbox};
+use super::connection::{CONTROL_WAIT, Connection, Inbox, WRITE_WAIT};
 use super::error::Error;
 use super::mode::{Change, Names, Offer};
 use super::permission::Pending;
@@ -26,6 +27,7 @@ mod receipt;
 mod settlement;
 
 pub(super) struct Exchange<'a> {
+    writes: Writes,
     session: &'a str,
     turn: &'a Turn,
     translator: Translator,
@@ -52,10 +54,15 @@ impl<'a> Exchange<'a> {
         names: Names,
         (offer, choices): (&'a mut Offer, &'a mut Choices),
         subagents: &'a mut Subagents,
-        turn: &'a Turn,
+        (turn, connection): (&'a Turn, &Connection),
         reporter: Option<&'a crate::catalogue::Reporter>,
     ) -> Self {
         Self {
+            writes: Writes::new(
+                connection.process.input.clone(),
+                WRITE_WAIT,
+                turn.output_budget(),
+            ),
             session,
             turn,
             translator: Translator::default(),
@@ -106,6 +113,7 @@ impl<'a> Exchange<'a> {
         deferred: &mut std::collections::VecDeque<Value>,
     ) -> Result<StopReason, Error> {
         while let Some(message) = deferred.pop_front() {
+            self.turn.output_ready().await;
             self.message(connection, inbox, None, &message).await?;
         }
         while !self.permissions.is_empty()
@@ -133,15 +141,35 @@ impl<'a> Exchange<'a> {
             self.turn.prompt_not_written();
             return Ok(StopReason::Cancelled);
         }
-        let prompt = Self::start_prompt(connection, self.session, prompt)
-            .await
-            .inspect_err(|error| {
-                if matches!(error, Error::PromptUnsent(_)) {
-                    self.turn.prompt_not_written();
+        let (id, write) = connection.prepare_request(
+            PROMPT,
+            protocol::prompt(self.session, prompt),
+            self.turn.output_budget(),
+        );
+        let turn = self.turn;
+        let write = async {
+            write.await.map_err(|error| {
+                if error.prompt_unsent() {
+                    turn.prompt_not_written();
+                    Error::PromptUnsent(Box::new(error))
+                } else {
+                    error
                 }
-            })?;
+            })
+        };
+        let output = self.read_until_prompt_end(connection, inbox, Id::Number(id), cancel_grace);
+        crate::harness_process::with_writer(write, output).await
+    }
+
+    async fn read_until_prompt_end(
+        &mut self,
+        connection: &mut Connection,
+        inbox: &mut Inbox,
+        prompt: Id,
+        cancel_grace: Duration,
+    ) -> Result<StopReason, Error> {
         self.progress.received(self.turn);
-        self.prompt_at = Some(Instant::now() + Duration::from_secs(60 * 60));
+        self.prompt_at = Some(self.turn.silence_now() + Duration::from_secs(60 * 60));
         loop {
             if let Some(reason) = self
                 .read_prompt(connection, inbox, Some(&prompt), cancel_grace)
@@ -169,14 +197,14 @@ impl<'a> Exchange<'a> {
         tokio::select! {
             biased;
             () = self.turn.cancelled(), if self.cancel_at.is_none() => {
-                self.cancel(connection, grace).await?;
+                self.cancel(grace).await?;
             }
-            () = deadline(quiet_at), if self.cancel_at.is_none() => self.progress.stalled(self.turn),
+            () = self.turn.silence_until(quiet_at), if self.cancel_at.is_none() => self.progress.stalled(self.turn),
             () = deadline(self.cancel_at) => return Err(Error::CancelTimeout),
-            () = deadline(self.prompt_at), if self.cancel_at.is_none() => {
+            () = self.turn.silence_until(self.prompt_at), if self.cancel_at.is_none() => {
                 return Err(Error::CompletionUnconfirmed);
             }
-            () = deadline(mode_at), if self.cancel_at.is_none() => {
+            () = self.turn.silence_until(mode_at), if self.cancel_at.is_none() => {
                 return Err(Error::TimedOut("permission mode"));
             }
             changed = self.mode_updates.changed(), if self.cancel_at.is_none() => {
@@ -184,12 +212,16 @@ impl<'a> Exchange<'a> {
                 self.adjust_mode(connection).await?;
             }
             reply = self.permissions.answer(), if !self.permissions.is_empty() => {
-                self.permission_answer(connection, reply).await?;
+                self.permission_answer(reply)?;
             }
             (id, reply, outcome) = self.questions.next() => {
-                Self::send_question(connection, &id, reply, outcome).await?;
+                self.send_question(&id, reply, outcome)?;
             }
-            message = inbox.receive(connection) => {
+            result = self.writes.ended() => {
+                result.map_err(Error::from)?;
+                return Err(Error::ReaderStopped);
+            }
+            message = inbox.receive_output(connection, self.turn) => {
                 let message = message.map_err(|error| {
                     if error.exited_at_usage_limit() { Error::UsageLimit(None) } else { error }
                 })?;
@@ -197,24 +229,6 @@ impl<'a> Exchange<'a> {
             }
         }
         Ok(None)
-    }
-
-    async fn start_prompt(
-        connection: &mut Connection,
-        session: &str,
-        prompt: &str,
-    ) -> Result<Id, Error> {
-        connection
-            .request(PROMPT, protocol::prompt(session, prompt))
-            .await
-            .map(Id::Number)
-            .map_err(|error| {
-                if error.prompt_unsent() {
-                    Error::PromptUnsent(Box::new(error))
-                } else {
-                    error
-                }
-            })
     }
 
     async fn message(
@@ -250,21 +264,19 @@ impl<'a> Exchange<'a> {
                     {
                         self.progress.received(self.turn);
                     }
-                    self.elicitation(connection, inbox, id, params).await?;
+                    self.elicitation(inbox, id, params)?;
                     return Ok(None);
                 }
                 if method == protocol::PERMISSION && questions::is_native_choice(params) {
-                    self.native_choice(connection, inbox, id, params).await?;
+                    self.native_choice(inbox, id, params)?;
                     return Ok(None);
                 }
                 if let Some(reply) = self.request(inbox, id, method, params) {
-                    connection.send(reply).await?;
+                    self.writes.send(reply)?;
                 }
             }
             Some(Frame::UnsupportedRequestId(id)) => {
-                connection
-                    .send(protocol::unsupported_request_id(id))
-                    .await?;
+                self.writes.send(protocol::unsupported_request_id(id))?;
             }
             Some(Frame::Notification { method, params }) => {
                 self.observe_prompt_update(method, params);
@@ -276,7 +288,7 @@ impl<'a> Exchange<'a> {
             None if let Some(error) = self.invalid_mode_reply(message) => return Err(error),
             None => {
                 if let Some(reply) = protocol::invalid_callback(message) {
-                    connection.send(reply).await?;
+                    self.writes.send(reply)?;
                 }
             }
         }
@@ -337,14 +349,12 @@ impl<'a> Exchange<'a> {
                 if !activity.events.is_empty() {
                     self.progress.received(self.turn);
                 }
-                for event in activity.events {
-                    self.turn.emit(event);
-                }
+                self.turn.emit_frame(activity.events);
                 if let Some(id) = activity.cancelled {
                     self.questions
                         .withdraw_matching(self.turn, |reply| reply.session == id);
                     for reply in self.permissions.cancel_child(self.turn, &id) {
-                        connection.send(reply).await?;
+                        self.writes.send(reply)?;
                     }
                 }
             }
@@ -352,7 +362,7 @@ impl<'a> Exchange<'a> {
                 if let Some(id) = params.get("requestId").and_then(Id::parse) {
                     self.questions.withdraw(self.turn, &id);
                     if let Some(reply) = self.permissions.withdraw(self.turn, &id) {
-                        connection.send(reply).await?;
+                        self.writes.send(reply)?;
                     }
                 }
             }
@@ -376,8 +386,7 @@ impl<'a> Exchange<'a> {
                 false
             }
             Some(Update::Addressed { item, chunk }) => {
-                self.turn.emit(item);
-                self.turn.emit(chunk);
+                self.turn.emit_frame([item, chunk]);
                 false
             }
             Some(Update::Event(event)) => {
@@ -397,9 +406,7 @@ impl<'a> Exchange<'a> {
                 let changed = self.offer.apply_configuration(value)?;
                 if self.choices.update(value) {
                     self.choices.publish(self.reporter);
-                    for event in self.choices.reports() {
-                        self.turn.emit(event);
-                    }
+                    self.turn.emit_frame(self.choices.reports());
                 }
                 changed
             }
@@ -465,8 +472,9 @@ impl<'a> Exchange<'a> {
             }
         }
         if self.offer.current.as_deref() != Some(target.id) {
-            let change = self.offer.change(connection, self.session, target).await?;
-            self.mode_request = Some((change, Instant::now() + CONTROL_WAIT));
+            let (change, message) = self.offer.change(connection, self.session, target);
+            self.writes.send(message)?;
+            self.mode_request = Some((change, self.turn.silence_now() + CONTROL_WAIT));
         }
         Ok(())
     }

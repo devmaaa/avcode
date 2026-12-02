@@ -52,7 +52,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use avcode_events::Command;
+use avcode_events::{Command, ThreadId};
 use tokio::sync::mpsc;
 
 use crate::harness_process::ProcessGroups;
@@ -75,7 +75,7 @@ pub use crate::scripted::{
     MARKDOWN_TOUR, Script, ScriptDelegation, ScriptDelegationMatch, ScriptStep, ScriptTool,
 };
 pub use crate::thread_log::{LogError, LogStore, MemoryLog, MemoryStore, ThreadLog};
-pub use crate::thread_store::opening::{DatabaseOpenError, DatabaseOpenFailure};
+pub use crate::thread_store::opening::{DataFolderLease, DatabaseOpenError, DatabaseOpenFailure};
 pub use avcode_discovery::Environment as ProbeEnvironment;
 
 /// How to start the engine.
@@ -102,7 +102,7 @@ struct DriverConfig {
     #[cfg(test)]
     test_session_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
-    test_ids: std::collections::VecDeque<avcode_events::ThreadId>,
+    test_ids: std::collections::VecDeque<ThreadId>,
 }
 
 impl Default for EngineConfig {
@@ -329,10 +329,29 @@ pub struct Engine {
 impl Engine {
     /// Sends a command. Never blocks; the answer arrives as engine events.
     pub fn send(&self, command: Command) -> Result<(), EngineStopped> {
+        self.send_with_start_id(command, None)
+    }
+
+    /// Assigns an identity before a first-message draft records its start.
+    pub fn new_thread_id() -> ThreadId {
+        ThreadId::new(uuid::Uuid::new_v4().to_string())
+    }
+
+    /// Sends a start command with an identity already recorded by the app.
+    pub fn send_with_start_id(
+        &self,
+        command: Command,
+        start_id: Option<ThreadId>,
+    ) -> Result<(), EngineStopped> {
         if self.runtime.is_none() {
             return Err(EngineStopped);
         }
-        self.stops.send(&self.commands, command)
+        self.stops.send(&self.commands, command, start_id)
+    }
+
+    /// Shares the existing owner lock once with the app's draft store.
+    pub fn take_data_folder_lease(&mut self) -> Option<DataFolderLease> {
+        self.storage_thread.as_mut()?.take_lease()
     }
 
     /// Synchronously stops all harness process groups and closes the engine.

@@ -106,6 +106,7 @@ impl Live {
             return IdleOutput::Events(std::mem::take(&mut self.announcements));
         }
         if let Some(sent) = &mut self.sending {
+            let _drop = self.connection.late.allow_bounded_drop();
             let result = sent.await;
             self.sending = None;
             if !matches!(result, Ok(Ok(()))) {
@@ -164,6 +165,10 @@ impl Live {
     }
 
     pub(super) async fn flush_idle_replies(&mut self) -> Result<(), super::error::Error> {
+        if self.sending.is_none() && self.decisions.is_empty() {
+            return Ok(());
+        }
+        let _drop = self.connection.late.allow_bounded_drop();
         if let Some(sent) = self.sending.take() {
             sent.await
                 .map_err(|_| super::error::Error::ReaderStopped)??;
@@ -192,20 +197,12 @@ impl Live {
 
     pub(super) async fn drain_late(&mut self, turn: &Turn) -> Result<(), super::error::Error> {
         self.flush_idle_replies().await?;
-        for _ in 0..crate::late_frames::CAPACITY {
+        while self.deferred.len() < 2 * crate::late_frames::CAPACITY {
             let Some(frame) = self.connection.late.take() else {
                 break;
             };
             match frame {
-                Frame::Activity(message) if self.deferred.len() < crate::late_frames::CAPACITY => {
-                    self.deferred.push_back(message);
-                }
-                Frame::Activity(_) => {
-                    turn.emit(ThreadEvent::EngineNotice {
-                        text: "Post-prompt activity exceeded avcode's queue. The connection was closed.".into(),
-                    });
-                    return Err(super::error::Error::OutputBudget);
-                }
+                Frame::Activity(message) => self.deferred.push_back(message),
                 Frame::Overflow => turn.emit(ThreadEvent::EngineNotice {
                     text: "Some post-prompt activity exceeded avcode's output queue.".into(),
                 }),

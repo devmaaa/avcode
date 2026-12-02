@@ -17,6 +17,7 @@ use super::{EngineTask, Rejection};
 
 pub(super) struct ThreadStart {
     pub(super) request: RequestId,
+    pub(super) id: Option<ThreadId>,
     pub(super) driver: DriverSpec,
     pub(super) parent: Option<ThreadId>,
     pub(super) working_directory: Option<String>,
@@ -30,6 +31,7 @@ impl EngineTask {
     pub(super) async fn start_thread(&mut self, start: ThreadStart) -> Result<(), Rejection> {
         let ThreadStart {
             request,
+            id,
             driver,
             parent,
             working_directory,
@@ -43,7 +45,10 @@ impl EngineTask {
         let working_directory = working_directory.or(inherited_folder);
         let ancestors = self.modes.ancestors(&self.store, parent.clone()).await?;
         let folder = Self::select_folder(&driver, working_directory.as_deref())?;
-        let id = self.next_thread_id().await?;
+        let id = match id {
+            Some(id) => self.check_start_id(id).await?,
+            None => self.next_thread_id().await?,
+        };
         if let Some(stop) = stop.as_mut() {
             stop.bind_thread(&id);
         }
@@ -119,12 +124,22 @@ impl EngineTask {
         }
     }
 
+    async fn check_start_id(&mut self, id: ThreadId) -> Result<ThreadId, Rejection> {
+        if self.threads.contains_key(&id) || self.store.used_thread_id(&id).await? {
+            return Err(Rejection(
+                RejectionKind::Other,
+                "the requested thread already exists".into(),
+            ));
+        }
+        Ok(id)
+    }
+
     fn next_candidate(&mut self) -> ThreadId {
         #[cfg(test)]
         if let Some(id) = self.config.test_ids.pop_front() {
             return id;
         }
-        ThreadId::new(uuid::Uuid::new_v4().to_string())
+        crate::Engine::new_thread_id()
     }
 
     async fn parent_folder(&self, parent: Option<&ThreadId>) -> Result<Option<String>, Rejection> {

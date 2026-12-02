@@ -260,20 +260,23 @@ impl Offer {
         Ok(confirmed)
     }
 
-    pub(super) async fn change(
+    pub(super) fn change(
         &self,
         connection: &mut Connection,
         session: &str,
         target: Selection,
-    ) -> Result<Change, Error> {
+    ) -> (Change, Value) {
         let (method, params) = self.request(session, target);
-        let id = connection.request(method, params).await?;
-        Ok(Change {
-            id,
-            target,
-            method,
-            observation: Observation::default(),
-        })
+        let (id, message) = connection.next_request(method, params);
+        (
+            Change {
+                id,
+                target,
+                method,
+                observation: Observation::default(),
+            },
+            message,
+        )
     }
 
     fn request(&self, session: &str, target: Selection) -> (&'static str, Value) {

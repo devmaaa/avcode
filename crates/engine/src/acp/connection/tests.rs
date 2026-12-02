@@ -59,7 +59,7 @@ async fn a_prompt_stays_open_past_two_minutes_without_output() {
         ANTIGRAVITY.modes,
         (&mut offer, &mut choices),
         &mut subagents,
-        &turn,
+        (&turn, &connection),
         None,
     );
     let mut run =
@@ -120,7 +120,7 @@ async fn cancel_at_deadline(reply: bool) -> Result<Result<StopReason, Error>, St
         ANTIGRAVITY.modes,
         (&mut offer, &mut choices),
         &mut subagents,
-        &turn,
+        (&turn, &connection),
         None,
     );
     let grace = Duration::from_secs(2).saturating_sub(crate::acp::STOP_RESERVE);
@@ -254,7 +254,7 @@ async fn gap_reply_without_prompt_response_stops_uncertain() {
         ANTIGRAVITY.modes,
         (&mut offer, &mut choices),
         &mut subagents,
-        &turn,
+        (&turn, &connection),
         None,
     );
     let mut run =
@@ -295,4 +295,101 @@ async fn gap_continuous_load_replay_has_a_wall_deadline() {
         result = &mut run => assert!(format!("{result:?}").contains("ReplayDeadline")),
         () = tokio::task::yield_now() => panic!("continuous replay exceeded its wall deadline"),
     }
+}
+
+#[tokio::test]
+async fn one_acp_frame_over_the_event_cap_saves_its_prefix_and_keeps_reading() {
+    use crate::driver::output_budget::OutputBudget;
+    let (mut connection, mut inbox, sender) = transport().unwrap();
+    let (_cancel, cancelled) = watch::channel(false);
+    let (_mode, mode) = watch::channel(PermissionMode::Ask);
+    let (output, mut events) = mpsc::unbounded_channel();
+    // ACP's addressed chunks produce at most two events. Lower the
+    // per-frame cap to exercise overflow with a valid transport frame.
+    let budget = OutputBudget::with_frame_event_cap(1);
+    let turn = Turn::new(output, cancelled, mode).with_output_budget(budget);
+    let mut offer = Offer::parse(&json!({}));
+    let mut choices = Choices::default();
+    let mut subagents = crate::acp::translate::native::Subagents::default();
+    let mut exchange = Exchange::new(
+        "acp-thread",
+        ANTIGRAVITY.modes,
+        (&mut offer, &mut choices),
+        &mut subagents,
+        (&turn, &connection),
+        None,
+    );
+    let work = exchange.run(&mut connection, &mut inbox, "Work.", Duration::from_secs(1));
+    let replay = async {
+        sender.send(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","messageId":"first","content":{"type":"text","text":"Incomplete"}}}}"#.to_vec()).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(TurnOutput::BoundedEvent(ThreadEvent::MessageItem { .. }, _))
+        ));
+        assert!(matches!(events.recv().await,
+            Some(TurnOutput::Event(ThreadEvent::EngineNotice { text })) if text.contains("output is incomplete")
+        ));
+        sender.send(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-thread","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Following frame"}}}}"#.to_vec()).await.unwrap();
+        assert!(matches!(events.recv().await,
+            Some(TurnOutput::BoundedEvent(ThreadEvent::MessageChunk { text }, _)) if text == "Following frame"
+        ));
+        sender
+            .send(br#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#.to_vec())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = Box::pin(timeout(Duration::from_secs(5), async {
+        tokio::join!(work, replay)
+    }))
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), StopReason::Completed);
+}
+
+#[tokio::test]
+async fn a_partial_wake_keeps_its_possible_delivery_receipt() {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "dd bs=4096 count=1 of=/dev/null 2>/dev/null; exec 0<&-; sleep 10",
+    ]);
+    let (process, reader) = Process::spawn(&ProcessGroups::default(), &mut command).unwrap();
+    let mut connection = Connection::new(process, reader);
+    let mut inbox = connection.attach().await.unwrap();
+    let (_cancel, cancelled) = watch::channel(false);
+    let (_mode, mode) = watch::channel(PermissionMode::Ask);
+    let (output, mut events) = mpsc::unbounded_channel();
+    let turn = Turn::new(output, cancelled, mode).with_wake_receipt(true);
+    let mut offer = Offer::parse(&json!({}));
+    let mut choices = Choices::default();
+    let mut subagents = crate::acp::translate::native::Subagents::default();
+    let mut exchange = Exchange::new(
+        "acp-thread",
+        ANTIGRAVITY.modes,
+        (&mut offer, &mut choices),
+        &mut subagents,
+        (&turn, &connection),
+        None,
+    );
+    let wake = "x".repeat(2 * 1024 * 1024);
+    let run = exchange.run(&mut connection, &mut inbox, &wake, Duration::from_secs(1));
+    let mut run = Box::pin(run);
+    let dispatched = tokio::select! {
+        event = events.recv() => event,
+        result = &mut run => panic!("the wake finished before saving dispatch: {result:?}"),
+    };
+    let Some(TurnOutput::PromptDispatched(saved)) = dispatched else {
+        panic!("the wake did not record possible delivery");
+    };
+    saved.send(true).unwrap();
+    let failure = run.await.unwrap_err();
+    assert!(
+        matches!(failure, Error::Process(error) if matches!(error.as_ref(),
+            ProcessError::Write(write) if write.may_have_written
+        ))
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "a partial write cannot undo or acknowledge dispatch"
+    );
 }

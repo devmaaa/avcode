@@ -6,7 +6,7 @@ use super::{Error, Exchange, protocol, question};
 use crate::question_notice::QuestionProblem;
 
 impl Exchange<'_> {
-    pub(super) async fn ask_question(
+    pub(super) fn ask_question(
         &mut self,
         ask: question::Ask,
         cancelling: bool,
@@ -24,26 +24,28 @@ impl Exchange<'_> {
                     self.notice(format_args!("{}", problem.log()));
                     self.turn.emit(problem.notice("Claude Code", ask.subagent));
                 }
-                self.connection.send(protocol::deny_permission(&id)).await
+                self.writes
+                    .send(protocol::deny_permission(&id))
+                    .map_err(Error::from)
             }
         }
     }
 
     pub(in crate::claude) async fn close_questions(&mut self) -> Result<(), Error> {
         for (id, reply, outcome) in self.questions.end(self.turn).await {
-            self.reply_to_question(&id, reply, outcome).await?;
+            self.reply_to_question(&id, reply, outcome)?;
         }
         Ok(())
     }
 
-    pub(super) async fn reply_to_question(
+    pub(super) fn reply_to_question(
         &self,
         id: &str,
         reply: question::Reply,
         outcome: QuestionOutcome,
     ) -> Result<(), Error> {
         if let Some(message) = reply.message(id, outcome) {
-            self.connection.send(message).await?;
+            self.writes.send(message)?;
         }
         Ok(())
     }

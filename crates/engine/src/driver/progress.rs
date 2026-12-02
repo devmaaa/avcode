@@ -26,7 +26,7 @@ impl Progress {
     }
 
     pub(crate) fn received(&mut self, turn: &Turn) {
-        self.deadline = Instant::now() + QUIET;
+        self.deadline = turn.silence_now() + QUIET;
         if std::mem::replace(&mut self.stalled, false) {
             turn.emit(ThreadEvent::TurnProgress { stalled: false });
         }

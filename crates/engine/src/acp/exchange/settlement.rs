@@ -18,7 +18,7 @@ impl Exchange<'_> {
         let turn = self.turn;
         let cancelled_at = self.cancel_at;
         let settle = async {
-            self.close_requests(connection).await?;
+            self.close_requests().await?;
             self.settle_mode(connection, inbox).await
         };
         tokio::pin!(settle);
@@ -45,41 +45,46 @@ impl Exchange<'_> {
         while let Some((_, at)) = &self.mode_request {
             let message = tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(*at) => return Err(Error::TimedOut("permission mode")),
+                () = self.turn.silence_until(Some(*at)) => return Err(Error::TimedOut("permission mode")),
                 reply = self.permissions.answer(), if !self.permissions.is_empty() => {
-                    self.permission_answer(connection, reply).await?;
+                    self.permission_answer(reply)?;
                     continue;
                 }
                 (id, reply, outcome) = self.questions.next() => {
-                    Self::send_question(connection, &id, reply, outcome).await?;
+                    self.send_question(&id, reply, outcome)?;
                     continue;
                 }
-                message = inbox.receive(connection) => message?,
+                result = self.writes.ended() => {
+                    result.map_err(Error::from)?;
+                    return Err(Error::ReaderStopped);
+                }
+                message = inbox.receive_output(connection, self.turn) => message?,
             };
             self.message(connection, inbox, None, &message).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn cancel(
-        &mut self,
-        connection: &Connection,
-        grace: Duration,
-    ) -> Result<(), Error> {
+    pub(super) async fn cancel(&mut self, grace: Duration) -> Result<(), Error> {
+        self.turn.allow_stop_output();
         let deadline = Instant::now() + grace;
         self.cancel_at = Some(deadline);
         timeout_at(deadline, async {
-            connection.send(protocol::cancel(self.session)).await?;
-            self.close_requests(connection).await
+            self.writes.send(protocol::cancel(self.session))?;
+            self.close_requests().await
         })
         .await
         .map_err(|_| Error::CancelTimeout)?
     }
 
-    async fn close_requests(&mut self, connection: &Connection) -> Result<(), Error> {
-        self.close_questions(connection).await?;
+    pub(in crate::acp) async fn finish_writes(&mut self) -> Result<(), Error> {
+        self.writes.finish().await.map_err(Error::from)
+    }
+
+    async fn close_requests(&mut self) -> Result<(), Error> {
+        self.close_questions().await?;
         for reply in self.permissions.cancel(self.turn) {
-            connection.send(reply).await?;
+            self.writes.send(reply)?;
         }
         Ok(())
     }

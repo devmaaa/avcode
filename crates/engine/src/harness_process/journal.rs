@@ -3,6 +3,8 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use avcode_events::ThreadId;
 use serde::{Deserialize, Serialize};
@@ -11,11 +13,16 @@ use super::identity::ProcessIdentity;
 
 const VERSION: u8 = 1;
 const MAX_BYTES: u64 = 1024 * 1024;
+#[cfg(unix)]
+const STOP_WAIT: Duration = Duration::from_millis(500);
+#[cfg(unix)]
+const POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub(crate) struct ProcessJournal {
     path: PathBuf,
     records: Vec<ProcessRecord>,
+    unreadable: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -27,6 +34,7 @@ pub(crate) struct ProcessRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RestartRecovery {
+    AlreadyGone,
     Stopped,
     Unverified,
     StopFailed,
@@ -39,19 +47,33 @@ struct Saved<T> {
 }
 
 impl ProcessJournal {
-    pub(crate) fn open(database: &Path) -> io::Result<Self> {
+    pub(crate) fn open(database: &Path) -> Self {
         let mut path = database.as_os_str().to_owned();
         path.push(".processes");
         let path = PathBuf::from(path);
-        let records = match open_private(&path) {
-            Ok(file) => read_records(file)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
+        let (records, unreadable) = match open_private(&path).and_then(read_records) {
+            Ok(records) => (records, false),
+            Err(error) if error.kind() == ErrorKind::NotFound => (Vec::new(), false),
+            Err(error) => {
+                log::warn!("could not read the process journal: {error}");
+                (Vec::new(), true)
+            }
         };
-        Ok(Self { path, records })
+        Self {
+            path,
+            records,
+            unreadable,
+        }
+    }
+
+    pub(crate) fn unreadable(&self) -> bool {
+        self.unreadable
     }
 
     pub(crate) fn stop_for(&self, thread: &ThreadId) -> Option<RestartRecovery> {
+        if self.unreadable {
+            return Some(RestartRecovery::Unverified);
+        }
         self.records
             .iter()
             .filter(|process| &process.thread == thread)
@@ -59,11 +81,20 @@ impl ProcessJournal {
             .max()
     }
 
-    pub(crate) fn clear(&mut self) -> io::Result<()> {
-        if self.records.is_empty() {
-            return Ok(());
+    pub(crate) fn clear(&mut self) {
+        let result = if std::mem::take(&mut self.unreadable) {
+            let mut aside = self.path.as_os_str().to_owned();
+            aside.push(".unreadable");
+            std::fs::rename(&self.path, aside)
+                .inspect(|()| log::info!("set aside the unreadable process journal"))
+        } else if std::mem::take(&mut self.records).is_empty() {
+            return;
+        } else {
+            self.save(Vec::new())
+        };
+        if let Err(error) = result {
+            log::warn!("could not clear the process journal after restart: {error}");
         }
-        self.save(Vec::new())
     }
 
     pub(super) fn insert(&mut self, record: ProcessRecord) -> io::Result<()> {
@@ -130,7 +161,8 @@ fn read_records(file: File) -> io::Result<Vec<ProcessRecord>> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid_records());
     }
-    let saved: Saved<Vec<ProcessRecord>> = serde_json::from_slice(&bytes)?;
+    let saved: Saved<Vec<ProcessRecord>> =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_records())?;
     if saved.version != VERSION {
         return Err(invalid_records());
     }
@@ -168,22 +200,39 @@ fn open_private(path: &Path) -> io::Result<File> {
 impl ProcessRecord {
     #[cfg(unix)]
     fn stop_if_verified(&self) -> RestartRecovery {
-        use rustix::process::{Pid, Signal, kill_process_group};
+        use rustix::process::{Pid, Signal};
 
         let Some(group) = i32::try_from(self.pid).ok().and_then(Pid::from_raw) else {
             return RestartRecovery::Unverified;
         };
+        let started = Instant::now();
         if ProcessIdentity::read(self.pid).as_ref() != Some(&self.identity) {
-            return RestartRecovery::Unverified;
+            return if super::groups::group_exists(self.pid) {
+                RestartRecovery::Unverified
+            } else {
+                RestartRecovery::AlreadyGone
+            };
         }
-        // This leader is no longer our child, so we cannot pin it unreaped
-        // across a grace period. Make one group signal after verification.
-        match kill_process_group(group, Signal::KILL) {
-            Ok(()) => self.wait_until_stopped(),
-            Err(error) => {
-                log::warn!("a verified harness process group could not be stopped: {error}");
+        if !signal(group, Signal::TERM) {
+            return if super::groups::group_exists(self.pid) {
                 RestartRecovery::StopFailed
-            }
+            } else {
+                RestartRecovery::AlreadyGone
+            };
+        }
+        if self.wait_for_empty_group(started + super::groups::TERM_GRACE) {
+            return RestartRecovery::Stopped;
+        }
+        // This leader is no longer our child. Verify it again before escalation.
+        if ProcessIdentity::read(self.pid).as_ref() != Some(&self.identity)
+            || !signal(group, Signal::KILL)
+        {
+            return self.stopped_or_failed();
+        }
+        if self.wait_for_empty_group(started + STOP_WAIT) {
+            RestartRecovery::Stopped
+        } else {
+            RestartRecovery::StopFailed
         }
     }
 
@@ -193,13 +242,76 @@ impl ProcessRecord {
     }
 
     #[cfg(unix)]
-    fn wait_until_stopped(&self) -> RestartRecovery {
-        for _ in 0..50 {
-            if ProcessIdentity::read(self.pid).as_ref() != Some(&self.identity) {
-                return RestartRecovery::Stopped;
+    fn wait_for_empty_group(&self, deadline: Instant) -> bool {
+        while super::groups::group_exists(self.pid) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(POLL.min(remaining));
         }
-        RestartRecovery::StopFailed
+        true
     }
+
+    #[cfg(unix)]
+    fn stopped_or_failed(&self) -> RestartRecovery {
+        if super::groups::group_exists(self.pid) {
+            RestartRecovery::StopFailed
+        } else {
+            RestartRecovery::Stopped
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal(group: rustix::process::Pid, signal: rustix::process::Signal) -> bool {
+    match rustix::process::kill_process_group(group, signal) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::SRCH) => false,
+        Err(error) => {
+            log::warn!("a verified harness process group could not be signalled: {error}");
+            false
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn restart_gives_the_verified_leader_a_chance_to_handle_term() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("term");
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"trap 'echo stopped > "$1"; exit 0' TERM; echo ready; while :; do sleep 0.01; done"#,
+            "replay",
+        ])
+        .arg(&marker)
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    let pid = child.id();
+    let record = ProcessRecord {
+        thread: ThreadId::new("thread"),
+        pid,
+        identity: ProcessIdentity::read(pid).unwrap(),
+    };
+    let reap = std::thread::spawn(move || child.wait().unwrap());
+    assert_eq!(record.stop_if_verified(), RestartRecovery::Stopped);
+    let success = reap.join().unwrap().success();
+    assert!(
+        marker.exists(),
+        "the group was killed before receiving TERM"
+    );
+    assert!(success);
 }

@@ -280,6 +280,62 @@ impl ThreadStore {
         .await
     }
 
+    pub(crate) async fn read_permission_scan(
+        &self,
+        thread: ThreadId,
+        after: Seq,
+        through: Seq,
+    ) -> Result<avcode_events::ThreadLogPage, LogError> {
+        self.ask(move |store| {
+            store.read_page(
+                &thread,
+                Some(after),
+                ReplayPage {
+                    before: Some(through.next()),
+                    limit: 128,
+                    forward: true,
+                },
+            )
+        })
+        .await
+    }
+
+    pub(crate) async fn read_permission_entries(
+        &self,
+        thread: ThreadId,
+        addresses: Vec<Seq>,
+    ) -> Result<(Vec<ThreadLogEntry>, bool), LogError> {
+        self.ask(move |store| {
+            let mut entries = Vec::with_capacity(addresses.len());
+            let mut bytes = 0usize;
+            let mut originals_match = true;
+            for seq in addresses {
+                let Some(entry) = store.read_permission_entry(&thread, seq)?.filter(|entry| {
+                    entry.seq == seq
+                        && !matches!(
+                            entry.event,
+                            avcode_events::ThreadEvent::Unknown
+                                | avcode_events::ThreadEvent::LogEntryTooLarge { .. }
+                                | avcode_events::ThreadEvent::LogEntryUnreadable
+                        )
+                }) else {
+                    return Ok((Vec::new(), false));
+                };
+                let size = serde_json::to_vec(&entry)
+                    .map_err(|error| LogError::new(error.to_string()))?
+                    .len();
+                bytes = bytes.saturating_add(size);
+                if bytes > avcode_storage::MAX_PERMISSION_REVIEW_BYTES {
+                    return Ok((Vec::new(), false));
+                }
+                originals_match &= store.permission_original_matches(&thread, &entry)?;
+                entries.push(entry);
+            }
+            Ok((entries, originals_match))
+        })
+        .await
+    }
+
     pub(crate) async fn read_tool_content(
         &self,
         thread: &ThreadId,

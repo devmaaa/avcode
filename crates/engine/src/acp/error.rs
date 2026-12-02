@@ -22,7 +22,6 @@ pub(super) enum Error {
     MissingSession,
     LoadSuggested,
     Rpc { method: &'static str, code: i64 },
-    OutputBudget,
     ReplayBudget,
     ReplayDeadline,
     ResumeAfterActivity,
@@ -65,7 +64,7 @@ impl Error {
             Self::Process(error) => match error.as_ref() {
                 ProcessError::Exit { .. } => true,
                 ProcessError::Write(error) => {
-                    !error.line_sent && error.source.kind() == std::io::ErrorKind::BrokenPipe
+                    !error.may_have_written && error.source.kind() == std::io::ErrorKind::BrokenPipe
                 }
                 _ => false,
             },
@@ -85,7 +84,7 @@ impl Error {
     pub(super) fn prompt_unsent(&self) -> bool {
         matches!(self, Self::Process(error)
             if matches!(error.as_ref(), ProcessError::Write(write)
-                if !write.line_sent && write.source.kind() == std::io::ErrorKind::BrokenPipe))
+                if !write.may_have_written && write.source.kind() == std::io::ErrorKind::BrokenPipe))
     }
 
     pub(super) fn into_driver_error(self, name: &str) -> DriverError {
@@ -133,7 +132,6 @@ impl Error {
             Self::CompletionUnconfirmed => format!("{name} did not confirm that the prompt ended."),
             Self::ReadOnlyUnavailable => format!("{name} does not verify read-only enforcement."),
             Self::UsageLimit(_) => format!("{name} reached a usage or rate limit."),
-            Self::OutputBudget => format!("{name} exceeded the stdout budget for one turn"),
             Self::ReplayBudget => format!(
                 "{name} exceeded the 128 MiB replay limit. The saved harness session was kept. Try again with a harness release that supports resume without replay."
             ),
@@ -312,6 +310,9 @@ fn process_detail(error: &ProcessError, name: &str) -> String {
         ProcessError::LineLimit => format!("{name} stdout line exceeded 1 MiB"),
         ProcessError::Exit { status, stderr } => exit_detail(name, *status, &stderr.text()),
         ProcessError::Encode(_) => format!("Could not encode a {name} ACP message"),
+        ProcessError::Write(write) if write.may_have_written => {
+            format!("{name} may have received part of a message. avcode closed the connection.")
+        }
         ProcessError::Write(_) => format!("Could not write to {name} stdin"),
         ProcessError::WriteTimeout => format!("{name} did not read stdin (timed out)"),
     }

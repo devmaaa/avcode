@@ -35,7 +35,7 @@ impl EngineTask {
                 self.delegation_permission(parent, id, answer).await;
             }
             Notice::WakeAccepted(origin, wake) => self.wake_accepted(origin, wake).await,
-            Notice::WakeUnwritten(origin, wake) => {
+            Notice::WakeNotTakenUp(origin, wake) => {
                 let _ = self
                     .record_wake_attempt(origin, wake, WakeState::Claimed)
                     .await;

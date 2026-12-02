@@ -1,5 +1,5 @@
 //! Only associate untagged frames with a prompt after Claude takes it up.
-//! Queueing is an acknowledgement of receipt, before any preceding wake ends.
+//! Queueing leaves the prompt waiting for a start marker or attributed output.
 
 use serde_json::Value;
 
@@ -28,7 +28,7 @@ pub(super) enum Ownership {
     Marker,
     Started,
     DidNotStart,
-    Acknowledged,
+    Queued,
     Candidate,
     Confirmed,
     Uncertain,
@@ -155,11 +155,15 @@ impl Correlation {
             }
             Some("queued") if matches && self.state == State::AwaitingStart => {
                 self.queued = true;
-                return Ownership::Acknowledged;
+                return Ownership::Queued;
             }
             Some("started") if self.owns_untagged() => self.state = State::Suspended,
             Some("started") if self.state == State::AwaitingStart => self.competing = true,
-            Some("completed" | "cancelled" | "canceled" | "failed")
+            Some("completed") if matches && self.state == State::AwaitingStart => {
+                self.state = State::Ended;
+                return Ownership::Uncertain;
+            }
+            Some("cancelled" | "canceled" | "failed")
                 if matches && self.state == State::AwaitingStart =>
             {
                 self.state = State::Ended;
@@ -258,7 +262,7 @@ mod tests {
             prompt.frame(&json!({
                 "type": "command_lifecycle", "command_uuid": "mine", "state": "queued",
             })),
-            Ownership::Acknowledged
+            Ownership::Queued
         );
         assert_eq!(
             prompt.frame(&json!({ "type": "assistant" })),

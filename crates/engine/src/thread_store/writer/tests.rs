@@ -148,7 +148,7 @@ fn disk_append_publishes_the_committed_preview_without_rebuilding_it() {
 
 #[tokio::test]
 async fn unread_tool_events_do_not_block_commits_or_list_replies() {
-    use avcode_events::{RequestId, ToolCall, ToolCallId, ToolKind};
+    use avcode_events::{ReplayPage, RequestId, ToolCall, ToolCallId, ToolKind};
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("threads.sqlite");
@@ -163,7 +163,8 @@ async fn unread_tool_events_do_not_block_commits_or_list_replies() {
     let (events, mut published) = crate::event_delivery::channel();
     let (store, _, worker) =
         super::super::ThreadStore::start(StorageConfig::Disk(path), events.clone()).unwrap();
-    for index in 0..crate::event_delivery::CAPACITY {
+    store.list(RequestId(3), false).await.unwrap();
+    for index in 0..100_000 {
         events.publish_from_writer(EngineEvent::Thread {
             thread: busy.clone(),
             entry: ThreadLogEntry {
@@ -177,28 +178,104 @@ async fn unread_tool_events_do_not_block_commits_or_list_replies() {
             },
         });
     }
+    let saved = saved_decisions();
     let result = tokio::time::timeout(Duration::from_secs(1), async {
-        store
-            .append_batch(&other, &work(other.clone(), Seq::FIRST).0.entries, true)
-            .await?;
-        store.list(RequestId(4), false).await
+        store.append_batch(&other, &saved, true).await?;
+        events
+            .publish(EngineEvent::PromptAccepted {
+                thread: other.clone(),
+                request: RequestId(4),
+                seq: Seq::FIRST,
+            })
+            .await;
+        Ok::<(), LogError>(())
     })
     .await;
-    let delivered: Vec<_> = std::iter::from_fn(|| published.try_recv()).collect();
-    drop(published);
-    drop(worker);
-
     result
         .expect("the writer waited for the event reader")
         .unwrap();
-    assert!(delivered.contains(&EngineEvent::ThreadStreamLagged));
-    assert!(delivered.iter().any(|event| matches!(
-        event,
-        EngineEvent::ThreadList {
+    assert_eq!(published.try_recv(), Some(EngineEvent::ThreadStreamLagged));
+    assert!(matches!(
+        published.try_recv(),
+        Some(EngineEvent::PromptAccepted {
             request: RequestId(4),
             ..
-        }
-    )));
+        })
+    ));
+    assert!(published.try_recv().is_none());
+
+    store.list(RequestId(5), false).await.unwrap();
+    let Some(EngineEvent::ThreadList {
+        request: RequestId(5),
+        threads,
+    }) = published.try_recv()
+    else {
+        panic!("expected a current list after the lag notice");
+    };
+    let summary = threads.iter().find(|row| row.info.id == other).unwrap();
+    assert_eq!(summary.pending_permissions.len(), 1);
+    assert_eq!(summary.pending_questions.len(), 1);
+    store
+        .replay_page(
+            &other,
+            None,
+            ReplayPage {
+                before: None,
+                limit: 10,
+                forward: true,
+            },
+            Some(RequestId(6)),
+        )
+        .await
+        .unwrap();
+    let Some(EngineEvent::ThreadReplayPage {
+        request: Some(RequestId(6)),
+        page,
+        ..
+    }) = published.try_recv()
+    else {
+        panic!("expected the current thread log after the lag notice");
+    };
+    assert_eq!(page.entries, saved);
+    drop(worker);
+}
+
+fn saved_decisions() -> Vec<ThreadLogEntry> {
+    use avcode_events::{PermissionId, Question, QuestionId, QuestionRequest};
+
+    [
+        ThreadEvent::UserMessage {
+            text: "Review these decisions.".into(),
+        },
+        ThreadEvent::PermissionRequest {
+            id: PermissionId::new("permission"),
+            tool_call: ToolCallId::new("read"),
+            options: vec![],
+            grant: None,
+            subagent: None,
+            target: None,
+        },
+        ThreadEvent::QuestionRequested {
+            id: QuestionId("question".into()),
+            question: QuestionRequest {
+                questions: vec![Question {
+                    key: "choice".into(),
+                    text: "Which option?".into(),
+                    free_text: true,
+                    ..Question::default()
+                }],
+                ..QuestionRequest::default()
+            },
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, event)| ThreadLogEntry {
+        seq: Seq(index as u64 + 1),
+        time_ms: 1,
+        event,
+    })
+    .collect::<Vec<_>>()
 }
 
 #[test]
@@ -327,4 +404,36 @@ async fn unreadable_driver_metadata_leaves_both_threads_available() {
         )
         .unwrap();
     assert_eq!(raw, "{broken");
+}
+
+#[test]
+fn a_failed_process_journal_move_leaves_saved_sessions_and_threads_available() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    let journal = directory.path().join("threads.sqlite.processes");
+    let aside = directory.path().join("threads.sqlite.processes.unreadable");
+    std::fs::write(&journal, "malformed").unwrap();
+    // A directory at the destination makes the move fail even when the
+    // process can still open and write SQLite.
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::write(aside.join("keep"), "").unwrap();
+    let saved = ThreadId::new("saved");
+    let fresh = ThreadId::new("fresh");
+    {
+        let mut store = Store::open(&path).unwrap();
+        let mut with_session = record(&saved);
+        with_session.harness_session_id = Some("previous".into());
+        store.create_thread(&with_session).unwrap();
+        store.create_thread(&record(&fresh)).unwrap();
+    }
+    let (engine, _) = crate::start(crate::EngineConfig::default().database_path(&path)).unwrap();
+    drop(engine);
+    let store = Store::open(&path).unwrap();
+    let entries = store.read_after(&saved, None).unwrap();
+    assert!(matches!(entries.as_slice(), [ThreadLogEntry {
+        event: ThreadEvent::EngineNotice { text }, ..
+    }] if text.contains("may still hold this harness session")));
+    assert!(store.read_after(&fresh, None).unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(journal).unwrap(), "malformed");
+    assert!(aside.join("keep").exists());
 }

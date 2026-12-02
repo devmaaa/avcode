@@ -30,6 +30,7 @@
 //! [`ThreadEvent::TurnEnd`]; the thread task writes those, so every turn in a
 //! thread log has the same frame whatever the driver does.
 
+mod output;
 pub(crate) mod output_budget;
 pub(crate) mod progress;
 mod prompt_receipt;
@@ -254,7 +255,7 @@ pub(crate) enum TurnOutput {
     Delegation(Invocation),
     PromptDispatched(oneshot::Sender<bool>),
     PromptAccepted,
-    PromptNotWritten,
+    PromptNotTakenUp,
     WakeReceiptCandidates(oneshot::Sender<Vec<WakeId>>),
     ConfirmedWakeReceipts(Vec<WakeId>),
     HarnessSessionId {
@@ -380,22 +381,10 @@ impl Turn {
             .map_err(|_| DriverError::new("the turn stopped while setting its permission mode"))
     }
 
-    /// Queues a thread event without waiting for the recorder. Exhausting the
-    /// output budget stops the turn and records that its output is incomplete.
+    /// Queues a thread event. Call [Self::output_ready] before reading
+    /// another frame or producing another batch of output.
     pub fn emit(&self, event: ThreadEvent) {
-        if self.output.is_closed() {
-            return;
-        }
-        let output = match &self.output_budget {
-            Some(budget) => {
-                let Some(reservation) = budget.reserve(&event) else {
-                    return;
-                };
-                TurnOutput::BoundedEvent(event, reservation)
-            }
-            None => TurnOutput::Event(event),
-        };
-        let _ = self.output.send(output);
+        self.emit_frame([event]);
     }
 
     pub(crate) async fn flush_output(&self) -> Result<(), DriverError> {

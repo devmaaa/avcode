@@ -3,6 +3,7 @@
 
 #[cfg(any(target_os = "linux", test))]
 mod detached;
+mod exchange_io;
 #[cfg(target_os = "linux")]
 pub(crate) use detached::process_parent_and_start;
 mod groups;
@@ -16,6 +17,7 @@ mod lines;
 mod macos;
 mod stderr;
 mod utf8;
+mod writes;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -29,6 +31,7 @@ use avcode_discovery::{LaunchFailure, inherited_variables};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
+pub(crate) use self::exchange_io::with_writer;
 use self::groups::Group;
 pub(crate) use self::groups::ProcessGroups;
 pub(crate) use self::input::{Input, WriteError};
@@ -37,8 +40,8 @@ pub(crate) use self::launch::{LaunchGuard, LaunchPlan};
 pub(crate) use self::lines::Lines;
 use self::lines::Stdout;
 use self::stderr::{ErrorTail, Stderr};
+pub(crate) use self::writes::Writes;
 
-pub(crate) const MAX_TURN_BYTES: usize = 32 * 1024 * 1024;
 const EXIT_DRAIN: Duration = Duration::from_millis(150);
 
 #[derive(Debug)]
@@ -189,6 +192,26 @@ async fn observe_at_deadline(at: Option<Instant>) {
 }
 
 impl Reader {
+    /// Keep observing the leader while a bounded output queue has no room.
+    /// Report exit through the normal path after its complete frames drain.
+    pub(crate) async fn while_routing<T>(&mut self, route: impl Future<Output = T>) -> T {
+        if !matches!(self.drain, ExitDrain::Running) {
+            return route.await;
+        }
+        tokio::pin!(route);
+        tokio::select! {
+            biased;
+            result = leader::wait_for_exit(self.group.pid()) => {
+                if result.is_ok() {
+                    self.drain = ExitDrain::Draining;
+                    self.group.leader_exited();
+                }
+                route.await
+            }
+            result = &mut route => result,
+        }
+    }
+
     pub(crate) async fn receive(&mut self) -> Result<Vec<u8>, ProcessError> {
         let line = self.receive_line().await?;
         if std::mem::take(&mut self.first_line) {

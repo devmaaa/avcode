@@ -298,11 +298,8 @@ async fn subtree_stop_fences_pending_launches_and_child_permissions() {
 async fn streaming_ten_thousand_chunks_keeps_result_and_parent_summary_updates_bounded() {
     let directory = tempfile::tempdir().unwrap();
     let chunk = "\"🙂\n";
-    let half = chunk.repeat(5_000);
-    let child = Script::new()
-        .stream_message(Duration::ZERO, &half, &[3])
-        .flush_output()
-        .stream_message(Duration::ZERO, &half, &[3]);
+    let message = chunk.repeat(10_000);
+    let child = Script::new().stream_message(Duration::ZERO, &message, &[3]);
     let config = EngineConfig::default()
         .database_path(directory.path().join("threads.db"))
         .script("parent", solo())

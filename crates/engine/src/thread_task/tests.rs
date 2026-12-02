@@ -1,3 +1,5 @@
+mod backpressure;
+
 use super::*;
 use std::sync::Arc;
 
@@ -108,14 +110,20 @@ async fn spawn_with_ancestors(
     ancestors: Vec<tokio::sync::watch::Receiver<PermissionMode>>,
     changed: tokio::sync::watch::Sender<()>,
 ) -> (mpsc::UnboundedSender<ThreadCommand>, crate::EngineEvents) {
+    spawn_with_store(session, ancestors, changed, Arc::new(MemoryStore)).await
+}
+
+async fn spawn_with_store(
+    session: Box<dyn DriverSession>,
+    ancestors: Vec<tokio::sync::watch::Receiver<PermissionMode>>,
+    changed: tokio::sync::watch::Sender<()>,
+    store: Arc<dyn crate::thread_log::LogStore>,
+) -> (mpsc::UnboundedSender<ThreadCommand>, crate::EngineEvents) {
     let (commands, inbox) = mpsc::unbounded_channel();
     let (events_tx, mut events) = crate::event_delivery::channel();
     let id = ThreadId::new("t");
-    let (store, _, storage) = ThreadStore::start(
-        StorageConfig::Memory(Arc::new(MemoryStore)),
-        events_tx.clone(),
-    )
-    .unwrap();
+    let (store, _, storage) =
+        ThreadStore::start(StorageConfig::Memory(store), events_tx.clone()).unwrap();
     store
         .create(
             ThreadRecord {
@@ -510,7 +518,8 @@ impl DriverSession for ExcessOutput {
                     text: "x".repeat(17 * 1024 * 1024),
                 });
             } else {
-                for _ in 0..=crate::driver::output_budget::MAX_EVENTS {
+                for _ in 0..10_000 {
+                    turn.output_ready().await;
                     turn.emit(ThreadEvent::ThoughtChunk { text: "x".into() });
                 }
             }
@@ -522,7 +531,7 @@ impl DriverSession for ExcessOutput {
 }
 
 #[tokio::test]
-async fn translated_output_has_count_and_byte_limits_and_records_decision_requests() {
+async fn over_cap_frame_marks_output_incomplete_and_keeps_decision_requests() {
     for by_bytes in [false, true] {
         let (commands, mut events) = spawn(Box::new(ExcessOutput { by_bytes })).await;
         commands
@@ -535,6 +544,7 @@ async fn translated_output_has_count_and_byte_limits_and_records_decision_reques
             )
             .unwrap();
         let mut permission = None;
+        let mut incomplete = false;
         loop {
             match next_thread_event(&mut events).await {
                 ThreadEvent::PermissionRequest { id, .. } => permission = Some(id),
@@ -542,9 +552,12 @@ async fn translated_output_has_count_and_byte_limits_and_records_decision_reques
                     assert_eq!(permission.as_ref(), Some(&id));
                     assert_eq!(outcome, PermissionOutcome::Cancelled);
                 }
-                ThreadEvent::TurnEnd { reason, detail, .. } => {
-                    assert_eq!(reason, StopReason::Failed, "by_bytes={by_bytes}");
-                    assert!(detail.is_some_and(|detail| detail.contains("translated output")));
+                ThreadEvent::EngineNotice { text } if text.contains("output is incomplete") => {
+                    incomplete = true;
+                }
+                ThreadEvent::TurnEnd { reason, .. } => {
+                    assert_eq!(reason, StopReason::Completed, "by_bytes={by_bytes}");
+                    assert_eq!(incomplete, by_bytes);
                     assert!(permission.is_some());
                     break;
                 }

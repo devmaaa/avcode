@@ -63,7 +63,7 @@ struct Activity {
     failure: Option<Failure>,
     retrying: Option<Failure>,
     startup_failures: u64,
-    rate_limits: UsageLimits,
+    rate_limits: Option<UsageLimits>,
     compaction: compaction::Compaction,
     background: background::Background,
 }
@@ -120,7 +120,7 @@ impl Activity {
             failure: None,
             retrying: None,
             startup_failures: 0,
-            rate_limits: UsageLimits::default(),
+            rate_limits: None,
             compaction: compaction::Compaction::default(),
             background: background::Background::default(),
         }
@@ -290,23 +290,16 @@ impl Activity {
 
     fn rate_limits(&mut self, params: &Value) -> Translation {
         let limits = &params["rateLimits"];
-        if !limits["limitId"].is_null() && limits["limitId"] != "codex" {
+        // A quota alias's display model does not establish which bucket this
+        // turn is metered against.
+        if !limits.is_object() || (!limits["limitId"].is_null() && limits["limitId"] != "codex") {
             return Translation::default();
         }
-        let mut windows = presentation::limit_windows(limits);
-        if windows == UsageLimits::default() {
+        let windows = presentation::limit_windows(limits);
+        if self.rate_limits.as_ref() == Some(&windows) {
             return Translation::default();
         }
-        if windows.primary.is_none() {
-            windows.primary.clone_from(&self.rate_limits.primary);
-        }
-        if windows.secondary.is_none() {
-            windows.secondary.clone_from(&self.rate_limits.secondary);
-        }
-        if windows == self.rate_limits {
-            return Translation::default();
-        }
-        self.rate_limits = windows.clone();
+        self.rate_limits = Some(windows.clone());
         Translation::with(ThreadEvent::UsageLimits(windows))
     }
 

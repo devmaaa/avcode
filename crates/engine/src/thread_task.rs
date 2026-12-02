@@ -69,6 +69,10 @@ pub(crate) enum ThreadAction {
         outcome: PermissionOutcome,
         reviewed_through: Option<Seq>,
     },
+    ReadPermissionReview {
+        id: PermissionId,
+        seq: Seq,
+    },
     AnswerQuestion {
         id: QuestionId,
         answer: QuestionAnswer,
@@ -280,6 +284,9 @@ impl ThreadTask {
                 self.async_questions
                     .answer(&mut self.log, &id, answer)
                     .await?;
+            }
+            ThreadAction::ReadPermissionReview { id, seq } => {
+                self.log.read_permission_review(id, seq).await;
             }
             ThreadAction::Replay { after } => self.log.replay(after).await,
             ThreadAction::Fence(done) => {

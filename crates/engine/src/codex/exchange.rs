@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use crate::driver::{Turn, progress::Progress};
+use crate::harness_process::Writes;
 use crate::question_replies::QuestionReplies;
 
 use super::approval::{self, Approval};
@@ -26,7 +27,7 @@ mod questions;
 mod receipt;
 mod start;
 use self::permissions::Permissions;
-use self::start::{Early, start};
+use self::start::{Early, before_timeout, start};
 pub(super) use start::request;
 
 const INTERRUPT_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -54,6 +55,7 @@ pub(super) async fn run(
     limits: TurnLimits<'_>,
 ) -> Outcome {
     if should_interrupt(turn, limits.mode) {
+        turn.prompt_not_written();
         return Outcome {
             result: Ok(StopReason::Cancelled),
             keep_connection: false,
@@ -66,10 +68,7 @@ pub(super) async fn run(
         turn,
         &mut frames,
         params,
-        Early {
-            thread,
-            messages: &mut early,
-        },
+        Early::new(thread, &mut early),
         limits,
     )
     .await;
@@ -87,7 +86,13 @@ pub(super) async fn run(
         }
     };
     let async_questions = std::mem::take(&mut connection.async_questions);
+    let writes = Writes::new(
+        connection.process.input.clone(),
+        RPC_WAIT,
+        turn.output_budget(),
+    );
     let exchange = Exchange {
+        writes,
         connection,
         turn,
         frames,
@@ -110,6 +115,7 @@ pub(super) async fn run(
 }
 
 struct Exchange<'a> {
+    writes: Writes,
     connection: &'a mut Connection,
     turn: &'a Turn,
     frames: Frames,
@@ -134,9 +140,10 @@ impl Exchange<'_> {
         let mut early = early.into_iter();
         let result = self.read_turn(&mut early).await;
         let confirmed = matches!(result, Ok(_) | Err(Error::TurnFailed(_)));
-        let questions_settled = tokio::time::timeout(RPC_WAIT, self.close_questions())
+        let turn = self.turn;
+        let questions_settled = before_timeout(turn, "question settlement", self.close_questions())
             .await
-            .is_ok_and(|result| result.is_ok());
+            .is_ok();
         // Root completion cannot confirm that descendants or queued work stopped.
         let keep_connection = confirmed
             && questions_settled
@@ -144,8 +151,9 @@ impl Exchange<'_> {
             && !should_interrupt(self.turn, self.limits.mode);
         let mut declined = self.permissions.clear(self.turn, self.thread, false);
         let keep_connection = keep_connection
-            && tokio::time::timeout(RPC_WAIT, async {
+            && before_timeout(turn, "turn settlement", async {
                 for message in early.chain(detach(&mut self.frames).await) {
+                    turn.output_ready().await;
                     self.observe_input(&message);
                     self.observe_steering(&message);
                     match message {
@@ -161,17 +169,21 @@ impl Exchange<'_> {
                                             .retired
                                             .route(&Message::Notification { method, params })
                                     });
-                            for event in late.into_iter().flatten() {
-                                self.turn.emit(event);
-                            }
+                            self.turn.emit_frame(late.into_iter().flatten());
                         }
                         message => declined.extend(self.late_request(message)),
                     }
                 }
-                self.send_declines(declined).await
+                self.send_declines(declined)
             })
             .await
-            .is_ok_and(|result| result.is_ok());
+            .is_ok();
+        let writes_finished = before_timeout(turn, "stdin settlement", async {
+            self.writes.finish().await.map_err(Error::from)
+        })
+        .await
+        .is_ok();
+        let keep_connection = keep_connection && writes_finished;
         self.end_steering();
         if keep_connection {
             let background = self.translator.background_commands();
@@ -218,6 +230,7 @@ impl Exchange<'_> {
             self.interrupt(limits.interrupt_grace).await?;
         }
         for message in early {
+            self.turn.output_ready().await;
             if let Some(reason) = self.message(message).await? {
                 return Ok(reason);
             }
@@ -250,46 +263,46 @@ impl Exchange<'_> {
                 self.interrupt(limits.interrupt_grace).await.map(|()| None)
             }
             () = until(self.cancel_deadline), if self.cancel_deadline.is_some() => Err(Error::Timeout("turn/interrupt")),
-            () = until(self.retry_interrupt), if self.retry_interrupt.is_some() => {
+            () = self.turn.silence_until(self.retry_interrupt), if self.retry_interrupt.is_some() => {
                 self.retry_interrupt = None;
-                self.send_interrupt().await.map(|()| None)
+                self.send_interrupt().map(|()| None)
             }
-            message = self.connection.next(&mut self.frames) => self.message(message?).await,
-            () = until(quiet_at), if self.cancel_deadline.is_none() => {
+            result = self.writes.ended() => {
+                result.map_err(Error::from)?;
+                Err(Error::ReaderStopped)
+            }
+            message = next_output(self.connection, &mut self.frames, self.turn) => self.message(message?).await,
+            () = self.turn.silence_until(quiet_at), if self.cancel_deadline.is_none() => {
                 self.progress.stalled(self.turn);
                 Ok(None)
             }
             answer = answers::next(&mut self.permissions, &mut self.questions, &mut self.async_questions, can_steer) => {
-                self.send_answer(answer).await.map(|()| None)
+                self.send_answer(answer).map(|()| None)
             }
         }
     }
 
     async fn interrupt(&mut self, grace: Duration) -> Result<(), Error> {
+        self.turn.allow_stop_output();
         let deadline = *self
             .cancel_deadline
             .get_or_insert_with(|| Instant::now() + grace);
-        self.send_interrupt().await?;
+        self.send_interrupt()?;
         let declined = self.permissions.clear(self.turn, self.thread, true);
         timeout_at(deadline, async {
             self.close_questions().await?;
-            self.send_declines(declined).await
+            self.send_declines(declined)
         })
         .await
         .map_err(|_| Error::Timeout("turn/interrupt"))?
     }
 
-    async fn send_interrupt(&mut self) -> Result<(), Error> {
-        let deadline = self
-            .cancel_deadline
-            .ok_or(Error::Protocol("turn/interrupt"))?;
+    fn send_interrupt(&mut self) -> Result<(), Error> {
         let (id, interrupt) = self.connection.request(
             "turn/interrupt",
             protocol::interrupt(self.thread, self.translator.turn_id()),
         );
-        timeout_at(deadline, self.connection.send(interrupt))
-            .await
-            .map_err(|_| Error::Timeout("turn/interrupt"))??;
+        self.writes.send(interrupt)?;
         self.interrupt = Some(id);
         self.interrupt_attempts += 1;
         Ok(())
@@ -315,7 +328,7 @@ impl Exchange<'_> {
                 // Wait for its terminal notification within the same deadline.
                 self.notices.log("the harness rejected turn/interrupt");
                 if retry_registration(&error, self.interrupt_attempts) {
-                    self.retry_interrupt = Some(Instant::now() + INTERRUPT_RETRY_DELAY);
+                    self.retry_interrupt = Some(self.turn.silence_now() + INTERRUPT_RETRY_DELAY);
                 }
             }
             return Ok(None);
@@ -347,9 +360,7 @@ impl Exchange<'_> {
             return Err(Error::ReaderStopped);
         }
         if let Some(events) = self.connection.retired.route(&message) {
-            for event in events {
-                self.turn.emit(event);
-            }
+            self.turn.emit_frame(events);
             return Ok(None);
         }
         if let Message::Request { id, .. } = &message
@@ -367,7 +378,7 @@ impl Exchange<'_> {
             && let Some((tool, allow)) =
                 approval::avcode_tool(self.limits.tool_server, id, method, params)
         {
-            self.connection.send(allow).await?;
+            self.writes.send(allow)?;
             self.turn
                 .emit(avcode_events::ThreadEvent::ToolServerPermissionAllowed {
                     tool: tool.into(),
@@ -378,11 +389,11 @@ impl Exchange<'_> {
         let interrupted = std::mem::take(&mut update.interrupted_children);
         let action = self.publish(update);
         for child in interrupted {
-            self.close_child_requests(&child).await?;
+            self.close_child_requests(&child)?;
         }
         match action {
-            Some(Action::Approve(approval)) => self.approve(approval).await?,
-            Some(Action::Question(ask)) => self.ask_question(ask).await?,
+            Some(Action::Approve(approval)) => self.approve(approval)?,
+            Some(Action::Question(ask)) => self.ask_question(ask)?,
             Some(Action::Withdraw { id, thread }) => {
                 self.permissions.withdraw(self.turn, &id, &thread);
                 if self
@@ -393,7 +404,7 @@ impl Exchange<'_> {
                     self.questions.withdraw(self.turn, &id);
                 }
             }
-            Some(Action::Discard(response)) => self.connection.send(response).await?,
+            Some(Action::Discard(response)) => self.writes.send(response)?,
             Some(Action::End {
                 reason: StopReason::Failed,
                 failure,
@@ -420,9 +431,7 @@ impl Exchange<'_> {
         if let Some(notice) = update.notice {
             self.notices.log(notice);
         }
-        for event in update.events {
-            self.turn.emit(event);
-        }
+        self.turn.emit_frame(update.events);
         if self.cancel_deadline.is_none() {
             for offer in update.async_questions {
                 self.async_questions.open(self.turn, offer);
@@ -448,32 +457,41 @@ impl Exchange<'_> {
         }
     }
 
-    async fn approve(&mut self, approval: Approval) -> Result<(), Error> {
+    fn approve(&mut self, approval: Approval) -> Result<(), Error> {
         if self.interrupt.is_some() || self.permissions.is_full() {
             self.notices
                 .log("declined a permission request with no room to wait for an answer");
             return self
-                .connection
+                .writes
                 .send(approval.kind.decline(&approval.id))
-                .await;
+                .map_err(Error::from);
         }
         self.permissions.ask(self.turn, approval);
         Ok(())
     }
 
-    async fn answer(&mut self, id: &RequestId, outcome: &PermissionOutcome) -> Result<(), Error> {
+    fn answer(&mut self, id: &RequestId, outcome: &PermissionOutcome) -> Result<(), Error> {
         if let Some(response) = self.permissions.answer(id, outcome, self.thread) {
-            self.connection.send(response).await?;
+            self.writes.send(response)?;
         }
         Ok(())
     }
 
-    async fn send_declines(&self, declined: Vec<Value>) -> Result<(), Error> {
+    fn send_declines(&self, declined: Vec<Value>) -> Result<(), Error> {
         for response in declined {
-            self.connection.send(response).await?;
+            self.writes.send(response)?;
         }
         Ok(())
     }
+}
+
+async fn next_output(
+    connection: &Connection,
+    frames: &mut Frames,
+    turn: &Turn,
+) -> Result<Message, Error> {
+    turn.output_ready().await;
+    connection.next(frames).await
 }
 
 fn retry_registration(error: &Value, attempts: u8) -> bool {

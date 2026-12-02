@@ -1,18 +1,14 @@
 //! The ACP stdout reader, idle queue and bounded writes.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
-use tokio::time::timeout;
 
 use crate::harness_process::{Input, ProcessError, Reader};
 
 use super::Frame;
-use super::{Attachment, MAX_NOTICES, inactive_reply, protocol};
-
-const WRITE_WAIT: Duration = Duration::from_secs(5);
+use super::{Attachment, MAX_NOTICES, WRITE_WAIT, inactive_reply, protocol};
 
 pub(super) async fn read(
     mut reader: Reader,
@@ -21,7 +17,7 @@ pub(super) async fn read(
     failed: watch::Sender<Option<Arc<ProcessError>>>,
     late: crate::late_frames::Sender<Value>,
 ) {
-    let mut active = None;
+    let mut active: Option<mpsc::Sender<Vec<u8>>> = None;
     let mut notices = 0;
     loop {
         let result = tokio::select! {
@@ -32,8 +28,13 @@ pub(super) async fn read(
                 let _ = ready.send(());
                 continue;
             }
-            line = reader.receive() => match line {
-                Ok(line) => dispatch(&input, active.as_ref(), line, &mut notices, &late).await,
+            line = async {
+                if active.as_ref().is_none_or(mpsc::Sender::is_closed) {
+                    reader.while_routing(late.ready()).await;
+                }
+                reader.receive().await
+            } => match line {
+                Ok(line) => reader.while_routing(dispatch(&input, active.as_ref(), line, &mut notices, &late)).await,
                 Err(error) => Err(error),
             }
         };
@@ -105,9 +106,5 @@ async fn dispatch(
 }
 
 pub(super) async fn send(input: &Input, value: &Value) -> Result<(), ProcessError> {
-    let line = serde_json::to_vec(value).map_err(|error| ProcessError::Encode(error.into()))?;
-    timeout(WRITE_WAIT, input.send_line(line))
-        .await
-        .map_err(|_| ProcessError::WriteTimeout)?
-        .map_err(ProcessError::Write)
+    input.send_json(value, WRITE_WAIT).await
 }

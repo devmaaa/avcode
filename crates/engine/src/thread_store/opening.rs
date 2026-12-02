@@ -4,11 +4,18 @@ use std::fmt;
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use avcode_storage::StorageError;
 
 mod owner_lock;
-pub(super) use owner_lock::OwnerLock;
+use owner_lock::OwnerLock;
+
+/// Keeps the engine's owner lock held while another local database is open.
+#[derive(Debug, Clone)]
+pub struct DataFolderLease {
+    _lock: Arc<OwnerLock>,
+}
 
 /// Why the engine could not open its database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +64,6 @@ impl DatabaseOpenError {
         };
         Self::new(path, kind, cause)
     }
-
-    pub(super) fn process_journal(path: &Path, cause: io::Error) -> Self {
-        Self::new(path, DatabaseOpenFailure::LocationUnavailable, cause)
-    }
 }
 
 impl fmt::Display for DatabaseOpenError {
@@ -79,14 +82,19 @@ impl std::error::Error for DatabaseOpenError {
     }
 }
 
-pub(super) fn lock_database(path: &Path) -> Result<(PathBuf, OwnerLock), DatabaseOpenError> {
+pub(super) fn lock_database(path: &Path) -> Result<(PathBuf, DataFolderLease), DatabaseOpenError> {
     let unavailable =
         |error| DatabaseOpenError::new(path, DatabaseOpenFailure::LocationUnavailable, error);
     let path = canonical_database_path(path).map_err(unavailable)?;
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     match OwnerLock::acquire(lock_path.into()) {
-        Ok(lock) => Ok((path, lock)),
+        Ok(lock) => Ok((
+            path,
+            DataFolderLease {
+                _lock: Arc::new(lock),
+            },
+        )),
         Err(TryLockError::WouldBlock) => Err(DatabaseOpenError::new(
             &path,
             DatabaseOpenFailure::AlreadyRunning,
@@ -147,11 +155,11 @@ fn a_child_retaining_the_descriptor_cannot_delay_reopening() {
     let (_, lock) = lock_database(&path).unwrap();
     // Pass the same open file description to a gated child. This is the
     // descriptor a forked child can retain until close-on-exec runs.
-    assert!(lock.closes_on_exec());
+    assert!(lock._lock.closes_on_exec());
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", "printf 'ready\\n'; kill -STOP $$"])
-        .stdin(Stdio::from(lock.duplicate().unwrap()))
+        .stdin(Stdio::from(lock._lock.duplicate().unwrap()))
         .stdout(Stdio::piped());
     let mut child = command.spawn().unwrap();
     let mut ready = String::new();

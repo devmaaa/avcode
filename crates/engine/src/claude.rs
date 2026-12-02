@@ -352,18 +352,14 @@ impl ClaudeSession {
                 .as_ref()
                 .map(|(registration, _)| registration.name.as_str()),
         );
-        let (result, keep) = tokio::select! {
-            biased;
-            () = turn.cancelled() => {
-                let confirmed = exchange.interrupt(&protocol::interrupt_id(&id), self.interrupt_grace).await;
-                (Ok(StopReason::Cancelled), confirmed)
-            }
-            result = exchange.run(protocol::prompt(prompt, &id), startup) => {
-                let kept = exchange.close_questions().await.is_ok();
-                let keep = kept && matches!(result, Ok(_) | Err(Error::TurnFailed(_) | Error::PromptNotStarted));
-                (result, keep)
-            }
-        };
+        let (result, keep) = exchange
+            .run_until_stop(
+                protocol::prompt(prompt, &id),
+                startup,
+                &id,
+                self.interrupt_grace,
+            )
+            .await;
         let started = exchange.started();
         self.session.history =
             exchange.finish(result.as_ref().copied().unwrap_or(StopReason::Failed));

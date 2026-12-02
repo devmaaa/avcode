@@ -199,6 +199,47 @@ impl Backend {
         }
     }
 
+    pub(super) fn read_permission_entry(
+        &self,
+        id: &ThreadId,
+        seq: Seq,
+    ) -> Result<Option<ThreadLogEntry>, LogError> {
+        let entry = match &self.tables {
+            Tables::Disk(store) => retry_locked(|| store.read_permission_entry(id, seq))?,
+            Tables::Memory(memory) => memory.get(id)?.log.read_entry(seq)?,
+        };
+        Ok(
+            entry.map(|entry| match avcode_storage::preview_tool_entry(&entry) {
+                std::borrow::Cow::Owned(preview) => preview,
+                std::borrow::Cow::Borrowed(_) => entry,
+            }),
+        )
+    }
+
+    pub(super) fn permission_original_matches(
+        &self,
+        id: &ThreadId,
+        entry: &ThreadLogEntry,
+    ) -> Result<bool, LogError> {
+        if !avcode_storage::permission_original_required(entry) {
+            return Ok(true);
+        }
+        match &self.tables {
+            Tables::Disk(store) => Ok(retry_locked(|| {
+                store.permission_original_matches(id, entry)
+            })?),
+            Tables::Memory(memory) => {
+                Ok(memory
+                    .get(id)?
+                    .log
+                    .read_entry(entry.seq)?
+                    .is_some_and(|original| {
+                        avcode_storage::permission_original_matches(entry, &original.event)
+                    }))
+            }
+        }
+    }
+
     pub(super) fn read_tool_content(
         &self,
         id: &ThreadId,

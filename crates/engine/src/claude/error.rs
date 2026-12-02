@@ -21,7 +21,6 @@ pub(super) enum Error {
     PromptUncertain,
     PromptUncertainSignIn,
     PromptNotSent(Box<Self>),
-    TurnBudget,
     TurnFailed(DriverError),
     Saving(DriverError),
 }
@@ -102,11 +101,10 @@ impl Error {
             Self::MissingResume => "Claude Code could not find the previous harness session".into(),
             Self::PromptNotSent(error) => return error.into_driver_error(),
             Self::PromptNotStarted => {
-                "Claude Code acknowledged the prompt without starting a turn".into()
+                "Claude Code ended the turn before it started and did not take up the message.".into()
             }
             Self::PromptUncertain => "avcode could not confirm which prompt Claude Code took up. Check the harness session before deciding whether to send another message.".into(),
             Self::PromptUncertainSignIn => "avcode could not confirm which prompt Claude Code took up. Claude Code asked you to sign in. Check the harness session before deciding whether to send another message.".into(),
-            Self::TurnBudget => "Claude Code exceeded the stdout budget for one turn".into(),
             Self::TurnFailed(error) => return error,
             Self::Saving(error) => return error,
         };
@@ -159,6 +157,9 @@ fn process_detail(error: &ProcessError) -> String {
             |status| format!("Claude Code exited before its turn result ({status})"),
         ),
         ProcessError::Encode(error) => format!("Could not encode a Claude Code message: {error}"),
+        ProcessError::Write(write) if write.may_have_written => {
+            "Claude Code may have received part of a message. avcode closed the connection.".into()
+        }
         ProcessError::Write(error) => {
             format!("Could not write to Claude Code stdin: {}", error.source)
         }

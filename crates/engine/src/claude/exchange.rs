@@ -11,24 +11,24 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::Mode;
-use super::connection::{Connection, Frame, RoutedPrompt};
+use super::connection::{CONTROL_WAIT, Connection, Frame, RoutedPrompt};
 use super::error::Error;
 use super::mode::StartupMode;
 use super::protocol;
 use super::question;
 use super::translate::{Action, History, Permission, Translation, Translator};
-use crate::driver::{
-    Turn,
-    progress::{self, Progress},
-};
+use crate::driver::{Turn, progress::Progress};
+use crate::harness_process::Writes;
 use crate::question_replies::QuestionReplies;
 
+mod mode_wait;
 mod questions;
 mod startup;
 
 const MAX_PERMISSIONS: usize = 32;
 const MAX_NOTICES: usize = 10;
 pub(super) struct Exchange<'a> {
+    writes: Writes,
     connection: &'a Connection,
     tool_server: Option<&'a str>,
     turn: &'a Turn,
@@ -45,6 +45,7 @@ pub(super) struct Exchange<'a> {
     started: bool,
     acknowledged: bool,
     mode_change_pending: bool,
+    end_after_mode: Option<Result<StopReason, Error>>,
     progress: Progress,
 }
 
@@ -60,6 +61,11 @@ impl<'a> Exchange<'a> {
         let mut translator = Translator::with_history(history, prompt_id);
         translator.session_changed(session_id);
         Self {
+            writes: Writes::new(
+                connection.process.input.clone(),
+                CONTROL_WAIT,
+                turn.output_budget(),
+            ),
             connection,
             tool_server: None,
             turn,
@@ -76,6 +82,7 @@ impl<'a> Exchange<'a> {
             started: false,
             acknowledged: false,
             mode_change_pending: false,
+            end_after_mode: None,
             progress: Progress::new(),
         }
     }
@@ -85,14 +92,49 @@ impl<'a> Exchange<'a> {
         self
     }
 
+    pub(super) async fn run_until_stop(
+        &mut self,
+        prompt: Value,
+        startup: bool,
+        id: &str,
+        grace: Duration,
+    ) -> (Result<StopReason, Error>, bool) {
+        tokio::select! {
+            biased;
+            () = self.turn.cancelled() => {
+                let confirmed = self.interrupt(&protocol::interrupt_id(id), grace).await;
+                (Ok(StopReason::Cancelled), confirmed)
+            }
+            result = self.run(prompt, startup) => {
+                let settled = self.close_questions().await.is_ok();
+                let written = self.finish_writes().await;
+                let result = result.and_then(|reason| written.map(|()| reason));
+                let keep = settled && matches!(result, Ok(_) | Err(Error::TurnFailed(_) | Error::PromptNotStarted));
+                (result, keep)
+            }
+        }
+    }
+
     pub(super) async fn run(&mut self, prompt: Value, startup: bool) -> Result<StopReason, Error> {
         self.before_prompt(startup).await?;
-        if !self.write_prompt(prompt).await? {
+        self.turn.may_write_prompt().await.map_err(Error::Saving)?;
+        if self.turn.is_cancelled() {
+            self.turn.prompt_not_written();
             return Ok(StopReason::Cancelled);
         }
+        self.route.may_write();
+        let write = write_prompt(self.connection, self.turn, prompt);
+        let output = self.read_live();
+        crate::harness_process::with_writer(write, output).await
+    }
+
+    async fn read_live(&mut self) -> Result<StopReason, Error> {
         self.progress.received(self.turn);
-        let ownership_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        let ownership_deadline = self.turn.silence_now() + Duration::from_secs(90);
         loop {
+            if let Some(end) = self.end_after_mode.take() {
+                return end;
+            }
             let quiet_at = self.progress.deadline(
                 self.turn,
                 !self.permissions.is_empty() || !self.questions.is_empty(),
@@ -100,49 +142,43 @@ impl<'a> Exchange<'a> {
             tokio::select! {
                 biased;
                 Ok(()) = self.updates.changed() => self.sync_mode(false).await?,
-                frame = next_frame(&mut self.queued, &mut self.route.frames) => {
+                result = self.writes.ended() => {
+                    result.map_err(Error::from)?;
+                    return Err(Error::ReaderStopped);
+                }
+                frame = next_output(self.turn, &mut self.queued, &mut self.route.frames) => {
                     if let Some(reason) = self.read_frame(frame).await? {
                         return Ok(reason);
                     }
                 }
-                () = tokio::time::sleep_until(ownership_deadline), if !self.started => {
+                () = self.turn.silence_until(Some(ownership_deadline)), if !self.started => {
                     return Err(Error::PromptUncertain);
                 }
-                () = progress::until(quiet_at) => self.progress.stalled(self.turn),
+                () = self.turn.silence_until(quiet_at) => self.progress.stalled(self.turn),
                 Some(Ok((request, outcome))) = self.replies.join_next() => {
-                    self.answer_permission(&request, &outcome).await?;
+                    self.answer_permission(&request, &outcome)?;
                 }
                 (id, reply, outcome) = self.questions.next() => {
-                    self.reply_to_question(&id, reply, outcome).await?;
+                    self.reply_to_question(&id, reply, outcome)?;
                 }
             }
             tokio::task::yield_now().await;
         }
     }
 
-    async fn write_prompt(&self, prompt: Value) -> Result<bool, Error> {
-        self.turn.may_write_prompt().await.map_err(Error::Saving)?;
-        if self.turn.is_cancelled() {
-            self.turn.prompt_not_written();
-            return Ok(false);
+    async fn read_frame(&mut self, frame: Option<Frame>) -> Result<Option<StopReason>, Error> {
+        match frame {
+            Some(Frame::InitialMode(mode)) => self.initial_mode(mode).await?,
+            Some(Frame::ReportedMode(mode)) => self.reported_mode(mode).await?,
+            other => return self.read_output_frame(other).await,
         }
-        self.route.may_write();
-        self.connection
-            .send_prompt(prompt)
-            .await
-            .inspect_err(|error| {
-                if matches!(error, Error::PromptNotSent(_)) {
-                    self.turn.prompt_not_written();
-                }
-            })
-            .map_err(|error| match error {
-                Error::PromptNotSent(_) => error,
-                _ => error.after_possible_delivery(),
-            })?;
-        Ok(true)
+        Ok(None)
     }
 
-    async fn read_frame(&mut self, frame: Option<Frame>) -> Result<Option<StopReason>, Error> {
+    async fn read_output_frame(
+        &mut self,
+        frame: Option<Frame>,
+    ) -> Result<Option<StopReason>, Error> {
         match frame {
             Some(Frame::Output(line)) => {
                 if let Some((reason, detail)) = self.output(&line, false).await? {
@@ -154,12 +190,10 @@ impl<'a> Exchange<'a> {
                     return Ok(Some(reason));
                 }
             }
-            Some(Frame::BudgetExceeded) => return Err(Error::TurnBudget),
             Some(Frame::DidNotStart) => {
-                self.acknowledge_prompt();
+                self.turn.prompt_not_taken_up();
                 return Err(Error::PromptNotStarted);
             }
-            Some(Frame::Acknowledged) => self.acknowledge_prompt(),
             Some(Frame::PromptUncertain) => return Err(Error::PromptUncertain),
             Some(Frame::EarlyOutputLost) => self.turn.emit(ThreadEvent::EngineNotice {
                 text: "Earlier Claude Code output exceeded the amount avcode could hold while confirming the prompt.".into(),
@@ -170,23 +204,21 @@ impl<'a> Exchange<'a> {
             Some(Frame::Started) => self.mark_started(),
             Some(Frame::SessionChanged(id)) => self.save_session(id).await?,
             Some(Frame::InterruptAck(_)) => {}
-            Some(Frame::InitialMode(reported)) => self.initial_mode(reported).await?,
-            Some(Frame::ReportedMode(reported)) => self.reported_mode(reported).await?,
+            Some(Frame::InitialMode(_) | Frame::ReportedMode(_)) => {}
             None if !self.started => return Err(self.connection.reader_error().after_possible_delivery()),
             None => return Err(self.connection.reader_error()),
         }
         Ok(None)
     }
 
-    async fn answer_permission(
+    fn answer_permission(
         &mut self,
         request: &Permission,
         outcome: &PermissionOutcome,
     ) -> Result<(), Error> {
         if self.permissions.remove(&request.request_id).is_some() {
-            self.connection
-                .send(protocol::permission_answer(request, outcome))
-                .await?;
+            self.writes
+                .send(protocol::permission_answer(request, outcome))?;
             if matches!(outcome, PermissionOutcome::Selected { option } if option.0 == protocol::REJECT)
                 && let Some(event) = self
                     .translator
@@ -291,28 +323,12 @@ impl<'a> Exchange<'a> {
         result
     }
 
-    async fn wait_for_mode(&mut self, desired: Mode) -> Result<(), Error> {
-        let reply = self.connection.set_mode(desired);
-        tokio::pin!(reply);
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut reply => return result,
-                frame = self.route.frames.recv() => {
-                    let frame = frame.ok_or_else(|| self.connection.reader_error())?;
-                    if matches!(frame, Frame::BudgetExceeded) {
-                        return Err(Error::TurnBudget);
-                    }
-                    // The acknowledgement is on this same stream. Pull frames
-                    // through the bounded route until it arrives, preserving
-                    // their wire order within the turn's stdout byte budget.
-                    self.queued.push_back(frame);
-                }
-            }
-        }
+    pub(super) async fn finish_writes(&mut self) -> Result<(), Error> {
+        self.writes.finish().await.map_err(Error::from)
     }
 
     pub(super) async fn interrupt(&mut self, id: &str, grace: Duration) -> bool {
+        self.turn.allow_stop_output();
         self.replies.abort_all();
         self.translator.cancelling();
         tokio::time::timeout(grace, self.confirm_interrupt(id))
@@ -321,21 +337,26 @@ impl<'a> Exchange<'a> {
     }
 
     async fn confirm_interrupt(&mut self, id: &str) -> bool {
-        if self.mode_change_pending
-            || *self.updates.borrow() != self.mode.0
-            || self.connection.send(protocol::interrupt(id)).await.is_err()
-        {
+        let mut reusable = !self.mode_change_pending && *self.updates.borrow() == self.mode.0;
+        if self.writes.send(protocol::interrupt(id)).is_err() {
             return false;
         }
         if self.close_questions().await.is_err() {
             return false;
         }
         let mut acknowledged = false;
-        let mut ended = false;
+        let mut ended = self
+            .end_after_mode
+            .take()
+            .is_some_and(|result| result.is_ok());
         loop {
             let frame = tokio::select! {
                 biased;
-                _ = self.updates.changed() => return false,
+                Ok(()) = self.updates.changed() => {
+                    reusable = false;
+                    continue;
+                }
+                _ = self.writes.ended() => return false,
                 frame = next_frame(&mut self.queued, &mut self.route.frames) => match frame {
                     Some(frame) => frame,
                     None => return false,
@@ -343,7 +364,6 @@ impl<'a> Exchange<'a> {
             };
             match frame {
                 Frame::InterruptAck(true) => acknowledged = true,
-                Frame::Acknowledged => self.acknowledge_prompt(),
                 Frame::Started => self.mark_started(),
                 Frame::SessionChanged(id) => {
                     if self.save_session(id).await.is_err() {
@@ -354,14 +374,17 @@ impl<'a> Exchange<'a> {
                     .turn
                     .emit(ThreadEvent::EngineNotice { text: text.into() }),
                 Frame::McpUnavailable => self.turn.emit(ThreadEvent::ToolServerUnavailable),
-                Frame::InitialMode(_)
-                | Frame::SettingsNotApplied(_)
-                | Frame::ReportedMode(_)
-                | Frame::InterruptAck(false)
-                | Frame::DidNotStart
-                | Frame::PromptUncertain
-                | Frame::EarlyOutputLost
-                | Frame::BudgetExceeded => {
+                Frame::DidNotStart => {
+                    self.turn.prompt_not_taken_up();
+                    self.turn.emit(ThreadEvent::EngineNotice {
+                        text: Error::PromptNotStarted.into_driver_error().to_string(),
+                    });
+                    return false;
+                }
+                Frame::InitialMode(_) | Frame::SettingsNotApplied(_) | Frame::ReportedMode(_) => {
+                    reusable = false;
+                }
+                Frame::InterruptAck(false) | Frame::PromptUncertain | Frame::EarlyOutputLost => {
                     return false;
                 }
                 Frame::Output(line) => match self.output(&line, true).await {
@@ -371,7 +394,10 @@ impl<'a> Exchange<'a> {
                 },
             }
             if acknowledged && ended {
-                return matches!(self.updates.has_changed(), Ok(false))
+                let written = self.finish_writes().await.is_ok();
+                return reusable
+                    && written
+                    && matches!(self.updates.has_changed(), Ok(false))
                     && !self.connection.is_closed();
             }
             tokio::task::yield_now().await;
@@ -439,22 +465,17 @@ impl<'a> Exchange<'a> {
         for notice in notices {
             self.notice(format_args!("{notice}"));
         }
-        for event in events {
-            self.turn.emit(event);
-        }
+        self.turn.emit_frame(events);
         match action {
             Some(Action::End { reason, detail }) => return Ok(Some((reason, detail))),
             Some(Action::Permission(request)) => {
                 if !cancelling && let Some(tool) = request.avcode_tool(self.tool_server) {
-                    self.connection
-                        .send(protocol::allow_permission(&request))
-                        .await?;
+                    self.writes.send(protocol::allow_permission(&request))?;
                     self.turn
                         .emit(ThreadEvent::ToolServerPermissionAllowed { tool: tool.into() });
                 } else if cancelling || self.permissions.len() >= MAX_PERMISSIONS {
-                    self.connection
-                        .send(protocol::deny_permission(&request.request_id))
-                        .await?;
+                    self.writes
+                        .send(protocol::deny_permission(&request.request_id))?;
                     let status = if cancelling {
                         ToolStatus::Stopped
                     } else {
@@ -474,12 +495,10 @@ impl<'a> Exchange<'a> {
                 self.questions.withdraw(self.turn, &id);
             }
             Some(Action::Question(ask)) => {
-                self.ask_question(ask, cancelling).await?;
+                self.ask_question(ask, cancelling)?;
             }
             Some(Action::UnsupportedControl(id)) => {
-                self.connection
-                    .send(protocol::unsupported_control(&id))
-                    .await?;
+                self.writes.send(protocol::unsupported_control(&id))?;
             }
             None => {}
         }
@@ -543,6 +562,30 @@ struct PendingPermission {
     handle: AbortHandle,
     tool: ToolCallId,
     subagent: Option<String>,
+}
+
+async fn write_prompt(connection: &Connection, turn: &Turn, prompt: Value) -> Result<(), Error> {
+    connection
+        .send_prompt(prompt, turn)
+        .await
+        .inspect_err(|error| {
+            if matches!(error, Error::PromptNotSent(_)) {
+                turn.prompt_not_written();
+            }
+        })
+        .map_err(|error| match error {
+            Error::PromptNotSent(_) => error,
+            _ => error.after_possible_delivery(),
+        })
+}
+
+async fn next_output(
+    turn: &Turn,
+    queued: &mut VecDeque<Frame>,
+    frames: &mut mpsc::Receiver<Frame>,
+) -> Option<Frame> {
+    turn.output_ready().await;
+    next_frame(queued, frames).await
 }
 
 async fn next_frame(

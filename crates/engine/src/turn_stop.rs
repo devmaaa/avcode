@@ -102,6 +102,7 @@ pub(crate) struct Incoming {
     pub(crate) command: Command,
     pub(crate) turn: Option<TurnStop>,
     pub(crate) stop_answer: StopAnswer,
+    pub(crate) start_id: Option<ThreadId>,
 }
 
 impl TurnStops {
@@ -137,6 +138,7 @@ impl TurnStops {
         &self,
         sender: &mpsc::UnboundedSender<Incoming>,
         command: Command,
+        start_id: Option<ThreadId>,
     ) -> Result<(), crate::EngineStopped> {
         let mut targets = lock(&self.0);
         let (turn, stop_answer) = match &command {
@@ -176,6 +178,7 @@ impl TurnStops {
             command,
             turn,
             stop_answer,
+            start_id,
         });
         drop(targets);
         sent.map_err(|_| crate::EngineStopped)

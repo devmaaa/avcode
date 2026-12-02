@@ -151,8 +151,8 @@ impl Pending {
         self.0
             .drain(..)
             .filter_map(|(_, mut rx)| match rx.try_recv().ok()? {
-                QuestionOutcome::Answered { .. } => Some(unconfirmed(false)),
-                QuestionOutcome::Declined => Some(unconfirmed(true)),
+                QuestionOutcome::Answered { .. } => Some(not_sent(false)),
+                QuestionOutcome::Declined => Some(not_sent(true)),
                 _ => None,
             })
             .collect()
@@ -166,6 +166,15 @@ impl Reply {
             origin: Some(EngineMessageSource::AsyncQuestionAnswer),
         }
     }
+}
+
+pub(super) fn not_sent(dismissed: bool) -> ThreadEvent {
+    let text = if dismissed {
+        "The saved question dismissal was not sent to Codex."
+    } else {
+        "The saved question answer was not sent to Codex."
+    };
+    ThreadEvent::EngineNotice { text: text.into() }
 }
 
 pub(super) fn unconfirmed(dismissed: bool) -> ThreadEvent {
@@ -206,4 +215,35 @@ fn options(value: &Value) -> Result<Vec<QuestionOption>, QuestionProblem> {
 
 fn reply_key(item: &str, index: usize) -> String {
     json!(["request_user_input_async", item, index]).to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn closing_unwritten_answers_explains_they_were_not_sent() {
+    let mut pending = Pending::default();
+    for outcome in [
+        QuestionOutcome::Answered { answers: vec![] },
+        QuestionOutcome::Declined,
+    ] {
+        let (send, receive) = oneshot::channel();
+        pending.0.push((
+            Offer {
+                item: "question".into(),
+                request: QuestionRequest::default(),
+            },
+            receive,
+        ));
+        send.send(outcome).unwrap();
+    }
+    assert_eq!(
+        pending.close(),
+        [
+            ThreadEvent::EngineNotice {
+                text: "The saved question answer was not sent to Codex.".into()
+            },
+            ThreadEvent::EngineNotice {
+                text: "The saved question dismissal was not sent to Codex.".into()
+            },
+        ]
+    );
 }

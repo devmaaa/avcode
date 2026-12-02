@@ -10,9 +10,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::harness_process::{
-    Input, LaunchPlan, MAX_TURN_BYTES, Process, ProcessError, ProcessGroups, Reader,
-};
+use crate::harness_process::{Input, LaunchPlan, Process, ProcessError, ProcessGroups, Reader};
 
 use super::CodexConfig;
 use super::error::Error;
@@ -25,7 +23,7 @@ const QUEUE: usize = 16;
 const MAX_NOTICES: usize = 10;
 const SESSION_VARIABLES: &[&str] = &["CODEX_THREAD_ID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"];
 
-type Attachment = (mpsc::Sender<Frame>, oneshot::Sender<()>);
+type Attachment = (mpsc::Sender<Message>, oneshot::Sender<()>);
 
 pub(super) struct Connection {
     pub(super) process: Process,
@@ -41,20 +39,13 @@ pub(super) struct Connection {
     pub(super) choices: super::choice::Applied,
 }
 
-pub(super) type Frames = mpsc::Receiver<Frame>;
-
-pub(super) enum Frame {
-    Message(Message),
-    BudgetExceeded,
-}
+pub(super) type Frames = mpsc::Receiver<Message>;
 
 pub(super) async fn detach(frames: &mut Frames) -> Vec<Message> {
     frames.close();
     let mut unread = Vec::new();
     while let Some(frame) = frames.recv().await {
-        if let Frame::Message(message) = frame {
-            unread.push(message);
-        }
+        unread.push(frame);
     }
     unread
 }
@@ -122,35 +113,26 @@ impl Connection {
     }
 
     pub(super) async fn send(&self, value: Value) -> Result<(), Error> {
-        self.send_turn(value).await.map_err(|error| match error {
-            Error::Unsent(error) => *error,
-            error => error,
-        })
+        self.send_turn(value, None)
+            .await
+            .map_err(|error| match error {
+                Error::Unsent(error) => *error,
+                error => error,
+            })
     }
 
     /// Only a failed write of the new `turn/start` itself is safe to retry.
-    pub(super) async fn send_turn(&self, value: Value) -> Result<(), Error> {
-        let Err(error) = write(&self.process.input, value).await else {
-            return Ok(());
-        };
-        let ProcessError::Write(write) = &error else {
-            return Err(error.into());
-        };
-        if write.source.kind() != ErrorKind::BrokenPipe {
-            return Err(error.into());
-        }
-        // A startup exit can close stdin before the reader collects stderr.
-        let unsent = !write.line_sent;
-        let mut terminal = self.terminal.clone();
-        let error = match tokio::time::timeout(RPC_WAIT, terminal.wait_for(Option::is_some)).await {
-            Ok(Ok(process)) => process.clone().map_or(Error::ReaderStopped, Error::Process),
-            _ => error.into(),
-        };
-        Err(if unsent {
-            Error::Unsent(Box::new(error))
-        } else {
-            error
-        })
+    pub(super) fn send_turn(
+        &self,
+        value: Value,
+        budget: Option<crate::driver::output_budget::OutputBudget>,
+    ) -> impl Future<Output = Result<(), Error>> + use<> {
+        send_turn(
+            self.process.input.clone(),
+            self.terminal.clone(),
+            value,
+            budget,
+        )
     }
 
     pub(super) async fn stop(&self) {
@@ -158,12 +140,34 @@ impl Connection {
     }
 
     pub(super) async fn next(&self, frames: &mut Frames) -> Result<Message, Error> {
-        match frames.recv().await {
-            Some(Frame::Message(message)) => Ok(message),
-            Some(Frame::BudgetExceeded) => Err(Error::TurnBudget),
-            None => Err(self.reader_error()),
-        }
+        frames.recv().await.ok_or_else(|| self.reader_error())
     }
+}
+
+async fn send_turn(
+    input: Input,
+    mut terminal: watch::Receiver<Option<Arc<ProcessError>>>,
+    value: Value,
+    budget: Option<crate::driver::output_budget::OutputBudget>,
+) -> Result<(), Error> {
+    let Err(error) = input
+        .send_json_while_reading(&value, RPC_WAIT, budget.as_ref())
+        .await
+    else {
+        return Ok(());
+    };
+    let ProcessError::Write(write) = &error else {
+        return Err(error.into());
+    };
+    if write.may_have_written || write.source.kind() != ErrorKind::BrokenPipe {
+        return Err(error.into());
+    }
+    // A startup exit can close stdin before the reader collects stderr.
+    let error = match tokio::time::timeout(RPC_WAIT, terminal.wait_for(Option::is_some)).await {
+        Ok(Ok(process)) => process.clone().map_or(Error::ReaderStopped, Error::Process),
+        _ => error.into(),
+    };
+    Err(Error::Unsent(Box::new(error)))
 }
 
 fn launch_command(config: &CodexConfig, directory: &Path, plan: Option<&LaunchPlan>) -> Command {
@@ -189,18 +193,16 @@ impl Drop for Connection {
 }
 
 struct Route {
-    frames: Option<mpsc::Sender<Frame>>,
-    bytes: usize,
+    frames: Option<mpsc::Sender<Message>>,
     startup: Backlog,
     late: crate::late_frames::Sender<Activity>,
 }
 
 impl Route {
-    fn attach(&mut self, frames: mpsc::Sender<Frame>) {
-        self.bytes = 0;
+    fn attach(&mut self, frames: mpsc::Sender<Message>) {
         for message in self.startup.drain() {
             // The backlog is smaller than a fresh attachment's capacity.
-            let _ = frames.try_send(Frame::Message(message));
+            let _ = frames.try_send(message);
         }
         self.frames = Some(frames);
     }
@@ -214,17 +216,10 @@ impl Route {
         if let Some(frames) = self.frames.as_ref()
             && !frames.is_closed()
         {
-            self.bytes += line.len() + 1;
-            if self.bytes > MAX_TURN_BYTES {
-                let _ = frames.send(Frame::BudgetExceeded).await;
-                self.frames = None;
-                return Ok(());
-            }
             if let Some(message) = notices.decode(&line)
-                && let Err(error) = frames.send(Frame::Message(message)).await
-                && let Frame::Message(message) = error.0
+                && let Err(error) = frames.send(message).await
             {
-                self.between_turns(message, input, notices).await?;
+                self.between_turns(error.0, input, notices).await?;
             }
         } else if let Some(message) = notices.decode(&line) {
             self.between_turns(message, input, notices).await?;
@@ -275,7 +270,6 @@ async fn read(
 ) {
     let mut route = Route {
         frames: None,
-        bytes: 0,
         startup: Backlog::default(),
         late,
     };
@@ -288,8 +282,13 @@ async fn read(
                 let _ = ready.send(());
                 Ok(())
             }
-            line = reader.receive() => match line {
-                Ok(line) => route.send(line, &input, &mut notices).await,
+            line = async {
+                if route.frames.as_ref().is_none_or(mpsc::Sender::is_closed) {
+                    reader.while_routing(route.late.ready()).await;
+                }
+                reader.receive().await
+            } => match line {
+                Ok(line) => reader.while_routing(route.send(line, &input, &mut notices)).await,
                 Err(error) => Err(error),
             }
         };
@@ -352,11 +351,7 @@ impl Drop for Notices {
 }
 
 async fn write(input: &Input, value: Value) -> Result<(), ProcessError> {
-    let line = serde_json::to_vec(&value).map_err(|error| ProcessError::Encode(error.into()))?;
-    tokio::time::timeout(RPC_WAIT, input.send_line(line))
-        .await
-        .map_err(|_| ProcessError::WriteTimeout)?
-        .map_err(ProcessError::Write)
+    input.send_json(&value, RPC_WAIT).await
 }
 
 #[cfg(test)]
@@ -376,11 +371,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        permit.send(Frame::Message(Message::Request {
+        permit.send(Message::Request {
             id: protocol::RequestId::Number(1_u64.into()),
             method: "item/commandExecution/requestApproval".into(),
             params: Value::Null,
-        }));
+        });
         assert!(matches!(
             detaching.await.as_slice(),
             [Message::Request { .. }]

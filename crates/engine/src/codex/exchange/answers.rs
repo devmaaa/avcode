@@ -28,11 +28,11 @@ pub(super) async fn next(
 }
 
 impl Exchange<'_> {
-    pub(super) async fn send_answer(&mut self, answer: Answer) -> Result<(), Error> {
+    pub(super) fn send_answer(&mut self, answer: Answer) -> Result<(), Error> {
         match answer {
-            Answer::Permission(id, outcome) => self.answer(&id, &outcome).await,
-            Answer::Question(id, reply, outcome) => self.send_question(&id, reply, outcome).await,
-            Answer::AsyncQuestion(reply) => self.steer_async_answer(reply).await,
+            Answer::Permission(id, outcome) => self.answer(&id, &outcome),
+            Answer::Question(id, reply, outcome) => self.send_question(&id, reply, outcome),
+            Answer::AsyncQuestion(reply) => self.steer_async_answer(&reply),
         }
     }
 }

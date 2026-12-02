@@ -15,6 +15,8 @@ mod playback;
 pub(crate) mod questions;
 mod tools;
 mod tour;
+#[cfg(feature = "snapshots")]
+mod waiting_decisions;
 mod worst_case;
 
 use std::collections::HashMap;
@@ -97,6 +99,8 @@ pub enum ScriptStep {
     QuestionBoundary(questions::testing::Boundary),
     #[cfg(test)]
     PermissionBoundary(permission_review::Boundary),
+    #[cfg(feature = "snapshots")]
+    WaitingDecisions(usize),
     /// Return a driver error, which the thread task records as a failed turn.
     Fail {
         after: Duration,
@@ -108,6 +112,12 @@ pub enum ScriptStep {
 impl Script {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub fn waiting_decisions(mut self, entries: usize) -> Self {
+        self.steps.push(ScriptStep::WaitingDecisions(entries));
+        self
     }
 
     pub fn steps(&self) -> &[ScriptStep] {
@@ -363,6 +373,8 @@ impl ScriptedSession {
                 | ScriptStep::Question { after, .. }
                 | ScriptStep::Fail { after, .. } => *after,
                 ScriptStep::Delegation(_) | ScriptStep::FlushOutput => Duration::ZERO,
+                #[cfg(feature = "snapshots")]
+                ScriptStep::WaitingDecisions(_) => Duration::ZERO,
                 #[cfg(test)]
                 ScriptStep::QuestionBoundary(_) | ScriptStep::PermissionBoundary(_) => {
                     Duration::ZERO
@@ -399,6 +411,10 @@ async fn play_step(
         }
         ScriptStep::Delegation(step) => return bindings.play(step, turn).await,
         ScriptStep::Emit { event, .. } => {
+            turn.output_ready().await;
+            if turn.is_cancelled() {
+                return Ok(false);
+            }
             turn.emit(event.clone());
             return Ok(true);
         }
@@ -419,6 +435,10 @@ async fn play_step(
         ScriptStep::QuestionBoundary(boundary) => return boundary.play(turn).await,
         #[cfg(test)]
         ScriptStep::PermissionBoundary(boundary) => return Ok(boundary.play(turn).await),
+        #[cfg(feature = "snapshots")]
+        ScriptStep::WaitingDecisions(entries) => {
+            return waiting_decisions::play(turn, *entries).await;
+        }
         ScriptStep::AskPermissions { requests, .. } => return Ok(permissions(turn, requests).await),
         ScriptStep::AskPermission {
             tool_call, options, ..

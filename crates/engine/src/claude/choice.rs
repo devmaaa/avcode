@@ -67,6 +67,7 @@ impl Connection {
     }
 
     async fn choice_request(&self, request: impl FnOnce(&str) -> Value) -> Result<Answer, Error> {
+        let _drop = self.late.allow_bounded_drop();
         let id = format!("{}{}", protocol::CHOICE_ID_PREFIX, Uuid::new_v4());
         let mut replies = self.replies();
         self.send(request(&id)).await?;

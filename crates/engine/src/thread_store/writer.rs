@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use avcode_events::{Seq, ThreadActivity, ThreadEvent, ThreadLogEntry};
-use avcode_storage::{StorageError, Store, ThreadRecord};
+use avcode_events::{Seq, ThreadActivity, ThreadEvent, ThreadLogEntry, ToolCallId};
+use avcode_storage::{StorageError, Store, ThreadProjection, ThreadRecord};
 use tokio::sync::mpsc;
 
 use crate::event_delivery::EventSender;
@@ -17,7 +17,7 @@ use crate::thread_log::recording::now_ms;
 use crate::thread_recovery::interrupted_entries;
 
 use super::backend::{Backend, MemoryThreads, Tables};
-use super::opening::{DatabaseOpenError, OwnerLock, lock_database};
+use super::opening::{DataFolderLease, DatabaseOpenError, lock_database};
 use super::{Append, MAX_APPEND_BATCH, SavedThreads, StorageConfig, Work};
 
 #[derive(Debug)]
@@ -25,6 +25,7 @@ pub(crate) struct StorageThread {
     sender: mpsc::Sender<Work>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    lease: Option<DataFolderLease>,
 }
 
 impl StorageThread {
@@ -41,27 +42,34 @@ impl StorageThread {
             thread::Builder::new()
                 .name("avcode-storage".into())
                 .spawn(move || match open(config, events) {
-                    Ok((backend, ids, _lock)) => {
-                        if ready.send(Ok(ids)).is_ok() {
+                    Ok((backend, ids, lease)) => {
+                        if ready.send(Ok((ids, lease.clone()))).is_ok() {
                             run(backend, inbox, &stop);
                         } else {
                             drop(backend);
                         }
+                        drop(lease);
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error));
                     }
                 })?;
-        let guard = Self {
+        let mut guard = Self {
             sender,
             stopping,
             worker: Some(worker),
+            lease: None,
         };
-        let ids = startup
+        let (ids, lease) = startup
             .recv()
             .map_err(std::io::Error::other)?
             .map_err(std::io::Error::other)?;
+        guard.lease = lease;
         Ok((guard, ids))
+    }
+
+    pub(crate) fn take_lease(&mut self) -> Option<DataFolderLease> {
+        self.lease.take()
     }
 }
 
@@ -82,7 +90,7 @@ impl Drop for StorageThread {
 fn open(
     config: StorageConfig,
     events: EventSender,
-) -> Result<(Backend, SavedThreads, Option<OwnerLock>), DatabaseOpenError> {
+) -> Result<(Backend, SavedThreads, Option<DataFolderLease>), DatabaseOpenError> {
     let path = match config {
         StorageConfig::Disk(path) => path,
         StorageConfig::Memory(logs) => {
@@ -91,13 +99,10 @@ fn open(
         }
     };
     let (resolved, lock) = lock_database(&path)?;
-    let mut journal = ProcessJournal::open(&resolved)
-        .map_err(|error| DatabaseOpenError::process_journal(&path, error))?;
+    let mut journal = ProcessJournal::open(&resolved);
     let (backend, mut ids) = load(&resolved, events, &journal)
         .map_err(|error| DatabaseOpenError::storage(&path, error))?;
-    journal
-        .clear()
-        .map_err(|error| DatabaseOpenError::process_journal(&path, error))?;
+    journal.clear();
     ids.process_journal = Some(journal);
     Ok((backend, ids, Some(lock)))
 }
@@ -143,7 +148,21 @@ fn load(
             // A newer activity value does not establish that the thread was idle.
             // Leave its saved projection and decisions intact.
             if let Some(notice) = notice {
-                log::info!("thread {id}: {notice}");
+                if journal.unreadable() {
+                    let last = retry_locked(|| store.last_seq(&id))?;
+                    repairs.push((
+                        id.clone(),
+                        vec![ThreadLogEntry {
+                            seq: last.map_or(Seq::FIRST, Seq::next),
+                            time_ms: now_ms(),
+                            event: ThreadEvent::EngineNotice {
+                                text: notice.into(),
+                            },
+                        }],
+                    ));
+                } else {
+                    log::info!("thread {id}: {notice}");
+                }
             }
         } else if notice.is_some()
             || !record.projection.pending_questions.is_empty()
@@ -151,47 +170,7 @@ fn load(
             || !background.is_empty()
         {
             let last = retry_locked(|| store.last_seq(&id))?;
-            let mut seq = last.map_or(Seq::FIRST, Seq::next);
-            let questions = record
-                .projection
-                .pending_questions
-                .into_iter()
-                .filter(|question| question.id.is_asynchronous())
-                .map(|question| ThreadEvent::QuestionResolved {
-                    id: question.id,
-                    outcome: avcode_events::QuestionOutcome::Interrupted,
-                });
-            let permissions = record
-                .projection
-                .pending_permissions
-                .into_iter()
-                .map(|pending| ThreadEvent::PermissionResolved {
-                    id: pending.id,
-                    outcome: avcode_events::PermissionOutcome::Cancelled,
-                    by: avcode_events::PermissionResolver::Person,
-                });
-            let notice = notice.map(|text| ThreadEvent::EngineNotice { text: text.into() });
-            let time_ms = now_ms();
-            let settled = background.into_iter().map(|id| {
-                ThreadEvent::ToolCallUpdate(
-                    avcode_events::ToolCallUpdate::new(id)
-                        .status(avcode_events::ToolStatus::Unresolved),
-                )
-            });
-            let entries = questions
-                .chain(permissions)
-                .chain(settled)
-                .chain(notice)
-                .map(|event| {
-                    let entry = ThreadLogEntry {
-                        seq,
-                        time_ms,
-                        event,
-                    };
-                    seq = seq.next();
-                    entry
-                })
-                .collect();
+            let entries = recover_idle(record.projection, background, notice, last, now_ms());
             repairs.push((id.clone(), entries));
         }
         ids.push(id);
@@ -211,9 +190,59 @@ fn load(
     ))
 }
 
+fn recover_idle(
+    projection: ThreadProjection,
+    background: Vec<ToolCallId>,
+    notice: Option<&str>,
+    last: Option<Seq>,
+    time_ms: u64,
+) -> Vec<ThreadLogEntry> {
+    let mut seq = last.map_or(Seq::FIRST, Seq::next);
+    let questions = projection
+        .pending_questions
+        .into_iter()
+        .filter(|question| question.id.is_asynchronous())
+        .map(|question| ThreadEvent::QuestionResolved {
+            id: question.id,
+            outcome: avcode_events::QuestionOutcome::Interrupted,
+        });
+    let permissions =
+        projection
+            .pending_permissions
+            .into_iter()
+            .map(|pending| ThreadEvent::PermissionResolved {
+                id: pending.id,
+                outcome: avcode_events::PermissionOutcome::Cancelled,
+                by: avcode_events::PermissionResolver::Person,
+            });
+    let settled = background.into_iter().map(|id| {
+        ThreadEvent::ToolCallUpdate(
+            avcode_events::ToolCallUpdate::new(id).status(avcode_events::ToolStatus::Unresolved),
+        )
+    });
+    let notice = notice.map(|text| ThreadEvent::EngineNotice { text: text.into() });
+    questions
+        .chain(permissions)
+        .chain(settled)
+        .chain(notice)
+        .map(|event| {
+            let entry = ThreadLogEntry {
+                seq,
+                time_ms,
+                event,
+            };
+            seq = seq.next();
+            entry
+        })
+        .collect()
+}
+
 fn restart_notice(journal: &ProcessJournal, record: &ThreadRecord) -> Option<&'static str> {
     let may_hold_session = record.harness_session_id.is_some();
     match journal.stop_for(&record.info.id)? {
+        RestartRecovery::AlreadyGone => {
+            Some("The previous harness process group had already exited.")
+        }
         RestartRecovery::Stopped => {
             Some("avcode stopped the previous harness process group after restart.")
         }

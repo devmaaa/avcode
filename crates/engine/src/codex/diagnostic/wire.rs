@@ -13,7 +13,7 @@ const LIMIT: usize = 512 * 1024;
 const TAIL: usize = 512;
 const MAX_IDS: usize = 256;
 const MAX_FIELDS: usize = 256;
-const MAX_WIRE_BYTES: usize = crate::harness_process::MAX_TURN_BYTES;
+const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Wire {
     file: File,

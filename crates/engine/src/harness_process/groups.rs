@@ -15,7 +15,7 @@ use super::identity::ProcessIdentity;
 use super::journal::{ProcessJournal, ProcessRecord};
 use super::{LaunchPlan, ProcessError};
 
-const TERM_GRACE: Duration = Duration::from_millis(120);
+pub(super) const TERM_GRACE: Duration = Duration::from_millis(120);
 const POLL: Duration = Duration::from_millis(10);
 const MAX_LIVE_PROCESSES: usize = 16;
 #[cfg(target_os = "macos")]
@@ -348,7 +348,7 @@ fn signal(pid: u32, force: bool) {
 }
 
 #[cfg(unix)]
-fn group_exists(pid: u32) -> bool {
+pub(super) fn group_exists(pid: u32) -> bool {
     use rustix::io::Errno;
     use rustix::process::{Pid, test_kill_process_group};
 

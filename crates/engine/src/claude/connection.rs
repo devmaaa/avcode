@@ -30,7 +30,7 @@ const QUEUE: usize = 16;
 #[derive(Debug)]
 pub(super) struct Connection {
     mode: watch::Sender<Mode>,
-    process: Process,
+    pub(super) process: Process,
     task: JoinHandle<()>,
     attach: mpsc::Sender<(Route, oneshot::Sender<()>)>,
     terminal: watch::Receiver<Option<Arc<ProcessError>>>,
@@ -55,7 +55,6 @@ struct Route {
     correlation: Correlation,
     writing: Arc<AtomicBool>,
     interrupt_id: String,
-    bytes: usize,
     early: routing::EarlyFrames,
     frames: mpsc::Sender<Frame>,
 }
@@ -73,10 +72,8 @@ impl RoutedPrompt {
 
 pub(super) enum Frame {
     Output(Box<[u8]>),
-    BudgetExceeded,
     InterruptAck(bool),
     DidNotStart,
-    Acknowledged,
     PromptUncertain,
     EarlyOutputLost,
     SettingsNotApplied(&'static str),
@@ -127,16 +124,19 @@ impl Connection {
             loop {
                 let result = tokio::select! {
                     biased;
-                    line = reader.receive() => match line {
-                        Ok(line) => router.line(&line).await,
-                        Err(error) => Err(error),
-                    },
                     route = attachments.recv() => {
                         let Some((route, ready)) = route else { return };
                         router.attach(route).await;
                         let _ = ready.send(());
                         Ok(RouteStatus::Continue)
                     }
+                    line = async {
+                        reader.while_routing(router.idle_ready()).await;
+                        reader.receive().await
+                    } => match line {
+                        Ok(line) => reader.while_routing(router.line(&line)).await,
+                        Err(error) => Err(error),
+                    },
                 };
                 if matches!(result, Ok(RouteStatus::Stop)) {
                     reader.stop().await;
@@ -207,8 +207,17 @@ impl Connection {
     }
 
     pub(super) async fn set_mode(&self, mode: Mode) -> Result<(), Error> {
+        let _drop = self.late.allow_bounded_drop();
+        self.set_mode_during(mode, None).await
+    }
+
+    pub(super) async fn set_mode_during(
+        &self,
+        mode: Mode,
+        turn: Option<&crate::driver::Turn>,
+    ) -> Result<(), Error> {
         let previous = self.mode.send_replace(mode);
-        let result = self.confirm_mode(mode).await;
+        let result = self.confirm_mode(mode, turn).await;
         match result {
             Err(Error::ModeNarrower(reported)) => self.remember_mode(reported),
             Err(_) => self.remember_mode(previous),
@@ -217,17 +226,19 @@ impl Connection {
         result
     }
 
-    async fn confirm_mode(&self, mode: Mode) -> Result<(), Error> {
+    async fn confirm_mode(
+        &self,
+        mode: Mode,
+        turn: Option<&crate::driver::Turn>,
+    ) -> Result<(), Error> {
         let id = format!("{}{}", protocol::MODE_ID_PREFIX, Uuid::new_v4());
         let mut replies = self.replies.clone();
         self.send(protocol::set_permission_mode(&id, mode)).await?;
-        let reply = tokio::time::timeout(
-            CONTROL_WAIT,
-            replies.wait_for(|reply| reply.as_ref().is_some_and(|reply| reply.id == id)),
-        )
-        .await
-        .map_err(|_| Error::ModeTimeout)?
-        .map_err(|_| self.reader_error())?;
+        let response = replies.wait_for(|reply| reply.as_ref().is_some_and(|reply| reply.id == id));
+        let reply = tokio::select! {
+            response = response => response.map_err(|_| self.reader_error())?,
+            () = mode_timeout(turn) => return Err(Error::ModeTimeout),
+        };
         let reply = reply.as_ref().ok_or(Error::ModeTimeout)?;
         if !reply.accepted {
             return Err(Error::ModeRejected);
@@ -249,7 +260,6 @@ impl Connection {
             writing: writing.clone(),
             interrupt_id: protocol::interrupt_id(&id),
             correlation: Correlation::new(id),
-            bytes: 0,
             early: routing::EarlyFrames::default(),
             frames: send,
         };
@@ -276,12 +286,21 @@ impl Connection {
         }
     }
 
-    pub(super) async fn send_prompt(&self, value: Value) -> Result<(), Error> {
-        match send(&self.process.input, &value).await {
+    pub(super) async fn send_prompt(
+        &self,
+        value: Value,
+        turn: &crate::driver::Turn,
+    ) -> Result<(), Error> {
+        match self
+            .process
+            .input
+            .send_json_while_reading(&value, CONTROL_WAIT, turn.output_budget().as_ref())
+            .await
+        {
             Ok(()) => Ok(()),
             Err(error @ ProcessError::Write(_)) => {
                 let unsent = matches!(&error, ProcessError::Write(write)
-                    if !write.line_sent && write.source.kind() == std::io::ErrorKind::BrokenPipe);
+                    if !write.may_have_written && write.source.kind() == std::io::ErrorKind::BrokenPipe);
                 let error = self.explain_write(error).await;
                 Err(if unsent {
                     Error::PromptNotSent(Box::new(error))
@@ -295,7 +314,7 @@ impl Connection {
 
     async fn explain_write(&self, error: ProcessError) -> Error {
         if matches!(&error, ProcessError::Write(write)
-            if write.source.kind() == std::io::ErrorKind::BrokenPipe)
+            if !write.may_have_written && write.source.kind() == std::io::ErrorKind::BrokenPipe)
         {
             // A startup exit can close stdin before its diagnostic reaches
             // the reader. Let the reader collect it through EOF.
@@ -313,6 +332,15 @@ impl Connection {
     }
 }
 
+async fn mode_timeout(turn: Option<&crate::driver::Turn>) {
+    if let Some(turn) = turn {
+        turn.silence_until(Some(turn.silence_now() + CONTROL_WAIT))
+            .await;
+    } else {
+        tokio::time::sleep(CONTROL_WAIT).await;
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.process.stop_blocking();
@@ -321,11 +349,7 @@ impl Drop for Connection {
 }
 
 async fn send(input: &Input, value: &Value) -> Result<(), ProcessError> {
-    let line = serde_json::to_vec(value).map_err(|error| ProcessError::Encode(error.into()))?;
-    tokio::time::timeout(CONTROL_WAIT, input.send_line(line))
-        .await
-        .map_err(|_| ProcessError::WriteTimeout)?
-        .map_err(ProcessError::Write)
+    input.send_json(value, CONTROL_WAIT).await
 }
 
 #[cfg(all(test, unix))]
@@ -337,6 +361,69 @@ mod tests {
     use crate::harness_process::ProcessGroups;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn a_wake_ending_before_start_has_no_acceptance_receipt() {
+        for state in ["cancelled", "canceled", "failed", "completed"] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", r#"
+                read -r initialize
+                printf '%s\n' '{"type":"control_response","response":{"request_id":"avcode-initialize","subtype":"success","response":{"permissionMode":"default"}}}'
+                read -r prompt
+                printf '%s\n' '{"type":"command_lifecycle","command_uuid":"prompt-id","state":"queued"}'
+                printf '{"type":"command_lifecycle","command_uuid":"prompt-id","state":"%s"}\n' "$1"
+                read -r keep_open
+            "#, "replay", state]);
+            let (process, reader) =
+                Process::spawn(&ProcessGroups::default(), &mut command).unwrap();
+            let mode = avcode_events::PermissionMode::Ask;
+            let mut connection =
+                Connection::new(process, reader, Mode(mode), "session".into(), None);
+            connection.initialize().await.unwrap();
+            let route = connection.route("prompt-id".into()).await.unwrap();
+            let (output, mut events) = mpsc::unbounded_channel();
+            let (_cancel, cancel) = watch::channel(false);
+            let turn = Turn::new(output, cancel, watch::channel(mode).1).with_wake_receipt(true);
+            let running = tokio::spawn(async move {
+                super::super::Exchange::new(
+                    &connection,
+                    &turn,
+                    route,
+                    crate::claude::translate::History::default(),
+                    "prompt-id",
+                    &mut "session".into(),
+                )
+                .run(protocol::prompt("Wake", "prompt-id"), true)
+                .await
+            });
+            let Some(TurnOutput::PromptDispatched(saved)) =
+                tokio::time::timeout(TEST_TIMEOUT, events.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a durable dispatch");
+            };
+            saved.send(true).unwrap();
+            let error = tokio::time::timeout(TEST_TIMEOUT, running)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .into_driver_error();
+            let mut not_taken_up = false;
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, TurnOutput::PromptAccepted), "{state}");
+                not_taken_up |= matches!(event, TurnOutput::PromptNotTakenUp);
+            }
+            assert_eq!(not_taken_up, state != "completed", "{state}");
+            let expected = if state == "completed" {
+                "could not confirm"
+            } else {
+                "did not take up"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn a_running_turn_stays_alive_through_an_entirely_silent_foreground_tool() {

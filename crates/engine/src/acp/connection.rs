@@ -8,13 +8,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::harness_process::{MAX_TURN_BYTES, Process, ProcessError, Reader};
+use crate::harness_process::{Process, ProcessError, Reader};
 
 mod transport;
 
 use self::transport::{read, send};
 use super::error::Error;
 use super::protocol::{self, Frame, Id};
+
+pub(super) const WRITE_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) const CONTROL_WAIT: Duration = Duration::from_secs(15);
 const MAX_REPLAY_TIME: Duration = Duration::from_secs(120);
@@ -92,10 +94,33 @@ impl Connection {
     }
 
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<i64, Error> {
+        let (id, write) = self.prepare_request(method, params, None);
+        write.await?;
+        Ok(id)
+    }
+
+    pub(super) fn prepare_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        budget: Option<crate::driver::output_budget::OutputBudget>,
+    ) -> (i64, impl Future<Output = Result<(), Error>> + use<>) {
+        let (id, message) = self.next_request(method, params);
+        let input = self.process.input.clone();
+        (id, async move {
+            input
+                .send_json_while_reading(&message, WRITE_WAIT, budget.as_ref())
+                .await
+                .map_err(Error::from)
+        })
+    }
+
+    pub(super) fn next_request(&mut self, method: &str, params: Value) -> (i64, Value) {
         self.next_id += 1;
-        self.send(protocol::request(self.next_id, method, params))
-            .await?;
-        Ok(self.next_id)
+        (
+            self.next_id,
+            protocol::request(self.next_id, method, params),
+        )
     }
 
     pub(super) fn reader_error(&self) -> Error {
@@ -133,6 +158,15 @@ impl Inbox {
         self.receive_message(connection, None).await
     }
 
+    pub(super) async fn receive_output(
+        &mut self,
+        connection: &Connection,
+        turn: &crate::driver::Turn,
+    ) -> Result<Value, Error> {
+        turn.output_ready().await;
+        self.receive(connection).await
+    }
+
     async fn receive_message(
         &mut self,
         connection: &Connection,
@@ -150,12 +184,11 @@ impl Inbox {
                 self.lines.recv().await
             }
             .ok_or_else(|| connection.reader_error())?;
-            self.bytes += line.len() + 1;
-            if replay_at.is_some() && self.bytes > MAX_REPLAY_BYTES {
-                return Err(Error::ReplayBudget);
-            }
-            if replay_at.is_none() && self.bytes > MAX_TURN_BYTES {
-                return Err(Error::OutputBudget);
+            if replay_at.is_some() {
+                self.bytes += line.len() + 1;
+                if self.bytes > MAX_REPLAY_BYTES {
+                    return Err(Error::ReplayBudget);
+                }
             }
             if let Ok(message) = serde_json::from_slice(&line) {
                 return Ok(message);

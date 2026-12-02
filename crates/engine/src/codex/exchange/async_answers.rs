@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::super::async_questions::{Reply, unconfirmed};
+use super::super::async_questions::{Reply, not_sent, unconfirmed};
 use super::{Error, Exchange, Message, receipt};
 
 pub(super) struct Steering {
@@ -16,7 +16,7 @@ impl Exchange<'_> {
         self.steering.is_none() && self.cancel_deadline.is_none()
     }
 
-    pub(super) async fn steer_async_answer(&mut self, reply: Reply) -> Result<(), Error> {
+    pub(super) fn steer_async_answer(&mut self, reply: &Reply) -> Result<(), Error> {
         let client = uuid::Uuid::new_v4().to_string();
         let (request, message) = self.connection.request(
             "turn/steer",
@@ -27,12 +27,16 @@ impl Exchange<'_> {
                 "input": [{"type":"text", "text": reply.text, "text_elements": []}],
             }),
         );
+        if let Err(error) = self.writes.send(message) {
+            self.turn.emit(not_sent(reply.dismissed));
+            return Err(error.into());
+        }
         self.steering = Some(Steering {
             request,
             client,
             dismissed: reply.dismissed,
         });
-        self.connection.send(message).await
+        Ok(())
     }
 
     pub(super) fn observe_steering(&mut self, message: &Message) {

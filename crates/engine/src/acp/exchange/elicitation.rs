@@ -3,13 +3,12 @@
 use avcode_events::QuestionOutcome;
 use serde_json::Value;
 
-use super::{Connection, Error, Exchange, Id, Inbox, questions, session_id};
+use super::{Error, Exchange, Id, Inbox, questions, session_id};
 use crate::question_notice::QuestionProblem;
 
 impl Exchange<'_> {
-    pub(super) async fn elicitation(
+    pub(super) fn elicitation(
         &mut self,
-        connection: &Connection,
         inbox: &mut Inbox,
         id: Id,
         params: &Value,
@@ -36,14 +35,15 @@ impl Exchange<'_> {
             Err(problem) => {
                 inbox.notice(problem.log());
                 self.turn.emit(problem.notice("Antigravity", subagent));
-                connection.send(questions::negative(&id, "decline")).await
+                self.writes
+                    .send(questions::negative(&id, "decline"))
+                    .map_err(Error::from)
             }
         }
     }
 
-    pub(super) async fn native_choice(
+    pub(super) fn native_choice(
         &mut self,
-        connection: &Connection,
         inbox: &mut Inbox,
         id: Id,
         params: &Value,
@@ -68,29 +68,28 @@ impl Exchange<'_> {
             Err(problem) => {
                 inbox.notice(problem.log());
                 self.turn.emit(problem.notice("Antigravity", subagent));
-                connection
+                self.writes
                     .send(super::super::permission::cancelled(&id))
-                    .await
+                    .map_err(Error::from)
             }
         }
     }
 
-    pub(in crate::acp) async fn close_questions(
-        &mut self,
-        connection: &Connection,
-    ) -> Result<(), Error> {
+    pub(in crate::acp) async fn close_questions(&mut self) -> Result<(), Error> {
         for (id, reply, outcome) in self.questions.end(self.turn).await {
-            Self::send_question(connection, &id, reply, outcome).await?;
+            self.send_question(&id, reply, outcome)?;
         }
         Ok(())
     }
 
-    pub(super) async fn send_question(
-        connection: &Connection,
+    pub(super) fn send_question(
+        &self,
         id: &Id,
         reply: questions::Reply,
         outcome: QuestionOutcome,
     ) -> Result<(), Error> {
-        connection.send(reply.message(id, outcome)).await
+        self.writes
+            .send(reply.message(id, outcome))
+            .map_err(Error::from)
     }
 }

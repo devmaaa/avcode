@@ -461,7 +461,7 @@ impl AcpSession {
             self.config.harness.modes,
             (&mut live.modes, &mut live.choices),
             &mut live.subagents,
-            turn,
+            (turn, &live.connection),
             self.reporter.as_ref(),
         )
         .with_translator(std::mem::take(&mut live.translator));
@@ -474,7 +474,8 @@ impl AcpSession {
                 &mut live.deferred,
             )
             .await;
-        let questions_settled = exchange.close_questions(&live.connection).await.is_ok();
+        let questions_settled = exchange.close_questions().await.is_ok();
+        let written = exchange.finish_writes().await;
         exchange.emit_usage();
         live.translator = exchange.into_translator(
             result
@@ -482,6 +483,7 @@ impl AcpSession {
                 .is_ok_and(|reason| *reason != StopReason::Cancelled),
             turn,
         );
+        let result = result.and_then(|reason| written.map(|()| reason));
         let keep = questions_settled
             && result.is_ok()
             && inbox

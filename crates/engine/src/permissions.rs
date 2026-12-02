@@ -173,10 +173,20 @@ impl PendingPermissions {
             }
             PermissionOutcome::Cancelled | PermissionOutcome::Unknown => None,
         };
-        self.0
+        let delivered = self
+            .0
             .remove(index)
             .resolve(log, outcome, PermissionResolver::Person)
             .await?;
+        if !delivered {
+            log.record(ThreadEvent::EngineNotice {
+                text: format!(
+                    "Permission answer {} was saved but could not reach the harness. The harness may still be waiting.",
+                    id.0
+                ),
+            })
+            .await?;
+        }
         if let Some(grant) = grant {
             mode.grants.insert(grant);
         }
@@ -289,21 +299,9 @@ impl PendingPermission {
         log: &mut ThreadLogRecorder,
         outcome: PermissionOutcome,
         by: PermissionResolver,
-    ) -> Result<(), LogError> {
+    ) -> Result<bool, LogError> {
         log.record(self.resolution(&outcome, by)).await?;
-        if matches!(
-            self.reply.send(outcome),
-            Err(PermissionOutcome::Selected { .. })
-        ) {
-            log.record(ThreadEvent::EngineNotice {
-                text: format!(
-                    "Permission answer {} was saved but could not reach the harness.",
-                    self.id.0
-                ),
-            })
-            .await?;
-        }
-        Ok(())
+        Ok(self.reply.send(outcome).is_ok())
     }
 
     fn resolution(&self, outcome: &PermissionOutcome, by: PermissionResolver) -> ThreadEvent {
