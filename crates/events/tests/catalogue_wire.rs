@@ -66,6 +66,8 @@ fn catalogue() -> HarnessCatalogue {
         default_reasoning_level: Some("low".into()),
         harness_version: Some("0.171.0".into()),
         reported_at_ms: 1_000,
+        installation: None,
+        stale: false,
     }
 }
 

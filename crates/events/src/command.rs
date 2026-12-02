@@ -1,10 +1,12 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{PermissionId, RequestId, Seq, ThreadId};
 use crate::permission_mode::PermissionMode;
 use crate::permission_request::PermissionOutcome;
 use crate::replay::ReplayPage;
-use crate::{ModelChoice, QuestionAnswer, QuestionId};
+use crate::{Harness, ModelChoice, QuestionAnswer, QuestionId};
 
 /// A request from the app to the engine. The engine answers with engine
 /// events; a command that cannot be carried out is answered with
@@ -177,8 +179,18 @@ pub enum Command {
     },
     /// Refresh the installations and login states of the known harnesses.
     /// Answered with [`crate::EngineEvent::DiscoveryFinished`]. Requests
-    /// during a run share that run's result.
+    /// during a run share one follow-up check.
     DiscoverHarnesses,
+    /// Update the installation pin and check discovery again.
+    SetHarnessPin {
+        harness: Harness,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::wire_path::optional"
+        )]
+        executable: Option<PathBuf>,
+    },
     RebindWorkingFolder {
         thread: ThreadId,
         working_directory: String,
@@ -199,6 +211,68 @@ pub enum Command {
     /// A command from a newer avcode that this engine does not know.
     #[serde(other)]
     Unknown,
+}
+
+impl Command {
+    /// The caller's correlation id, when it requested a receipt.
+    pub fn request_id(&self) -> Option<RequestId> {
+        match self {
+            Self::StartThread { request, .. }
+            | Self::ListHarnessCatalogues { request }
+            | Self::CancelStartThread { request, .. }
+            | Self::ReadPermissionReview { request, .. }
+            | Self::ReadToolContent { request, .. }
+            | Self::ListThreads { request, .. } => Some(*request),
+            Self::SetModelChoice { request, .. }
+            | Self::SetPermissionMode { request, .. }
+            | Self::SendPrompt { request, .. }
+            | Self::CancelTurn { request, .. }
+            | Self::AnswerPermission { request, .. }
+            | Self::ReplayThread { request, .. }
+            | Self::RenameThread { request, .. }
+            | Self::SetThreadPinned { request, .. }
+            | Self::SetThreadArchived { request, .. }
+            | Self::DeleteThread { request, .. }
+            | Self::MarkThreadRead { request, .. }
+            | Self::MarkThreadUnread { request, .. }
+            | Self::CancelDelegation { request, .. }
+            | Self::StopSubtree { request, .. }
+            | Self::DeliverDelegationResults { request, .. }
+            | Self::RebindWorkingFolder { request, .. }
+            | Self::AnswerQuestion { request, .. } => *request,
+            Self::DiscoverHarnesses | Self::SetHarnessPin { .. } | Self::Unknown => None,
+        }
+    }
+
+    /// Supplies a correlation id to a command whose caller omitted it.
+    #[doc(hidden)]
+    pub fn supply_request_id(&mut self, id: RequestId) -> bool {
+        let (Self::SetModelChoice { request, .. }
+        | Self::SetPermissionMode { request, .. }
+        | Self::SendPrompt { request, .. }
+        | Self::CancelTurn { request, .. }
+        | Self::AnswerPermission { request, .. }
+        | Self::ReplayThread { request, .. }
+        | Self::RenameThread { request, .. }
+        | Self::SetThreadPinned { request, .. }
+        | Self::SetThreadArchived { request, .. }
+        | Self::DeleteThread { request, .. }
+        | Self::MarkThreadRead { request, .. }
+        | Self::MarkThreadUnread { request, .. }
+        | Self::CancelDelegation { request, .. }
+        | Self::StopSubtree { request, .. }
+        | Self::DeliverDelegationResults { request, .. }
+        | Self::RebindWorkingFolder { request, .. }
+        | Self::AnswerQuestion { request, .. }) = self
+        else {
+            return false;
+        };
+        if request.is_some() {
+            return false;
+        }
+        *request = Some(id);
+        true
+    }
 }
 
 fn is_false(value: &bool) -> bool {

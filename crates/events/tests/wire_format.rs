@@ -601,12 +601,14 @@ fn discovery_has_a_fixed_shape() {
         (
             DiscoveryResult::Failed {
                 reason: DiscoveryFailure::RelativeHome,
+                harnesses: vec![],
             },
             json!({ "type": "failed", "reason": "relative_home" }),
         ),
         (
             DiscoveryResult::Failed {
                 reason: DiscoveryFailure::ProbeDirectoryUnavailable,
+                harnesses: vec![],
             },
             json!({ "type": "failed", "reason": "probe_directory_unavailable" }),
         ),
@@ -626,18 +628,23 @@ fn discovery_has_a_fixed_shape() {
         login: LoginState::SignedIn {
             kind: LoginKind::SubscriptionLogin,
         },
+        readiness: avcode_events::Readiness::Ready,
     };
     assert_eq!(
         round_trip(&EngineEvent::DiscoveryFinished {
             result: DiscoveryResult::Completed {
+                warning: None,
                 harnesses: vec![
                     HarnessDiscovery {
                         harness: Harness::ClaudeCode,
                         installations: vec![installation],
+                        selected: Some(0),
+                        ..HarnessDiscovery::default()
                     },
                     HarnessDiscovery {
                         harness: Harness::Codex,
-                        installations: vec![]
+                        installations: vec![],
+                        ..HarnessDiscovery::default()
                     },
                 ],
             },
@@ -645,10 +652,11 @@ fn discovery_has_a_fixed_shape() {
         json!({
             "type": "discovery_finished",
             "result": { "type": "completed", "harnesses": [
-                { "harness": "claude_code", "installations": [{
+                { "harness": "claude_code", "selected": 0, "installations": [{
                     "executable": "/example/bin/claude", "real_path": "/example/claude",
                     "version": { "type": "known", "version": "2.1.118" },
                     "login": { "type": "signed_in", "kind": "subscription_login" },
+                    "readiness": { "type": "ready" },
                 }] },
                 { "harness": "codex", "installations": [] },
             ] },
@@ -687,7 +695,7 @@ fn unknown_discovery_values_keep_the_rest_of_the_picture() {
         }] },
     })).unwrap();
     let EngineEvent::DiscoveryFinished {
-        result: DiscoveryResult::Completed { harnesses },
+        result: DiscoveryResult::Completed { harnesses, .. },
     } = event
     else {
         panic!("expected a discovery result, got {event:?}");
@@ -730,6 +738,7 @@ fn discovery_preserves_non_utf8_paths() {
         real_path: path.into(),
         version: VersionState::Unknown,
         login: LoginState::Unknown,
+        readiness: avcode_events::Readiness::Unknown,
     };
     let wire = round_trip(&installation);
     assert_eq!(wire["executable"]["Unix"][9], 255);

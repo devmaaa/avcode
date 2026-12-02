@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Harness;
+use crate::{Harness, LoginState};
 
 /// Which catalogue this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,6 +48,24 @@ pub struct HarnessCatalogue {
     /// When the harness reported it, in milliseconds since the Unix epoch.
     #[serde(default)]
     pub reported_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<CatalogueInstallation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+/// The local installation facts under which a catalogue was reported.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogueInstallation {
+    pub file: String,
+    pub login: Option<LoginState>,
+}
+
+impl CatalogueInstallation {
+    pub fn changed_from(&self, previous: &Self) -> bool {
+        self.file != previous.file
+            || (self.login.is_some() && previous.login.is_some() && self.login != previous.login)
+    }
 }
 
 /// One model a harness offers.
@@ -93,6 +111,8 @@ impl HarnessCatalogue {
             default_reasoning_level: None,
             harness_version: None,
             reported_at_ms: 0,
+            installation: None,
+            stale: false,
         }
     }
 

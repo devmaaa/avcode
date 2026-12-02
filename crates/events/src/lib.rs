@@ -37,14 +37,19 @@ mod plan;
 mod probe_failure;
 mod question;
 mod replay;
+mod terminal_patch;
 mod thread_event;
 mod thread_summary;
 mod tool_payload;
 mod turn_status;
 mod wire_path;
 
+/// Maximum encoded size of a decision evidence reply, including its envelope.
+pub const MAX_DECISION_REPLY_BYTES: usize = 9 * 1024 * 1024;
+
 pub use catalogue::{
-    CatalogueKey, CatalogueModel, HarnessCatalogue, ModelChoice, ModelChoiceRefusal, ReasoningLevel,
+    CatalogueInstallation, CatalogueKey, CatalogueModel, HarnessCatalogue, ModelChoice,
+    ModelChoiceRefusal, ReasoningLevel,
 };
 pub use command::{Command, DriverSpec};
 pub use delegation::{
@@ -55,8 +60,8 @@ pub use delegation::{
     EngineMessageSource, TurnId, WakeDeferral, WakeFailure, WakeId, WakeState,
 };
 pub use discovery::{
-    DiscoveryFailure, DiscoveryResult, Harness, HarnessDiscovery, Installation, LoginKind,
-    LoginState, VersionState,
+    DiscoveryFailure, DiscoveryResult, Harness, HarnessDiscovery, HarnessSet, Installation,
+    LoginKind, LoginState, Readiness, VersionState,
 };
 pub use engine_event::{EngineEvent, RejectionKind, ThreadInfo, ThreadLogEntry};
 pub use ids::{PermissionId, PermissionOptionId, RequestId, Seq, ThreadId, ToolCallId};
@@ -72,6 +77,7 @@ pub use question::{
     QuestionRequest, QuestionResponse,
 };
 pub use replay::{ReplayGap, ReplayPage, ThreadLogPage};
+pub use terminal_patch::TerminalPatch;
 pub use thread_event::{
     Diff, DiffOperation, Location, StopOrigin, SubagentStatus, ThreadEvent, ToolCall,
     ToolCallContent, ToolCallUpdate, ToolKind, ToolStatus,

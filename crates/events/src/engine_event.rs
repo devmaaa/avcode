@@ -33,6 +33,8 @@ pub enum EngineEvent {
     ThreadReplay {
         thread: ThreadId,
         entries: Vec<ThreadLogEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
     },
     /// The newest bounded page in the requested range, in sequence order.
     ThreadReplayPage {
@@ -46,6 +48,8 @@ pub enum EngineEvent {
         thread: ThreadId,
         id: crate::PermissionId,
         seq: Seq,
+        /// The first event in the scope that can supply tool evidence.
+        scope_start: Seq,
         request: RequestId,
         version: Option<Seq>,
         other_waiting: usize,
@@ -86,6 +90,10 @@ pub enum EngineEvent {
         thread: ThreadId,
         request: RequestId,
     },
+    /// A command whose outcome is recorded in the thread or summary finished.
+    CommandCompleted { request: RequestId },
+    /// An engine that was busy can accept more commands.
+    CommandCapacityAvailable,
     /// The engine signalled a stop. A saved turn still awaits its turn end.
     TurnStopAccepted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +147,29 @@ pub enum EngineEvent {
     Unknown,
 }
 
+impl EngineEvent {
+    pub fn request_id(&self) -> Option<RequestId> {
+        match self {
+            Self::ToolContent { request, .. }
+            | Self::PermissionReview { request, .. }
+            | Self::ThreadList { request, .. }
+            | Self::PromptAccepted { request, .. }
+            | Self::ModelChoiceAccepted { request, .. }
+            | Self::TurnStopAccepted { request, .. }
+            | Self::HarnessCatalogues { request, .. }
+            | Self::CommandCompleted { request } => Some(*request),
+            Self::ThreadStarted { request, .. }
+            | Self::ThreadReplay { request, .. }
+            | Self::ThreadReplayPage { request, .. }
+            | Self::CommandRejected { request, .. }
+            | Self::SubtreeStopAccepted { request, .. }
+            | Self::DelegationCancelled { request, .. }
+            | Self::DelegationResultsDeliveryAccepted { request, .. } => *request,
+            _ => None,
+        }
+    }
+}
+
 /// Why a command was rejected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,6 +199,8 @@ pub enum RejectionKind {
     PermissionModeUnsupported,
     /// The engine could not read or save the thread.
     Storage,
+    /// The requested read could not be buffered. It can be issued again.
+    Busy,
     /// The named parent is archived.
     ThreadArchived,
     /// A turn is running in the thread or one of its descendants.

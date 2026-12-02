@@ -364,10 +364,7 @@ impl ToolCall {
         } else if update.progress.is_some() {
             self.progress.clone_from(&update.progress);
         }
-        if let Some(content) = &update.content {
-            self.content.clone_from(content);
-            self.payload.content_at = update.payload.content_at;
-        }
+        crate::TerminalPatch::apply_content(self, update);
         if let Some(locations) = &update.locations {
             self.locations.clone_from(locations);
         }
@@ -401,6 +398,8 @@ pub struct ToolCallUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locations: Option<Vec<Location>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_patch: Option<Box<crate::TerminalPatch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_input: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output: Option<String>,
@@ -418,6 +417,7 @@ impl ToolCallUpdate {
             progress: None,
             content: None,
             locations: None,
+            terminal_patch: None,
             raw_input: None,
             raw_output: None,
             payload: ToolPayload::default(),
