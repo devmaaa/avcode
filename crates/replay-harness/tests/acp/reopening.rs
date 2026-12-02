@@ -411,7 +411,7 @@ async fn gap_resume_services_an_announced_child_before_its_reply() {
                 assert_eq!(child, "child");
                 replay
                     .engine
-                    .send(Command::AnswerPermission {
+                    .answer_fixture_permission(Command::AnswerPermission {
                         thread: replay.thread.clone(),
                         request: None,
                         id,

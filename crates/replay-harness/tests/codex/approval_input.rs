@@ -55,7 +55,7 @@ async fn a_file_scope_approval_names_the_tool_carrying_its_patch() {
                     .unwrap();
                 replay
                     .engine
-                    .send(Command::AnswerPermission {
+                    .answer_fixture_permission(Command::AnswerPermission {
                         reviewed_through: None,
                         thread: replay.thread.clone(),
                         request: None,
@@ -162,7 +162,7 @@ async fn a_long_command_approval_keeps_its_review_after_paging() {
     );
     replay
         .engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             reviewed_through: None,
             thread: replay.thread.clone(),
             request: None,

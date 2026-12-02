@@ -85,13 +85,15 @@ async fn turn_start_retains_early_child_frames_and_parent_answers_child_approval
                     .find(|option| option.kind == PermissionOptionKind::AllowOnce)
                     .unwrap()
                     .id;
-                let _ = replay.engine.send(Command::AnswerPermission {
-                    reviewed_through: None,
-                    request: None,
-                    thread: replay.thread.clone(),
-                    id,
-                    outcome: PermissionOutcome::Selected { option },
-                });
+                let _ = replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        request: None,
+                        thread: replay.thread.clone(),
+                        id,
+                        outcome: PermissionOutcome::Selected { option },
+                    });
                 break;
             }
             ThreadEvent::TurnEnd { reason, .. } => {

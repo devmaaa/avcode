@@ -291,7 +291,7 @@ async fn a_pending_callback_id_cannot_open_a_second_card_but_can_be_reused() {
     let (id, option) = permission.unwrap();
     replay
         .engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             reviewed_through: None,
             request: None,
             thread: replay.thread.clone(),

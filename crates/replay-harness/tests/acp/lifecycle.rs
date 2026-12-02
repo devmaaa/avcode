@@ -263,7 +263,7 @@ async fn refusing_an_idle_permission_then_exiting_keeps_the_saved_session() {
     };
     replay
         .engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             thread: replay.thread.clone(),
             request: None,
             id,

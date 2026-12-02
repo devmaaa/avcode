@@ -107,7 +107,8 @@ impl Replay {
                     EngineEvent::HarnessCatalogueChanged { catalogue } => {
                         self.catalogues.push(catalogue);
                     }
-                    _ => panic!("expected a Codex thread event"),
+                    EngineEvent::CommandCompleted { .. } => {}
+                    other => panic!("expected a Codex thread event, got {other:?}"),
                 }
             };
             assert_eq!(thread, self.thread);
@@ -473,13 +474,15 @@ async fn permission(
         }
     };
     let outcome = PermissionOutcome::Selected { option: choice };
-    let _ = replay.engine.send(Command::AnswerPermission {
-        reviewed_through: None,
-        request: None,
-        thread: replay.thread.clone(),
-        id: id.clone(),
-        outcome: outcome.clone(),
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: outcome.clone(),
+        });
     assert_eq!(
         replay.event().await,
         ThreadEvent::PermissionResolved {

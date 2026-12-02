@@ -124,15 +124,17 @@ async fn cancelling_a_pending_permission_preserves_the_process_after_ack_and_res
     replay.prompt(PROMPT);
     let (_, id, options) = expect_permission(&mut replay).await;
     replay.cancel();
-    let _ = replay.engine.send(Command::AnswerPermission {
-        reviewed_through: None,
-        request: Some(RequestId(2)),
-        thread: replay.thread.clone(),
-        id: id.clone(),
-        outcome: PermissionOutcome::Selected {
-            option: options[0].id.clone(),
-        },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: Some(RequestId(2)),
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: PermissionOutcome::Selected {
+                option: options[0].id.clone(),
+            },
+        });
     assert_eq!(replay.event().await, ThreadEvent::TurnStopRequested);
     assert_eq!(
         replay.event().await,
@@ -173,20 +175,22 @@ async fn subagent_permission_updates_the_tool_from_its_tagged_result() {
     replay.prompt(PROMPT);
     let (tool, id, options) = expect_permission(&mut replay).await;
     assert_eq!(tool.id.0, "child-tool");
-    let _ = replay.engine.send(Command::AnswerPermission {
-        reviewed_through: None,
-        request: None,
-        thread: replay.thread.clone(),
-        id,
-        outcome: PermissionOutcome::Selected {
-            option: options
-                .iter()
-                .find(|option| option.kind == PermissionOptionKind::RejectOnce)
-                .unwrap()
-                .id
-                .clone(),
-        },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id,
+            outcome: PermissionOutcome::Selected {
+                option: options
+                    .iter()
+                    .find(|option| option.kind == PermissionOptionKind::RejectOnce)
+                    .unwrap()
+                    .id
+                    .clone(),
+            },
+        });
     let events = replay.until_end().await;
     assert!(
         events

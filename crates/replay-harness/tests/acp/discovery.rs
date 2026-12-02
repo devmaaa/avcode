@@ -118,11 +118,18 @@ fn request_thread(engine: &Engine, project: &Path) {
 }
 
 async fn discovered(events: &mut EngineEvents) -> Installation {
+    let event = loop {
+        match next(events).await {
+            // A sign-in change marks the saved catalogue stale before the result.
+            EngineEvent::HarnessCatalogueChanged { .. } => {}
+            event => break event,
+        }
+    };
     let EngineEvent::DiscoveryFinished {
-        result: DiscoveryResult::Completed { harnesses },
-    } = next(events).await
+        result: DiscoveryResult::Completed { harnesses, .. },
+    } = event
     else {
-        panic!("expected isolated discovery to finish");
+        panic!("expected isolated discovery to finish, got {event:?}");
     };
     harnesses
         .into_iter()

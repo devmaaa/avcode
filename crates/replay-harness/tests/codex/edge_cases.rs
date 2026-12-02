@@ -159,15 +159,17 @@ async fn only_an_attached_root_can_ask_for_standalone_mcp_permission() {
                 ..
             } => {
                 assert!(subagent.is_none());
-                let _ = replay.engine.send(Command::AnswerPermission {
-                    reviewed_through: None,
-                    request: None,
-                    thread: replay.thread.clone(),
-                    id,
-                    outcome: PermissionOutcome::Selected {
-                        option: options[0].id.clone(),
-                    },
-                });
+                let _ = replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        request: None,
+                        thread: replay.thread.clone(),
+                        id,
+                        outcome: PermissionOutcome::Selected {
+                            option: options[0].id.clone(),
+                        },
+                    });
                 break;
             }
             ThreadEvent::TurnEnd { reason, .. } => panic!("permission was absent: {reason:?}"),
@@ -368,13 +370,15 @@ async fn a_network_only_permission_shows_its_scope_without_offering_an_unlisted_
     assert!(scope.contains("Read access to /docs/**/*.md"));
     assert!(scope.contains("Working folder"));
     assert!(scope.contains("Fetch the test data."));
-    let _ = replay.engine.send(Command::AnswerPermission {
-        reviewed_through: None,
-        request: None,
-        thread: replay.thread.clone(),
-        id,
-        outcome: PermissionOutcome::Selected { option },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id,
+            outcome: PermissionOutcome::Selected { option },
+        });
     assert_eq!(end(&replay.until_end().await, StopReason::Cancelled), None);
 }
 
@@ -480,7 +484,7 @@ async fn a_grant_waits_for_the_person_if_codex_only_offers_refusals() {
             .id;
         replay
             .engine
-            .send(Command::AnswerPermission {
+            .answer_fixture_permission(Command::AnswerPermission {
                 reviewed_through: None,
                 thread: replay.thread.clone(),
                 request: None,
@@ -531,19 +535,21 @@ async fn a_managed_network_request_can_omit_the_command_and_folder() {
                         .iter()
                         .any(|option| option.kind == PermissionOptionKind::AllowOnce)
                 );
-                let _ = replay.engine.send(Command::AnswerPermission {
-                    reviewed_through: None,
-                    request: None,
-                    thread: replay.thread.clone(),
-                    id,
-                    outcome: PermissionOutcome::Selected {
-                        option: options
-                            .into_iter()
-                            .find(|option| option.id.0 == "cancel")
-                            .unwrap()
-                            .id,
-                    },
-                });
+                let _ = replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        request: None,
+                        thread: replay.thread.clone(),
+                        id,
+                        outcome: PermissionOutcome::Selected {
+                            option: options
+                                .into_iter()
+                                .find(|option| option.id.0 == "cancel")
+                                .unwrap()
+                                .id,
+                        },
+                    });
                 break;
             }
             ThreadEvent::TurnEnd { .. } => {

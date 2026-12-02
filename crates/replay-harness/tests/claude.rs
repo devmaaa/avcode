@@ -106,6 +106,10 @@ impl Replay {
     async fn event(&mut self) -> ThreadEvent {
         loop {
             let event = next(&mut self.events).await;
+            // A command's receipt can arrive between entries.
+            if matches!(event, EngineEvent::CommandCompleted { .. }) {
+                continue;
+            }
             let EngineEvent::Thread { thread, entry } = event else {
                 panic!("expected a thread event, got {event:?}");
             };
@@ -418,13 +422,15 @@ async fn permission(allow: bool) {
         .unwrap()
         .id;
     let outcome = PermissionOutcome::Selected { option };
-    let _ = replay.engine.send(Command::AnswerPermission {
-        reviewed_through: None,
-        request: None,
-        thread: replay.thread.clone(),
-        id: id.clone(),
-        outcome: outcome.clone(),
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: outcome.clone(),
+        });
     let events = replay.until_end().await;
     assert_eq!(
         events[0],

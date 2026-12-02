@@ -49,3 +49,123 @@ async fn one_codex_frame_over_the_event_cap_saves_its_prefix_and_keeps_reading()
     replay.prompt(PROMPT);
     backpressure_support::assert_incomplete_then_completed(&mut replay.events).await;
 }
+
+#[tokio::test]
+async fn streamed_tool_output_has_a_bounded_log() {
+    let bytes = 2 * 1024 * 1024;
+    let measurement = long_command_output(bytes).await;
+    assert!(
+        measurement.stored <= 1_100_000,
+        "{} encoded bytes",
+        measurement.stored
+    );
+    assert_eq!(measurement.terminals, [16_384, 16_384]);
+    assert_eq!(measurement.omitted, bytes - 32_768);
+}
+
+#[tokio::test]
+#[ignore = "measures a 64 MiB command replay"]
+#[expect(clippy::print_stdout, reason = "prints the tool storage benchmark")]
+async fn measure_sixty_four_mib_of_command_output() {
+    let measurement = long_command_output(64 * 1024 * 1024).await;
+    println!(
+        "64 MiB command output: {} encoded log bytes, {} SQLite bytes, Completed",
+        measurement.stored, measurement.database,
+    );
+}
+
+#[derive(Default)]
+struct Measurement {
+    stored: usize,
+    database: u64,
+    terminals: Vec<usize>,
+    omitted: usize,
+}
+
+impl Measurement {
+    fn record(&mut self, event: &ThreadEvent) {
+        use avcode_events::ToolCallContent;
+
+        self.stored += serde_json::to_vec(event).unwrap().len();
+        let ThreadEvent::ToolCallUpdate(update) = event else {
+            return;
+        };
+        if update.status != Some(ToolStatus::Completed) {
+            return;
+        }
+        for item in update.content.iter().flatten() {
+            match item {
+                ToolCallContent::Terminal { output, .. } => self.terminals.push(output.len()),
+                ToolCallContent::TerminalOmitted { omitted_bytes } => {
+                    self.omitted += *omitted_bytes as usize;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn long_command_output(bytes: usize) -> Measurement {
+    use avcode_events::ReplayPage;
+    use avcode_storage::Store;
+
+    let chunk = frame(
+        &json!({"method":"item/commandExecution/outputDelta","params":{
+            "threadId":SESSION,"turnId":"turn-1","itemId":"command","delta":"x".repeat(4095) + "\n"
+        }}),
+    );
+    let item = |method: &str, status: &str| {
+        frame(&json!({"method":method,"params":{
+            "threadId":SESSION,"turnId":"turn-1","item":{
+                "id":"command","type":"commandExecution","command":"generated output","status":status
+            }
+        }}))
+    };
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        item("item/started", "inProgress"),
+        backpressure_support::repeat(&chunk, bytes / 4096),
+        item("item/completed", "completed"),
+        turn_end("turn-1", "completed"),
+    ])
+    .await;
+    replay.prompt(PROMPT);
+    tokio::time::timeout(Duration::from_secs(240), async {
+        loop {
+            if let EngineEvent::Thread { entry, .. } = replay.events.recv().await.unwrap()
+                && let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event
+            {
+                assert_eq!(reason, StopReason::Completed, "{detail:?}");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    replay.engine.shutdown();
+    let path = replay.directory.path().join("threads.sqlite");
+    let database = path.metadata().unwrap().len();
+    let store = Store::open(path).unwrap();
+    let range = ReplayPage {
+        before: None,
+        limit: 512,
+        forward: true,
+    };
+    let mut after = None;
+    let mut measurement = Measurement {
+        database,
+        ..Measurement::default()
+    };
+    loop {
+        let page = store.read_page(&replay.thread, after, range).unwrap();
+        let Some(last) = page.entries.last() else {
+            break;
+        };
+        for entry in &page.entries {
+            measurement.record(&entry.event);
+        }
+        after = Some(last.seq);
+    }
+    measurement
+}

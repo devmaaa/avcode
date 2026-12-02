@@ -121,7 +121,8 @@ impl Replay {
             let (thread, entry) = loop {
                 match next(&mut self.events).await {
                     EngineEvent::Thread { thread, entry } => break (thread, entry),
-                    EngineEvent::HarnessCatalogueChanged { .. } => {}
+                    EngineEvent::HarnessCatalogueChanged { .. }
+                    | EngineEvent::CommandCompleted { .. } => {}
                     event => panic!("expected thread entry, got {event:?}"),
                 }
             };

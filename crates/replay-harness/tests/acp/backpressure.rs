@@ -287,3 +287,93 @@ async fn a_stop_that_fills_the_hard_cap_retires_the_group_and_marks_the_prefix()
         }
     }
 }
+
+const BIG: usize = 900 * 1024;
+
+fn big_message(fill: char) -> Value {
+    message(&fill.to_string().repeat(BIG))
+}
+
+#[tokio::test]
+async fn large_acp_frames_hold_at_the_byte_mark_and_complete_in_order() {
+    let pause = Arc::new(Pause::default());
+    let mut replay = Replay::start_with(
+        |path| {
+            turn(
+                path,
+                &[
+                    backpressure_support::repeat(&big_message('y'), 40),
+                    json!({"write":{"path":"filled","text":""}}),
+                    completed(4),
+                ],
+            )
+        },
+        PermissionMode::Ask,
+        |path| config(path).log_store(Arc::new(PausingStore(pause.clone()))),
+    )
+    .await;
+    let _release = Release(pause.clone());
+    replay.prompt(PROMPT);
+    until(|| pause.arrived(1)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !replay.directory.path().join("filled").exists(),
+        "the harness should be slowed through its pipe while the recorder is paused"
+    );
+    pause.release(usize::MAX);
+    let events = replay.until_end().await;
+    assert_eq!(end(&events, StopReason::Completed), None);
+    let text = text(&events);
+    assert_eq!(text.len(), 40 * BIG);
+    assert!(text.bytes().all(|byte| byte == b'y'));
+    assert!(!events.iter().any(
+        |event| matches!(event, ThreadEvent::EngineNotice { text } if text.contains("incomplete"))
+    ));
+}
+
+#[tokio::test]
+async fn a_stop_reaches_the_byte_hard_cap_with_large_acp_frames() {
+    let pause = Arc::new(Pause::default());
+    let mut replay = Replay::start_with(
+        |path| {
+            turn(
+                path,
+                &[
+                    json!({"lock":"stopping.lock"}),
+                    backpressure_support::repeat(&big_message('z'), 6),
+                    json!({"write":{"path":"filled","text":""}}),
+                    json!({"expect":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":SESSION}}}),
+                    backpressure_support::repeat(&big_message('z'), 30),
+                    json!({"wait_file":"release-stopping"}),
+                ],
+            )
+        },
+        PermissionMode::Ask,
+        |path| config(path).log_store(Arc::new(PausingStore(pause.clone()))),
+    )
+    .await;
+    let _release = Release(pause.clone());
+    replay.prompt(PROMPT);
+    let path = replay.directory.path().to_owned();
+    until(|| pause.arrived(1) && path.join("filled").is_file()).await;
+    replay.cancel();
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(path.join("stopping.lock"))
+        .unwrap();
+    until(|| lock.try_lock().is_ok()).await;
+    pause.release(usize::MAX);
+    loop {
+        if let EngineEvent::Thread { entry, .. } = next(&mut replay.events).await
+            && let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event
+        {
+            assert_eq!(reason, StopReason::Cancelled);
+            let detail = detail.unwrap();
+            assert!(
+                detail.contains("remaining output reached the limit"),
+                "{detail}"
+            );
+            return;
+        }
+    }
+}

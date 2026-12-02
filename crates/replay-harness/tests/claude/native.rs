@@ -95,13 +95,15 @@ async fn native_permission_keeps_the_child_tool_and_original_control_request() {
                     .find(|option| option.kind == PermissionOptionKind::AllowOnce)
                     .unwrap()
                     .id;
-                let _ = replay.engine.send(Command::AnswerPermission {
-                    reviewed_through: None,
-                    request: None,
-                    thread: replay.thread.clone(),
-                    id,
-                    outcome: PermissionOutcome::Selected { option },
-                });
+                let _ = replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        request: None,
+                        thread: replay.thread.clone(),
+                        id,
+                        outcome: PermissionOutcome::Selected { option },
+                    });
                 break;
             }
             ThreadEvent::TurnEnd {

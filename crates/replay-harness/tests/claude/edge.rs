@@ -229,13 +229,15 @@ async fn blocked_scope_requires_a_fresh_permission_and_shows_its_reason() {
         .find(|option| option.kind == PermissionOptionKind::AllowAlways)
         .unwrap()
         .id;
-    let _ = replay.engine.send(Command::AnswerPermission {
-        reviewed_through: None,
-        request: None,
-        thread: replay.thread.clone(),
-        id,
-        outcome: PermissionOutcome::Selected { option },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id,
+            outcome: PermissionOutcome::Selected { option },
+        });
     let mut events = Vec::new();
     let permission = loop {
         let event = replay.event().await;
@@ -254,15 +256,17 @@ async fn blocked_scope_requires_a_fresh_permission_and_shows_its_reason() {
     assert!(log.contains("/outside/shared"));
     assert!(log.contains("Path outside the thread"));
     assert!(log.contains("Review access outside the thread"));
-    let _ = replay.engine.send(Command::AnswerPermission {
-        reviewed_through: None,
-        request: None,
-        thread: replay.thread.clone(),
-        id: permission,
-        outcome: PermissionOutcome::Selected {
-            option: avcode_events::PermissionOptionId::new("reject_once"),
-        },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id: permission,
+            outcome: PermissionOutcome::Selected {
+                option: avcode_events::PermissionOptionId::new("reject_once"),
+            },
+        });
     assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
 }
 
@@ -378,7 +382,7 @@ async fn claude_permission_controls_have_fixed_choices_even_with_unusual_suggest
     );
     replay
         .engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             reviewed_through: None,
             thread: replay.thread.clone(),
             request: None,

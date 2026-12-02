@@ -153,7 +153,7 @@ impl Replay {
             .find(|option| option.kind == decision)
             .unwrap();
         self.engine
-            .send(Command::AnswerPermission {
+            .answer_fixture_permission(Command::AnswerPermission {
                 reviewed_through: None,
                 thread: self.root.clone(),
                 id,

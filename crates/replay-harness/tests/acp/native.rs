@@ -66,13 +66,15 @@ async fn child_permission_is_answered_in_the_owning_thread() {
                     .find(|option| option.kind == PermissionOptionKind::AllowOnce)
                     .unwrap()
                     .id;
-                let _ = replay.engine.send(Command::AnswerPermission {
-                    reviewed_through: None,
-                    request: None,
-                    thread: replay.thread.clone(),
-                    id,
-                    outcome: PermissionOutcome::Selected { option },
-                });
+                let _ = replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        request: None,
+                        thread: replay.thread.clone(),
+                        id,
+                        outcome: PermissionOutcome::Selected { option },
+                    });
                 break;
             }
             ThreadEvent::TurnEnd { reason, .. } => {
@@ -223,7 +225,7 @@ async fn gap_late_root_activity_and_permission_are_saved_without_opening_a_turn(
     };
     replay
         .engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
             thread: replay.thread.clone(),
             request: None,
             id,
