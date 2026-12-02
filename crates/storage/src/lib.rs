@@ -33,6 +33,8 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub use assignment_scratch::AssignmentScratch;
 pub use control::delegation::AssignmentResult;
 pub use control::{ControlSummary, MemoryControl, NativeOwner, OpenTool, open_tool_order};
@@ -79,6 +81,13 @@ pub fn kept_upgrade_copy_notice(copy: &Path) -> String {
 }
 
 impl Store {
+    /// Keeps parity fixtures fast. The fixtures compare committed data in one process.
+    #[cfg(feature = "test-support")]
+    pub fn disable_sync_for_fixture(&self) -> Result<(), StorageError> {
+        self.connection.pragma_update(None, "synchronous", "OFF")?;
+        Ok(())
+    }
+
     /// Opens an existing committed store for reads without running startup maintenance.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let connection =
@@ -111,7 +120,7 @@ impl Store {
             }
         };
         let mut connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(2))?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA trusted_schema = OFF;
