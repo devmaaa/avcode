@@ -30,7 +30,7 @@ fn migration_is_atomic_across_process_exit() {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        migrate_transaction(&transaction).unwrap();
+        migrate_transaction(&transaction, || {}).unwrap();
         assert_eq!(version(&transaction).unwrap(), CURRENT_VERSION);
         process::exit(73);
     }
@@ -84,11 +84,11 @@ fn competing_migrations_recheck_the_version_under_the_write_lock() {
                 attempt == 0 && blocked.send(()).is_ok() && ready.recv().is_ok()
             }))
             .unwrap();
-        migrate(&mut second).unwrap();
+        migrate(&mut second, || {}).unwrap();
         assert_eq!(version(&second).unwrap(), CURRENT_VERSION);
     });
     waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-    migrate_transaction(&transaction).unwrap();
+    migrate_transaction(&transaction, || {}).unwrap();
     transaction.commit().unwrap();
     committed.send(()).unwrap();
     second.join().unwrap();
@@ -143,13 +143,17 @@ fn a_version_ten_log_migrates_without_rewriting_its_tool_events() {
         store.read_tool_content(&id, Seq(2)).unwrap(),
         Some(vec![avcode_events::ToolCallContent::Text { text }])
     );
-    let retained: String = store
+    let mut statement = store
         .connection
-        .query_row("SELECT event_json FROM thread_log WHERE seq=2", [], |row| {
-            row.get(0)
+        .prepare("SELECT event_json, codec, decoded_bytes FROM thread_log WHERE seq=2")
+        .unwrap();
+    let retained = statement
+        .query_row([], |row| {
+            let mut decoder = crate::frame::Decoder::default();
+            Ok(decoder.read(row, 0, 8 << 20, 8 << 20)?.unwrap().to_vec())
         })
         .unwrap();
-    assert_eq!(retained, json);
+    assert_eq!(retained, json.as_bytes());
 }
 
 /// A database at `version` with threads whose logs end their last turns
@@ -346,4 +350,52 @@ fn a_version_thirteen_database_reads_no_stop_and_keeps_a_new_one() {
         let record = store.thread(&id).unwrap().unwrap();
         assert!(!record.summary().stop_requested, "{newer}");
     }
+}
+
+#[test]
+fn a_version_fourteen_log_moves_to_a_rowid_table() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    database_with_endings(&path, 14);
+    let store = Store::open(&path).unwrap();
+    let without_rowid: bool = store
+        .connection
+        .query_row(
+            "SELECT wr FROM pragma_table_list('thread_log')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!without_rowid);
+    assert_eq!(
+        store.last_seq(&ThreadId::new("done")).unwrap(),
+        Some(Seq(2))
+    );
+}
+
+#[test]
+fn a_compressed_entry_is_saved_with_its_codec() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("threads.sqlite");
+    database_with_endings(&path, 14);
+    let mut store = Store::open(&path).unwrap();
+    let thread = ThreadId::new("done");
+    let entry = avcode_events::ThreadLogEntry {
+        seq: Seq(3),
+        time_ms: 3,
+        event: avcode_events::ThreadEvent::MessageChunk {
+            text: "compressible answer text ".repeat(1024),
+        },
+    };
+    store.append(&thread, &entry).unwrap();
+    let saved_bytes: i64 = store
+        .connection
+        .query_row(
+            "SELECT octet_length(event_json) FROM thread_log WHERE thread_id = 'done' AND seq = 3",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(saved_bytes < 256, "stored {saved_bytes} bytes");
+    assert_eq!(store.read_after(&thread, Some(Seq(2))).unwrap(), [entry]);
 }

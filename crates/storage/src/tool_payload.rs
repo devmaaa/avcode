@@ -7,9 +7,10 @@ use avcode_events::{
     NativeSubagentItem, Seq, ThreadEvent, ThreadId, ThreadLogEntry, ToolCall, ToolCallContent,
     ToolCallUpdate, ToolPayload,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params, types::ToSqlOutput};
 
 use crate::error::sqlite_integer;
+use crate::frame::{Decoder, Encoder, parse_event};
 use crate::{StorageError, Store};
 
 #[cfg(test)]
@@ -169,6 +170,7 @@ fn preview_update(update: &ToolCallUpdate, seq: Seq) -> Option<ToolCallUpdate> {
         status: update.status,
         progress: update.progress.clone(),
         locations: update.locations.clone(),
+        terminal_patch: update.terminal_patch.clone(),
         raw_input: preview.raw_input,
         raw_output: preview.raw_output,
     })
@@ -263,15 +265,20 @@ pub(crate) fn retain_original(
     thread: &ThreadId,
     seq: Seq,
     event_json: &str,
+    encoder: &mut Encoder,
 ) -> Result<(), StorageError> {
+    let body = encoder.encode(event_json.as_bytes(), REVIEW_BYTES as usize);
     transaction
         .prepare_cached(
-            "INSERT INTO tool_payloads (thread_id, seq, event_json) VALUES (?1, ?2, ?3)",
+            "INSERT INTO tool_payloads (thread_id, seq, event_json, codec, decoded_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
         .execute(params![
             thread.as_str(),
             sqlite_integer("seq", seq.0)?,
-            event_json,
+            ToSqlOutput::Borrowed(body.data),
+            body.codec,
+            body.decoded_bytes,
         ])?;
     Ok(())
 }
@@ -320,13 +327,27 @@ impl Store {
         thread: &ThreadId,
         seq: Seq,
     ) -> Result<Option<ThreadEvent>, StorageError> {
-        let json = self.connection.prepare_cached(
-            "SELECT event_json FROM tool_payloads WHERE thread_id=?1 AND seq=?2 AND octet_length(event_json) <= ?3
+        let mut statement = self.connection.prepare_cached(
+            "SELECT CASE WHEN octet_length(event_json) <= ?3 THEN event_json END, codec, decoded_bytes
+             FROM tool_payloads WHERE thread_id = ?1 AND seq = ?2
              UNION ALL
-             SELECT event_json FROM thread_log WHERE thread_id=?1 AND seq=?2 AND octet_length(event_json) <= ?3
-             AND NOT EXISTS (SELECT 1 FROM tool_payloads WHERE thread_id=?1 AND seq=?2) LIMIT 1",
-        )?.query_row(params![thread.as_str(), sqlite_integer("seq", seq.0)?, REVIEW_BYTES], |row| row.get::<_, String>(0)).optional()?;
-        Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
+             SELECT CASE WHEN octet_length(event_json) <= ?3 THEN event_json END, codec, decoded_bytes
+             FROM thread_log WHERE thread_id = ?1 AND seq = ?2
+             AND NOT EXISTS (SELECT 1 FROM tool_payloads WHERE thread_id = ?1 AND seq = ?2)
+             LIMIT 1",
+        )?;
+        let mut rows = statement.query(params![
+            thread.as_str(),
+            sqlite_integer("seq", seq.0)?,
+            REVIEW_BYTES
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let mut decoder = Decoder::default();
+        let limit = REVIEW_BYTES as usize;
+        let bytes = decoder.read(row, 0, limit, limit)?;
+        Ok(bytes.map(parse_event).transpose()?)
     }
 }
 

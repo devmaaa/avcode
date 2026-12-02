@@ -7,6 +7,8 @@
 mod catalogues;
 mod delegation;
 mod error;
+mod frame;
+mod log_facts;
 mod management;
 mod projection;
 mod replay;
@@ -50,15 +52,40 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opens an existing committed store for reads without running startup maintenance.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.pragma_update(None, "trusted_schema", false)?;
+        schema::require_current(&connection)?;
+        Ok(Self { connection })
+    }
+
     /// Opens or creates a store in an existing directory and upgrades its schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with_upgrade_notice(path, || {})
+    }
+
+    /// Calls `upgrading` before rebuilding a saved store or reclaiming its pages.
+    pub fn open_with_upgrade_notice(
+        path: impl AsRef<Path>,
+        upgrading: impl FnOnce(),
+    ) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        let mut upgrading = Some(upgrading);
+        let mut notice = || {
+            if let Some(upgrading) = upgrading.take() {
+                upgrading();
+            }
+        };
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(2))?;
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA trusted_schema = OFF;
              PRAGMA fullfsync = ON;
-             PRAGMA synchronous = EXTRA;",
+             PRAGMA synchronous = EXTRA;
+             PRAGMA temp_store = FILE;",
         )?;
         // EXTRA also syncs the directory for migrations in rollback journal
         // mode. Once in WAL mode it has the same behavior as FULL.
@@ -66,12 +93,13 @@ impl Store {
         if connection.is_readonly(rusqlite::MAIN_DB)? {
             return Err(StorageError::ReadOnly);
         }
-        schema::migrate(&mut connection)?;
+        schema::migrate(&mut connection, &mut notice)?;
         let mode: String =
             connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         if mode != "wal" {
             return Err(StorageError::JournalMode(mode));
         }
+        schema::compact_if_pending(&connection, path, notice);
         Ok(Self { connection })
     }
 }

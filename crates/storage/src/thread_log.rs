@@ -1,8 +1,9 @@
 use avcode_events::{Seq, ThreadActivity, ThreadEvent, ThreadId, ThreadLogEntry};
-use rusqlite::types::ValueRef;
+use rusqlite::types::ToSqlOutput;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::error::{sqlite_integer, unsigned_integer};
+use crate::frame::{Decoder, Encoder, parse_event};
 use crate::projection::{
     ToolInThread, affects_summary, immediately_resolved, project, touch_summary,
 };
@@ -10,11 +11,14 @@ use crate::threads::{
     advance_activity_order, list_records_before_activity, read_record_before, write_projection,
 };
 use crate::{StorageError, Store, ThreadRecord};
+use crate::{log_facts, replay::entry_body_limit};
 
 pub const MAX_PERMISSION_REVIEW_BYTES: usize = 4 * 1024 * 1024;
 
-const READ_AFTER: &str = "SELECT seq, time_ms, event_json FROM thread_log
-                          WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq";
+const READ_AFTER: &str = "SELECT seq, time_ms,
+    CASE WHEN codec = 0 OR (codec = 1 AND octet_length(event_json) <= ?3) THEN event_json END,
+    codec, decoded_bytes, read_class FROM thread_log
+    WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq";
 
 impl Store {
     /// Saves the replacement harness session and its visible notice together.
@@ -96,15 +100,20 @@ impl Store {
         seq: Seq,
     ) -> Result<Option<ThreadLogEntry>, StorageError> {
         let mut statement = self.connection.prepare_cached(
-            "SELECT seq, time_ms, event_json FROM thread_log
-             WHERE thread_id = ?1 AND seq = ?2 AND octet_length(event_json) <= ?3",
+            "SELECT seq, time_ms,
+                 CASE WHEN octet_length(event_json) <= ?3 THEN event_json END,
+                 codec, decoded_bytes, read_class FROM thread_log
+             WHERE thread_id = ?1 AND seq = ?2
+                 AND (codec != 0 OR octet_length(event_json) <= ?3)",
         )?;
         let mut rows = statement.query(params![
             thread.as_str(),
             sqlite_integer("seq", seq.0)?,
             MAX_PERMISSION_REVIEW_BYTES as i64
         ])?;
-        rows.next()?.map(decode_entry).transpose()
+        rows.next()?
+            .map(|row| decode_entry(row, &mut Decoder::default(), MAX_PERMISSION_REVIEW_BYTES))
+            .transpose()
     }
 
     /// Returns the last entry's number, or `None` for an existing, empty thread.
@@ -121,21 +130,29 @@ fn read_entries(
     // A cursor past the signed integer range is past every stored entry.
     let after = after.map_or(0, |seq| i64::try_from(seq.0).unwrap_or(i64::MAX));
     let mut statement = connection.prepare_cached(READ_AFTER)?;
-    let mut rows = statement.query(params![thread.as_str(), after])?;
+    let mut rows = statement.query(params![
+        thread.as_str(),
+        after,
+        crate::tool_payload::REVIEW_BYTES
+    ])?;
     let mut entries = Vec::new();
+    let mut decoder = Decoder::default();
     while let Some(row) = rows.next()? {
-        entries.push(decode_entry(row)?);
+        entries.push(decode_entry(row, &mut decoder, usize::MAX)?);
     }
     Ok(entries)
 }
 
-pub(super) fn decode_entry(row: &Row<'_>) -> Result<ThreadLogEntry, StorageError> {
-    let event = match row.get_ref(2)? {
-        ValueRef::Text(event_json) => {
-            serde_json::from_slice(event_json).unwrap_or(ThreadEvent::LogEntryUnreadable)
-        }
-        _ => ThreadEvent::LogEntryUnreadable,
-    };
+pub(super) fn decode_entry(
+    row: &Row<'_>,
+    decoder: &mut Decoder,
+    limit: usize,
+) -> Result<ThreadLogEntry, StorageError> {
+    let frame_limit = limit.min(entry_body_limit(row.get(5)?));
+    let event = decoder
+        .read(row, 2, limit, frame_limit)?
+        .and_then(|json| parse_event(json).ok())
+        .unwrap_or(ThreadEvent::LogEntryUnreadable);
     let entry = ThreadLogEntry {
         seq: Seq(unsigned_integer(0, row.get(0)?)?),
         time_ms: unsigned_integer(1, row.get(1)?)?,
@@ -159,11 +176,19 @@ fn write_entries(
     entries: &[(&ThreadId, &ThreadLogEntry)],
     mut collect_preview: impl FnMut(Option<ThreadLogEntry>),
 ) -> Result<(), StorageError> {
+    let mut encoder = Encoder::default();
     for (index, &(thread, entry)) in entries.iter().enumerate() {
         let (preview, original) = crate::tool_payload::prepare_tool_entry(entry);
-        EncodedEntry::new(thread, preview.as_ref().unwrap_or(entry))?.insert(transaction)?;
+        let inline = preview.as_ref().unwrap_or(entry);
+        EncodedEntry::new(thread, inline)?.insert(transaction, &mut encoder, &inline.event)?;
         if let Some(original) = original {
-            crate::tool_payload::retain_original(transaction, thread, entry.seq, &original)?;
+            crate::tool_payload::retain_original(
+                transaction,
+                thread,
+                entry.seq,
+                &original,
+                &mut encoder,
+            )?;
         }
         collect_preview(preview);
         if affects_summary(&entry.event) {
@@ -252,22 +277,14 @@ fn tool_title(
 ) -> Result<Option<String>, StorageError> {
     let start = sqlite_integer("turn_started_seq", start.map_or(0, |seq| seq.0))?;
     let before = sqlite_integer("permission_seq", before.0)?;
-    Ok(connection.prepare_cached(
-        "SELECT CASE WHEN ?6 AND json_extract(event_json, '$.kind') = 'execute'
-                         THEN 'Run command'
-                     ELSE coalesce(json_extract(event_json, '$.item.title'),
-                                   json_extract(event_json, '$.title')) END
-         FROM thread_log WHERE thread_id = ?1 AND seq > ?2 AND seq < ?5 AND
-         CASE WHEN json_valid(event_json) THEN (
-             (?4 IS NULL AND json_extract(event_json, '$.id') = ?3
-              AND json_extract(event_json, '$.type') IN ('tool_call', 'tool_call_update')
-              AND json_type(event_json, '$.title') = 'text')
-             OR (json_extract(event_json, '$.type') = 'native_subagent_entry'
-                 AND json_extract(event_json, '$.id') = ?4 AND json_extract(event_json, '$.item.id') = ?3
-                 AND json_extract(event_json, '$.item.type') IN ('tool_call', 'tool_call_update')
-                 AND json_type(event_json, '$.item.title') = 'text')
-         ) ELSE 0 END ORDER BY seq DESC LIMIT 1",
-    )?.query_row(params![thread.as_str(), start, tool.0, subagent, before, active_step], |row| row.get(0)).optional()?)
+    Ok(log_facts::tool_title(
+        connection,
+        thread.as_str(),
+        (subagent, tool),
+        start,
+        before,
+        active_step,
+    )?)
 }
 
 pub(crate) fn backfill_projections(transaction: &Transaction<'_>) -> Result<(), StorageError> {
@@ -325,19 +342,31 @@ fn replay_projection(
 ) -> Result<bool, StorageError> {
     let saved_mode = record.permission_mode;
     let mut statement = connection.prepare_cached(
-        "SELECT seq, time_ms, event_json FROM thread_log
+        "SELECT seq, time_ms, CASE
+             WHEN codec = 0 OR (codec = 1 AND octet_length(event_json) <= ?3) THEN event_json
+         END, codec, decoded_bytes, read_class FROM thread_log
          WHERE thread_id = ?1 AND (?2 IS NULL OR seq < ?2) ORDER BY seq",
     )?;
     let before = before.map(|seq| sqlite_integer("seq", seq.0)).transpose()?;
-    let mut rows = statement.query(params![record.info.id.as_str(), before])?;
-    let mut next = rows.next()?.map(decode_entry).transpose()?;
+    let mut rows = statement.query(params![
+        record.info.id.as_str(),
+        before,
+        crate::tool_payload::REVIEW_BYTES
+    ])?;
+    let mut decoder = Decoder::default();
+    let mut read = || {
+        rows.next()?
+            .map(|row| decode_entry(row, &mut decoder, usize::MAX))
+            .transpose()
+    };
+    let mut next = read()?;
     let mut expected = Seq::FIRST;
     let mut complete = true;
     while let Some(entry) = next.take() {
         complete &=
             entry.seq == expected && !matches!(entry.event, ThreadEvent::LogEntryUnreadable);
         expected = entry.seq.next();
-        next = rows.next()?.map(decode_entry).transpose()?;
+        next = read()?;
         if affects_summary(&entry.event) {
             let resolved =
                 immediately_resolved(&entry.event, next.as_ref().map(|next| &next.event));
@@ -370,7 +399,12 @@ impl<'a> EncodedEntry<'a> {
         })
     }
 
-    fn insert(&self, transaction: &Transaction<'_>) -> Result<(), StorageError> {
+    fn insert(
+        &self,
+        transaction: &Transaction<'_>,
+        encoder: &mut Encoder,
+        event: &ThreadEvent,
+    ) -> Result<(), StorageError> {
         let expected = last_seq(transaction, self.thread)?.map_or(Seq::FIRST, Seq::next);
         if self.seq != expected {
             return Err(StorageError::SequenceMismatch {
@@ -381,12 +415,16 @@ impl<'a> EncodedEntry<'a> {
         }
         let id = self.thread.as_str();
         let seq = sqlite_integer("seq", self.seq.0)?;
+        let class = log_facts::read_class(event);
+        let body = encoder.encode(self.json.as_bytes(), entry_body_limit(class));
         transaction
             .prepare_cached(
-                "INSERT INTO thread_log (thread_id, seq, time_ms, event_json)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO thread_log (thread_id, seq, time_ms, event_json, codec, decoded_bytes, read_class)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
-            .execute(params![id, seq, self.time, self.json])?;
+            .execute(params![id, seq, self.time, ToSqlOutput::Borrowed(body.data),
+                body.codec, body.decoded_bytes, class])?;
+        log_facts::store_title(transaction, id, seq, event)?;
         transaction
             .prepare_cached(
                 "UPDATE threads SET updated_at_ms = ?2 WHERE id = ?1 AND updated_at_ms < ?2",

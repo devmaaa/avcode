@@ -27,7 +27,7 @@ fn reads_around_an_oversized_legacy_row_within_the_page_budget() {
         .collect();
     for entry in &entries {
         raw.execute(
-            "INSERT INTO thread_log VALUES (?1,?2,?2,?3)",
+            "INSERT INTO thread_log (thread_id, seq, time_ms, event_json) VALUES (?1,?2,?2,?3)",
             params![
                 id.as_str(),
                 entry.seq.0 as i64,
@@ -123,7 +123,7 @@ fn legacy_replay_bounds_tool_payload_without_rewriting_the_row() {
     let json = serde_json::to_string(&ThreadEvent::ToolCall(call)).unwrap();
     let raw = Connection::open(&path).unwrap();
     raw.execute(
-        "INSERT INTO thread_log VALUES (?1,1,1,?2)",
+        "INSERT INTO thread_log (thread_id, seq, time_ms, event_json) VALUES (?1,1,1,?2)",
         params![id.as_str(), json],
     )
     .unwrap();
@@ -162,7 +162,7 @@ fn a_page_bounds_legacy_decoding_even_when_the_tool_results_shrink() {
     let raw = Connection::open(&path).unwrap();
     raw.execute(
         "WITH RECURSIVE seqs(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seqs WHERE n < 8)
-         INSERT INTO thread_log SELECT ?1,n,n,?2 FROM seqs",
+         INSERT INTO thread_log (thread_id, seq, time_ms, event_json) SELECT ?1,n,n,?2 FROM seqs",
         params![thread.as_str(), json],
     )
     .unwrap();

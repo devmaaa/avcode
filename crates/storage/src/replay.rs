@@ -8,6 +8,8 @@ use avcode_events::{
 use rusqlite::{Connection, Transaction, params, types::ValueRef};
 
 use crate::error::unsigned_integer;
+use crate::frame::Decoder;
+use crate::log_facts::{INVALID_OPENING, LEGACY_TOOL, TURN_START};
 use crate::thread_log::decode_entry;
 use crate::tool_payload::json_size;
 use crate::{StorageError, Store};
@@ -22,31 +24,34 @@ pub const MAX_REPLAY_PAGE_BYTES: u64 = 1024 * 1024;
 const MAX_OPENING_ENTRY_BYTES: u64 = 6 * avcode_events::MAX_PROMPT_BYTES as u64 + 256;
 const PAGE_METADATA_BYTES: u64 = 64 * (MAX_REPLAY_ENTRIES as u64 + 1) + 256;
 
-// The predicates match the partial indexes in migration 006 so turn
-// boundaries can be found without reading the contents of their entries.
+// Match the partial index predicates to seek boundaries without reading bodies.
 const BOUNDARIES: &str = "SELECT
     (SELECT seq FROM thread_log INDEXED BY thread_turn_starts
-     WHERE thread_id = ?1 AND seq <= ?2 AND CASE WHEN json_valid(event_json)
-     THEN json_extract(event_json, '$.type') IN ('user_message', 'engine_message')
-          AND json_type(event_json, '$.text') = 'text'
-     ELSE 0 END ORDER BY seq DESC LIMIT 1),
+     WHERE thread_id = ?1 AND seq <= ?2 AND read_class = 1 ORDER BY seq DESC LIMIT 1),
     (SELECT seq FROM thread_log INDEXED BY thread_turn_ends
-     WHERE thread_id = ?1 AND seq <= ?2 AND CASE WHEN json_valid(event_json)
-     THEN json_extract(event_json, '$.type') = 'turn_end'
-          AND json_type(event_json, '$.reason') = 'text'
-     ELSE 0 END ORDER BY seq DESC LIMIT 1)";
+     WHERE thread_id = ?1 AND seq <= ?2 AND read_class = 3 ORDER BY seq DESC LIMIT 1)";
 
 const PAGE: &str = "SELECT seq, time_ms,
     CASE
-      WHEN octet_length(event_json) <= ?5 THEN event_json
-      WHEN octet_length(event_json) <= ?7 AND json_valid(event_json) THEN
-        CASE
-          WHEN json_extract(event_json, '$.type') IN ('tool_call', 'tool_call_update', 'native_subagent_entry') THEN event_json
-          WHEN octet_length(event_json) <= ?6 AND json_extract(event_json, '$.type') IN ('user_message', 'engine_message') THEN event_json
-        END
+        WHEN codec = 0 AND octet_length(event_json) <=
+            CASE read_class WHEN 1 THEN ?6 WHEN 4 THEN ?6 WHEN 2 THEN ?7 ELSE ?5 END
+            THEN event_json
+        WHEN codec = 1 AND decoded_bytes BETWEEN 1 AND
+            CASE read_class WHEN 1 THEN ?6 WHEN 4 THEN ?6 WHEN 2 THEN ?7 ELSE ?5 END
+            AND octet_length(event_json) <= decoded_bytes
+            THEN event_json
     END,
-    octet_length(event_json) FROM thread_log
-    WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3";
+    codec, decoded_bytes, read_class,
+    CASE WHEN codec = 0 AND typeof(event_json) = 'text' THEN octet_length(event_json) END
+    FROM thread_log WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3";
+
+pub(crate) fn entry_body_limit(class: i64) -> usize {
+    match class {
+        TURN_START | INVALID_OPENING => MAX_OPENING_ENTRY_BYTES as usize,
+        LEGACY_TOOL => crate::tool_payload::REVIEW_BYTES as usize,
+        _ => MAX_REPLAY_ENTRY_BYTES as usize,
+    }
+}
 
 fn page_sql(forward: bool) -> String {
     let order = if forward { "ASC" } else { "DESC" };
@@ -92,13 +97,17 @@ fn read_page(
         crate::tool_payload::REVIEW_BYTES,
     ])?;
     let mut bytes_decoded = 0;
+    let mut decoder = Decoder::default();
     while let Some(row) = rows.next()? {
         if page.entries.len() == page.limit {
             page.has_more = true;
             break;
         }
-        let bytes = unsigned_integer(3, row.get(3)?)?;
-        let entry = if matches!(row.get_ref(2)?, ValueRef::Null) && bytes > MAX_REPLAY_ENTRY_BYTES {
+        let raw_bytes = row.get::<_, Option<i64>>(6)?.map(|bytes| bytes as u64);
+        let omitted = matches!(row.get_ref(2)?, ValueRef::Null);
+        let entry = if let Some(bytes) =
+            raw_bytes.filter(|bytes| omitted && *bytes > MAX_REPLAY_ENTRY_BYTES)
+        {
             ThreadLogEntry {
                 seq: Seq(unsigned_integer(0, row.get(0)?)?),
                 time_ms: unsigned_integer(1, row.get(1)?)?,
@@ -107,12 +116,15 @@ fn read_page(
                 },
             }
         } else {
-            bytes_decoded += bytes;
-            if bytes_decoded > MAX_REPLAY_PAGE_BYTES && !page.entries.is_empty() {
-                page.has_more = true;
-                break;
+            if !omitted {
+                bytes_decoded +=
+                    raw_bytes.unwrap_or(row.get::<_, Option<i64>>(4)?.unwrap_or(0) as u64);
+                if bytes_decoded > MAX_REPLAY_PAGE_BYTES && !page.entries.is_empty() {
+                    page.has_more = true;
+                    break;
+                }
             }
-            decode_entry(row)?
+            decode_entry(row, &mut decoder, entry_body_limit(row.get(5)?))?
         };
         if !page.push(Cow::Owned(entry)) {
             break;

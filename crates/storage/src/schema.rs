@@ -4,6 +4,9 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::StorageError;
 
+mod compact;
+mod compaction;
+
 const APPLICATION_ID: i32 = 0x4156_4344; // AVCD
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("schema/001_threads_and_logs.sql")),
@@ -27,8 +30,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (13, include_str!("schema/013_fill_last_turn_end.sql")),
     (14, include_str!("schema/014_stop_requested.sql")),
 ];
-const CURRENT_VERSION: i32 = 14;
+const CURRENT_VERSION: i32 = 15;
 
+#[cfg(test)]
+mod compact_tests;
 #[cfg(test)]
 mod tests;
 
@@ -45,15 +50,39 @@ pub(crate) fn check_integrity(connection: &Connection) -> Result<(), StorageErro
     Ok(())
 }
 
-pub(crate) fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
+pub(crate) fn require_current(connection: &Connection) -> Result<(), StorageError> {
+    if version(connection)? == CURRENT_VERSION {
+        Ok(())
+    } else {
+        Err(StorageError::ReadOnly)
+    }
+}
+
+pub(crate) fn migrate(
+    connection: &mut Connection,
+    notice: impl FnMut(),
+) -> Result<(), StorageError> {
     // Another opener may have migrated while we waited for the write lock.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    migrate_transaction(&transaction)?;
+    migrate_transaction(&transaction, notice)?;
     transaction.commit()?;
+    #[cfg(test)]
+    compact_tests::interrupt_compaction("migration-committed");
     Ok(())
 }
 
-fn migrate_transaction(transaction: &Transaction<'_>) -> Result<(), StorageError> {
+pub(crate) fn compact_if_pending(
+    connection: &Connection,
+    path: &std::path::Path,
+    notice: impl FnMut(),
+) {
+    compaction::run(connection, path, notice);
+}
+
+fn migrate_transaction(
+    transaction: &Transaction<'_>,
+    mut notice: impl FnMut(),
+) -> Result<(), StorageError> {
     let version = version(transaction)?;
     if version == 0 {
         let has_schema: bool = transaction.query_row(
@@ -73,6 +102,13 @@ fn migrate_transaction(transaction: &Transaction<'_>) -> Result<(), StorageError
             .map_err(schema_error)?;
         transaction.pragma_update(None, "user_version", next)?;
     }
+    if version < 15 {
+        if version != 0 {
+            notice();
+        }
+        compact::rebuild(transaction).map_err(schema_error)?;
+        transaction.pragma_update(None, "user_version", 15)?;
+    }
     if version < 4 {
         crate::thread_log::backfill_projections(transaction).map_err(schema_error)?;
         // The oldest databases derive their summary timestamps in the backfill.
@@ -89,7 +125,13 @@ fn migrate_transaction(transaction: &Transaction<'_>) -> Result<(), StorageError
         .map_err(StorageError::from)
         .map_err(schema_error)?;
     transaction
-        .prepare("SELECT thread_id, seq, event_json FROM tool_payloads LIMIT 0")
+        .prepare(
+            "SELECT thread_id, seq, event_json, codec, decoded_bytes FROM tool_payloads LIMIT 0",
+        )
+        .map_err(StorageError::from)
+        .map_err(schema_error)?;
+    transaction
+        .prepare("SELECT thread_id, seq, scope, tool_id, title, terminal FROM thread_tool_titles LIMIT 0")
         .map_err(StorageError::from)
         .map_err(schema_error)?;
     crate::threads::list_records(transaction).map_err(schema_error)?;
