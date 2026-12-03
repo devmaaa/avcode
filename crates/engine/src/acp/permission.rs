@@ -1,12 +1,13 @@
 //! ACP permission requests offer only unambiguous, one-time outcomes.
 
+use std::borrow::Cow;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::Poll;
 
 use avcode_events::{
     NativeSubagentItem, PermissionOption, PermissionOptionId, PermissionOptionKind,
-    PermissionOutcome, ThreadEvent,
+    PermissionOutcome, ThreadEvent, ToolCallId,
 };
 use serde_json::Value;
 
@@ -22,8 +23,15 @@ pub(super) struct Pending(Vec<Request>);
 
 struct Request {
     id: Id,
+    tool: ToolCallId,
+    refusal_options: Vec<PermissionOptionId>,
     reply: PermissionReply,
     subagent: Option<String>,
+}
+
+pub(super) struct Answer {
+    pub(super) message: Value,
+    pub(super) declined: Option<(ToolCallId, Option<String>)>,
 }
 
 impl Pending {
@@ -56,7 +64,7 @@ impl Pending {
         let mut shape = Shape::default();
         let options = options(choices, &mut shape.drift);
         let Some((event, tool, mut details)) =
-            translator.permission_tool(&mut shape, &params["toolCall"])
+            translator.permission_tool(&mut shape, &tool_request(params))
         else {
             return (Some(protocol::invalid_params(&id)), true);
         };
@@ -74,20 +82,28 @@ impl Pending {
         }
         let key = id.key();
         let no_options = options.is_empty();
-        let reply = turn.request_permission_with_details(tool, options, Some(key.clone()), details);
+        let refusal_options = options
+            .iter()
+            .filter(|option| option.kind == PermissionOptionKind::RejectOnce)
+            .map(|option| option.id.clone())
+            .collect();
+        let reply =
+            turn.request_permission_with_details(tool.clone(), options, Some(key.clone()), details);
         if no_options {
             turn.withdraw_permission(key);
             return (Some(cancelled(&id)), shape.drift);
         }
         self.0.push(Request {
             id,
+            tool,
+            refusal_options,
             reply,
             subagent: subagent.map(str::to_owned),
         });
         (None, shape.drift)
     }
 
-    pub(super) async fn answer(&mut self) -> Value {
+    pub(super) async fn answer(&mut self) -> Answer {
         let (index, outcome) = poll_fn(|cx| {
             for (index, request) in self.0.iter_mut().enumerate() {
                 if let Poll::Ready(outcome) = Pin::new(&mut request.reply).poll(cx) {
@@ -97,8 +113,15 @@ impl Pending {
             Poll::Pending
         })
         .await;
-        let Request { id, .. } = self.0.swap_remove(index);
-        protocol::permission_answer(&id, &outcome)
+        let request = self.0.swap_remove(index);
+        let declined = (outcome == PermissionOutcome::Cancelled
+            || matches!(&outcome, PermissionOutcome::Selected { option }
+                if request.refusal_options.contains(option)))
+        .then_some((request.tool, request.subagent));
+        Answer {
+            message: protocol::permission_answer(&request.id, &outcome),
+            declined,
+        }
     }
 
     pub(super) fn withdraw(&mut self, turn: &Turn, id: &Id) -> Option<Value> {
@@ -133,29 +156,47 @@ impl Pending {
     }
 }
 
+pub(super) const REQUEST_FIELDS: &[&str] = &["sessionId", "toolCall", "options", "_meta"];
+pub(super) const REQUEST_EXTRAS: &str = "\0avcode:acp-request-extras";
+
+pub(super) fn permission_conflict(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key(crate::permission_contract::CONFLICT)
+                || fields
+                    .iter()
+                    .any(|(key, value)| key != "_meta" && permission_conflict(value))
+        }
+        Value::Array(items) => items.iter().any(permission_conflict),
+        _ => false,
+    }
+}
+
+pub(super) fn tool_request(params: &Value) -> Cow<'_, Value> {
+    let tool = &params["toolCall"];
+    let extra = crate::permission_contract::extras(params, REQUEST_FIELDS, false);
+    let conflicting = permission_conflict(params);
+    let has_extra = extra.as_object().is_some_and(|fields| !fields.is_empty());
+    if !conflicting && !has_extra {
+        return Cow::Borrowed(tool);
+    }
+    let mut tool = tool.clone();
+    if let Some(fields) = tool.as_object_mut() {
+        if conflicting {
+            fields.insert(crate::permission_contract::CONFLICT.into(), Value::Null);
+        }
+        if has_extra {
+            fields.insert(REQUEST_EXTRAS.into(), extra);
+        }
+    }
+    Cow::Owned(tool)
+}
+
 pub(super) fn cancelled(id: &Id) -> Value {
     protocol::permission_answer(id, &PermissionOutcome::Cancelled)
 }
 
-pub(super) fn native_question(params: &Value) -> Option<String> {
-    let tool = &params["toolCall"];
-    if !tool["toolCallId"].as_str()?.starts_with("interaction_") {
-        return None;
-    }
-    let title = tool["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or("Choose an answer");
-    let mut chars = title.chars();
-    let mut question: String = chars.by_ref().take(512).collect();
-    if chars.next().is_some() {
-        question.push('…');
-    }
-    Some(question)
-}
-
-fn options(choices: &[Value], drift: &mut bool) -> Vec<PermissionOption> {
+pub(super) fn options(choices: &[Value], drift: &mut bool) -> Vec<PermissionOption> {
     use std::collections::HashMap;
 
     let mut counts = HashMap::new();
@@ -172,7 +213,7 @@ fn options(choices: &[Value], drift: &mut bool) -> Vec<PermissionOption> {
                 *drift = true;
                 return None;
             };
-            *drift |= protocol::has_extra(choice, &["optionId", "name", "kind"]);
+            *drift |= protocol::has_extra(choice, &["optionId", "name", "kind", "_meta"]);
             if counts[id] != 1 {
                 *drift = true;
                 return None;

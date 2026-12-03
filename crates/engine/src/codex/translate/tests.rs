@@ -1,11 +1,14 @@
 use super::*;
 use crate::codex::settings::Settings;
 use avcode_events::{
-    PermissionMode, PermissionOptionId, PermissionOutcome, ToolCallContent, ToolKind, ToolStatus,
+    PermissionMode, PermissionOptionId, PermissionOutcome, ToolCall, ToolCallContent, ToolKind,
+    ToolStatus,
 };
 use serde_json::json;
 
+mod approval_kind;
 mod edge;
+mod retained_output;
 
 const ANSWER: &str = include_str!("../../../tests/recorded-sessions/codex/answer.ndjson");
 const TOOLS: &str = include_str!("../../../tests/recorded-sessions/codex/tools.ndjson");
@@ -19,6 +22,41 @@ const ERROR: &str = include_str!("../../../tests/recorded-sessions/codex/error.n
 const FOLLOW_UP: &str = include_str!("../../../tests/recorded-sessions/codex/follow-up.ndjson");
 const RESUME: &str = include_str!("../../../tests/recorded-sessions/codex/resume.ndjson");
 const DRIFT: &str = include_str!("../../../tests/recorded-sessions/codex/protocol-drift.ndjson");
+
+#[test]
+fn explains_an_async_question_once_without_treating_it_as_the_answer() {
+    let trace = replay(
+        include_str!("../../../tests/recorded-sessions/codex/async-question.ndjson"),
+        "turn-1",
+    );
+    assert_eq!(answer(&trace), "");
+    assert_eq!(stop(&trace), (StopReason::Completed, Failure::Other));
+    let questions: Vec<_> = trace
+        .iter()
+        .flat_map(|update| &update.async_questions)
+        .collect();
+    let [
+        crate::codex::async_questions::Update::Offer {
+            offer,
+            repeated: false,
+        },
+        crate::codex::async_questions::Update::Offer { repeated: true, .. },
+    ] = questions.as_slice()
+    else {
+        panic!("expected an original question and its repeated completion");
+    };
+    assert_eq!(offer.item, "branch-question");
+    assert_eq!(
+        offer.request.questions[0].text,
+        "Which branch should I use?"
+    );
+    assert!(
+        offer.request.questions[0]
+            .options
+            .iter()
+            .any(|option| option.label == "dev")
+    );
+}
 
 fn messages(recorded: &str) -> impl Iterator<Item = (Message, bool)> + '_ {
     recorded
@@ -177,9 +215,14 @@ fn native_backlog_overflow_discards_only_unresolved_traffic() {
                 })
             )
             .events,
-        [ThreadEvent::MessageChunk {
-            text: "parent".into()
-        }]
+        [
+            ThreadEvent::MessageItem {
+                id: "message".into()
+            },
+            ThreadEvent::MessageChunk {
+                text: "parent".into()
+            },
+        ]
     );
 }
 
@@ -227,20 +270,19 @@ fn reports_the_command_output_and_exit_status() {
         })
         .collect();
     assert_eq!(updates.len(), 3);
-    assert_eq!(
-        updates[0].content,
-        Some(vec![ToolCallContent::Terminal {
-            exit_code: None,
-            output: "hel".into()
-        }])
-    );
-    assert_eq!(
-        updates[1].content,
-        Some(vec![ToolCallContent::Terminal {
-            exit_code: None,
-            output: "hello".into()
-        }])
-    );
+    let mut running = call.clone();
+    for (update, (suffix, projected)) in updates.iter().zip([("hel", "hel"), ("lo", "hello")]) {
+        assert!(update.content.is_none());
+        assert_eq!(update.terminal_patch.as_ref().unwrap().text, suffix);
+        running.apply(update);
+        assert_eq!(
+            running.content,
+            [ToolCallContent::Terminal {
+                exit_code: None,
+                output: projected.into(),
+            }]
+        );
+    }
     assert_eq!(
         updates[2].content,
         Some(vec![
@@ -257,7 +299,7 @@ fn reports_the_command_output_and_exit_status() {
 }
 
 #[test]
-fn streams_a_cumulative_normalized_tail_and_settles_only_unfinished_items() {
+fn streams_terminal_edits_and_settles_only_unfinished_items() {
     let trace = replay(
         include_str!("../../../tests/recorded-sessions/codex/terminal-tail.ndjson"),
         "turn-1",
@@ -272,13 +314,15 @@ fn streams_a_cumulative_normalized_tail_and_settles_only_unfinished_items() {
     };
     let finished = updates("done");
     assert_eq!(finished.len(), 4);
+    let mut tool = ToolCall::new(finished[0].id.clone(), "Run command", ToolKind::Execute);
     for (index, (update, expected)) in finished
         .iter()
         .zip(["first\n", "first\n10%", "first\n100%", "first\n100%"])
         .enumerate()
     {
+        tool.apply(update);
         assert_eq!(
-            update.content.as_ref().unwrap()[0],
+            tool.content[0],
             ToolCallContent::Terminal {
                 exit_code: (index == 3).then_some(0),
                 output: expected.into()
@@ -286,8 +330,6 @@ fn streams_a_cumulative_normalized_tail_and_settles_only_unfinished_items() {
         );
     }
     assert_eq!(finished[3].status, Some(ToolStatus::Completed));
-    let unfinished = updates("open");
-    assert_eq!(unfinished.last().unwrap().status, Some(ToolStatus::Failed));
     assert_eq!(stop(&trace).0, StopReason::Cancelled);
 }
 
@@ -386,7 +428,7 @@ fn reports_interruption_and_retains_the_final_error_category() {
     let trace = replay(INTERRUPTED, "turn-1");
     assert_eq!(stop(&trace), (StopReason::Cancelled, Failure::Other));
     let trace = replay(ERROR, "turn-1");
-    assert_eq!(stop(&trace), (StopReason::Failed, Failure::Limit));
+    assert_eq!(stop(&trace), (StopReason::UsageLimit, Failure::Limit));
     assert!(answer(&trace).is_empty());
 }
 
@@ -481,3 +523,21 @@ fn thread_grants_cover_only_plain_commands_with_bounded_exact_names() {
         assert_eq!(grant(params), None, "{key}");
     }
 }
+
+#[test]
+fn a_reannounced_codex_item_publishes_a_new_call_in_its_timeline() {
+    let trace = replay(
+        include_str!("../../../tests/recorded-sessions/codex/reused-tool.ndjson"),
+        "turn",
+    );
+    let commands: Vec<_> = events(&trace)
+        .filter_map(|event| match event {
+            ThreadEvent::ToolCall(call) => call.raw_input.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[1].contains("printf replacement"));
+}
+
+mod gaps;

@@ -2,12 +2,18 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "codex/approval_input.rs"]
+mod approval_input;
+#[path = "codex/choice.rs"]
+mod choice;
 #[path = "codex/discovery.rs"]
 mod discovery;
 #[path = "codex/edge_cases.rs"]
 mod edge_cases;
 #[path = "codex/lifecycle.rs"]
 mod lifecycle;
+#[path = "codex/mcp_approvals.rs"]
+mod mcp_approvals;
 #[path = "codex/native.rs"]
 mod native;
 #[path = "codex/questions.rs"]
@@ -27,6 +33,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PROMPT: &str = "Read the greeting.\nKeep it brief.";
+#[path = "backpressure_support/mod.rs"]
+mod backpressure_support;
+
+#[path = "codex/backpressure.rs"]
+mod backpressure;
 const PATIENCE: Duration = Duration::from_secs(8);
 const SESSION: &str = "codex-thread";
 
@@ -36,6 +47,7 @@ struct Replay {
     thread: ThreadId,
     seq: Seq,
     directory: TempDir,
+    catalogues: Vec<avcode_events::HarnessCatalogue>,
 }
 
 impl Replay {
@@ -74,6 +86,7 @@ impl Replay {
             thread,
             seq: Seq::FIRST,
             directory,
+            catalogues: Vec::new(),
         }
     }
 
@@ -89,13 +102,27 @@ impl Replay {
     }
 
     async fn event(&mut self) -> ThreadEvent {
-        let EngineEvent::Thread { thread, entry } = next(&mut self.events).await else {
-            panic!("expected a Codex thread event");
-        };
-        assert_eq!(thread, self.thread);
-        assert_eq!(entry.seq, self.seq);
-        self.seq = self.seq.next();
-        entry.event
+        loop {
+            let (thread, entry) = loop {
+                match next(&mut self.events).await {
+                    EngineEvent::Thread { thread, entry } => break (thread, entry),
+                    EngineEvent::HarnessCatalogueChanged { catalogue } => {
+                        self.catalogues.push(catalogue);
+                    }
+                    EngineEvent::CommandCompleted { .. } => {}
+                    other => panic!("expected a Codex thread event, got {other:?}"),
+                }
+            };
+            assert_eq!(thread, self.thread);
+            assert_eq!(entry.seq, self.seq);
+            self.seq = self.seq.next();
+            if !matches!(
+                entry.event,
+                ThreadEvent::TurnContext { .. } | ThreadEvent::MessageItem { .. }
+            ) {
+                return entry.event;
+            }
+        }
     }
 
     async fn until_end(&mut self) -> Vec<ThreadEvent> {
@@ -130,6 +157,7 @@ async fn start_thread(
     mode: PermissionMode,
 ) -> ThreadId {
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(1),
         driver: DriverSpec::Codex,
@@ -177,6 +205,16 @@ fn handshake() -> Vec<Value> {
 }
 
 fn open(sandbox: &str, approvals: &str, reviewer: &str, resume: Option<&str>) -> Vec<Value> {
+    open_at(2, sandbox, approvals, reviewer, resume)
+}
+
+fn open_at(
+    id: u64,
+    sandbox: &str,
+    approvals: &str,
+    reviewer: &str,
+    resume: Option<&str>,
+) -> Vec<Value> {
     let mut config = json!({"features.goals":false});
     let report = match sandbox {
         "workspace-write" => {
@@ -207,13 +245,13 @@ fn open(sandbox: &str, approvals: &str, reviewer: &str, resume: Option<&str>) ->
             if sandbox == "workspace-write" && approvals == "untrusted" && reviewer == "user" {
                 emit("resume.ndjson")
             } else {
-                open_reply(2, old, approvals, reviewer, &report)
+                open_reply(id, old, approvals, reviewer, &report)
             };
-        vec![expect("thread/resume", 2, params), reply]
+        vec![expect("thread/resume", id, params), reply]
     } else {
         vec![
-            expect("thread/start", 2, params),
-            open_reply(2, SESSION, approvals, reviewer, &report),
+            expect("thread/start", id, params),
+            open_reply(id, SESSION, approvals, reviewer, &report),
         ]
     }
 }
@@ -392,7 +430,7 @@ async fn forwards_a_file_permission_and_rejected_answer() {
         json!(7),
         PermissionOptionKind::RejectOnce,
         "decline",
-        ToolStatus::Failed,
+        ToolStatus::Declined,
     )
     .await;
 }
@@ -423,12 +461,7 @@ async fn permission(
         } = replay.event().await
         {
             if file == "permission-allow.ndjson" {
-                assert_eq!(
-                    target,
-                    Some(avcode_events::PermissionTarget::CommandLine {
-                        command: "printf hello".into()
-                    })
-                );
+                assert_command_target(target);
             }
             let choice = options
                 .into_iter()
@@ -438,12 +471,15 @@ async fn permission(
         }
     };
     let outcome = PermissionOutcome::Selected { option: choice };
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: None,
-        thread: replay.thread.clone(),
-        id: id.clone(),
-        outcome: outcome.clone(),
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: outcome.clone(),
+        });
     assert_eq!(
         replay.event().await,
         ThreadEvent::PermissionResolved {
@@ -465,6 +501,15 @@ async fn permission(
         StopReason::Completed
     };
     assert_eq!(end(&remaining, reason), None);
+}
+
+fn assert_command_target(target: Option<avcode_events::PermissionTarget>) {
+    use avcode_events::{PermissionDescription, PermissionTarget};
+    assert!(matches!(target, Some(PermissionTarget::Review {
+        description: PermissionDescription::Described { tool },
+        target: Some(target), ..
+    }) if tool == "commandExecution" &&
+        matches!(target.as_ref(), PermissionTarget::CommandLine { command } if command == "printf hello")));
 }
 
 #[tokio::test]

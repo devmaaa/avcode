@@ -122,6 +122,10 @@ impl ThreadTask {
             let _ = journal.ack.send(Err(error(Code::InvalidArgument)));
             return Ok(true);
         };
+        if self.idle_permissions.is_waiting() {
+            let _ = journal.ack.send(Err(error(Code::NoActiveTurn)));
+            return Ok(true);
+        }
         let saved = journal
             .write
             .ledger

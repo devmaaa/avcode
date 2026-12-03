@@ -1,10 +1,14 @@
 //! Pure delegation admission, cohort selection and error messages.
 
 use avcode_events::{
-    Delegate, DelegationError, DelegationErrorCode as Code, DelegationLimits, DelegationOverview,
-    DelegationRefusal as Refusal, DelegationState, Harness, PermissionMode, TurnId, WakeDeferral,
+    Delegate, DelegationError, DelegationErrorCode as Code, DelegationId, DelegationLimits,
+    DelegationOverview, DelegationRefusal as Refusal, DelegationState, Harness, PermissionMode,
+    TurnId, WakeDeferral,
 };
 use avcode_storage::{DelegationAssignment, DelegationCohort, DelegationLedger, DelegationReceipt};
+
+pub(crate) const MODEL_ID_BYTES: usize = 200;
+pub(crate) const TITLE_CHARS: usize = avcode_events::MAX_THREAD_TITLE_CHARS;
 
 pub(crate) const LIMITS: DelegationLimits = DelegationLimits {
     depth: 1,
@@ -45,13 +49,29 @@ pub(crate) fn error(code: Code) -> DelegationError {
     }
 }
 
+pub(crate) fn title_limit_error() -> DelegationError {
+    DelegationError {
+        message: format!("Use a nonempty title of at most {TITLE_CHARS} characters."),
+        ..error(Code::InvalidArgument)
+    }
+}
+
 pub(crate) fn validate(args: &Delegate) -> Result<(), DelegationError> {
+    if args
+        .title
+        .as_ref()
+        .is_some_and(|title| title.chars().count() > TITLE_CHARS)
+    {
+        return Err(title_limit_error());
+    }
     if args.client_request_id.trim().is_empty()
         || args.client_request_id.len() > 64
         || args.task.trim().is_empty()
         || args.task.len() > 16 * 1024
-        || args.title.as_ref().is_some_and(|title| title.len() > 120)
-        || args.model.as_ref().is_some_and(|model| model.len() > 256)
+        || args
+            .model
+            .as_ref()
+            .is_some_and(|model| model.len() > MODEL_ID_BYTES)
         || args.permission_mode == Some(PermissionMode::Unknown)
         || args.harness == Some(Harness::Unknown)
     {
@@ -220,6 +240,15 @@ pub(crate) fn overview(ledger: &DelegationLedger) -> DelegationOverview {
                 && matches!(assignment.status.state, DelegationState::Settled { .. }),
         );
     }
+    summary.resend_may_repeat = ready_cohort(ledger, true).is_some_and(|cohort| {
+        ledger.wakes.iter().any(|wake| {
+            wake.cohort == cohort
+                && wake.state == avcode_events::WakeState::Unconfirmed
+                && assignments(ledger).any(|assignment| {
+                    !assignment.reported && wake.delegations.contains(&assignment.status.id)
+                })
+        })
+    });
     summary
 }
 
@@ -241,13 +270,48 @@ pub(crate) fn cohort_mut(ledger: &mut DelegationLedger, turn: TurnId) -> &mut De
     &mut ledger.cohorts[index]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResultDelivery {
+    Delivered,
+    Pending,
+    Held,
+}
+
+pub(crate) fn result_delivery(
+    ledger: &DelegationLedger,
+    id: &DelegationId,
+) -> Option<ResultDelivery> {
+    let item = assignments(ledger).find(|item| {
+        &item.status.id == id && matches!(item.status.state, DelegationState::Settled { .. })
+    })?;
+    if item.reported {
+        return Some(ResultDelivery::Delivered);
+    }
+    let in_flight = ledger
+        .wakes
+        .iter()
+        .any(|wake| wake.state.in_flight() && wake.delegations.contains(id));
+    let held = ledger
+        .cohorts
+        .iter()
+        .any(|cohort| cohort.turn == item.request.cohort && requires_manual_delivery(cohort));
+    Some(if held && !in_flight {
+        ResultDelivery::Held
+    } else {
+        ResultDelivery::Pending
+    })
+}
+
+fn requires_manual_delivery(cohort: &DelegationCohort) -> bool {
+    cohort.manual_delivery || cohort.automatic_wakes >= LIMITS.wakes_per_cohort
+}
+
 pub(crate) fn ready_cohort(ledger: &DelegationLedger, manual: bool) -> Option<TurnId> {
     ledger
         .cohorts
         .iter()
         .find(|cohort| {
-            (manual
-                || (!cohort.manual_delivery && cohort.automatic_wakes < LIMITS.wakes_per_cohort))
+            (manual || !requires_manual_delivery(cohort))
                 && !ledger.wakes.iter().any(|wake| wake.state.in_flight())
                 && cohort_ready(ledger, cohort.turn)
         })

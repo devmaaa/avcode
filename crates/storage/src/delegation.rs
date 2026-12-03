@@ -48,7 +48,7 @@ pub struct DelegationCohort {
     pub manual_reason: Option<avcode_events::WakeDeferral>,
 }
 
-const LEDGER_VERSION: u32 = 1;
+const LEDGER_VERSION: u32 = 2;
 
 #[derive(Serialize)]
 struct StoredLedger<'a> {
@@ -70,6 +70,7 @@ fn legacy_ledger_version() -> u32 {
 #[derive(Debug)]
 pub enum SavedDelegationLedger {
     Available(DelegationLedger),
+    Legacy(DelegationLedger),
     NewerVersion(u32),
     Unreadable,
 }
@@ -81,7 +82,12 @@ impl SavedDelegationLedger {
         if version > LEDGER_VERSION {
             return Ok(Self::NewerVersion(version));
         }
-        serde_json::from_value(value).map(Self::Available)
+        let ledger = serde_json::from_value(value)?;
+        Ok(if version < LEDGER_VERSION {
+            Self::Legacy(ledger)
+        } else {
+            Self::Available(ledger)
+        })
     }
 }
 

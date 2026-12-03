@@ -197,6 +197,7 @@ pub(super) fn distinct_code_copy() -> Result<()> {
                     text: format!("```text\n{text}\n```\n"),
                 },
                 ThreadEvent::TurnEnd {
+                    failure: None,
                     stop_origin: None,
                     reason: StopReason::Completed,
                     detail: None,

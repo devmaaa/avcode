@@ -16,9 +16,11 @@ use gpui_kit::{Pixels, Size};
 use super::{Fixture, Result};
 use crate::new_thread::{Edit, StartState};
 
+mod first_draft;
 mod keyboard;
 pub(super) mod timeline;
 
+pub(super) use first_draft::first_draft;
 pub(super) use keyboard::keyboard;
 use keyboard::keys;
 
@@ -101,6 +103,7 @@ impl Scene {
                 fixture,
                 DiscoveryResult::Failed {
                     reason: DiscoveryFailure::WorkerStopped,
+                    harnesses: vec![],
                 },
             ),
             Self::Closed => {
@@ -143,6 +146,9 @@ impl Scene {
         };
         send_discovery(fixture, harnesses)?;
         fixture.frame()?;
+        // Harnesses are chosen on the harness shelf behind the composer.
+        fixture.click("new-thread-harness")?;
+        fixture.click("harness-tab-Claude")?;
         if self != Self::Unavailable {
             fixture.click("Claude Code")?;
             let folder = if self == Self::Installed {
@@ -238,7 +244,13 @@ fn show_waiting_mode(fixture: &mut Fixture) -> Result<()> {
 }
 
 fn send_discovery(fixture: &mut Fixture, harnesses: Vec<HarnessDiscovery>) -> Result<()> {
-    send_result(fixture, DiscoveryResult::Completed { harnesses })
+    send_result(
+        fixture,
+        DiscoveryResult::Completed {
+            harnesses,
+            warning: None,
+        },
+    )
 }
 
 fn send_result(fixture: &mut Fixture, result: DiscoveryResult) -> Result<()> {
@@ -285,6 +297,8 @@ fn unavailable() -> Vec<HarnessDiscovery> {
         HarnessDiscovery {
             harness: Harness::ClaudeCode,
             installations: Vec::new(),
+            without_installation: avcode_events::Readiness::NotInstalled,
+            ..HarnessDiscovery::default()
         },
         found(
             Harness::Codex,
@@ -308,7 +322,9 @@ fn found(harness: Harness, login: LoginState, version: &str) -> HarnessDiscovery
                 version: version.into(),
             },
             login,
+            readiness: prepared_readiness(login),
         }],
+        ..HarnessDiscovery::default()
     }
 }
 
@@ -374,4 +390,79 @@ fn sidebar(fixture: &mut Fixture) -> Result<()> {
         );
         Ok(())
     })?
+}
+
+pub(super) fn prepared_readiness(login: LoginState) -> avcode_events::Readiness {
+    use avcode_events::Readiness;
+    match login {
+        LoginState::SignedIn { .. } => Readiness::Ready,
+        LoginState::NotSignedIn => Readiness::SignedOut,
+        LoginState::CouldNotTell {
+            reason: ProbeFailure::UnsupportedProtocolVersion { .. },
+        } => Readiness::UpdateNeeded {
+            reason: "The ACP protocol version is unsupported.".into(),
+        },
+        LoginState::CouldNotTell { reason } => Readiness::CouldNotCheck {
+            reason: reason.to_string(),
+        },
+        LoginState::Unknown => Readiness::Unknown,
+    }
+}
+
+pub(super) fn first_discovery() -> Result<()> {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let folder = "/Projects/first-run";
+    let text = "Keep my first message.";
+    for explicit in [false, true] {
+        let mut fixture = Scene::Checking.fixture(
+            gpui_kit::size(crate::theme::MIN_WIDTH, crate::theme::MIN_HEIGHT),
+            ThemeMode::Light,
+        )?;
+        fixture.update(|view, window, cx| view.snapshot_open_folder(folder, false, window, cx))?;
+        fixture.window(|window, cx| window.input(text, cx))?;
+        let demo = DriverSpec::Scripted {
+            script: "markdown-tour".into(),
+        };
+        if explicit {
+            fixture.update(|view, _, cx| view.change_draft(Edit::Driver(demo.clone()), cx))?;
+        }
+        send_discovery(
+            &mut fixture,
+            vec![found(
+                Harness::Codex,
+                LoginState::SignedIn {
+                    kind: Default::default(),
+                },
+                "0.171.0",
+            )],
+        )?;
+        let expected = if explicit { demo } else { DriverSpec::Codex };
+        if !fixture.read(|view| {
+            view.new_thread_draft()
+                .and_then(|draft| draft.driver.as_ref())
+                == Some(&expected)
+                && view.snapshot_new_thread_saved() == text
+                && view.snapshot_discovery_draft_folder() == Some(std::path::Path::new(folder))
+        }) || fixture.update(|view, _, cx| view.snapshot_draft_value(cx))? != text
+        {
+            return Err(
+                "first discovery did not preserve the New Thread draft and explicit harness choice"
+                    .into(),
+            );
+        }
+        let request = fixture.read(crate::view::WorkspaceView::snapshot_discovery_last_request);
+        fixture.cx.advance_clock(Duration::from_secs(120));
+        fixture.frame()?;
+        if fixture.read(crate::view::WorkspaceView::snapshot_discovery_last_request) != request {
+            return Err("idle New Thread scheduled a discovery check".into());
+        }
+    }
+    log::info!(
+        "First discovery adopted the ready harness and kept explicit choices and draft text"
+    );
+    log::info!(
+        "Idle New Thread made zero discovery requests over two minutes of the off-screen clock"
+    );
+    Ok(())
 }

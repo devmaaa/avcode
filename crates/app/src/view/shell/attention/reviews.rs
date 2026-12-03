@@ -1,10 +1,16 @@
 //! Loads permission details and orders navigation through waiting threads.
 
-use avcode_events::{Command, ReplayPage, RequestId, ThreadId, ThreadLogPage};
-use gpui_kit::{Context, Window};
+use std::{cell::RefCell, rc::Rc};
+
+use avcode_events::ThreadId;
+use gpui_kit::{App, Bounds, Context, Pixels, Window};
 
 use super::{Page, WorkspaceView};
+use crate::permission::subject::Review;
+use crate::thread::questions::DecisionId;
 use crate::thread_index::activity_key;
+use crate::thread_tab::ThreadTab;
+use crate::view::permissions::{DecisionKey, Key};
 
 impl WorkspaceView {
     pub(in crate::view::shell) fn open_next_attention(
@@ -38,88 +44,111 @@ impl WorkspaceView {
 impl WorkspaceView {
     #[cfg(feature = "snapshots")]
     pub(crate) fn snapshot_attention_reviews_ready(&self) -> bool {
-        self.shell
-            .attention
-            .cards
+        let viewport = self.shell.attention.viewport.borrow();
+        let mut permissions = viewport
             .iter()
-            .all(|entry| entry.resolved || entry.review.details().is_some())
+            .filter_map(|shown| {
+                let DecisionId::Permission(id) = &shown.id else {
+                    return None;
+                };
+                Some(Key::new(&shown.thread, id))
+            })
+            .peekable();
+        if permissions.peek().is_none() {
+            return !viewport.is_empty()
+                || self
+                    .shell
+                    .attention
+                    .cards
+                    .iter()
+                    .all(|entry| entry.resolved);
+        }
+        permissions.all(|key| {
+            self.attention_tab(&key)
+                .is_some_and(|tab| tab.permission_read_finished(&key.permission))
+        })
     }
 
-    pub(in crate::view) fn load_attention_reviews(&mut self) {
-        if self.shell.page != Page::Attention || self.conversation.disconnected {
+    pub(in crate::view) fn attention_follows(&self, thread: &ThreadId) -> bool {
+        self.shell.page == Page::Attention && self.shell.attention.follows(thread)
+    }
+
+    pub(super) fn attention_tab(&self, key: &Key) -> Option<&ThreadTab> {
+        self.tab_index(&key.thread).map(|index| &self.tabs[index])
+    }
+
+    pub(super) fn attention_review(&self, key: &Key) -> Option<Rc<Review>> {
+        self.attention_tab(key)?.permission_review(&key.permission)
+    }
+
+    pub(in crate::view) fn load_attention_reviews(&mut self, cx: &App) {
+        if self.shell.page != Page::Attention
+            || self.conversation.disconnected
+            || self.decision_read_in_flight()
+        {
             return;
         }
-        self.load_question_previews();
-        let next = self
-            .shell
-            .attention
-            .cards
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                (!entry.resolved
-                    && !entry.review.unavailable()
-                    && entry.review.details().is_none()
-                    && entry.review.pending.is_none())
-                .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        for index in next {
-            let request = self.request_id();
-            let entry = &mut self.shell.attention.cards[index];
-            entry.review.pending = Some(request);
-            let command = Command::ReplayThread {
-                thread: entry.key.thread.clone(),
-                after: None,
-                page: Some(ReplayPage {
-                    before: entry.review.before,
-                    limit: 256,
-                }),
-                request: Some(request),
-            };
-            if !self.send_command(command) {
+        let visible = self.shell.attention.viewport.borrow().clone();
+        for shown in visible {
+            match shown.id {
+                DecisionId::Permission(id) => {
+                    if let Some(index) = self.attention_review_tab(&shown.thread, cx) {
+                        self.load_permission_review(index, &id);
+                    }
+                }
+                DecisionId::Question(id) => self.load_question(&shown.thread, &id),
+            }
+            if self.decision_read_in_flight() {
                 break;
             }
         }
     }
 
-    pub(in crate::view) fn attention_review_index(
-        &self,
-        thread: Option<&ThreadId>,
-        request: Option<RequestId>,
-    ) -> Option<usize> {
-        let request = request?;
-        self.shell.attention.cards.iter().position(|entry| {
-            entry.review.pending == Some(request)
-                && thread.is_none_or(|thread| thread == &entry.key.thread)
-        })
+    fn attention_review_tab(&mut self, thread: &ThreadId, cx: &App) -> Option<usize> {
+        if let Some(index) = self.tab_index(thread) {
+            return Some(index);
+        }
+        if !self.thread_cache_has_room() {
+            return None;
+        }
+        let index = self.load_saved_tab(thread)?;
+        self.trim_loaded_threads(thread, cx);
+        Some(index)
     }
 
-    pub(in crate::view) fn receive_attention_review(&mut self, index: usize, page: ThreadLogPage) {
-        let entry = &mut self.shell.attention.cards[index];
-        if entry.resolved {
+    pub(super) fn attention_review_loading(&self, key: &Key) -> bool {
+        self.attention_tab(key).map_or_else(
+            || !self.conversation.disconnected && self.thread_cache_has_room(),
+            |tab| tab.decisions.loading(&key.permission),
+        )
+    }
+}
+
+pub(super) fn observe_viewport(
+    visible: Rc<RefCell<Vec<DecisionKey>>>,
+    cards: Vec<Option<DecisionKey>>,
+    cx: &Context<WorkspaceView>,
+) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    let view = cx.weak_entity();
+    move |children, window, _| {
+        let clip = window.content_mask().bounds;
+        // The header is the first child. Every card, including one briefly
+        // reserving its old space after resolution, occupies its own slot.
+        let next: Vec<_> = cards
+            .iter()
+            .zip(children.iter().skip(1))
+            .filter_map(|(key, bounds)| bounds.intersects(&clip).then(|| key.clone()).flatten())
+            .collect();
+        if next == *visible.borrow() {
             return;
         }
-        entry.review.receive(page, &entry.request);
-        if entry.review.details().is_some() || entry.review.unavailable() {
-            self.shell.attention.reflow_at(index);
-        }
-        self.load_attention_reviews();
-    }
-
-    pub(in crate::view) fn reject_attention_review(
-        &mut self,
-        thread: Option<&ThreadId>,
-        request: RequestId,
-    ) -> bool {
-        let Some(index) = self.attention_review_index(thread, Some(request)) else {
-            return false;
-        };
-        let entry = &mut self.shell.attention.cards[index];
-        if !entry.resolved {
-            entry.review.failed();
-            self.shell.attention.reflow_at(index);
-        }
-        true
+        visible.replace(next);
+        let view = view.clone();
+        window.on_next_frame(move |_, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.load_attention_reviews(cx);
+                cx.notify();
+            });
+        });
     }
 }

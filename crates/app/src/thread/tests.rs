@@ -38,6 +38,7 @@ fn replay_rebuilds_pending_and_resolved_permissions_in_place() {
             by: PermissionResolver::Person,
         },
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,
@@ -113,6 +114,7 @@ fn applies_thoughts_plan_usage_subagents_and_unknown_events() {
         },
         ThreadEvent::Usage(usage.clone()),
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Failed,
             detail: Some("Fixture missing".into()),
@@ -198,10 +200,41 @@ fn a_turn_end_stops_the_turn() {
     let thread = thread_from(vec![
         ThreadEvent::UserMessage { text: "hi".into() },
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Cancelled,
             detail: None,
         },
     ]);
     assert!(!thread.turn_running());
+}
+
+#[test]
+fn a_turn_that_ends_without_a_reply_keeps_its_end() {
+    let end = ThreadEvent::TurnEnd {
+        failure: None,
+        stop_origin: None,
+        reason: StopReason::Completed,
+        detail: None,
+    };
+    let ask = ThreadEvent::UserMessage { text: "?".into() };
+    // Nothing after the person's message: the end stays, so an ended turn
+    // never reads as one that is still waiting.
+    let silent = thread_from(vec![ask.clone(), end.clone()]);
+    assert!(matches!(
+        silent.items(),
+        [Item::User { .. }, Item::TurnEnd { .. }]
+    ));
+    // A reply says the turn ended; a quiet completed end adds nothing.
+    let answered = thread_from(vec![
+        ask,
+        ThreadEvent::MessageChunk {
+            text: "Done.".into(),
+        },
+        end,
+    ]);
+    assert!(matches!(
+        answered.items(),
+        [Item::User { .. }, Item::Message { .. }]
+    ));
 }

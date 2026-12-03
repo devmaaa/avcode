@@ -1,12 +1,17 @@
 //! Codex app-server driver. Each thread owns a process and a saved Codex id.
 
 mod approval;
+mod async_questions;
+mod catalogue;
+mod choice;
 mod connection;
+pub mod diagnostic;
 mod error;
 mod exchange;
 mod late;
 mod protocol;
 mod question;
+mod receipt_history;
 mod settings;
 mod startup;
 mod translate;
@@ -17,7 +22,7 @@ use std::time::Duration;
 
 use avcode_events::{PermissionMode, StopReason, ThreadEvent};
 
-use crate::driver::{BoxFuture, DriverError, DriverSession, Prompt, Turn};
+use crate::driver::{BoxFuture, DriverError, DriverSession, IdleOutput, Prompt, Turn};
 use crate::harness_process::{LaunchGuard, ProcessGroups};
 
 use self::connection::{Connection, Frames};
@@ -30,6 +35,7 @@ pub struct CodexConfig {
     executable: PathBuf,
     environment: Option<Vec<(OsString, OsString)>>,
     launch: Option<LaunchGuard>,
+    version: Option<String>,
 }
 
 impl std::fmt::Debug for CodexConfig {
@@ -47,7 +53,21 @@ impl CodexConfig {
             executable: executable.into(),
             environment: None,
             launch: None,
+            version: None,
         }
+    }
+
+    /// Declares the release of this explicitly selected executable. The
+    /// engine then keeps the harness catalogue it reports under that release
+    /// and asks for one when it holds none. Discovery supplies the release
+    /// of a discovered executable.
+    pub fn harness_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    pub(crate) fn declared_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     #[cfg(test)]
@@ -70,6 +90,8 @@ pub(crate) struct CodexSession {
     tool_server: Option<crate::tool_server::Registration>,
     harness_session_id: Option<String>,
     interrupt_grace: Duration,
+    reporter: Option<crate::catalogue::Reporter>,
+    closed_async: Option<Vec<ThreadEvent>>,
 }
 
 impl CodexSession {
@@ -94,7 +116,63 @@ impl CodexSession {
             tool_server: None,
             harness_session_id,
             interrupt_grace: (cancel_grace / 2).min(Duration::from_secs(2)),
+            reporter: None,
+            closed_async: None,
         })
+    }
+
+    /// Lists the models through `model/list` when the engine wants the
+    /// catalogue, and reports them.
+    pub(crate) fn with_catalogue(mut self, reporter: crate::catalogue::Reporter) -> Self {
+        self.reporter = Some(reporter);
+        self
+    }
+
+    async fn list_models(&self, connection: &mut Connection, frames: &mut Frames, turn: &Turn) {
+        let Some(reporter) = self.reporter.as_ref() else {
+            return;
+        };
+        connection.choices.catalogue(reporter.known().cloned());
+        if !reporter.wanted() {
+            return;
+        }
+        let mut pages = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = None;
+        let mut complete = false;
+        while pages.len() < catalogue::MAX_PAGES {
+            let params = protocol::list_models(cursor.as_deref());
+            let request = exchange::request(connection, frames, turn, "model/list", params);
+            let Ok(page) = request.await else {
+                log::debug!("Codex model catalogue ended before the next page");
+                break;
+            };
+            if !page["data"].is_array()
+                || !(page["nextCursor"].is_null() || page["nextCursor"].is_string())
+            {
+                log::debug!("Codex returned an invalid model catalogue page");
+                break;
+            }
+            cursor = catalogue::next_cursor(&page).map(str::to_owned);
+            complete = cursor.is_none();
+            pages.push(page);
+            if cursor
+                .as_ref()
+                .is_none_or(|cursor| !seen.insert(cursor.clone()))
+            {
+                break;
+            }
+        }
+        if let Some(catalogue) = catalogue::from_pages(&pages).map(crate::catalogue::bound) {
+            if complete
+                || reporter
+                    .known()
+                    .is_none_or(|known| known.models.len() <= catalogue.models.len())
+            {
+                connection.choices.catalogue(Some(catalogue.clone()));
+            }
+            reporter.report_scan(catalogue, complete);
+        }
     }
 
     pub(crate) fn with_tool_server(
@@ -125,11 +203,14 @@ impl CodexSession {
         .await?;
         protocol::require_turn_identity(&initialized)?;
         connection.send(protocol::initialized()).await?;
+        self.list_models(&mut connection, &mut frames, turn).await;
         let (id, reset) = self
             .open_compatible(&mut connection, &mut frames, settings, turn)
             .await?;
         if reset {
             turn.emit(ThreadEvent::HarnessSessionReset);
+        } else if self.harness_session_id.as_deref() == Some(&id) {
+            receipt_history::reconcile(&mut connection, &mut frames, turn, &id).await;
         }
         turn.report_harness_session_id(id.clone())
             .await
@@ -148,6 +229,7 @@ impl CodexSession {
         let result = self.open_thread(connection, frames, settings, turn).await;
         if self.tool_server.is_some() && matches!(result, Err(Error::ToolServerUnsupported)) {
             self.tool_server = None;
+            turn.emit(ThreadEvent::ToolServerUnavailable);
             return self.open_thread(connection, frames, settings, turn).await;
         }
         result
@@ -165,6 +247,7 @@ impl CodexSession {
             match exchange::request(connection, frames, turn, "thread/resume", params).await {
                 Ok(result) => {
                     let id = settings.thread_id(&result, "thread/resume", &self.cwd)?;
+                    report_open(connection, &result, turn);
                     return if id == saved {
                         Ok((id, false))
                     } else {
@@ -178,6 +261,8 @@ impl CodexSession {
         let params = self.thread_params(settings, None);
         let result = exchange::request(connection, frames, turn, "thread/start", params).await?;
         let id = settings.thread_id(&result, "thread/start", &self.cwd)?;
+        connection.choices.fresh(&result);
+        report_open(connection, &result, turn);
         Ok((id, self.harness_session_id.is_some()))
     }
 
@@ -194,7 +279,18 @@ impl CodexSession {
 
     async fn run(&mut self, prompt: Prompt, turn: Turn) -> Result<StopReason, Error> {
         if turn.is_cancelled() {
+            turn.prompt_not_written();
             return Ok(StopReason::Cancelled);
+        }
+        if matches!(
+            prompt.origin,
+            Some(avcode_events::EngineMessageSource::AsyncQuestionAnswer)
+        ) {
+            let Some((connection, mode)) = self.cached_connection(&turn) else {
+                turn.prompt_not_written();
+                return Err(Error::ReaderStopped);
+            };
+            return self.exchange(connection, None, mode, &prompt, &turn).await;
         }
         // Taking the connection also makes an externally dropped turn future
         // stop the process group instead of reusing an unconfirmed turn.
@@ -218,7 +314,7 @@ impl CodexSession {
         {
             return Some((connection, mode));
         }
-        connection.drain_late(turn);
+        connection.close_reports(turn);
         for event in connection
             .retired
             .gaps(avcode_events::NativeTimelineGapReason::DriverDisconnected)
@@ -272,26 +368,45 @@ impl CodexSession {
         connection.drain_late(turn);
         let frames = match starting_frames {
             Some(frames) => frames,
-            None => connection
-                .attach()
-                .await
-                .map_err(|error| Error::Unsent(Box::new(error)))?,
+            None => match connection.attach().await {
+                Ok(frames) => frames,
+                Err(error) => {
+                    turn.prompt_not_written();
+                    connection.close_reports(turn);
+                    return Err(Error::Unsent(Box::new(error)));
+                }
+            },
         };
         if turn.is_cancelled() {
+            turn.prompt_not_written();
             if turn.permission_mode() >= previous_mode {
                 self.connection = Some((connection, previous_mode));
+            } else {
+                connection.close_reports(turn);
             }
             return Ok(StopReason::Cancelled);
         }
         let mode = turn.permission_mode();
         let root = uuid::Uuid::new_v4().to_string();
-        let params = protocol::start_turn(
+        let mut params = protocol::start_turn(
             thread,
             &root,
             &prompt.framed_text(),
             &self.cwd,
             Settings::for_mode(mode),
         );
+        match &prompt.origin {
+            Some(avcode_events::EngineMessageSource::DelegationResults { wake, .. }) => {
+                protocol::set_client_input(&mut params, &wake.0);
+            }
+            Some(avcode_events::EngineMessageSource::AsyncQuestionAnswer) => {
+                protocol::set_client_input(&mut params, &root);
+            }
+            _ => {}
+        }
+        if let Some(refusal) = connection.choices.prepare(&mut params, turn.model_choice()) {
+            turn.emit(refusal);
+        }
         let outcome = exchange::run(
             &mut connection,
             turn,
@@ -309,9 +424,20 @@ impl CodexSession {
         if outcome.keep_connection {
             self.connection = Some((connection, mode));
         } else {
+            connection.close_reports(turn);
             connection.stop().await;
         }
         outcome.result
+    }
+}
+
+/// Records the model and effort Codex reports for an opened thread.
+fn report_open(connection: &mut Connection, result: &serde_json::Value, turn: &Turn) {
+    for event in connection
+        .reported
+        .observe(&result["model"], &result["reasoningEffort"])
+    {
+        turn.emit(event);
     }
 }
 
@@ -340,18 +466,41 @@ impl DriverSession for CodexSession {
             .is_some_and(LaunchGuard::update_needed)
     }
 
-    fn next_native_events(&mut self) -> BoxFuture<'_, Vec<ThreadEvent>> {
+    fn next_idle(&mut self) -> BoxFuture<'_, IdleOutput> {
         Box::pin(async move {
+            if let Some(closed) = self.closed_async.take() {
+                return IdleOutput::SessionClosed(closed);
+            }
             let Some((connection, _)) = self.connection.as_mut() else {
                 return std::future::pending().await;
             };
-            let frame = connection.late.next().await;
-            let closed = matches!(frame, crate::late_frames::Frame::Disconnected);
-            let events = connection.retired.apply(frame);
-            if closed {
-                self.connection = None;
+            tokio::select! {
+                biased;
+                frame = connection.late.next() => {
+                    let closed = matches!(frame, crate::late_frames::Frame::Disconnected)
+                        || late::thread_closed(&frame, self.harness_session_id.as_deref());
+                    if let Some(offer) = connection.late_async_offer(&frame) {
+                        return offer.into_idle();
+                    }
+                    let mut events = connection.retired.apply(frame);
+                    if closed {
+                        events.extend(connection.async_questions.close());
+                        self.connection = None;
+                        IdleOutput::SessionClosed(events)
+                    } else {
+                        IdleOutput::Events(events)
+                    }
+                }
+                reply = connection.async_questions.next() => {
+                    if reply.dismissed {
+                        IdleOutput::Events(vec![ThreadEvent::EngineNotice {
+                            text: "The dismissal was saved. Codex had no running turn to receive it.".into(),
+                        }])
+                    } else {
+                        IdleOutput::AsyncAnswer(reply.prompt())
+                    }
+                }
             }
-            events
         })
     }
 
@@ -372,8 +521,11 @@ impl DriverSession for CodexSession {
                 .connection
                 .as_ref()
                 .is_some_and(|(_, applied)| mode < *applied)
-                && let Some((connection, _)) = self.connection.take()
+                && let Some((mut connection, _)) = self.connection.take()
             {
+                let mut events = connection.async_questions.close();
+                events.extend(connection.retired.settle_background());
+                self.closed_async = Some(events);
                 connection.stop().await;
             }
             Ok(None)
@@ -386,9 +538,12 @@ impl DriverSession for CodexSession {
         turn: Turn,
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
         Box::pin(async move {
-            self.run(prompt, turn)
-                .await
-                .map_err(Error::into_driver_error)
+            match self.run(prompt, turn).await {
+                Err(Error::Rpc { failure, .. }) if failure.stop_reason() != StopReason::Failed => {
+                    Ok(failure.stop_reason())
+                }
+                result => result.map_err(Error::into_driver_error),
+            }
         })
     }
 }

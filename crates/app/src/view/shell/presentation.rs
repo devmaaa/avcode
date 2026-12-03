@@ -2,40 +2,41 @@
 
 use gpui_kit::*;
 
-use super::{Change, WorkspaceView};
+use super::WorkspaceView;
 use crate::preferences::{self, Appearance};
 use crate::theme;
 
 impl WorkspaceView {
+    /// Starts the window's clocks ([`super::clock`]) on `now_ms`.
     pub(in crate::view) fn start_sidebar_clock(
         &mut self,
         now_ms: impl Fn() -> u64 + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.update_sidebar_time(now_ms(), cx);
-        self.shell.clock = Some(cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(60))
-                    .await;
-                if view
-                    .update(cx, |view, cx| {
-                        view.update_sidebar_time(now_ms(), cx);
-                        view.check_working_folders(true, cx);
-                    })
-                    .is_err()
-                {
+        self.start_clocks(now_ms, cx);
+    }
+
+    /// A failed preferences save is told once, in the shell's notice,
+    /// until a save succeeds again; a write that clears a pending critical
+    /// field repaints the window, so a "Not saved" line follows the file
+    /// even while the app is idle. The wait holds no thread and no timer.
+    pub(in crate::view) fn watch_preference_failures(&mut self, cx: &mut Context<Self>) {
+        let Some(mut events) = self.shell.preferences.events() else {
+            return;
+        };
+        self.shell.preference_failures = Some(cx.spawn(async move |view, cx| {
+            while let Some(event) = (&mut events).await {
+                let told = view.update(cx, |view, cx| {
+                    if let crate::data::PreferenceEvent::Failure(error) = event {
+                        view.shell.notice = Some(preference_failure(&error).into());
+                    }
+                    cx.notify();
+                });
+                if told.is_err() {
                     break;
                 }
             }
         }));
-    }
-
-    pub(in crate::view) fn update_sidebar_time(&mut self, now: u64, cx: &mut Context<Self>) {
-        self.shell.apply(Change::Clock(now));
-        if self.shell.preferences.value.sidebar_visible && !self.shell.summaries.is_empty() {
-            cx.notify();
-        }
     }
 
     pub(crate) fn observe_appearance(view: &Entity<Self>, window: &mut Window) {
@@ -67,4 +68,10 @@ impl WorkspaceView {
         }
         cx.notify();
     }
+}
+
+fn preference_failure(error: &str) -> String {
+    format!(
+        "Couldn’t save your window settings ({error}). They apply until avcode quits; check that the data folder is writable."
+    )
 }

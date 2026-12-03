@@ -50,11 +50,18 @@ pub(super) fn parse(request: &Value, subagent: Option<String>) -> Result<Offer, 
                 "questions",
                 "answers",
                 "annotations",
+                "metadata",
                 "title",
                 "isSecret",
                 "secret",
             ],
         )
+        || input.get("metadata").is_some_and(|metadata| {
+            !known_fields(metadata, &["source"])
+                || metadata
+                    .get("source")
+                    .is_some_and(|source| source.as_str().is_none_or(|source| source.len() > 256))
+        })
     {
         return Err(QuestionProblem::Shape);
     }

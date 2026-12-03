@@ -9,6 +9,13 @@ use crate::ToolCallId;
 #[serde(transparent)]
 pub struct QuestionId(pub String);
 
+impl QuestionId {
+    /// A question that stays open on its owning harness connection between turns.
+    pub fn is_asynchronous(&self) -> bool {
+        self.0.starts_with("async-q")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QuestionRequest {

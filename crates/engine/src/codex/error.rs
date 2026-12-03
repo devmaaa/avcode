@@ -13,7 +13,6 @@ pub(super) enum Error {
     Process(Arc<ProcessError>),
     ReaderStopped,
     Timeout(&'static str),
-    TurnBudget,
     Protocol(&'static str),
     UnsupportedVersion,
     ToolServerUnsupported,
@@ -21,6 +20,7 @@ pub(super) enum Error {
     ModeRefused(&'static str),
     RecoverMode(PermissionMode),
     AlreadyRunning,
+    ChoiceRejected,
     ActiveWriter,
     ArchivedSession,
     Rpc {
@@ -40,6 +40,7 @@ pub(super) enum Failure {
     SignedOut,
     Limit,
     Context,
+    SessionBudget,
     Refusal,
     Sandbox,
     ProviderUnavailable,
@@ -72,6 +73,9 @@ impl Error {
         {
             return Self::ModeRefused(method);
         }
+        if method == "turn/start" && rejected_choice(error, message) {
+            return Self::ChoiceRejected;
+        }
         let missing_thread = method == "thread/resume"
             && error["code"].as_i64() == Some(-32600)
             && (message.starts_with("no rollout found for thread id ")
@@ -95,18 +99,28 @@ impl Error {
     }
 
     pub(super) fn into_driver_error(self) -> DriverError {
+        let failure = match &self {
+            Self::Rpc {
+                failure: Failure::SignedOut,
+                ..
+            }
+            | Self::TurnFailed(Failure::SignedOut) => Some(avcode_events::TurnFailure::SignIn),
+            Self::Process(error) => process_failure(error),
+            _ => None,
+        };
         let message = match self {
             Self::Saving(error) => return error,
             Self::Unsent(error) => return error.into_driver_error(),
             Self::Process(error) => process_message(&error).into(),
             Self::ReaderStopped => "The Codex output reader stopped.".into(),
             Self::Timeout(method) => format!("Codex did not respond to {method} in time."),
-            Self::TurnBudget => "Codex exceeded the 32 MiB output limit for one turn.".into(),
             Self::Protocol(method) => format!("Codex returned an invalid response to {method}."),
-            Self::UnsupportedVersion => {
-                "avcode needs Codex 0.171.0 or later to verify turn ownership. Update the Codex CLI and resend your message.".into()
-            }
+            Self::UnsupportedVersion => format!(
+                "To verify turn ownership, avcode needs released Codex v{0} or a build of a later version. Update the Codex CLI and resend your message.",
+                crate::harness_version::MIN_CODEX_VERSION
+            ),
             Self::ToolServerUnsupported => "Codex rejected the local tool server registration.".into(),
+            Self::ChoiceRejected => "Codex rejected the chosen model or reasoning level.".into(),
             Self::AlreadyRunning => {
                 "Codex was already running a turn. avcode stopped the process. Check for changes before resending your message.".into()
             }
@@ -133,8 +147,18 @@ impl Error {
             }
             Self::Rpc { failure, .. } | Self::TurnFailed(failure) => failure.message().into(),
         };
-        DriverError::new(message)
+        DriverError::classified(message, failure)
     }
+}
+
+fn rejected_choice(error: &Value, message: &str) -> bool {
+    matches!(error["code"].as_i64(), Some(-32600 | -32602))
+        && error["data"]["codexErrorInfo"].is_null()
+        && error["codexErrorInfo"].is_null()
+        && matches!(
+            message.trim().to_ascii_lowercase().as_str(),
+            "unknown model" | "invalid reasoning effort" | "invalid reasoning level"
+        )
 }
 
 fn mode_constraint(message: &str) -> bool {
@@ -167,7 +191,8 @@ impl Failure {
             .or_else(|| value.pointer("/data/codexErrorInfo"));
         match info.and_then(Value::as_str) {
             Some("unauthorized") => Self::SignedOut,
-            Some("contextWindowExceeded" | "sessionBudgetExceeded") => Self::Context,
+            Some("contextWindowExceeded") => Self::Context,
+            Some("sessionBudgetExceeded") => Self::SessionBudget,
             Some(
                 "usageLimitExceeded"
                 | "rateLimitExceeded"
@@ -245,7 +270,8 @@ impl Failure {
 
     pub(super) fn stop_reason(self) -> StopReason {
         match self {
-            Self::Context => StopReason::MaxTokens,
+            Self::Context => StopReason::ContextWindowExceeded,
+            Self::Limit | Self::SessionBudget => StopReason::UsageLimit,
             Self::Refusal => StopReason::Refusal,
             _ => StopReason::Failed,
         }
@@ -257,7 +283,8 @@ impl Failure {
                 "Codex needs authentication. Sign in with the Codex CLI, then try again."
             }
             Self::Limit => "Codex reached a usage or rate limit. Try again when the limit resets.",
-            Self::Context => "Codex reached its token or context limit.",
+            Self::Context => "The conversation no longer fits the Codex model's context window.",
+            Self::SessionBudget => "Codex reached the session usage limit.",
             Self::Refusal => "Codex declined to continue this turn.",
             Self::Sandbox => "The Codex sandbox prevented this turn from continuing.",
             Self::ProviderUnavailable => "Codex could not reach its provider. Try again shortly.",
@@ -269,6 +296,17 @@ impl Failure {
             }
             Self::Other => "Codex reported a turn error. Try the turn again.",
         }
+    }
+}
+
+fn process_failure(error: &ProcessError) -> Option<avcode_events::TurnFailure> {
+    match error {
+        ProcessError::Exit { stderr, .. }
+            if Failure::text(&stderr.text()) == Failure::SignedOut =>
+        {
+            Some(avcode_events::TurnFailure::SignIn)
+        }
+        _ => error.launch_failure(),
     }
 }
 
@@ -288,12 +326,16 @@ fn process_message(error: &ProcessError) -> &'static str {
             }
             "The Codex process exited. Send another message to resume the thread."
         }
+        ProcessError::SetupBudget => "Codex sent too much output before the turn started.",
         ProcessError::LineLimit => "Codex sent an output line larger than 1 MiB.",
         ProcessError::Spawn(_) | ProcessError::MissingPipes => {
             "Could not start the Codex executable. Check the installation and working folder."
         }
         ProcessError::Read(_) | ProcessError::Wait(_) => {
             "The Codex process could not be read. Send another message to resume the thread."
+        }
+        ProcessError::Write(write) if write.may_have_written => {
+            "Codex may have received part of a message. avcode closed the connection."
         }
         ProcessError::Encode(_) | ProcessError::Write(_) => {
             "avcode could not send a message to Codex."

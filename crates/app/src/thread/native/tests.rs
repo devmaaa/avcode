@@ -296,6 +296,7 @@ fn late_activity_is_anchored_to_the_original_turn_and_retains_its_gap() {
             text: "First turn".into(),
         },
         ThreadEvent::TurnEnd {
+            failure: None,
             reason: StopReason::Completed,
             detail: None,
             stop_origin: None,
@@ -333,5 +334,34 @@ fn late_activity_is_anchored_to_the_original_turn_and_retains_its_gap() {
             .items()
             .iter()
             .any(|item| matches!(item, Item::Message { text } if text == "late reply"))
+    );
+}
+
+#[test]
+fn a_correction_in_a_native_timeline_replaces_the_streamed_answer() {
+    let events = [
+        native(
+            "child",
+            NativeSubagentItem::MessageItem {
+                id: "answer".into(),
+            },
+        ),
+        child("child", "Result: 4 files"),
+        native(
+            "child",
+            NativeSubagentItem::MessageCorrected {
+                id: "answer".into(),
+                text: "Result: 3 files".into(),
+                continued: false,
+            },
+        ),
+    ];
+    let thread = reduce(events);
+    let agent = thread.native.get("child").expect("native subagent");
+    assert_eq!(
+        agent.timeline.items(),
+        [Item::Message {
+            text: "Result: 3 files".into()
+        }]
     );
 }

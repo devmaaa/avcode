@@ -1,12 +1,11 @@
 //! Bounded descriptions of what a Codex request asks the person to authorize.
 
-use avcode_events::ToolCallContent;
-use serde_json::{Value, json};
+use avcode_events::{ToolCallContent, UsageLimits, UsageWindow};
+use serde_json::Value;
 
 use super::{field, identity};
 
 const DISPLAY_CHARS: usize = 512;
-const UNSUPPORTED_INPUT: &str = "avcode cannot answer this request yet.";
 
 pub(super) fn bounded(text: &str) -> String {
     let mut chars = text
@@ -19,6 +18,21 @@ pub(super) fn bounded(text: &str) -> String {
     text
 }
 
+pub(super) fn managed_network_host(params: &Value) -> Option<&str> {
+    let scope = &params["networkApprovalContext"];
+    let host = identity(scope, "host")?;
+    if !params["command"].is_null()
+        || !matches!(
+            field(scope, "protocol"),
+            "http" | "https" | "socks5Tcp" | "socks5Udp"
+        )
+        || !scope.as_object().is_some_and(|fields| fields.len() == 2)
+    {
+        return None;
+    }
+    crate::permission_target::host(host).map(|_| host)
+}
+
 pub(super) fn command_has_scope(params: &Value) -> bool {
     [
         "approvalId",
@@ -28,6 +42,34 @@ pub(super) fn command_has_scope(params: &Value) -> bool {
     ]
     .iter()
     .any(|key| !params[*key].is_null())
+}
+
+/// Preserve the exact executable input and scope alongside the display
+/// summary, with the action's kind: input written to a running terminal is
+/// not the command it names.
+pub(super) fn approval_input(params: &Value) -> Option<String> {
+    let input: std::collections::BTreeMap<_, _> = [
+        "kind",
+        "command",
+        "cwd",
+        "environmentId",
+        "networkApprovalContext",
+        "additionalPermissions",
+        "permissions",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        params
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| (key, value))
+    })
+    .collect();
+    if input.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&input).ok()
+    }
 }
 
 pub(super) fn permission_scope(params: &Value) -> Vec<ToolCallContent> {
@@ -122,43 +164,6 @@ fn scope_path(path: &Value) -> String {
     )
 }
 
-pub(super) fn async_question(item: &Value) -> Option<Vec<ToolCallContent>> {
-    let questions = item["questions"].as_array()?;
-    if item["delivery"] != "async" || questions.is_empty() {
-        return None;
-    }
-    let mut content = Vec::new();
-    if let Some(prompt) = identity(item, "text") {
-        content.push(text(bounded(prompt)));
-    }
-    for question in questions.iter().take(8) {
-        let title = identity(question, "title")
-            .filter(|title| Some(*title) != identity(item, "text"))
-            .map_or_else(String::new, bounded);
-        let choices = question["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(8)
-            .filter_map(Value::as_str)
-            .map(bounded)
-            .collect::<Vec<_>>();
-        if !title.is_empty() || !choices.is_empty() {
-            content.push(text(describe_choices(&title, &choices)));
-        }
-    }
-    content.push(text(UNSUPPORTED_INPUT.into()));
-    Some(content)
-}
-
-fn describe_choices(prompt: &str, choices: &[String]) -> String {
-    match (prompt.is_empty(), choices.is_empty()) {
-        (_, true) => prompt.into(),
-        (true, false) => format!("Choices include {}.", choices.join(", ")),
-        (false, false) => format!("{prompt}\n\nChoices include {}.", choices.join(", ")),
-    }
-}
-
 fn text(text: String) -> ToolCallContent {
     ToolCallContent::Text { text }
 }
@@ -219,29 +224,24 @@ pub(super) fn dynamic_result(items: &Value) -> Vec<ToolCallContent> {
         .collect()
 }
 
-pub(super) fn limit_windows(limits: &Value) -> Value {
-    let windows: serde_json::Map<String, Value> = ["primary", "secondary"]
-        .into_iter()
-        .filter_map(|key| {
-            let window = &limits[key];
-            let used = window["usedPercent"]
-                .as_f64()
-                .filter(|percent| (0.0..=100.0).contains(percent))?;
-            Some((
-                key.to_owned(),
-                json!({
-                    "usedPercent": used,
-                    "windowDurationMins": window["windowDurationMins"].as_u64(),
-                    "resetsAt": window["resetsAt"].as_u64(),
-                }),
-            ))
-        })
-        .collect();
-    if windows.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(windows)
+pub(super) fn limit_windows(limits: &Value) -> UsageLimits {
+    UsageLimits {
+        primary: window(&limits["primary"]),
+        secondary: window(&limits["secondary"]),
     }
+}
+
+fn window(value: &Value) -> Option<UsageWindow> {
+    let window = UsageWindow {
+        used_percent: value["usedPercent"]
+            .as_f64()
+            .filter(|used| (0.0..=100.0).contains(used)),
+        window_minutes: value["windowDurationMins"].as_u64(),
+        reset_at_ms: value["resetsAt"]
+            .as_u64()
+            .and_then(|seconds| seconds.checked_mul(1_000)),
+    };
+    (window != UsageWindow::default()).then_some(window)
 }
 
 pub(super) fn command_actions(actions: &Value) -> Vec<ToolCallContent> {

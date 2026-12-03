@@ -2,6 +2,10 @@
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+#[path = "discovery/codex_only_launch.rs"]
+mod codex_only_launch;
+#[path = "discovery/first_run.rs"]
+mod first_run;
 #[path = "discovery/identity.rs"]
 mod identity;
 #[path = "discovery/refresh.rs"]
@@ -85,6 +89,49 @@ printf '{"type":"assistant","message":{"id":"stand-in-message","content":[{"type
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}'
 while IFS= read -r extra; do exit 75; done
 "#;
+
+#[tokio::test]
+async fn a_ready_second_installation_is_preferred_in_search_order() {
+    for first in ["signed-out", "too-old"] {
+        let fixture = Fixture::new();
+        let version = if first == "too-old" {
+            "2.1.280"
+        } else {
+            "2.1.281"
+        };
+        let signed_in = r#"printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai"}'"#;
+        let signed_out = r#"printf '%s\n' '{"loggedIn":false,"authMethod":"none"}'; exit 1"#;
+        let auth = if first == "too-old" {
+            signed_in
+        } else {
+            signed_out
+        };
+        let stand_in = |version: &str, auth: &str| {
+            format!(
+                "case \"$*\" in --version) printf '%s\\n' '{version} (Claude Code)';; 'auth status --json') {auth};; *) exit 88;; esac"
+            )
+        };
+        let first = fixture.executable("bin/claude", &stand_in(version, auth));
+        let root = fixture.root.path();
+        for folder in ["alias", "second", "third"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        symlink(&first, root.join("alias/claude")).unwrap();
+        let second = fixture.executable("second/claude", &stand_in("2.1.281", signed_in));
+        fixture.executable("third/claude", &stand_in("2.2.0", signed_in));
+        let mut probes = fixture.probes();
+        probes
+            .path
+            .extend(["alias", "second", "third"].map(|dir| root.join(dir)));
+        let config = EngineConfig::default().discovery(DiscoveryEnvironment::new(probes));
+        let (engine, mut events) = start(config).unwrap();
+        let harnesses = completed(&mut events).await;
+        assert_eq!(harnesses[0].installations.len(), 3);
+        assert_eq!(harnesses[0].installations[0].executable, first);
+        assert_eq!(harnesses[0].preferred().unwrap().executable, second);
+        start_claude(&engine, &mut events, &fixture.project()).await;
+    }
+}
 
 #[tokio::test]
 async fn startup_reports_installations_and_a_discovered_executable_runs_a_turn() {
@@ -244,14 +291,15 @@ async fn an_invalid_environment_reports_a_discovery_failure() {
     probes.home = "relative-home".into();
     let environment = DiscoveryEnvironment::new(probes);
     let (engine, mut events) = start(EngineConfig::default().discovery(environment)).unwrap();
-    assert_eq!(
+    assert!(matches!(
         next(&mut events).await,
         EngineEvent::DiscoveryFinished {
             result: DiscoveryResult::Failed {
-                reason: DiscoveryFailure::RelativeHome
+                reason: DiscoveryFailure::RelativeHome,
+                ..
             },
         }
-    );
+    ));
     assert_rejected(
         &engine,
         &mut events,
@@ -265,7 +313,13 @@ async fn next(events: &mut EngineEvents) -> EngineEvent {
     tokio::time::timeout(PATIENCE, async {
         loop {
             let event = events.recv().await;
-            if !matches!(event, Some(EngineEvent::ThreadSummaryChanged { .. })) {
+            if !matches!(
+                event,
+                Some(
+                    EngineEvent::ThreadSummaryChanged { .. }
+                        | EngineEvent::HarnessCatalogueChanged { .. }
+                )
+            ) {
                 break event;
             }
         }
@@ -278,7 +332,7 @@ async fn next(events: &mut EngineEvents) -> EngineEvent {
 async fn completed(events: &mut EngineEvents) -> Vec<HarnessDiscovery> {
     let event = next(events).await;
     let EngineEvent::DiscoveryFinished {
-        result: DiscoveryResult::Completed { harnesses },
+        result: DiscoveryResult::Completed { harnesses, .. },
     } = event
     else {
         panic!("expected a completed discovery result, got {event:?}");
@@ -288,6 +342,7 @@ async fn completed(events: &mut EngineEvents) -> Vec<HarnessDiscovery> {
 
 fn request_claude(engine: &Engine, folder: &Path) {
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: START,
         driver: DriverSpec::Claude,

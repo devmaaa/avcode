@@ -2,16 +2,26 @@
 
 use std::path::Path;
 
-use avcode_events::DriverSpec;
+use avcode_events::{DriverSpec, PermissionMode};
 use serde_json::{Value, json};
 
 pub(super) const PROMPT: &str = "Delegate a review.";
 pub(super) const WAKE: &str = "avcode is delivering results from delegated threads.\n{{wake}}";
 
 pub(super) fn plan(path: &Path, driver: &DriverSpec, body: Vec<Value>, wake: bool) -> Value {
+    plan_with_mode(path, driver, PermissionMode::Ask, body, wake)
+}
+
+pub(super) fn plan_with_mode(
+    path: &Path,
+    driver: &DriverSpec,
+    mode: PermissionMode,
+    body: Vec<Value>,
+    wake: bool,
+) -> Value {
     let (args, mut steps) = match driver {
         DriverSpec::Claude => claude(),
-        DriverSpec::Codex => codex(),
+        DriverSpec::Codex => codex(mode == PermissionMode::ReadOnly),
         DriverSpec::Antigravity => acp(),
         _ => panic!("replay needs a harness driver"),
     };
@@ -77,21 +87,34 @@ fn claude_turn(text: &str, wake: bool, body: Vec<Value>) -> Vec<Value> {
     steps
 }
 
-fn codex() -> (Value, Vec<Value>) {
+fn codex(read_only: bool) -> (Value, Vec<Value>) {
+    let (sandbox, approval, report) = if read_only {
+        (
+            "read-only",
+            "never",
+            json!({"type":"readOnly","networkAccess":false}),
+        )
+    } else {
+        (
+            "workspace-write",
+            "untrusted",
+            json!({
+                "type":"workspaceWrite","writableRoots":[],"networkAccess":false,
+                "excludeTmpdirEnvVar":true,"excludeSlashTmp":true
+            }),
+        )
+    };
     let steps = vec![
         json!({"expect_subset":{"id":1,"method":"initialize","params":{"clientInfo":{"name":"avcode"}}}}),
         stdout(&json!({"id":1,"result":{"userAgent":"avcode/0.171.0 (macOS; aarch64)"}})),
         json!({"expect_subset":{"method":"initialized"}}),
         json!({"expect_subset":{"id":2,"method":"thread/start","params":{
-            "cwd":"{{cwd}}","sandbox":"workspace-write","approvalPolicy":"untrusted","approvalsReviewer":"user","config":{"features.goals":false}
+            "cwd":"{{cwd}}","sandbox":sandbox,"approvalPolicy":approval,"approvalsReviewer":"user","config":{"features.goals":false}
         }}}),
         json!({"mcp_start":"codex"}),
         stdout(
             &json!({"id":2,"result":{"thread":{"id":"codex-thread","turns":[]},"cwd":"{{cwd}}",
-            "approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{
-                "type":"workspaceWrite","writableRoots":[],"networkAccess":false,
-                "excludeTmpdirEnvVar":true,"excludeSlashTmp":true
-            }}}),
+            "approvalPolicy":approval,"approvalsReviewer":"user","sandbox":report}}),
         ),
     ];
     (json!(["app-server"]), steps)
@@ -103,13 +126,19 @@ fn codex_turn(text: &str, wake: bool, body: Vec<Value>) -> Vec<Value> {
     } else {
         (3, "turn-1", "{{root}}")
     };
+    let mut params = json!({
+        "threadId":"codex-thread","rootTurnId":root,"cwd":"{{cwd}}",
+        "input":[{"type":"text","text":text,"text_elements":[]}]
+    });
+    let mut started = json!({"id":turn,"rootTurnId":root,"status":"inProgress"});
+    if wake {
+        params["clientUserMessageId"] = json!("{{wake_input}}");
+        started["items"] =
+            json!([{"type":"userMessage","id":"wake-message","clientId":"{{wake_input}}"}]);
+    }
     let mut steps = vec![
-        json!({"expect_subset":{"id":id,"method":"turn/start","params":{
-            "threadId":"codex-thread","rootTurnId":root,"cwd":"{{cwd}}","input":[{"type":"text","text":text,"text_elements":[]}]
-        }}}),
-        stdout(
-            &json!({"id":id,"result":{"turn":{"id":turn,"rootTurnId":root,"status":"inProgress"}}}),
-        ),
+        json!({"expect_subset":{"id":id,"method":"turn/start","params":params}}),
+        stdout(&json!({"id":id,"result":{"turn":started}})),
     ];
     steps.extend(body);
     steps.push(stdout(&json!({"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":turn,"status":"completed"}}})));
@@ -164,17 +193,17 @@ pub(super) fn driver_permissions(driver: &DriverSpec) -> Vec<Value> {
             recording("codex", "delegation-tool-own.ndjson"),
             json!({"expect_subset":{"id":"own","result":{"action":"accept","content":{}}}}),
             recording("codex", "delegation-tool-user-input.ndjson"),
-            json!({"expect_subset":{"id":"tool-input","result":{"answers":{"mcp_tool_call_approval_call":{"answers":["Allow"]}}}}}),
+            json!({"expect_subset":{"id":"tool-input","result":{"answers":{"mcp_tool_call_approval_call":{"answers":["Cancel"]}}}}}),
             recording("codex", "delegation-tool-foreign.ndjson"),
-            json!({"expect_subset":{"id":"foreign","result":{"action":"accept","content":{}}}}),
+            json!({"expect_subset":{"id":"foreign","result":{"action":"decline","content":null}}}),
         ],
         DriverSpec::Antigravity => vec![
             recording("acp", "delegation-tool-own.ndjson"),
-            json!({"expect_subset":{"id":"own","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}}),
+            json!({"expect_subset":{"id":"own","result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
             recording("acp", "delegation-tool-spoofed-title.ndjson"),
             json!({"expect_subset":{"id":"spoofed","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}}),
             recording("acp", "delegation-tool-foreign.ndjson"),
-            json!({"expect_subset":{"id":"foreign","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}}),
+            json!({"expect_subset":{"id":"foreign","result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
         ],
         _ => unreachable!(),
     }

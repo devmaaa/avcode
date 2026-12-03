@@ -31,10 +31,13 @@ pub(super) struct MemoryThreads {
     pub(super) threads: HashMap<ThreadId, MemoryThread>,
     used_ids: HashSet<ThreadId>,
     pub(super) activity_order: u64,
+    pub(super) catalogues: Vec<avcode_events::HarnessCatalogue>,
 }
 
 pub(super) struct MemoryThread {
     pub(super) record: ThreadRecord,
+    pub(super) control: avcode_storage::MemoryControl,
+    pub(super) recovery: super::memory_recovery::MemoryRecovery,
     pub(super) log: Box<dyn ThreadLog>,
 }
 
@@ -45,6 +48,7 @@ impl MemoryThreads {
             threads: HashMap::new(),
             used_ids: HashSet::new(),
             activity_order: 0,
+            catalogues: Vec::new(),
         }
     }
 
@@ -57,8 +61,14 @@ impl MemoryThreads {
             return Err(LogError::new("the thread id has already been assigned"));
         }
         let log = self.log_store.open(&record.info.id)?;
-        let mut thread = MemoryThread { record, log };
+        let mut thread = MemoryThread {
+            record,
+            log,
+            control: Default::default(),
+            recovery: Default::default(),
+        };
         thread.append(entries)?;
+        thread.sync_control()?;
         Ok(thread)
     }
 
@@ -72,7 +82,7 @@ impl MemoryThreads {
         summary
     }
 
-    fn get(&self, thread: &ThreadId) -> Result<&MemoryThread, LogError> {
+    pub(super) fn get(&self, thread: &ThreadId) -> Result<&MemoryThread, LogError> {
         self.threads.get(thread).ok_or_else(|| missing(thread))
     }
 
@@ -197,6 +207,63 @@ impl Backend {
         }
     }
 
+    pub(super) fn read_permission_entry(
+        &self,
+        id: &ThreadId,
+        seq: Seq,
+    ) -> Result<Option<ThreadLogEntry>, LogError> {
+        let entry = match &self.tables {
+            Tables::Disk(store) => retry_locked(|| store.read_permission_entry(id, seq))?,
+            Tables::Memory(memory) => memory.get(id)?.log.read_entry(seq)?,
+        };
+        Ok(
+            entry.map(|entry| match avcode_storage::preview_tool_entry(&entry) {
+                std::borrow::Cow::Owned(preview) => preview,
+                std::borrow::Cow::Borrowed(_) => entry,
+            }),
+        )
+    }
+
+    pub(super) fn permission_original_matches(
+        &self,
+        id: &ThreadId,
+        entry: &ThreadLogEntry,
+    ) -> Result<bool, LogError> {
+        if !avcode_storage::permission_original_required(entry) {
+            return Ok(true);
+        }
+        match &self.tables {
+            Tables::Disk(store) => Ok(retry_locked(|| {
+                store.permission_original_matches(id, entry)
+            })?),
+            Tables::Memory(memory) => {
+                Ok(memory
+                    .get(id)?
+                    .log
+                    .read_entry(entry.seq)?
+                    .is_some_and(|original| {
+                        avcode_storage::permission_original_matches(entry, &original.event)
+                    }))
+            }
+        }
+    }
+
+    pub(super) fn read_tool_content(
+        &self,
+        id: &ThreadId,
+        seq: Seq,
+    ) -> Result<avcode_storage::ToolReview, LogError> {
+        match &self.tables {
+            Tables::Disk(store) => Ok(retry_locked(|| store.read_tool_review(id, seq))?),
+            Tables::Memory(memory) => Ok(memory
+                .get(id)?
+                .log
+                .read_entry(seq)?
+                .map(|entry| avcode_storage::bounded_tool_review(entry.event))
+                .unwrap_or_default()),
+        }
+    }
+
     pub(super) fn read_after(
         &self,
         id: &ThreadId,
@@ -204,12 +271,44 @@ impl Backend {
     ) -> Result<Vec<ThreadLogEntry>, LogError> {
         match &self.tables {
             Tables::Disk(store) => Ok(retry_locked(|| store.read_after(id, after))?),
-            Tables::Memory(memory) => memory.get(id)?.log.read_after(after),
+            Tables::Memory(memory) => Ok(memory
+                .get(id)?
+                .log
+                .read_after(after)?
+                .into_iter()
+                .map(|entry| match avcode_storage::preview_tool_entry(&entry) {
+                    std::borrow::Cow::Owned(preview) => preview,
+                    std::borrow::Cow::Borrowed(_) => entry,
+                })
+                .collect()),
         }
     }
 }
 
 impl MemoryThread {
+    pub(super) fn sync_control(&mut self) -> Result<(), LogError> {
+        // Prepared test logs can supply entries as part of their own append.
+        // The ordinary in-memory log already matches the control watermark.
+        while self.control.summary.last < self.log.last_seq() {
+            let page = self.log.read_page(
+                self.control.summary.last,
+                ReplayPage {
+                    before: None,
+                    forward: true,
+                    limit: 128,
+                },
+            )?;
+            if page.entries.is_empty() {
+                return Err(LogError::new("the in-memory thread log is missing entries"));
+            }
+            for entry in &page.entries {
+                self.control.observe(entry);
+                self.recovery.observe(&entry.event);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn append(&mut self, entries: &[ThreadLogEntry]) -> Result<bool, LogError> {
         let titles = self.permission_titles(entries)?;
         let previous = if self.record.info.parent.is_some()
@@ -254,6 +353,9 @@ impl MemoryThread {
                 title,
                 immediately_resolved(&entry.event, next),
             );
+            self.control.observe(entry);
+            let inline = avcode_storage::preview_tool_entry(entry);
+            self.recovery.observe(&inline.event);
             self.record.updated_at_ms = self.record.updated_at_ms.max(entry.time_ms);
         }
         Ok(activity_changed)

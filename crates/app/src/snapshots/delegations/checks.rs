@@ -14,7 +14,8 @@ pub(crate) fn run() -> Result<()> {
     stop_and_deliver()?;
     rejection()?;
     recovered_delivery()?;
-    log::info!("Delegation checks passed (6 cases).");
+    super::agents::check()?;
+    log::info!("Delegation checks passed (7 cases).");
     Ok(())
 }
 
@@ -69,13 +70,11 @@ fn navigation() -> Result<()> {
         window
             .try_find("permission-decision")
             .is_some_and(|target| target.focused() == Some(true))
-            && window.try_find("composer-editor").is_some()
+            && window.try_find("composer-dock").is_some()
     })? {
-        return Err(
-            "Opening the child did not focus the pinned permission and retain its composer".into(),
-        );
+        return Err("Opening the child did not focus the pinned permission in its dock".into());
     }
-    fixture.click("back-to-delegation-parent")?;
+    fixture.click("title-parent")?;
     fixture.frame()?;
     if anchor != list.logical_scroll_top() {
         return Err("Back to parent changed the reading position".into());
@@ -160,7 +159,8 @@ fn stop_and_deliver() -> Result<()> {
     fixture.frame()?;
     setup::wait_for_state(&mut fixture, "storage", CardState::Waiting)?;
     fixture.click("confirm-subtree-stop")?;
-    setup::wait_for_state(&mut fixture, "storage", CardState::Stopped)?;
+    // Stopped with its parent's work: cancelled, as every surface says.
+    setup::wait_for_state(&mut fixture, "storage", CardState::Cancelled)?;
     feedback(&mut fixture, "Stop request accepted.")?;
     setup::wait_for_delivery(&mut fixture)?;
     fixture.click("deliver-delegation-results")?;

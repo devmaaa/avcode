@@ -22,6 +22,8 @@ struct Plan {
     args: Vec<String>,
     #[serde(default)]
     env: Vec<(String, String)>,
+    #[serde(default)]
+    env_absent: Vec<String>,
     steps: Vec<Step>,
 }
 
@@ -39,6 +41,7 @@ enum Step {
     McpReceive(Value),
     McpClose,
     ExpectLine(String),
+    ReadInputPrefix(usize),
     Emit(PathBuf),
     Stdout(String),
     Stderr(String),
@@ -54,6 +57,8 @@ enum Step {
     SpawnDescendant {
         path: PathBuf,
         ignore_term: bool,
+        #[serde(default)]
+        detached: bool,
     },
     Write {
         path: PathBuf,
@@ -81,12 +86,14 @@ fn replay(args: &[String]) -> io::Result<u8> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut locks = Vec::new();
+    let mut prefix = Vec::new();
     let mut bridge = mcp::Replay::default();
     for step in plan.steps {
         let exact = matches!(&step, Step::Expect(_));
         match step {
             Step::Expect(expected) | Step::ExpectSubset(expected) => {
-                let message = check_input(&mut stdin, &expected, &mut captures, exact)?;
+                let message =
+                    check_input(&mut stdin, &expected, &mut captures, exact, &mut prefix)?;
                 bridge.observe(&message);
             }
             Step::McpStart(source) => bridge.start(source, args, &mut captures)?,
@@ -106,6 +113,11 @@ fn replay(args: &[String]) -> io::Result<u8> {
                     return Err(io::Error::other("unexpected bytes on stdin"));
                 }
             }
+            Step::ReadInputPrefix(bytes) => {
+                let mut read = vec![0; bytes];
+                stdin.read_exact(&mut read)?;
+                prefix.extend(read);
+            }
             Step::Emit(path) => emit_file(&path, &mut stdout, &captures)?,
             Step::Stdout(text) => stdout.write_all(captures.expand(&text)?.as_bytes())?,
             Step::Stderr(text) => io::stderr().write_all(captures.expand(&text)?.as_bytes())?,
@@ -121,7 +133,13 @@ fn replay(args: &[String]) -> io::Result<u8> {
             #[cfg(unix)]
             Step::CloseInput => rustix::stdio::dup2_stdin(File::open("/dev/null")?)?,
             Step::Lock(path) => locks.push(descendants::lock_file(&path)?),
-            Step::SpawnDescendant { path, ignore_term } => descendants::spawn(&path, ignore_term)?,
+            Step::SpawnDescendant {
+                path,
+                ignore_term,
+                detached,
+            } => {
+                descendants::spawn(&path, ignore_term, detached)?;
+            }
             Step::Write { path, text } => fs::write(path, captures.expand(&text)?)?,
             Step::WaitFile(path) => {
                 while !path.try_exists()? {
@@ -160,6 +178,13 @@ fn verify_launch(plan: &Plan, args: &[String], captures: &mut Captures) -> io::R
             return Err(io::Error::other(format!("unexpected value for {name}")));
         }
     }
+    for name in &plan.env_absent {
+        if env::var_os(name).is_some() {
+            return Err(io::Error::other(format!(
+                "unexpected inherited variable {name}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -168,8 +193,9 @@ fn check_input(
     expected: &Value,
     captures: &mut Captures,
     exact: bool,
+    prefix: &mut Vec<u8>,
 ) -> io::Result<Value> {
-    let mut line = String::new();
+    let mut line = String::from_utf8(std::mem::take(prefix)).map_err(io::Error::other)?;
     stdin.read_line(&mut line)?;
     let message = serde_json::from_str::<Value>(&line)?;
     let matches = if exact {

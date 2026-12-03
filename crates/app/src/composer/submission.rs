@@ -2,7 +2,7 @@
 
 use avcode_events::{RejectionKind, RequestId};
 
-pub(crate) const MAX_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BYTES: usize = avcode_events::MAX_PROMPT_BYTES;
 
 pub(crate) fn too_long(bytes: usize) -> bool {
     bytes > MAX_BYTES

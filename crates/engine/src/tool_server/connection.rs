@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use avcode_events::{DelegationCall, DelegationErrorCode, DelegationReply};
+use avcode_events::{DelegationCall, DelegationErrorCode};
 use avcode_mcp_bridge::{CAPABILITY_BYTES, wire};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -15,12 +15,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::delegation::policy::error;
 
-use super::Call;
+use super::model_result;
 use super::process::{Harness, Identity};
 use super::protocol::{Action, Protocol};
 use super::server::Message;
 use super::session::Binding;
-use super::tools;
+use super::{Call, Reply};
 
 const MAX_CALLS: usize = 16;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
@@ -106,7 +106,7 @@ struct Connection {
 
 struct Pending {
     id: Value,
-    answer: oneshot::Receiver<DelegationReply>,
+    answer: oneshot::Receiver<Reply>,
     progress: Option<Progress>,
 }
 
@@ -173,7 +173,7 @@ impl Connection {
                 output,
                 &wire::response(
                     id,
-                    tools::result(&Err(error(DelegationErrorCode::NoActiveTurn))),
+                    model_result::result(&Err(error(DelegationErrorCode::NoActiveTurn))),
                 ),
             )
             .await;
@@ -243,6 +243,9 @@ async fn answer(pending: &mut Vec<Pending>) -> Value {
         }
     };
     let id = pending.swap_remove(index).id;
-    let result = result.unwrap_or_else(|_| Err(error(DelegationErrorCode::NoActiveTurn)));
-    wire::response(id, tools::result(&result))
+    let result = match result {
+        Ok(reply) => model_result::result_with_delivery(&reply.answer, reply.delivery),
+        Err(_) => model_result::result(&Err(error(DelegationErrorCode::NoActiveTurn))),
+    };
+    wire::response(id, result)
 }

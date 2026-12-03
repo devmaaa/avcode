@@ -78,6 +78,14 @@ impl Store {
         }
         transaction.execute(
             &format!(
+                "{SUBTREE} UPDATE used_thread_ids SET deleted_through_seq = coalesce(
+                    (SELECT max(seq) FROM thread_log WHERE thread_id = used_thread_ids.id), 0)
+                 WHERE id IN (SELECT id FROM subtree)"
+            ),
+            [thread.as_str()],
+        )?;
+        transaction.execute(
+            &format!(
                 "{SUBTREE} DELETE FROM thread_log WHERE thread_id IN (SELECT id FROM subtree)"
             ),
             [thread.as_str()],

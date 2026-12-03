@@ -24,7 +24,8 @@ impl WorkspaceView {
         };
         let tab = &mut self.tabs[index];
         let follow = {
-            let copy = tab.copy.borrow();
+            let shown = tab.conversation_copy();
+            let copy = shown.borrow();
             let Some(agent) = copy.native.get(id) else {
                 return;
             };
@@ -72,7 +73,8 @@ impl WorkspaceView {
         let next = self.active_index().and_then(|index| {
             let tab = &self.tabs[index];
             let open = tab.native.as_ref()?;
-            let copy = tab.copy.borrow();
+            let shown = tab.conversation_copy();
+            let copy = shown.borrow();
             let order = copy.native.order();
             let at = order.iter().position(|id| id == &open.id)?;
             let next = (if back { at + order.len() - 1 } else { at + 1 }) % order.len();
@@ -136,7 +138,8 @@ impl WorkspaceView {
         let Some(open) = tab.native.as_ref().filter(|open| open.id == native) else {
             return;
         };
-        let copy = tab.copy.borrow();
+        let shown = tab.conversation_copy();
+        let copy = shown.borrow();
         let Some(agent) = copy.native.get(native) else {
             return;
         };
@@ -165,13 +168,14 @@ impl WorkspaceView {
         else {
             return;
         };
-        let copy = tab.copy.borrow();
+        let shown = tab.conversation_copy();
+        let copy = shown.borrow();
         let Some(agent) = copy.native.get(native) else {
             return;
         };
         let timeline = &agent.timeline;
         if let Some(text) = timeline.answers.text(item, timeline.items()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.into_owned()));
+            crate::clipboard::write(cx, ClipboardItem::new_string(text.into_owned()));
         }
     }
 

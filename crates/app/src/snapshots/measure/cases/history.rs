@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use avcode_engine::{EngineConfig, LogError, LogStore, MemoryLog, ThreadLog};
-use avcode_events::{ReplayPage, Seq, ThreadEvent, ThreadId, ThreadLogEntry, ThreadLogPage};
+use avcode_events::{
+    ReplayPage, Seq, ThreadEvent, ThreadId, ThreadLogEntry, ThreadLogPage, ToolCall, ToolCallId,
+    ToolCallUpdate, ToolKind, ToolStatus, TurnId,
+};
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{ListOffset, px, size};
@@ -23,7 +26,7 @@ pub(super) fn turns() -> impl Iterator<Item = ThreadEvent> {
 }
 
 pub(super) fn play(mode: ThemeMode, samples: &mut Samples) -> Result<()> {
-    let config = EngineConfig::default().log_store(Arc::new(Seed));
+    let config = EngineConfig::default().log_store(Arc::new(Seed::default()));
     let mut fixture = Fixture::with_config(config, size(px(1080.), px(760.)), mode)?;
     let id = fixture.start("markdown-tour", None)?;
     fixture.update(|view, _, cx| {
@@ -44,8 +47,11 @@ pub(super) fn play(mode: ThemeMode, samples: &mut Samples) -> Result<()> {
         let (older, loaded) = history(&mut fixture)?;
         let position = list.logical_scroll_top();
         if !older && position.item_ix == 0 {
-            if loaded != TURNS {
-                return Err(format!("replay loaded {loaded} of {TURNS} turns").into());
+            if !fixture.read(|view| {
+                view.active_tab()
+                    .is_some_and(|tab| tab.history.shown().0 == Some(Seq::FIRST))
+            }) {
+                return Err("replay did not reach the first entry".into());
             }
             break;
         }
@@ -78,28 +84,37 @@ fn history(fixture: &mut Fixture) -> Result<(bool, usize)> {
             view.active_tab().map(|tab| {
                 (
                     tab.history.has_older(),
-                    tab.copy.borrow().timeline.prompts().len(),
+                    tab.conversation_copy().borrow().timeline.prompts().len(),
                 )
             })
         })
         .ok_or("no thread replay".into())
 }
 
-#[derive(Debug)]
-struct Seed;
+#[derive(Debug, Default)]
+pub(super) struct Seed {
+    pub(super) log: Arc<Mutex<MemoryLog>>,
+    pub(super) long_turn: bool,
+}
 
 impl LogStore for Seed {
     fn open(&self, _: &ThreadId) -> std::result::Result<Box<dyn ThreadLog>, LogError> {
-        Ok(Box::<SeededLog>::default())
+        Ok(Box::new(SeededLog {
+            log: self.log.clone(),
+            long_turn: self.long_turn,
+        }))
     }
 }
 
-#[derive(Debug, Default)]
-struct SeededLog(MemoryLog);
+#[derive(Debug)]
+struct SeededLog {
+    log: Arc<Mutex<MemoryLog>>,
+    long_turn: bool,
+}
 
 impl ThreadLog for SeededLog {
     fn last_seq(&self) -> Option<Seq> {
-        self.0.last_seq()
+        self.log.lock().ok()?.last_seq()
     }
 
     fn append(&mut self, entry: &ThreadLogEntry) -> std::result::Result<(), LogError> {
@@ -107,11 +122,19 @@ impl ThreadLog for SeededLog {
     }
 
     fn append_batch(&mut self, entries: &[ThreadLogEntry]) -> std::result::Result<(), LogError> {
-        let seed = self.0.last_seq().is_none() && !entries.is_empty();
-        self.0.append_batch(entries)?;
+        let mut log = self
+            .log
+            .lock()
+            .map_err(|_| LogError::new("prepared log lock was poisoned"))?;
+        let seed = log.last_seq().is_none() && !entries.is_empty();
+        log.append_batch(entries)?;
         if seed {
-            let mut seq = self.0.last_seq().map_or(Seq::FIRST, Seq::next);
+            let mut seq = log.last_seq().map_or(Seq::FIRST, Seq::next);
+            let long = self
+                .long_turn
+                .then(|| long_turn(TurnId(Seq(seq.0 + (3 * TURNS) as u64))));
             let entries: Vec<_> = turns()
+                .chain(long.into_iter().flatten())
                 .map(|event| {
                     let entry = ThreadLogEntry {
                         seq,
@@ -122,13 +145,16 @@ impl ThreadLog for SeededLog {
                     entry
                 })
                 .collect();
-            self.0.append_batch(&entries)?;
+            log.append_batch(&entries)?;
         }
         Ok(())
     }
 
     fn read_after(&self, after: Option<Seq>) -> std::result::Result<Vec<ThreadLogEntry>, LogError> {
-        self.0.read_after(after)
+        self.log
+            .lock()
+            .map_err(|_| LogError::new("prepared log lock was poisoned"))?
+            .read_after(after)
     }
 
     fn read_page(
@@ -136,6 +162,39 @@ impl ThreadLog for SeededLog {
         after: Option<Seq>,
         page: ReplayPage,
     ) -> std::result::Result<ThreadLogPage, LogError> {
-        self.0.read_page(after, page)
+        self.log
+            .lock()
+            .map_err(|_| LogError::new("prepared log lock was poisoned"))?
+            .read_page(after, page)
     }
+}
+
+fn long_turn(turn: TurnId) -> Vec<ThreadEvent> {
+    let mut events = vec![prompt("Review the long log")];
+    for index in 0..800 {
+        if index % 160 == 0 {
+            let id = ToolCallId::new(format!("compaction-{index}"));
+            events.push(ThreadEvent::ToolCall(ToolCall::new(
+                id.clone(),
+                "Compact context",
+                ToolKind::Think,
+            )));
+            events.push(ThreadEvent::ToolCallUpdate(
+                ToolCallUpdate::new(id).status(ToolStatus::Completed),
+            ));
+        }
+        events.push(ThreadEvent::MessageItem {
+            id: format!("answer-{index}"),
+        });
+        if index == 250 {
+            events.push(chunk(&"A paragraph of a long reply.\n\n".repeat(1_200)));
+        } else {
+            events.push(chunk("A numbered reply from the long turn."));
+        }
+        if index == 400 {
+            events.extend(super::children::delegation("review-history", turn));
+        }
+    }
+    events.push(end());
+    events
 }

@@ -34,6 +34,10 @@ impl<K, C> Default for QuestionReplies<K, C> {
 }
 
 impl<K: Eq, C> QuestionReplies<K, C> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn is_full(&self) -> bool {
         self.0.len() >= 32
     }
@@ -64,6 +68,20 @@ impl<K: Eq, C> QuestionReplies<K, C> {
         for pending in self.0.iter().filter(|pending| matches(&pending.context)) {
             turn.withdraw_question(pending.key.clone());
         }
+    }
+
+    pub(crate) fn remove_matching(
+        &mut self,
+        turn: &Turn,
+        matches: impl Fn(&C) -> bool,
+    ) -> Vec<(K, C)> {
+        self.0
+            .extract_if(.., |pending| matches(&pending.context))
+            .map(|pending| {
+                turn.withdraw_question(pending.key);
+                (pending.id, pending.context)
+            })
+            .collect()
     }
 
     pub(crate) async fn next(&mut self) -> Reply<K, C> {

@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::{App, AppContext as _, SharedString};
+
+use crate::surface::press::Press;
+use crate::surface::texture_button::{self, Tone};
+use crate::theme::scale::radius;
 
 mod link;
 
@@ -29,18 +33,23 @@ pub(crate) fn link_label(url: &str, root: Option<&str>) -> Option<String> {
     }
 }
 
-pub(crate) fn open_button(id: (&'static str, usize), root: &str, path: &str) -> Button {
+pub(crate) fn open_button(
+    id: (&'static str, usize),
+    root: &str,
+    path: &str,
+    cx: &App,
+) -> Press<Button> {
     let root = PathBuf::from(root);
     let path = PathBuf::from(path);
-    Button::new(id)
-        .ghost()
+    let button = Button::new(id)
         .small()
         .label("Open file")
         .tooltip("Open in the default text editor")
         .on_click(move |_, _, cx| {
             open(root.clone(), path.clone(), cx);
         })
-        .accessibility_label(SharedString::from("Open file in the default text editor"))
+        .accessibility_label(SharedString::from("Open file in the default text editor"));
+    texture_button::adopt(id, button, Tone::Ghost, radius::SM, cx)
 }
 
 fn open(root: PathBuf, path: PathBuf, cx: &App) {

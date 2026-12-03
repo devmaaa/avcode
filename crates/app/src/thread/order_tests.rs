@@ -3,7 +3,7 @@ use avcode_events::{ToolCallContent, ToolCallUpdate, ToolKind, ToolStatus};
 use super::*;
 
 #[test]
-fn duplicate_announcements_and_early_updates_leave_one_completed_tool() {
+fn a_new_announcement_preserves_the_old_tool_and_receives_later_updates() {
     let id = ToolCallId::new("tool");
     let announced = ToolCall::new(id.clone(), "Read file", ToolKind::Read);
     let events = [
@@ -24,10 +24,12 @@ fn duplicate_announcements_and_early_updates_leave_one_completed_tool() {
     }
     let replayed = replay(events);
     assert_eq!(live.items(), replayed.items());
-    let [Item::Tool(call)] = replayed.items() else {
-        panic!("expected one tool");
+    let [Item::Tool(call), Item::Tool(replacement)] = replayed.items() else {
+        panic!("expected both tool calls");
     };
     assert_eq!(call.status, ToolStatus::Completed);
+    assert_eq!(replacement.status, ToolStatus::InProgress);
+    assert!(replacement.content.is_empty());
     assert_eq!(
         call.content,
         [ToolCallContent::Text {
@@ -83,6 +85,7 @@ fn late_activity_does_not_restart_a_completed_native_subagent() {
         },
         subagent(SubagentStatus::Running, Some("Initial")),
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,
@@ -119,6 +122,7 @@ fn every_turn_end_settles_a_native_subagent_that_never_reported_an_end() {
             },
             running.clone(),
             ThreadEvent::TurnEnd {
+                failure: None,
                 reason,
                 detail: None,
                 stop_origin: None,
@@ -162,6 +166,7 @@ fn an_unanswered_permission_is_settled_by_a_failed_turn_after_an_unknown_event()
         },
         ThreadEvent::Unknown,
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Failed,
             detail: Some("Harness closed".into()),
@@ -197,6 +202,7 @@ fn one_fenced_answer_spans_a_tool_while_preserving_timeline_order() {
             text: closing.into(),
         },
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,
@@ -214,7 +220,7 @@ fn one_fenced_answer_spans_a_tool_while_preserving_timeline_order() {
             Some(complete.as_str())
         );
     }
-    let copied = crate::thread_markdown::thread("Tool between chunks", thread.items());
+    let copied = crate::thread_markdown::thread("Tool between chunks", &thread);
     assert!(copied.contains(&complete));
     assert_eq!(copied.matches("## Harness").count(), 1);
 }
@@ -260,6 +266,7 @@ fn an_old_answer_cannot_close_a_new_permission_with_the_same_label() {
         },
         ask("first"),
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Cancelled,
             detail: None,

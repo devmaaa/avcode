@@ -28,7 +28,7 @@ async fn start_assignment(
         .await;
     let result = running.bridge.result(rpc).await;
     assert_eq!(result["isError"], false, "{result}");
-    result["structuredContent"]["delegation"]["id"]
+    client::payload(&result)["delegation_id"]
         .as_str()
         .unwrap()
         .into()
@@ -46,8 +46,8 @@ async fn at_limit(running: &mut Running, rpc: u64, harness: Harness, reason: &st
         .await;
     let result = running.bridge.result(rpc).await;
     assert_eq!(result["isError"], true);
-    assert_eq!(result["structuredContent"]["code"], "limit_reached");
-    assert_eq!(result["structuredContent"]["refusal"], reason);
+    assert_eq!(client::payload(&result)["code"], "limit_reached");
+    assert_eq!(client::payload(&result)["refusal"], reason);
 }
 
 async fn settle(replay: &mut Replay, delegation: &str, outcome: DelegationOutcome) {
@@ -76,16 +76,13 @@ async fn bridge_enforces_the_harness_limit_and_cancels_a_child() {
         .bridge
         .call(5, "cancel", json!({"delegation_id":first}))
         .await;
-    assert_eq!(result["structuredContent"]["type"], "cancelled");
+    assert_eq!(client::payload(&result)["state"], "stopping");
     settle(&mut running.replay, &first, DelegationOutcome::Cancelled).await;
     let status = running
         .bridge
         .call(6, "status", json!({"delegation_id":first}))
         .await;
-    assert_eq!(
-        status["structuredContent"]["delegation"]["state"]["result"]["outcome"],
-        "cancelled"
-    );
+    assert_eq!(client::payload(&status)["outcome"], "cancelled");
 }
 
 #[tokio::test]

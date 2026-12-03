@@ -50,10 +50,9 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
     };
     plan.push(json!({"mcp_start":source}));
     plan.extend(client::handshake());
+    let assignment = json!({"title":"字".repeat(120),"assignment":"Review the change."});
     plan.extend([
-        client::send(client::tool(3, "capabilities", json!({}), false)),
-        client::answer(3, json!({"type":"capabilities","targets":[{"harness":"codex","models":["review"]}],"permission_ceiling":"ask"})),
-        client::send(client::launch(4, "Review", true)),
+        client::send(client::tool(4, "delegate", assignment.clone(), true)),
         client::progress(4),
         client::launched(4, "delegation"),
         json!("mcp_close"),
@@ -61,18 +60,20 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
     ]);
     plan.extend(client::handshake());
     plan.extend([
-        client::send(client::launch(5, "Review", false)),
+        client::send(client::tool(5, "delegate", assignment, false)),
         client::launched(5, "delegation"),
+        client::send(client::tool(3, "capabilities", json!({}), false)),
+        client::success(
+            3,
+            &json!({"targets":[{"harness":"codex","models":["review"]}],"permission_ceiling":"ask"}),
+        ),
         client::send(client::tool(
             6,
             "status",
             json!({"delegation_id":"{{delegation}}"}),
             false,
         )),
-        client::success(
-            6,
-            json!({"type":"status","delegation":{"id":"{{delegation}}"}}),
-        ),
+        client::receive(json!({"id":6,"result":{"isError":false}})),
         json!("mcp_close"),
     ]);
     let mut replay = Replay::start(
@@ -83,19 +84,7 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
         completed_child(),
     )
     .await;
-    let earlier_permissions = match driver {
-        DriverSpec::Antigravity => 2,
-        DriverSpec::Codex => 1,
-        _ => 0,
-    };
-    for _ in 0..earlier_permissions {
-        replay
-            .permission(PermissionOptionKind::AllowOnce, None)
-            .await;
-    }
-    let (id, options) = replay.wait_permission(foreign_grant).await;
-    let secret = fs::read(replay.registration()).unwrap();
-    replay.answer_permission(id, options, PermissionOptionKind::AllowOnce);
+    let secret = answer_harness_permissions(&mut replay, &driver, foreign_grant).await;
     let (id, options) = replay.wait_permission(Some("avcode:delegate")).await;
     assert!(matches!(
         fs::metadata(replay.registration()),
@@ -112,6 +101,33 @@ async fn end_to_end(driver: DriverSpec, foreign_grant: Option<&str>) {
     replay.check_home();
     replay.engine.shutdown();
     assert_capability_absent(&replay, &secret);
+}
+
+async fn answer_harness_permissions(
+    replay: &mut Replay,
+    driver: &DriverSpec,
+    foreign_grant: Option<&str>,
+) -> Vec<u8> {
+    let earlier_permissions: &[PermissionOptionKind] = match driver {
+        DriverSpec::Antigravity => &[
+            PermissionOptionKind::RejectOnce,
+            PermissionOptionKind::AllowOnce,
+        ],
+        DriverSpec::Codex => &[PermissionOptionKind::RejectOnce],
+        _ => &[],
+    };
+    for choice in earlier_permissions {
+        replay.permission(*choice, None).await;
+    }
+    let (id, options) = replay.wait_permission(foreign_grant).await;
+    let secret = fs::read(replay.registration()).unwrap();
+    let foreign_choice = if *driver == DriverSpec::Claude {
+        PermissionOptionKind::AllowOnce
+    } else {
+        PermissionOptionKind::RejectOnce
+    };
+    replay.answer_permission(id, options, foreign_choice);
+    secret
 }
 
 fn verify_driver_allows(replay: &Replay, driver: &DriverSpec) {
@@ -196,4 +212,31 @@ fn assert_capability_absent(replay: &Replay, secret: &[u8]) {
             check(&bytes);
         }
     }
+}
+
+#[tokio::test]
+async fn claude_reports_only_the_failed_registration_it_was_given() {
+    let init = |name: &str| {
+        plans::stdout(&json!({
+            "type":"system","subtype":"init","session_id":"{{session}}",
+            "permissionMode":"default","mcp_servers":[{"name":name,"status":"failed"}]
+        }))
+    };
+    let mut replay = Replay::with_targets(
+        DriverSpec::Claude,
+        PermissionMode::Ask,
+        vec![
+            init("other-registration"),
+            init("{{mcp_server}}"),
+            init("{{mcp_server}}"),
+        ],
+        false,
+        [(Harness::Codex, completed_child())],
+    )
+    .await;
+    replay.finished_root().await;
+    assert_eq!(replay.observed.iter().filter(|event| matches!(
+        event,
+        EngineEvent::Thread { entry, .. } if entry.event == ThreadEvent::ToolServerUnavailable
+    )).count(), 1);
 }

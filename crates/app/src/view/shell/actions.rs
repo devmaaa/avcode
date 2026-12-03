@@ -8,12 +8,16 @@ use gpui_kit::*;
 
 use super::{Change, Page, RowKey, WorkspaceView};
 use crate::preferences;
-use crate::theme::scale::typography;
+use crate::surface::texture_button;
+use crate::theme::scale::{radius, typography};
 use crate::theme::tokens::Palette;
 use crate::thread_index::title;
 use crate::view::sidebar::tool;
 
 mod delete;
+mod delete_outcome;
+pub(in crate::view) use delete_outcome::UNCONFIRMED;
+pub(in crate::view) mod pending_delete;
 mod stop;
 use delete::deletion;
 
@@ -49,10 +53,12 @@ impl WorkspaceView {
     pub(in crate::view) fn row_menu(&self, id: &ThreadId, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let id = id.clone();
-        tool(
+        let face = SharedString::from(format!("thread-menu-face-{id}"));
+        let menu = tool(
             SharedString::from(format!("thread-menu-{id}")),
             "Thread actions",
             "icons/ellipsis.svg",
+            cx,
         )
         .tab_stop(false)
         .dropdown_menu(move |menu, _, cx| {
@@ -106,7 +112,10 @@ impl WorkspaceView {
         })
         .on_open_change(cx.listener(|this, open, _, _| {
             this.menu_changed(crate::view::thread_setup::Menu::ThreadActions, *open);
-        }))
+        }));
+        // The quiet face the list header's tools have: the hover fill and
+        // the press.
+        texture_button::quiet(face, menu, radius::SM, false, cx)
     }
 
     pub(super) fn run_thread_action(
@@ -161,7 +170,12 @@ impl WorkspaceView {
         self.shell
             .apply(Change::Cursor(Some(RowKey::Thread(id.clone()))));
         self.focus_sidebar(window, cx);
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title(thread)));
+        // The field takes no input past the engine's title limit.
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(title(thread))
+                .validate(|text, _| avcode_events::title_fits(text.trim()))
+        });
         input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);

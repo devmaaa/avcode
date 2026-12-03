@@ -3,33 +3,59 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use avcode_events::{Diff as Change, DiffOperation};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use avcode_events::{Diff as Change, DiffOperation, ThreadId, ToolCallId};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::diff::{Diff, DiffHunkSeparator};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::diff::context_view;
-use crate::diff::presentation::{Card, Ready};
+use crate::diff::presentation::{Card, Key, Ready};
 use crate::surface::TextureCard;
-use crate::theme::scale::{border, column, control, space, typography};
+use crate::surface::texture_button::{Tone, adopt};
+use crate::theme::scale::{border, column, control, radius, space, typography};
 use crate::theme::tokens::Palette;
 
+/// The tool content a diff card draws: the thread and tool it belongs to,
+/// its place in the tool's content and the content's revision, which
+/// changes whenever the content is replaced. A card prepared for one source
+/// is kept and found by these, never by comparing its text.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    pub(crate) thread: &'a ThreadId,
+    pub(crate) native: Option<&'a str>,
+    pub(crate) tool: &'a ToolCallId,
+    pub(crate) index: usize,
+    pub(crate) revision: usize,
+    pub(crate) acp: bool,
+}
+
 pub(crate) fn render(
-    index: usize,
+    at: Source<'_>,
     source: &Change,
     working_directory: Option<&str>,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
+    let index = at.index;
+    let unanchored = unanchored(source, at.acp);
     let path = patch_path(&source.path, working_directory);
-    let entity = window.use_keyed_state(("prepared-diff", index), cx, |window, cx| {
-        Card::new(source, path, window, cx)
-    });
-    let card = entity.read(cx);
-    if card.patch_path.as_ref() != path || *card.source != *source {
-        entity.update(cx, |card, cx| *card = Card::new(source, path, window, cx));
+    let key = Key {
+        thread: at.thread.clone(),
+        native: at.native.map(Arc::from),
+        tool: at.tool.clone(),
+        content: index,
+        revision: at.revision,
+        patch_path: path.into(),
+    };
+    let element = ElementId::Name(format!("prepared-diff-{index}-{}", at.revision).into());
+    let entity = window.use_keyed_state(element, cx, |_, cx| Card::new(key.clone(), source, cx));
+    if entity.read(cx).key != key {
+        entity.update(cx, |card, cx| *card = Card::new(key, source, cx));
+    }
+    if entity.update(cx, |card, cx| card.advance(source, window, cx)) {
+        window.request_animation_frame();
     }
     #[cfg(feature = "highlighting")]
     entity.update(cx, |card, cx| {
@@ -43,17 +69,23 @@ pub(crate) fn render(
         .rounded(column::WELL_RADIUS)
         .flat()
         .child(
-            header(index, card, working_directory, cx)
+            header(index, card, source, working_directory, unanchored, cx)
                 .border_b(hairline)
                 .border_color(Palette::of(cx).surface.divider),
         )
         .child(match &card.ready {
-            Some(ready) => body(index, &entity, ready, hairline, cx),
+            Some(ready) => body(index, &entity, ready, hairline, unanchored, cx),
             None => note("Preparing diff…", cx)
                 .id(("diff-preparing", index))
                 .test_support()
                 .into_any_element(),
         })
+}
+
+fn unanchored(source: &Change, acp: bool) -> bool {
+    source.unified_patch.is_none()
+        && (source.operation == Some(DiffOperation::Replacement)
+            || acp && source.old_text.is_some())
 }
 
 fn patch_path<'a>(path: &'a str, working_directory: Option<&str>) -> &'a str {
@@ -65,7 +97,14 @@ fn patch_path<'a>(path: &'a str, working_directory: Option<&str>) -> &'a str {
         .unwrap_or(path)
 }
 
-fn header(index: usize, card: &Card, working_directory: Option<&str>, cx: &App) -> Div {
+fn header(
+    index: usize,
+    card: &Card,
+    source: &Change,
+    working_directory: Option<&str>,
+    unanchored: bool,
+    cx: &App,
+) -> Div {
     let colors = cx.theme();
     h_flex()
         .justify_between()
@@ -84,20 +123,28 @@ fn header(index: usize, card: &Card, working_directory: Option<&str>, cx: &App) 
                         .font_family(colors.mono_font_family.clone())
                         .text_size(typography::SMALL.size)
                         .text_color(Palette::of(cx).text.secondary)
-                        .child(crate::permission::visible_controls(&card.source.path).into_owned()),
+                        .child(crate::permission::visible_controls(&source.path).into_owned()),
                 )
-                .children(operation(card.source.operation.as_ref()).map(|text| {
-                    div()
-                        .text_size(typography::SMALL.size)
-                        .text_color(Palette::of(cx).text.muted)
-                        .child(text)
-                })),
+                .children(
+                    (if unanchored {
+                        Some("Replacement snippet".into())
+                    } else {
+                        operation(source.operation.as_ref())
+                    })
+                    .map(|text| {
+                        div()
+                            .text_size(typography::SMALL.size)
+                            .text_color(Palette::of(cx).text.muted)
+                            .child(text)
+                    }),
+                ),
         )
         .children(working_directory.map(|root| {
             crate::conversation::file_target::open_button(
                 ("open-diff-file", index),
                 root,
-                &card.source.path,
+                &source.path,
+                cx,
             )
         }))
         .children(card.ready.as_ref().and_then(|ready| {
@@ -112,16 +159,19 @@ fn header(index: usize, card: &Card, working_directory: Option<&str>, cx: &App) 
         .children(
             card.ready
                 .as_ref()
-                .filter(|ready| !ready.prepared.patch.is_empty())
+                .filter(|ready| !unanchored && !ready.prepared.patch.is_empty())
                 .map(|ready| {
                     let patch = ready.prepared.patch.clone();
-                    Button::new(("copy-diff", index))
-                        .ghost()
+                    let button = Button::new(("copy-diff", index))
                         .small()
                         .label("Copy diff")
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(patch.to_string()));
-                        })
+                            crate::clipboard::write(
+                                cx,
+                                ClipboardItem::new_string(patch.to_string()),
+                            );
+                        });
+                    adopt(("copy-diff", index), button, Tone::Ghost, radius::SM, cx)
                 }),
         )
 }
@@ -131,12 +181,13 @@ fn body(
     entity: &Entity<Card>,
     ready: &Ready,
     hairline: Pixels,
+    replacement: bool,
     cx: &App,
 ) -> AnyElement {
     let prepared = &ready.prepared;
     let separator = if prepared.source.unified_patch.is_some() {
         DiffHunkSeparator::Metadata
-    } else if prepared.sparse {
+    } else if prepared.sparse && !replacement {
         DiffHunkSeparator::LineInfo
     } else {
         DiffHunkSeparator::Simple
@@ -168,11 +219,14 @@ fn body(
             card.child(
                 Diff::new(&ready.state)
                     .header_visible(false)
+                    .line_number(!replacement)
                     .hunk_separator(separator)
                     .h(height),
             )
         })
-        .children(context_view::render(index, entity, ready, cx))
+        .when(!replacement, |card| {
+            card.children(context_view::render(index, entity, ready, cx))
+        })
         .child(copy_sides(index, &prepared.source, hairline, cx))
         .into_any_element()
 }
@@ -187,32 +241,40 @@ fn copy_sides(index: usize, source: &Arc<Change>, hairline: Pixels, cx: &App) ->
         .border_t(hairline)
         .border_color(Palette::of(cx).surface.divider)
         .when(source.old_text.is_some(), |row| {
-            row.child(
-                Button::new(("copy-diff-before", index))
-                    .ghost()
-                    .small()
-                    .label("Copy before")
-                    .on_click(move |_, _, cx| {
-                        if let Some(text) = &before.old_text {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        }
-                    }),
-            )
+            let button = Button::new(("copy-diff-before", index))
+                .small()
+                .label("Copy before")
+                .on_click(move |_, _, cx| {
+                    if let Some(text) = &before.old_text {
+                        crate::clipboard::write(cx, ClipboardItem::new_string(text.clone()));
+                    }
+                });
+            row.child(adopt(
+                ("copy-diff-before", index),
+                button,
+                Tone::Ghost,
+                radius::SM,
+                cx,
+            ))
         })
-        .child(
+        .child(adopt(
+            ("copy-diff-after", index),
             Button::new(("copy-diff-after", index))
-                .ghost()
                 .small()
                 .label("Copy after")
                 .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(after.new_text.clone()));
+                    crate::clipboard::write(cx, ClipboardItem::new_string(after.new_text.clone()));
                 }),
-        )
+            Tone::Ghost,
+            radius::SM,
+            cx,
+        ))
 }
 
 pub(crate) fn operation(operation: Option<&DiffOperation>) -> Option<String> {
     Some(match operation? {
         DiffOperation::Created => "Created".into(),
+        DiffOperation::Replacement => "Replacement snippet".into(),
         DiffOperation::Deleted => "Deleted".into(),
         DiffOperation::Renamed { from_path } => format!(
             "Renamed from {}",
@@ -275,6 +337,7 @@ pub(crate) fn binary(
                         ("open-binary-file", index),
                         root,
                         path,
+                        cx,
                     )
                 })),
         )

@@ -9,10 +9,51 @@ use avcode_events::{
 use super::{Applied, Item, Thread};
 use crate::permission::visible_controls;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How a question ended, in the words its row states.
+pub(crate) fn outcome_label(outcome: &QuestionOutcome) -> &'static str {
+    match outcome {
+        QuestionOutcome::Answered { .. } => "Answered",
+        QuestionOutcome::Declined => "Declined",
+        QuestionOutcome::Withdrawn => "Withdrawn by the harness",
+        QuestionOutcome::TurnEnded => "Closed when the turn ended",
+        QuestionOutcome::Interrupted => "Interrupted by restart",
+        QuestionOutcome::Unknown => "Question closed",
+    }
+}
+
+/// The values given to question `key`, exactly as answered: each selected
+/// label, then the typed text. The row draws each as its own exact value.
+pub(crate) fn answer_values<'a>(
+    outcome: &'a QuestionOutcome,
+    key: Option<&str>,
+) -> Option<Vec<&'a str>> {
+    let QuestionOutcome::Answered { answers } = outcome else {
+        return None;
+    };
+    let answer = answers.iter().find(|answer| key == Some(&answer.key))?;
+    Some(
+        answer
+            .selected
+            .iter()
+            .chain(answer.text.iter())
+            .map(String::as_str)
+            .collect(),
+    )
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum DecisionId {
     Permission(PermissionId),
     Question(QuestionId),
+}
+
+/// An ordered projection of waiting decisions, with its permission-only
+/// view for a thread that is still catching up.
+#[derive(Debug, Default)]
+pub(super) struct Decisions {
+    #[cfg(feature = "snapshots")]
+    ids: Vec<DecisionId>,
+    pub(super) grants: HashMap<String, usize>,
 }
 
 #[derive(Debug, Default)]
@@ -29,22 +70,49 @@ impl Questions {
 }
 
 impl Thread {
+    #[cfg(feature = "snapshots")]
     pub(crate) fn pending_decisions(&self) -> Vec<DecisionId> {
-        self.pending
-            .union(&self.questions.pending)
-            .copied()
-            .filter_map(|index| match &self.items[index] {
-                Item::Permission { id, .. } => Some(DecisionId::Permission(id.clone())),
-                Item::Question { id, .. } => Some(DecisionId::Question(id.clone())),
-                _ => None,
-            })
-            .collect()
+        self.decisions().ids.clone()
+    }
+
+    pub(super) fn decisions(&self) -> &Decisions {
+        self.decisions.get_or_init(|| {
+            let mut result = Decisions::default();
+            for &index in self.pending.union(&self.questions.pending) {
+                match &self.items[index] {
+                    Item::Permission {
+                        #[cfg(feature = "snapshots")]
+                        id,
+                        grant,
+                        options,
+                        ..
+                    } => {
+                        if let Some(grant) = grant
+                            && options.iter().any(|option| {
+                                option.kind == avcode_events::PermissionOptionKind::AllowOnce
+                            })
+                        {
+                            *result.grants.entry(grant.clone()).or_default() += 1;
+                        }
+                        #[cfg(feature = "snapshots")]
+                        result.ids.push(DecisionId::Permission(id.clone()));
+                    }
+                    #[cfg(feature = "snapshots")]
+                    Item::Question { id, .. } => {
+                        result.ids.push(DecisionId::Question(id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            result
+        })
     }
 
     pub(crate) fn pending_decision_count(&self) -> usize {
         self.pending.len() + self.questions.pending.len()
     }
 
+    #[cfg(any(test, feature = "snapshots"))]
     pub(crate) fn pending_question(&self, id: &QuestionId) -> Option<&QuestionRequest> {
         let index = self.questions.rows.get(id)?;
         match self.items.get(*index)? {
@@ -59,11 +127,6 @@ impl Thread {
 
     pub(super) fn has_question_request(&self, id: &QuestionId) -> bool {
         self.questions.rows.contains_key(id)
-    }
-
-    pub(crate) fn question_resolved(&self, id: &QuestionId) -> bool {
-        self.questions.orphaned.contains_key(id)
-            || (self.questions.rows.contains_key(id) && self.pending_question(id).is_none())
     }
 
     pub(super) fn question_owner(&self, id: &QuestionId) -> Option<&str> {
@@ -100,6 +163,7 @@ impl Thread {
         let outcome = self.questions.orphaned.remove(id);
         if outcome.is_none() {
             self.questions.pending.insert(index);
+            self.decisions.take();
         }
         self.push(Item::Question {
             id: id.clone(),
@@ -124,6 +188,7 @@ impl Thread {
         }
         *outcome = Some(value.clone());
         self.questions.pending.remove(&index);
+        self.decisions.take();
         Applied::Changed(index)
     }
 }
@@ -154,6 +219,26 @@ fn notice_text(reason: QuestionDeclineReason, harness: &str, host: Option<&str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_answer_value_stays_its_own_value() {
+        let outcome = QuestionOutcome::Answered {
+            answers: vec![avcode_events::QuestionResponse {
+                key: "target".into(),
+                selected: vec!["a · b".into(), "c".into()],
+                text: Some("d\u{200b}".into()),
+            }],
+        };
+        assert_eq!(
+            answer_values(&outcome, Some("target")),
+            Some(vec!["a · b", "c", "d\u{200b}"])
+        );
+        assert_eq!(answer_values(&outcome, Some("other")), None);
+        assert_eq!(
+            answer_values(&QuestionOutcome::Declined, Some("target")),
+            None
+        );
+    }
     use avcode_events::{
         Seq, ThreadId, ThreadLogEntry, ToolCall, ToolCallContent, ToolCallId, ToolKind, ToolStatus,
     };
@@ -191,8 +276,11 @@ mod tests {
             [Item::Tool(actual), Item::QuestionNotice(text)] if *actual == call
                 && text == "Codex⟨U+202E⟩ asked you to open example⟨U+200B⟩.test. avcode declined the request."
         ));
-        let copied = crate::thread_markdown::thread("Review", thread.items());
-        assert!(!copied.contains("example"));
+        // Copy writes the notice as the row shows it, escapes included,
+        // and never the raw invisible characters.
+        let copied = crate::thread_markdown::thread("Review", &thread);
+        assert!(copied.contains("example⟨U+200B⟩.test"), "{copied}");
+        assert!(!copied.contains('\u{200b}') && !copied.contains('\u{202e}'));
     }
 
     #[test]

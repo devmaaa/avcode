@@ -6,25 +6,26 @@
 
 use crate::{
     DelegationId, DelegationLink, DelegationRequest, DelegationState, DelegationWake,
-    EngineMessageSource, NativeTimelineGapReason, QuestionDeclineReason, QuestionId,
-    QuestionOutcome, QuestionRequest, Seq,
+    EngineMessageSource, ModelChoice, ModelChoiceRefusal, NativeTimelineGapReason, PlanEntry,
+    QuestionDeclineReason, QuestionId, QuestionOutcome, QuestionRequest, Seq, StopReason,
+    ToolPayload, TurnFailure, Usage, UsageLimits,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{PermissionId, PermissionOptionId, ToolCallId};
+use crate::ids::{PermissionId, ToolCallId};
 use crate::native_subagent::NativeSubagentItem;
 use crate::permission_mode::{PermissionMode, PermissionModeCause, PermissionResolver};
+use crate::permission_request::{PermissionOption, PermissionOutcome, PermissionTarget};
 
 /// One thing that happened in a thread.
 ///
-/// Drivers produce most of these. A few are written only by the engine's
-/// thread task, never by a driver: [`ThreadEvent::UserMessage`],
-/// [`ThreadEvent::PermissionRequest`], [`ThreadEvent::PermissionResolved`],
-/// [`ThreadEvent::PermissionModeChanged`], [`ThreadEvent::PermissionModeWaiting`]
-/// and [`ThreadEvent::TurnEnd`]. That
-/// keeps every turn in the log bracketed by exactly one user message and one
-/// turn end, whatever the driver does.
+/// Drivers produce most of these. The engine frames turns with
+/// [`ThreadEvent::UserMessage`] or [`ThreadEvent::EngineMessage`],
+/// [`ThreadEvent::TurnContext`] and exactly one [`ThreadEvent::TurnEnd`].
+/// It also writes delegation ledger entries, the subtree stop entry,
+/// permission mode changes and waiting choices, model choices, and the
+/// requests and resolutions for permissions and questions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadEvent {
@@ -37,6 +38,13 @@ pub enum ThreadEvent {
         text: String,
         source: EngineMessageSource,
     },
+    /// The working folder and last verified model at the start of this turn.
+    TurnContext {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_directory: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
     DelegationRequested(DelegationRequest),
     DelegatedThreadLinked(DelegationLink),
     DelegationChanged {
@@ -45,19 +53,61 @@ pub enum ThreadEvent {
     },
     DelegationWakeChanged(DelegationWake),
     SubtreeStopRequested,
+    /// A stop reached the running turn, whatever asked for it. The engine
+    /// writes it once, when it signals the stop; the turn's end follows.
+    TurnStopRequested,
     /// A piece of the harness's answer, as markdown. Chunks split markup at
     /// arbitrary places; only their concatenation is meaningful.
     MessageChunk {
         text: String,
     },
+    /// Subsequent answer chunks belong to this harness item until another is announced.
+    MessageItem {
+        id: String,
+    },
+    /// Replace the text associated with an earlier answer item in this turn.
+    MessageCorrected {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        continued: bool,
+    },
+    /// The harness withdrew these answer items before retrying the same turn.
+    ModelRefusalRetried {
+        retracted: Vec<String>,
+        /// More items withdrawn by the same retry.
+        #[serde(default, skip_serializing_if = "is_false")]
+        continued: bool,
+    },
+    /// This answer item was replaced by a later harness message.
+    AnswerRetracted {
+        id: String,
+    },
     /// A piece of the harness's reasoning, as markdown.
     ThoughtChunk {
         text: String,
     },
-    /// A new tool call.
+    /// Subsequent reasoning chunks belong to this harness item.
+    ThoughtItem {
+        id: String,
+    },
+    /// Replace reasoning already streamed for this item.
+    ThoughtCorrected {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        continued: bool,
+    },
+    /// A new tool call. A repeated announcement replaces the current call
+    /// with that id in the same timeline while preserving earlier log entries.
     ToolCall(ToolCall),
     /// A change to a tool call announced earlier in the same thread.
     ToolCallUpdate(ToolCallUpdate),
+    /// A piece of the proposed plan belonging to an announced tool call.
+    ProposedPlanChunk {
+        id: ToolCallId,
+        text: String,
+    },
     /// The harness asks the person to allow or reject a tool call. Exactly one
     /// [`ThreadEvent::PermissionResolved`] with the same id follows, at the
     /// latest when the turn ends.
@@ -84,6 +134,15 @@ pub enum ThreadEvent {
         /// Who answered. Written only when it was not the person.
         #[serde(default, skip_serializing_if = "PermissionResolver::is_person")]
         by: PermissionResolver,
+    },
+    /// A permission request the engine refused at once with the harness's
+    /// refusing answer, because [`crate::MAX_WAITING_PERMISSIONS`] requests
+    /// of the thread were already waiting. It never waited, so no
+    /// [`ThreadEvent::PermissionRequest`] comes with it.
+    PermissionDeclinedAtLimit {
+        tool_call: ToolCallId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
     },
     /// The thread's permission mode was set, or a change of it was refused.
     /// The first entry of a thread log, and one more for every later change.
@@ -121,6 +180,12 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call: Option<ToolCallId>,
     },
+    /// Links a native timeline to the stable task in its harness session.
+    NativeSubagentLinked {
+        id: String,
+        harness_session: String,
+        task: String,
+    },
     /// One item in a native subagent's timeline, saved in the owning thread.
     NativeSubagentEntry {
         id: String,
@@ -130,13 +195,45 @@ pub enum ThreadEvent {
     },
     /// Token and limit figures as the harness reports them.
     Usage(Usage),
+    /// Account usage windows as reported by the harness.
+    UsageLimits(UsageLimits),
+    /// Whether the harness has gone quiet during an open turn.
+    TurnProgress {
+        stalled: bool,
+    },
     /// The harness reported the model in use for this thread.
     ThreadModelReported {
         model: String,
     },
+    /// A harness rerouted the open turn to another model.
+    TurnModelRerouted {
+        model: String,
+    },
+    /// The reasoning level the harness reported in use or accepted.
+    ReasoningLevelReported {
+        level: String,
+    },
+    /// The harness cleared the previous level without reporting a new one.
+    ReasoningLevelCleared,
+    /// The person's model choice, written by the engine; it applies from the next turn.
+    ModelChoiceChanged {
+        #[serde(default, flatten)]
+        choice: ModelChoice,
+    },
+    /// The harness did not take a chosen value; the turn goes on with what it keeps.
+    ModelChoiceRefused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_level: Option<String>,
+        #[serde(default)]
+        reason: ModelChoiceRefusal,
+    },
     /// The turn stopped. The last event of every turn.
     TurnEnd {
         reason: StopReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<TurnFailure>,
         /// Human-readable detail, such as the error that failed the turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
@@ -145,6 +242,8 @@ pub enum ThreadEvent {
     },
     /// The harness session was replaced, so the harness's history may differ.
     HarnessSessionReset,
+    /// The harness cleared the conversation within the same harness session.
+    HarnessConversationCleared,
     /// A saved row could be read but its event could not be decoded.
     LogEntryUnreadable,
     /// A saved event exceeded the page's entry budget.
@@ -174,6 +273,11 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent: Option<String>,
     },
+    /// Native subagents the live connection reports are still working
+    /// after the parent prompt response.
+    NativeWorkContinues {
+        ids: Vec<String>,
+    },
     NativeTimelineGap {
         id: String,
         reason: NativeTimelineGapReason,
@@ -184,6 +288,10 @@ pub enum ThreadEvent {
     ToolServerUnavailable,
     ToolServerPermissionAllowed {
         tool: String,
+    },
+    /// An engine observation that needs attention in the thread.
+    EngineNotice {
+        text: String,
     },
     /// An event written by a newer avcode that this version does not know.
     #[serde(other)]
@@ -205,6 +313,9 @@ pub struct ToolCall {
     pub kind: ToolKind,
     #[serde(default)]
     pub status: ToolStatus,
+    /// The latest progress report while the tool is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ToolCallContent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,6 +326,8 @@ pub struct ToolCall {
     /// The output the tool gave back, as the JSON text the harness sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output: Option<String>,
+    #[serde(default, skip_serializing_if = "ToolPayload::is_empty")]
+    pub payload: ToolPayload,
 }
 
 impl ToolCall {
@@ -224,10 +337,12 @@ impl ToolCall {
             title: title.into(),
             kind,
             status: ToolStatus::Pending,
+            progress: None,
             content: Vec::new(),
             locations: Vec::new(),
             raw_input: None,
             raw_output: None,
+            payload: ToolPayload::default(),
         }
     }
 
@@ -244,18 +359,25 @@ impl ToolCall {
         if let Some(status) = update.status {
             self.status = status;
         }
-        if let Some(content) = &update.content {
-            self.content.clone_from(content);
+        if self.status.is_finished() {
+            self.progress = None;
+        } else if update.progress.is_some() {
+            self.progress.clone_from(&update.progress);
         }
+        crate::TerminalPatch::apply_content(self, update);
         if let Some(locations) = &update.locations {
             self.locations.clone_from(locations);
         }
-        if let Some(raw_input) = &update.raw_input {
-            self.raw_input = Some(raw_input.clone());
+        if update.raw_input.is_some() || update.payload.raw_input_bytes.is_some() {
+            self.raw_input.clone_from(&update.raw_input);
+            self.payload.raw_input_bytes = update.payload.raw_input_bytes;
+            self.payload.raw_input_at = update.payload.raw_input_at;
         }
-        if let Some(raw_output) = &update.raw_output {
-            self.raw_output = Some(raw_output.clone());
+        if update.raw_output.is_some() || update.payload.raw_output_bytes.is_some() {
+            self.raw_output.clone_from(&update.raw_output);
+            self.payload.raw_output_bytes = update.payload.raw_output_bytes;
         }
+        self.payload.edit_versions_omitted |= update.payload.edit_versions_omitted;
     }
 }
 
@@ -269,14 +391,24 @@ pub struct ToolCallUpdate {
     pub kind: Option<ToolKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ToolStatus>,
+    /// The latest progress report while the tool is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Vec<ToolCallContent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locations: Option<Vec<Location>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_patch: Option<Box<crate::TerminalPatch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_input: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output: Option<String>,
+    #[serde(default, skip_serializing_if = "ToolPayload::is_empty")]
+    pub payload: ToolPayload,
+    /// Internal driver output consumed by the recorder before publishing.
+    #[serde(skip)]
+    pub retention: Option<crate::ToolOutputRetention>,
 }
 
 impl ToolCallUpdate {
@@ -286,10 +418,14 @@ impl ToolCallUpdate {
             title: None,
             kind: None,
             status: None,
+            progress: None,
             content: None,
             locations: None,
+            terminal_patch: None,
             raw_input: None,
             raw_output: None,
+            payload: ToolPayload::default(),
+            retention: None,
         }
     }
 
@@ -333,8 +469,13 @@ pub enum ToolStatus {
     #[default]
     Pending,
     InProgress,
+    /// The harness can continue this command after its turn ends.
+    Background,
     Completed,
     Failed,
+    Stopped,
+    Declined,
+    Unresolved,
     #[serde(other)]
     Unknown,
 }
@@ -342,7 +483,10 @@ pub enum ToolStatus {
 impl ToolStatus {
     /// Whether the tool call has stopped and will not change status again.
     pub fn is_finished(self) -> bool {
-        matches!(self, ToolStatus::Completed | ToolStatus::Failed)
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Stopped | Self::Declined | Self::Unresolved
+        )
     }
 }
 
@@ -360,6 +504,8 @@ pub enum ToolCallContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i64>,
     },
+    /// Earlier terminal output was dropped from the retained tail.
+    TerminalOmitted { omitted_bytes: u64 },
     /// The original payload exceeded the inline budget.
     Truncated {
         original_bytes: u64,
@@ -398,6 +544,8 @@ pub struct Diff {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DiffOperation {
     Modified,
+    /// Before and after text whose position in the file was not verified.
+    Replacement,
     Created,
     Deleted,
     Renamed {
@@ -405,25 +553,6 @@ pub enum DiffOperation {
     },
     Copied {
         from_path: String,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PermissionTarget {
-    CommandLine {
-        command: String,
-    },
-    Path {
-        path: String,
-    },
-    Diff {
-        tool_call: ToolCallId,
-    },
-    NetworkHost {
-        host: String,
     },
     #[serde(other)]
     Unknown,
@@ -448,72 +577,6 @@ pub struct Location {
     pub line: Option<u32>,
 }
 
-/// One choice offered by a permission request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionOption {
-    pub id: PermissionOptionId,
-    /// The label the harness gives the option.
-    pub label: String,
-    pub kind: PermissionOptionKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionOptionKind {
-    AllowOnce,
-    AllowAlways,
-    RejectOnce,
-    RejectAlways,
-    #[serde(other)]
-    Unknown,
-}
-
-/// The answer to a permission request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum PermissionOutcome {
-    /// The person chose one of the offered options.
-    Selected { option: PermissionOptionId },
-    /// No choice was made: the turn was cancelled or ended first. A driver
-    /// treats this as a rejection.
-    Cancelled,
-    /// An outcome written by a newer avcode; read as [`PermissionOutcome::Cancelled`].
-    #[serde(other)]
-    Unknown,
-}
-
-/// One step of a plan.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlanEntry {
-    pub content: String,
-    #[serde(default)]
-    pub priority: PlanEntryPriority,
-    #[serde(default)]
-    pub status: PlanEntryStatus,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanEntryPriority {
-    High,
-    #[default]
-    Medium,
-    Low,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanEntryStatus {
-    #[default]
-    Pending,
-    InProgress,
-    Completed,
-    #[serde(other)]
-    Unknown,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentStatus {
@@ -531,50 +594,6 @@ pub enum SubagentStatus {
     Unknown,
 }
 
-/// Token and limit figures. Each harness reports a different subset, so every
-/// figure is optional.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Usage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_tokens: Option<u64>,
-    /// Total tokens reported by the harness, which can include other categories.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub total_tokens: Option<u64>,
-    /// Tokens currently in the context window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_used: Option<u64>,
-    /// Size of the context window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_size: Option<u64>,
-}
-
-/// Why a turn stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReason {
-    /// The harness finished its answer and waits for the person.
-    Completed,
-    MaxTokens,
-    MaxTurnRequests,
-    /// The harness refused to continue.
-    Refusal,
-    /// The person cancelled the turn.
-    Cancelled,
-    /// The driver or the harness failed; the turn's detail says how.
-    Failed,
-    /// The engine closed a turn left unfinished by a crash or quit.
-    Interrupted,
-    #[serde(other)]
-    Unknown,
-}
-
-impl StopReason {
-    /// Older logs represented the engine's repair as a cancellation with this detail.
-    pub fn is_interrupted(self, detail: Option<&str>) -> bool {
-        self == Self::Interrupted
-            || (self == Self::Cancelled
-                && detail == Some("The previous turn was interrupted before it could finish."))
-    }
+fn is_false(value: &bool) -> bool {
+    !*value
 }

@@ -6,11 +6,14 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 const MAX_STEP_CHARS: usize = 80;
 const MAX_ACTIVE_TOOLS: usize = 64;
+const MAX_BACKGROUND_COMMANDS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ActiveTool {
-    id: ToolCallId,
+    pub(crate) id: ToolCallId,
     pub(crate) title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) background: bool,
 }
 
 struct Transition<'a> {
@@ -44,8 +47,10 @@ fn filtered_title(kind: Option<ToolKind>, title: Option<&str>) -> Option<&str> {
 }
 
 pub(crate) fn changes_status(event: &ThreadEvent) -> bool {
-    transition(event)
-        .is_some_and(|tool| tool.status == ToolStatus::InProgress || tool.status.is_finished())
+    transition(event).is_some_and(|tool| {
+        matches!(tool.status, ToolStatus::InProgress | ToolStatus::Background)
+            || tool.status.is_finished()
+    })
 }
 
 pub(crate) fn starting_without_title<'a>(
@@ -63,19 +68,34 @@ pub(crate) fn advance(
     tools: &mut Vec<ActiveTool>,
     event: &ThreadEvent,
     previous: Option<&str>,
+    live_step: bool,
 ) -> bool {
     let Some(tool) = transition(event) else {
         return false;
     };
     let index = tools.iter().position(|active| active.id == *tool.id);
     match (tool.status, index) {
-        (ToolStatus::InProgress, None) => {
-            if tools.len() == MAX_ACTIVE_TOOLS {
-                tools.remove(0);
+        (ToolStatus::Background, Some(index)) if !tools[index].background => {
+            tools[index].background = true;
+        }
+        (status, None)
+            if status == ToolStatus::Background
+                || (status == ToolStatus::InProgress && live_step) =>
+        {
+            let background = status == ToolStatus::Background;
+            if background {
+                if tools.iter().filter(|tool| tool.background).count() == MAX_BACKGROUND_COMMANDS {
+                    return false;
+                }
+            } else if tools.iter().filter(|tool| !tool.background).count() == MAX_ACTIVE_TOOLS
+                && let Some(index) = tools.iter().position(|tool| !tool.background)
+            {
+                tools.remove(index);
             }
             tools.push(ActiveTool {
                 id: tool.id.clone(),
                 title: tool.title.or(previous).and_then(one_line),
+                background,
             });
         }
         (status, Some(index)) if status.is_finished() => {

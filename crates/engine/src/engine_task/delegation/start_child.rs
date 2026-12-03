@@ -78,6 +78,8 @@ impl EngineTask {
             tool_finished(item, ToolStatus::Completed),
         ];
         let mut write = write(ledger);
+        let choice = prepared.record.projection.model_choice.clone();
+        let working_directory = prepared.record.working_directory.clone();
         write.child = Some((prepared.record, prepared.entries));
         self.journal(
             parent,
@@ -88,13 +90,15 @@ impl EngineTask {
         )
         .await?;
         let log =
-            ThreadLogRecorder::new(child, self.store.clone(), Some(turn.0), self.events.clone());
+            ThreadLogRecorder::new(child, self.store.clone(), Some(turn.0), self.events.clone())
+                .with_model_choice(choice)
+                .with_working_directory(working_directory);
         let mode = ThreadMode::new(
             self.modes.channel(log.id.clone(), prepared.effective),
             prepared.ancestors,
             self.modes.changed.clone(),
             prepared.folder,
-            &[],
+            None,
             prepared.supported,
         );
         self.spawn(
@@ -122,11 +126,9 @@ impl EngineTask {
         let selection = &item.status.selection;
         let driver = self
             .config
-            .delegation_catalogue
-            .targets(&parent.info.driver)
-            .iter()
-            .find(|target| target.selection == *selection)
-            .map(|target| target.driver.clone())
+            .delegation_routes
+            .find(&parent.info.driver, selection)
+            .map(|route| route.driver.clone())
             .ok_or_else(|| error(Code::HarnessUnavailable))?;
         let id = self
             .next_thread_id()
@@ -149,6 +151,9 @@ impl EngineTask {
             updated_at_ms: time,
             projection: Default::default(),
         };
+        let mut record = record;
+        record.projection.delegated_harness = Some(selection.harness);
+        record.projection.model_choice = selected_model(selection);
         let folder = Self::select_folder(&record.info.driver, record.working_directory.as_deref())
             .map_err(|_| error(Code::HarnessUnavailable))?;
         let session = self
@@ -218,4 +223,13 @@ struct PreparedChild {
     prompt: Prompt,
     effective: PermissionMode,
     folder: ThreadFolder,
+}
+
+/// A delegated thread runs on the model its parent selected; its reasoning
+/// level stays with the harness.
+fn selected_model(selection: &avcode_events::DelegationSelection) -> avcode_events::ModelChoice {
+    avcode_events::ModelChoice {
+        model: Some(selection.model.clone()),
+        reasoning_level: None,
+    }
 }

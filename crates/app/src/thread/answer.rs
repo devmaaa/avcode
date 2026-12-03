@@ -8,18 +8,25 @@ use super::Item;
 #[derive(Debug, Default)]
 pub(crate) struct Answers {
     latest: Option<usize>,
+    /// Boundaries before row indices, including the next row if the log ends
+    /// at a boundary that does not draw a row.
+    resets: Vec<usize>,
     contexts: HashMap<usize, Context>,
     continuations: HashMap<usize, Vec<usize>>,
+    /// How many times the answers were reflowed, for the tests that keep
+    /// a correction to one reflow per batch.
+    #[cfg(test)]
+    pub(crate) reflows: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Context {
     head: usize,
     fence: Fence,
     starts_midline: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Fence {
     opening: String,
     mark: u8,
@@ -48,23 +55,101 @@ impl Answers {
         }
     }
 
-    pub(super) fn settle(&mut self) {
+    pub(super) fn reset_at(&mut self, next: usize) {
+        if !self.resets_at(next) {
+            self.resets.push(next);
+        }
         self.latest = None;
     }
 
-    pub(crate) fn from_items(items: &[Item]) -> Self {
-        let mut answers = Self::default();
-        for (index, item) in items.iter().enumerate() {
+    fn resets_at(&self, next: usize) -> bool {
+        self.resets.last() == Some(&next)
+    }
+
+    /// Whether a boundary was recorded after row `index`.
+    pub(super) fn resets_after(&self, index: usize) -> bool {
+        self.resets.last().is_some_and(|&reset| reset > index)
+    }
+
+    pub(super) fn reflow(
+        &mut self,
+        items: &[Item],
+        start: usize,
+        mut changed: impl FnMut(usize, bool),
+    ) {
+        #[cfg(test)]
+        {
+            self.reflows += 1;
+        }
+        let mut from = start;
+        let mut reset = self.resets.partition_point(|&reset| reset <= start);
+        loop {
+            self.latest = None;
+            let until = self.resets.get(reset).copied().unwrap_or(items.len());
+            self.reflow_scope(items, from..until, &mut changed);
+            if until == items.len() {
+                break;
+            }
+            from = until;
+            reset += 1;
+        }
+        if self.resets_at(items.len()) {
+            self.latest = None;
+        }
+    }
+
+    fn reflow_scope(
+        &mut self,
+        items: &[Item],
+        rows: std::ops::Range<usize>,
+        changed: &mut impl FnMut(usize, bool),
+    ) {
+        let start = rows.start;
+        let Some(scope) = items.get(rows) else {
+            return;
+        };
+        for (offset, item) in scope.iter().enumerate() {
+            let index = start + offset;
             match item {
-                Item::Message { .. } => answers.record(index, items),
-                Item::User { .. }
-                | Item::Engine { .. }
-                | Item::TurnEnd { .. }
-                | Item::HistoryNotice(_) => answers.settle(),
+                Item::Message { text } => {
+                    self.continuations.remove(&index);
+                    let previous = self.contexts.remove(&index);
+                    let context_changed = if text.is_empty() {
+                        false
+                    } else {
+                        self.record(index, items);
+                        self.contexts.get(&index) != previous.as_ref()
+                    };
+                    changed(index, context_changed);
+                }
+                Item::WithdrawnMessage { .. } => {
+                    self.contexts.remove(&index);
+                    self.continuations.remove(&index);
+                }
                 _ => {}
             }
         }
-        answers
+    }
+
+    /// The first row of the answer `index` continues, or `index` itself.
+    fn head_of(&self, index: usize) -> usize {
+        self.contexts
+            .get(&index)
+            .map_or(index, |context| context.head)
+    }
+
+    pub(super) fn correction_head(&self, index: usize, items: &[Item]) -> usize {
+        if !matches!(items.get(index), Some(Item::Message { text }) if text.is_empty()) {
+            return self.head_of(index);
+        }
+        // An empty segment carries no line state. If later revised or
+        // withdrawn, start from the closest possible answer in its scope.
+        let boundary = self.resets.partition_point(|&reset| reset <= index);
+        let start = self.resets[..boundary].last().copied().unwrap_or(0);
+        (start..index)
+            .rev()
+            .find(|&row| matches!(&items[row], Item::Message { text } if !text.is_empty()))
+            .map_or(index, |row| self.head_of(row))
     }
 
     pub(crate) fn is_continuation(&self, index: usize) -> bool {

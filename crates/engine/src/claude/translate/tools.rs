@@ -24,9 +24,24 @@ struct Call {
     finished: bool,
     asked: bool,
     permission_only: bool,
+    declined: bool,
+    denial: Option<String>,
+    retracted: bool,
 }
 
 impl ToolCalls {
+    pub(super) fn is_resuming_agent(&self, id: &str) -> bool {
+        self.calls
+            .get(&ToolCallId::new(id))
+            .is_some_and(|call| call.name == "SendMessage")
+    }
+
+    pub(super) fn is_shell(&self, id: &str) -> bool {
+        self.calls
+            .get(&ToolCallId::new(id))
+            .is_some_and(|call| call.name == "Bash")
+    }
+
     pub(super) fn contains(&self, id: &ToolCallId) -> bool {
         self.calls.contains_key(id)
     }
@@ -39,6 +54,9 @@ impl ToolCalls {
             finished: true,
             asked: true,
             permission_only: false,
+            declined: false,
+            denial: None,
+            retracted: false,
         });
     }
 
@@ -76,6 +94,9 @@ impl ToolCalls {
         let input = block
             .get("input")
             .filter(|input| input.as_object().is_some_and(|object| !object.is_empty()));
+        self.restart_if(&id, |call| {
+            !call.permission_only || call.finished || call.name != name
+        });
         self.announce(id.clone(), name, input, out);
         if let Some(call) = self.calls.get_mut(&id) {
             call.permission_only = false;
@@ -90,11 +111,22 @@ impl ToolCalls {
     ) -> Option<(ToolCallId, String)> {
         let (id, name) = tool_identity(block, out)?;
         let input = block.get("input").filter(|input| input.is_object());
+        self.restart_if(&id, |call| {
+            call.name != name
+                || call.retracted
+                || (call.finished && input.is_some() && call.input.as_ref() != input)
+        });
         self.announce(id.clone(), name, input, out);
         if let Some(call) = self.calls.get_mut(&id) {
             call.permission_only = false;
         }
         Some((id, name.to_owned()))
+    }
+
+    fn restart_if(&mut self, id: &ToolCallId, replaces: impl FnOnce(&Call) -> bool) {
+        if self.calls.get(id).is_some_and(replaces) {
+            self.calls.remove(id);
+        }
     }
 
     fn announce(
@@ -128,6 +160,9 @@ impl ToolCalls {
                 finished: false,
                 asked: false,
                 permission_only: false,
+                declined: false,
+                denial: None,
+                retracted: false,
             },
         );
         out.events.push(ThreadEvent::ToolCall(call));
@@ -143,7 +178,7 @@ impl ToolCalls {
         let Some(call) = self.calls.get_mut(id) else {
             return;
         };
-        if call.finished || call.input.as_ref() == Some(input) {
+        if call.input.as_ref() == Some(input) {
             return;
         }
         call.input = Some(input.clone());
@@ -160,17 +195,16 @@ impl ToolCalls {
         request_id: &str,
         out: &mut Translation,
     ) -> Option<ToolCallId> {
-        let Some(name) = string(request, "tool_name").filter(|name| !name.is_empty()) else {
-            out.notices
-                .push(Notice::MissingData("permission tool name"));
-            return None;
-        };
+        let name = string(request, "tool_name")
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Unknown tool");
         let input = &request["input"];
         let id = string(request, "tool_use_id")
             .filter(|id| !id.is_empty())
             .map(ToolCallId::new)
             .or_else(|| self.matching_call(name, input))
             .unwrap_or_else(|| ToolCallId::new(format!("avcode-permission-{request_id}")));
+        self.restart_if(&id, |call| call.finished || call.name != name);
         let existing = self.calls.contains_key(&id);
         self.announce(id.clone(), name, Some(input), out);
         if let Some(call) = self.calls.get_mut(&id) {
@@ -213,22 +247,33 @@ impl ToolCalls {
             .is_some_and(|call| call.asked)
     }
 
-    pub(super) fn finish_permission(&mut self, id: &ToolCallId) -> Option<ThreadEvent> {
+    pub(super) fn finish_permission(
+        &mut self,
+        id: &ToolCallId,
+        status: ToolStatus,
+    ) -> Option<ThreadEvent> {
         let call = self.calls.get_mut(id)?;
         if !call.permission_only {
             return None;
         }
-        finish_unreported(id, call)
+        finish_unreported(id, call, status)
     }
 
-    pub(super) fn finish_unreported(&mut self) -> Vec<ThreadEvent> {
-        let mut updates: Vec<_> = self
-            .calls
-            .iter_mut()
-            .filter_map(|(id, call)| finish_unreported(id, call).map(|event| (&id.0, event)))
-            .collect();
-        updates.sort_by_key(|(id, _)| *id);
-        updates.into_iter().map(|(_, event)| event).collect()
+    pub(super) fn decline(&mut self, id: &ToolCallId) -> Option<ThreadEvent> {
+        let call = self.calls.get_mut(id)?;
+        if call.finished || std::mem::replace(&mut call.declined, true) {
+            return None;
+        }
+        Some(ThreadEvent::ToolCallUpdate(
+            ToolCallUpdate::new(id.clone()).status(ToolStatus::Declined),
+        ))
+    }
+
+    pub(super) fn retract(&mut self, id: &ToolCallId) -> Option<ThreadEvent> {
+        let call = self.calls.get_mut(id)?;
+        let event = finish_unreported(id, call, ToolStatus::Stopped)?;
+        call.retracted = true;
+        Some(event)
     }
 
     fn matching_call(&self, name: &str, input: &Value) -> Option<ToolCallId> {
@@ -243,6 +288,7 @@ impl ToolCalls {
         &mut self,
         block: &Value,
         metadata: &Value,
+        background: Option<ToolStatus>,
         out: &mut Translation,
     ) -> Option<(ToolCallId, bool)> {
         inspect_fields(
@@ -267,15 +313,20 @@ impl ToolCalls {
             return None;
         }
         call.finished = true;
-        let failed = block["is_error"] == true
-            || block["content"]["type"] == "web_search_tool_result_error"
+        let failed = call.declined
+            || block["is_error"] == true
+            || hosted_error(&block["content"], 4, &mut 64)
             || kind(&call.name) == ToolKind::Execute
                 && (metadata["interrupted"] == true
                     || tool_output::exit_code(metadata).is_some_and(|code| code != 0));
-        let status = if failed {
+        let status = if call.declined && failed {
+            ToolStatus::Declined
+        } else if metadata["interrupted"] == true {
+            ToolStatus::Stopped
+        } else if failed {
             ToolStatus::Failed
         } else {
-            ToolStatus::Completed
+            background.unwrap_or(ToolStatus::Completed)
         };
         let mut update = ToolCallUpdate::new(id.clone()).status(status);
         if call.name == "AskUserQuestion" {
@@ -291,6 +342,16 @@ impl ToolCalls {
             metadata,
             failed,
         ));
+        if let Some(reason) = &call.denial
+            && let Some(content) = update.content.as_mut()
+        {
+            content.insert(
+                0,
+                ToolCallContent::Text {
+                    text: reason.clone(),
+                },
+            );
+        }
         out.events.push(ThreadEvent::ToolCallUpdate(update));
         if !failed && let Some(input) = &call.input {
             self.plan.apply(
@@ -304,16 +365,85 @@ impl ToolCalls {
         Some((id, failed))
     }
 
+    pub(super) fn harness_denial(&mut self, frame: &Value) -> Option<ThreadEvent> {
+        let id = ToolCallId::new(string(frame, "tool_use_id")?);
+        let call = self.calls.get_mut(&id)?;
+        if call.denial.is_some() || string(frame, "tool_name") != Some(call.name.as_str()) {
+            return None;
+        }
+        let reason = [
+            "decision_reason",
+            "message",
+            "reason",
+            "decision_reason_type",
+        ]
+        .into_iter()
+        .find_map(|field| crate::question_form::bounded_text(&frame[field], 1024))
+        .unwrap_or_else(|| "Claude Code denied permission.".into());
+        call.declined = true;
+        call.denial = Some(reason.clone());
+        Some(ThreadEvent::ToolCallUpdate(
+            ToolCallUpdate::new(id)
+                .status(ToolStatus::Declined)
+                .content(vec![ToolCallContent::Text { text: reason }]),
+        ))
+    }
+
     pub(super) fn hosted_result(&mut self, block: &Value, out: &mut Translation) -> bool {
-        if block["type"] != "web_search_tool_result" {
-            return false;
+        let name = match string(block, "type") {
+            Some("web_search_tool_result") => "web_search",
+            Some("web_fetch_tool_result") => "web_fetch",
+            Some("mcp_tool_result") => "MCP tool",
+            Some("bash_code_execution_tool_result") => "bash_code_execution",
+            Some("code_execution_tool_result") => "code_execution",
+            Some("text_editor_code_execution_tool_result") => "text_editor_code_execution",
+            Some("advisor_tool_result") => "advisor",
+            Some("tool_search_tool_result") => "tool_search",
+            _ => return false,
+        };
+        if let Some(id) =
+            string(block, "tool_use_id").filter(|id| crate::thread_log::bounded_harness_id(id))
+        {
+            self.announce(ToolCallId::new(id), name, None, out);
+            if !block["content"].is_null() || block["is_error"] == true {
+                self.finish(block, &Value::Null, None, out);
+            }
+        } else {
+            out.notices
+                .push(Notice::MissingData("hosted tool result id"));
         }
-        if let Some(id) = string(block, "tool_use_id").filter(|id| !id.is_empty()) {
-            self.announce(ToolCallId::new(id), "web_search", None, out);
-        }
-        self.finish(block, &Value::Null, out);
         true
     }
+}
+
+fn hosted_error(content: &Value, depth: u8, remaining: &mut usize) -> bool {
+    if depth == 0 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    if matches!(
+        string(content, "type"),
+        Some(
+            "web_search_tool_result_error"
+                | "web_fetch_tool_result_error"
+                | "bash_code_execution_tool_result_error"
+                | "code_execution_tool_result_error"
+                | "text_editor_code_execution_tool_result_error"
+                | "advisor_tool_result_error"
+                | "tool_search_tool_result_error"
+        )
+    ) {
+        return true;
+    }
+    if let Some(blocks) = content.as_array() {
+        return blocks
+            .iter()
+            .take(64)
+            .any(|block| hosted_error(block, depth - 1, remaining));
+    }
+    content
+        .get("content")
+        .is_some_and(|nested| hosted_error(nested, depth - 1, remaining))
 }
 
 pub(super) fn permission_paths(request: &Value) -> impl Iterator<Item = &str> {
@@ -331,23 +461,22 @@ pub(super) fn permission_paths(request: &Value) -> impl Iterator<Item = &str> {
         .filter(|path| !path.trim().is_empty())
 }
 
-fn finish_unreported(id: &ToolCallId, call: &mut Call) -> Option<ThreadEvent> {
+fn finish_unreported(id: &ToolCallId, call: &mut Call, status: ToolStatus) -> Option<ThreadEvent> {
     if call.finished {
         return None;
     }
     call.finished = true;
+    if call.declined {
+        return None;
+    }
     Some(ThreadEvent::ToolCallUpdate(
-        ToolCallUpdate::new(id.clone())
-            .status(ToolStatus::Failed)
-            .content(vec![ToolCallContent::Text {
-                text: "Claude Code did not report a result for this tool.".into(),
-            }]),
+        ToolCallUpdate::new(id.clone()).status(status),
     ))
 }
 
 fn tool_identity<'a>(block: &'a Value, out: &mut Translation) -> Option<(ToolCallId, &'a str)> {
     match (string(block, "id"), string(block, "name")) {
-        (Some(id), Some(name)) if !id.is_empty() && !name.is_empty() => {
+        (Some(id), Some(name)) if crate::thread_log::bounded_harness_id(id) && !name.is_empty() => {
             Some((ToolCallId::new(id), name))
         }
         _ => {

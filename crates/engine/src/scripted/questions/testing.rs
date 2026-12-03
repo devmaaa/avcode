@@ -13,6 +13,7 @@ pub(crate) enum Action {
     End,
     Fail,
     Withdraw,
+    Receive,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,10 @@ impl Boundary {
         }
         match self.action {
             Action::End => Ok(true),
+            Action::Receive => {
+                reply.await;
+                Ok(true)
+            }
             Action::Fail => Err(DriverError::new("The scripted turn failed.")),
             Action::Withdraw => {
                 turn.withdraw_question(key.into());

@@ -16,6 +16,8 @@ fn option_label(kind: PermissionOptionKind) -> Option<&'static str> {
     }
 }
 
+pub(crate) const GRANT_REVIEW_HINT: &str = "Covers the rule shown in the review";
+
 pub(crate) fn offered_choices(
     options: &[PermissionOption],
 ) -> impl Iterator<Item = (&PermissionOption, &'static str)> {
@@ -27,6 +29,17 @@ pub(crate) fn offered_choices(
         };
         Some((option, label))
     })
+}
+
+/// The line that counts the permission requests of a turn refused at once
+/// because [`avcode_events::MAX_WAITING_PERMISSIONS`] were waiting.
+pub(crate) fn declined_at_limit(count: usize) -> String {
+    let limit = avcode_events::MAX_WAITING_PERMISSIONS;
+    if count == 1 {
+        format!("1 permission request was declined because {limit} were waiting.")
+    } else {
+        format!("{count} permission requests were declined because {limit} were waiting.")
+    }
 }
 
 pub(crate) fn resolution(
@@ -139,7 +152,8 @@ impl AutomaticPermission {
     }
 }
 
-fn allowed(outcome: &PermissionOutcome, options: &[PermissionOption]) -> Option<bool> {
+/// Whether a known answer allows or refuses the request.
+pub(crate) fn allowed(outcome: &PermissionOutcome, options: &[PermissionOption]) -> Option<bool> {
     match outcome {
         PermissionOutcome::Selected { option } => match option_kind(option, options) {
             Some(PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways) => Some(true),
@@ -161,8 +175,32 @@ pub(crate) fn tool_title(items: &[crate::thread::Item], index: Option<usize>) ->
     (!title.is_empty()).then_some(title)
 }
 
+pub(crate) mod allow_rule;
+#[cfg(test)]
+mod distinct_tests;
+#[cfg(any(test, feature = "snapshots"))]
+pub(crate) mod drawn;
+#[cfg(test)]
+mod drawn_tests;
+pub(crate) mod exact;
+pub(crate) mod full_input;
+mod grant;
 mod review;
-pub(crate) use review::{ReviewDetails, review_details, visible_controls};
+pub(crate) mod rows;
+pub(crate) mod scroll;
+#[cfg(test)]
+mod seen_tests;
+pub(crate) mod selection;
+pub(crate) mod subject;
+pub(crate) mod value;
+mod version;
+pub(crate) use review::{
+    LaunchContext, ReviewDetails, WITHHELD_OPEN_THREAD, WITHHELD_UNAVAILABLE, input_withheld,
+    visible_controls, visible_label,
+};
+
+#[cfg(test)]
+use review::review_details;
 
 #[cfg(test)]
 mod tests {
@@ -199,10 +237,15 @@ mod tests {
         ]);
         let review = review_details(Some(&call), Some(&grant.to_string()), None);
         assert_eq!(review.target, "printf test\nexit");
-        assert_eq!(review.folder.as_deref(), Some("/workspace with spaces"));
         assert_eq!(
-            review.scope,
-            Some("For this thread, allow this exact command in this folder.")
+            review.folder.as_ref().map(|folder| folder.text()),
+            Some("/workspace with spaces")
+        );
+        assert_eq!(
+            review.scope.as_ref().map(|scope| scope.text()),
+            Some(
+                "Allow exact command “printf test⟨LF⟩exit” in this thread in folder “/workspace with spaces”"
+            )
         );
     }
 

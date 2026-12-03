@@ -29,30 +29,30 @@ impl Row<'_> {
         let tab = self.tab.clone();
         let view = self.view.clone();
         let native = self.native.map(str::to_owned);
-        let label = self.activity_label(group, cx);
-        let button = disclosure::line(
-            Button::new(("disclose-activity", index)),
-            open,
-            None,
-            label.clone(),
-            cx,
-        )
-        .accessibility_label(format!("Turn activity. {label}"))
-        .when(group.failed > 0, |button| {
-            button.child(
-                StatusPill::new(StateKind::Failure, format!("{} failed", group.failed))
-                    .icon("icons/circle-x.svg"),
-            )
-        })
-        .on_click(move |_, _, cx| {
-            let _ = view.update(cx, |this, cx| {
-                if let Some(id) = &native {
-                    this.toggle_native_item(&tab, id, index, true, cx);
-                } else {
-                    this.toggle_activity(&tab, index, cx);
-                }
+        let label = self.activity_label(group);
+        let button = Button::new(("disclose-activity", index));
+        let button = if open {
+            disclosure::line(button, open, None, label.clone(), cx)
+        } else {
+            super::strip::closed(button, label.clone(), cx)
+        };
+        let button = button
+            .accessibility_label(format!("Turn activity. {label}"))
+            .when(group.failed > 0, |button| {
+                button.child(
+                    StatusPill::new(StateKind::Failure, format!("{} failed", group.failed))
+                        .icon("icons/circle-x.svg"),
+                )
+            })
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(id) = &native {
+                        this.toggle_native_item(&tab, id, index, true, cx);
+                    } else {
+                        this.toggle_activity(&tab, index, cx);
+                    }
+                });
             });
-        });
         let focused = self
             .focused_item
             .filter(|index| !open && group.items.contains(index));
@@ -62,34 +62,45 @@ impl Row<'_> {
             .w_full()
             .items_start()
             .gap(space::XS)
-            .child(button)
+            .child(if open {
+                disclosure::pressed(("disclose-activity", index), button, cx)
+            } else {
+                super::strip::pressed(("disclose-activity", index), button, cx)
+            })
             .child(
+                // The activity is indented under its strip; a Recessed Well
+                // spans the text column (its own module indents the rest).
                 v_flex()
                     .w_full()
-                    .pl(column::NOTE_INDENT)
                     .gap(space::XS)
                     .children(visible.into_iter().filter_map(|index| {
                         if matches!(self.thread.items()[index], Item::Delegation(_)) {
-                            return cards.remove(&index);
+                            return cards
+                                .remove(&index)
+                                .map(|card| self.reveal_anchor(index, card));
                         }
                         let row = Row { index, ..*self };
                         let key = ("activity-item", index);
                         Some(
-                            div()
-                                .id(key)
-                                .w_full()
-                                .when(self.hit.is_some_and(|hit| hit.0 == index), |row| {
-                                    row.bg(palette.control.selected)
-                                })
-                                .child(window.with_element_namespace(key, |window| {
-                                    row.render(
-                                        &self.thread.items()[index],
-                                        expanded.contains(&index),
-                                        window,
-                                        cx,
-                                    )
-                                }))
-                                .into_any_element(),
+                            self.reveal_anchor(
+                                index,
+                                // Stretched by the column, less the indent.
+                                div()
+                                    .ml(column::NOTE_INDENT)
+                                    .id(key)
+                                    .when(self.hit.is_some_and(|hit| hit.item == index), |row| {
+                                        row.bg(palette.control.selected)
+                                    })
+                                    .child(window.with_element_namespace(key, |window| {
+                                        row.render(
+                                            &self.thread.items()[index],
+                                            expanded.contains(&index),
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                                    .into_any_element(),
+                            ),
                         )
                     })),
             )
@@ -100,17 +111,9 @@ impl Row<'_> {
             && self.thread.native.in_group(self.index).is_empty()
     }
 
-    fn activity_label(&self, group: &Activity, cx: &App) -> String {
-        let delegation = delegation::group_label(self, &group.items, cx);
-        let text = self.other_activity_label(group);
-        match delegation {
-            Some(label) if text == "Turn activity" => label,
-            Some(label) => format!("{text} · {label}"),
-            None => text,
-        }
-    }
-
-    fn other_activity_label(&self, group: &Activity) -> String {
+    /// The strip's words. A cohort of delegated threads is told by its
+    /// Recessed Well under the strip, so the strip does not repeat it.
+    fn activity_label(&self, group: &Activity) -> String {
         let native = &self.thread.native;
         let slots = native.in_group(self.index);
         let agents: usize = slots.iter().map(|&slot| native.at(slot).len()).sum();

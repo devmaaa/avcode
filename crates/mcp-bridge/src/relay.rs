@@ -16,6 +16,11 @@ mod ticket;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 
+struct PendingCall {
+    id: Value,
+    cancel: bool,
+}
+
 pub(super) fn run() {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -53,8 +58,11 @@ async fn serve() {
         }
         _ => {}
     }
-    for id in pending {
-        if wire::write(&mut output, &unavailable(id)).await.is_err() {
+    for call in pending {
+        if wire::write(&mut output, &unavailable(call.id, call.cancel))
+            .await
+            .is_err()
+        {
             input.abort();
             return;
         }
@@ -100,7 +108,7 @@ async fn relay(
     socket: UnixStream,
     input: &mut mpsc::Receiver<Frame>,
     output: &mut tokio::io::Stdout,
-    pending: &mut Vec<Value>,
+    pending: &mut Vec<PendingCall>,
 ) -> io::Result<()> {
     let (incoming, mut outgoing) = socket.into_split();
     let mut incoming = BufReader::new(incoming);
@@ -131,7 +139,7 @@ async fn relay(
             frame = reader.read(&mut incoming) => match frame? {
                 Some(Frame::Line(line)) => {
                     if let Some(id) = serde_json::from_slice::<Value>(&line).ok().and_then(|value| value.get("id").cloned()) {
-                        pending.retain(|active| active != &id);
+                        pending.retain(|active| active.id != id);
                     }
                     output.write_all(&line).await?;
                     output.write_all(b"\n").await?;
@@ -163,32 +171,33 @@ async fn capacity_reply(input: &mut mpsc::Receiver<Frame>, output: &mut tokio::i
     }
 }
 
-fn track_request(line: &[u8], pending: &mut Vec<Value>) {
+fn track_request(line: &[u8], pending: &mut Vec<PendingCall>) {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return;
     };
     if value["method"] == "notifications/cancelled" {
-        pending.retain(|id| id != &value["params"]["requestId"]);
+        pending.retain(|call| call.id != value["params"]["requestId"]);
     }
     if value["method"] == "tools/call"
         && pending.len() < 32
         && let Some(id) = value
             .get("id")
             .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
-        && !pending.contains(id)
+        && !pending.iter().any(|call| &call.id == id)
     {
-        pending.push(id.clone());
+        pending.push(PendingCall {
+            id: id.clone(),
+            cancel: is_cancel(&value),
+        });
     }
 }
 
-fn unavailable(id: Value) -> Value {
-    wire::response(
-        id,
-        wire::tool_error(
-            "engine_unavailable",
-            "Continue without delegation because avcode's local engine is unavailable.",
-        ),
-    )
+fn is_cancel(request: &Value) -> bool {
+    request["params"]["name"] == "avcode_cancel"
+}
+
+fn unavailable(id: Value, cancel: bool) -> Value {
+    wire::response(id, wire::engine_unavailable(cancel))
 }
 
 fn offline(frame: &Frame) -> Option<Value> {
@@ -205,7 +214,7 @@ fn offline(frame: &Frame) -> Option<Value> {
         ),
         "ping" => serde_json::json!({}),
         "tools/list" => serde_json::json!({"tools":[]}),
-        "tools/call" => return Some(unavailable(id)),
+        "tools/call" => return Some(unavailable(id, is_cancel(&request))),
         _ => return Some(wire::error(id, -32601, "Method not found")),
     };
     Some(wire::response(id, result))

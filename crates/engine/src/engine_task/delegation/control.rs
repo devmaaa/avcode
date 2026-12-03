@@ -136,6 +136,7 @@ impl EngineTask {
                 .await
                 .map_err(rejection)?;
         }
+        self.cancel_preparing_subtree(&affected).await;
         for release in releases {
             let _ = release.send(true);
         }

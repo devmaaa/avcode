@@ -74,6 +74,7 @@ fn start_command(
     prompt: Option<&str>,
 ) -> Command {
     Command::StartThread {
+        choice: Default::default(),
         request: RequestId(request),
         driver: scripted(script),
         parent,
@@ -106,10 +107,69 @@ async fn replay(
         if let EngineEvent::ThreadReplay {
             thread: id,
             entries,
+            ..
         } = receive(events).await
         {
             assert_eq!(&id, thread);
             return entries;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_archived_thread_rejects_new_prompts_through_the_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("threads.sqlite");
+    let config = || EngineConfig::default().database_path(&file);
+    let (engine, mut events) = start(config()).unwrap();
+    engine
+        .send(start_command(1, None, "failed-turn", None))
+        .unwrap();
+    let thread = started(&mut events).await;
+    engine
+        .send(Command::SetThreadArchived {
+            thread: thread.clone(),
+            archived: true,
+            request: None,
+        })
+        .unwrap();
+    changed(&mut events, &thread, |row| row.archived).await;
+    reject_archived_prompt(&engine, &mut events, &thread).await;
+    drop(engine);
+
+    let (engine, mut events) = start(config()).unwrap();
+    reject_archived_prompt(&engine, &mut events, &thread).await;
+    assert!(
+        replay(&engine, &mut events, &thread)
+            .await
+            .iter()
+            .all(|entry| !entry.event.opens_turn())
+    );
+}
+
+async fn reject_archived_prompt(engine: &Engine, events: &mut EngineEvents, thread: &ThreadId) {
+    engine
+        .send(Command::SendPrompt {
+            request: Some(RequestId(7)),
+            thread: thread.clone(),
+            text: "This should stay a draft.".into(),
+        })
+        .unwrap();
+    loop {
+        match receive(events).await {
+            EngineEvent::CommandRejected {
+                thread: from,
+                request,
+                kind,
+                ..
+            } => {
+                assert_eq!(from.as_ref(), Some(thread));
+                assert_eq!(request, Some(RequestId(7)));
+                assert_eq!(kind, RejectionKind::ThreadArchived);
+                break;
+            }
+            EngineEvent::PromptAccepted { .. } => panic!("the archived thread accepted a prompt"),
+            _ => {}
         }
     }
 }
@@ -298,7 +358,8 @@ async fn two_permissions_wait_and_an_old_read_cannot_clear_later_attention() {
 
     let answer = |index: usize, request| {
         let pending = &both.pending_permissions[index];
-        let _ = engine.send(Command::AnswerPermission {
+        let _ = engine.answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
             thread: thread.clone(),
             id: pending.id.clone(),
             outcome: PermissionOutcome::Selected {
@@ -396,14 +457,12 @@ async fn archive_and_delete_follow_the_tree_even_with_a_waiting_descendant() {
     let archived = list(&engine, &mut events, true).await;
     assert_eq!(archived.len(), 3);
     assert!(archived.iter().all(|row| row.archived));
-    assert_eq!(
-        archived
-            .iter()
-            .find(|row| row.info.id == grandchild)
-            .unwrap()
-            .activity,
-        ThreadActivity::WaitingForPermission
-    );
+    let waiting = archived
+        .iter()
+        .find(|row| row.info.id == grandchild)
+        .unwrap();
+    assert_eq!(waiting.pending_permissions.len(), 2);
+    assert_eq!(waiting.activity, ThreadActivity::WaitingForPermission);
     let _ = engine.send(start_command(5, Some(child.clone()), "waiting", None));
     rejected(&mut events, 5, RejectionKind::ThreadArchived).await;
     let _ = engine.send(Command::SetThreadArchived {
@@ -458,7 +517,8 @@ async fn archive_and_delete_follow_the_tree_even_with_a_waiting_descendant() {
 #[tokio::test]
 async fn ten_thousand_chunks_publish_only_turn_boundary_summaries() {
     let directory = tempfile::tempdir().unwrap();
-    let script = Script::new().stream_message(Duration::ZERO, &"x".repeat(10_000), &[1]);
+    let message = "x".repeat(10_000);
+    let script = Script::new().stream_message(Duration::ZERO, &message, &[1]);
     let (engine, mut events) = start(
         EngineConfig::default()
             .database_path(directory.path().join("threads.sqlite"))
@@ -517,6 +577,7 @@ async fn every_thread_command_echoes_a_request_when_the_thread_is_absent() {
             request,
         },
         Command::AnswerPermission {
+            reviewed_through: None,
             thread: thread.clone(),
             id: avcode_events::PermissionId::new("missing"),
             outcome: PermissionOutcome::Cancelled,

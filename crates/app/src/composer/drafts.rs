@@ -1,20 +1,30 @@
 //! Unsent prompts stored separately from preferences and the thread log.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, BufRead as _, BufReader, Read as _, Write};
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::future::Future;
+use std::io;
+use std::path::Path;
 
+use avcode_engine::DataFolderLease;
 use avcode_events::ThreadId;
-use gpui_kit::{App, AppContext as _, SharedString, Task};
+use gpui_kit::SharedString;
 
+mod database;
+pub(crate) mod first;
+mod legacy;
+pub(crate) mod recovery;
+mod unsaved;
 mod writer;
-use writer::Writer;
+#[cfg(feature = "snapshots")]
+pub(crate) use writer::STALL;
 
-const VERSION: &str = "avcode drafts 1";
+use writer::{Changes, Writer};
+
 pub(crate) const MAX_DRAFT_BYTES: usize = 1024 * 1024;
-const MAX_ROW_BYTES: usize = MAX_DRAFT_BYTES * 2 + 8192;
+/// What the person is told when an edit would take a draft past the limit.
+pub(crate) const LIMIT_NOTICE: &str = "Drafts can contain up to 1 MiB. This edit was skipped.";
+pub(crate) const SAVE_DEADLINE: std::time::Duration =
+    writer::SAVE_INTERVAL.saturating_add(writer::BUSY_BUDGET);
 
 type Drafts = BTreeMap<String, SharedString>;
 
@@ -23,53 +33,70 @@ pub(crate) struct DraftFile {
     writer: Option<Writer>,
     drafts: Drafts,
     revision: u64,
+    in_flight: Option<ThreadId>,
+    unreadable: bool,
+    /// The store's path, for the recovery files at shutdown.
+    path: Option<std::path::PathBuf>,
+    /// Each changed row's newest value and revision, until the store has
+    /// committed that revision: what a shutdown must keep.
+    unsaved: BTreeMap<String, (SharedString, u64)>,
+    /// While a background flush is out: every edit made since it left,
+    /// laid again over the rows a reopen returns.
+    flushing: Option<Changes>,
 }
 
 impl DraftFile {
-    pub(crate) fn open(path: PathBuf) -> Self {
-        match read(&path) {
-            Ok(Some(drafts)) => Self {
-                writer: Writer::start(path),
-                drafts,
-                revision: 0,
-            },
-            Ok(None) => {
-                log::warn!("Unrecognized composer drafts file");
-                Self::default()
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
-                writer: Writer::start(path),
-                ..Self::default()
-            },
-            Err(error) => {
-                log::warn!(
-                    "Could not read the composer drafts file: {:?}",
-                    error.kind()
-                );
-                Self::default()
-            }
-        }
+    pub(crate) fn open(path: &Path, lease: DataFolderLease) -> io::Result<Self> {
+        let (writer, drafts) = Writer::start(path.to_owned(), Some(lease))?;
+        Ok(Self {
+            path: Some(path.to_owned()),
+            writer: Some(writer),
+            unreadable: drafts.is_none(),
+            drafts: drafts.unwrap_or_default(),
+            ..Self::default()
+        })
     }
 
     pub(crate) fn get(&self, thread: &ThreadId) -> &str {
-        self.drafts
-            .get(&thread.0)
-            .map_or("", |draft| draft.as_ref())
+        self.read(&thread.0)
     }
 
     pub(crate) fn set(&mut self, thread: &ThreadId, draft: impl Into<SharedString>) {
         let draft = draft.into();
-        if draft.len() > MAX_DRAFT_BYTES || self.get(thread) == draft.as_ref() {
+        if draft.len() <= MAX_DRAFT_BYTES {
+            self.write([(thread.0.clone(), draft)]);
+        }
+    }
+
+    fn read(&self, key: &str) -> &str {
+        self.drafts.get(key).map_or("", AsRef::as_ref)
+    }
+
+    fn write(&mut self, edits: impl IntoIterator<Item = (String, SharedString)>) {
+        let changes: Changes = edits
+            .into_iter()
+            .filter(|(key, value)| self.read(key) != value.as_ref())
+            .collect();
+        if changes.is_empty() {
             return;
         }
-        if draft.is_empty() {
-            self.drafts.remove(&thread.0);
-        } else {
-            self.drafts.insert(thread.0.clone(), draft);
+        apply_changes(&mut self.drafts, &changes);
+        if let Some(since) = &mut self.flushing {
+            since.extend(
+                changes
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
         }
+        self.revision += 1;
         if let Some(writer) = &self.writer {
-            self.revision += 1;
-            writer.save(self.drafts.clone());
+            let saved = writer.saved_revision();
+            self.unsaved.retain(|_, (_, revision)| *revision > saved);
+            for (key, value) in &changes {
+                self.unsaved
+                    .insert(key.clone(), (value.clone(), self.revision));
+            }
+            writer.save(changes, self.revision);
         }
     }
 
@@ -77,199 +104,165 @@ impl DraftFile {
         self.revision
     }
 
-    pub(crate) fn flush_in_background(&self, cx: &App) -> Option<Task<()>> {
-        let writer = self.writer.clone()?;
-        Some(cx.background_spawn(async move { writer.flush() }))
+    pub(crate) fn dirty(&self) -> bool {
+        self.writer
+            .as_ref()
+            .is_some_and(|writer| !writer.saved(self.revision))
     }
 
-    pub(crate) fn flush_on_quit(&self, cx: &App) {
-        if let Some(writer) = self.writer.clone() {
-            cx.on_app_quit(move |cx| {
-                let writer = writer.clone();
-                cx.background_spawn(async move { writer.flush() })
-            })
-            .detach();
-        }
+    pub(crate) fn failed(&self) -> bool {
+        self.writer.as_ref().is_some_and(Writer::failed)
     }
 
-    #[cfg(test)]
-    fn flush(&self) {
-        if let Some(writer) = &self.writer {
-            writer.flush();
-        }
+    pub(crate) fn unreadable(&self) -> bool {
+        self.unreadable
     }
-}
 
-fn read(path: &Path) -> io::Result<Option<Drafts>> {
-    let mut reader = BufReader::new(fs::File::open(path)?);
-    let mut row = Vec::new();
-    (&mut reader)
-        .take((VERSION.len() + 3) as u64)
-        .read_until(b'\n', &mut row)?;
-    let header = row.strip_suffix(b"\n").unwrap_or(&row);
-    if header.strip_suffix(b"\r").unwrap_or(header) != VERSION.as_bytes() {
-        return Ok(None);
-    }
-    let mut drafts = Drafts::new();
-    loop {
-        row.clear();
-        if (&mut reader)
-            .take(MAX_ROW_BYTES as u64 + 1)
-            .read_until(b'\n', &mut row)?
-            == 0
-        {
-            break;
+    /// Asks the writer to save every edit so far; a failed store is
+    /// reopened. The answer is awaited without holding any thread, so a
+    /// stuck disk leaves it pending and a bounded wait can still end.
+    /// Hand the result to [`Self::end_flush`].
+    pub(crate) fn begin_flush(&mut self) -> impl Future<Output = writer::Flushed> + 'static {
+        let asked = self.writer.as_ref().map(Writer::ask_flush);
+        if asked.is_some() {
+            self.flushing.get_or_insert_default();
         }
-        if row.len() > MAX_ROW_BYTES {
-            if !row.ends_with(b"\n") {
-                reader.skip_until(b'\n')?;
+        async move {
+            match asked {
+                None => Ok(None),
+                Some(Err(error)) => Err(error),
+                Some(Ok(answer)) => answer.await.unwrap_or_else(|| Err(writer::unavailable())),
             }
-            continue;
-        }
-        if let Some((id, draft)) = decode_row(&row) {
-            drafts.insert(id, draft.into());
         }
     }
-    Ok(Some(drafts))
+
+    /// Platform termination, which avcode cannot refuse. The unsaved edits
+    /// are written at once to new recovery files beside the store, while
+    /// the store saves them too; both get at most `bound`. If the store
+    /// saved them in time, the files are removed. Never joins the writer.
+    ///
+    /// The files this shutdown writes are its writer's own: if its flush
+    /// reopens a failed store, it does not import them, so a draft is not
+    /// both saved live and offered; they stay for the next start, whose
+    /// import consumes a row the store's save put in place after all.
+    pub(crate) fn save_at_shutdown(&mut self, deadline: std::time::Instant) {
+        let file = std::mem::take(self);
+        let Some(writer) = file.writer else {
+            return;
+        };
+        let saved_revision = writer.saved_revision();
+        let rows = unsaved::rows(
+            &file
+                .unsaved
+                .into_iter()
+                .filter(|(_, (_, revision))| *revision > saved_revision)
+                .map(|(key, (value, _))| (key, value))
+                .collect(),
+        );
+        if file.revision <= saved_revision && rows.is_empty() {
+            writer.detach();
+            return;
+        }
+        // The files first, so a stalled store cannot use up their time.
+        let written = file
+            .path
+            .as_deref()
+            .filter(|_| !rows.is_empty())
+            .and_then(|store| {
+                let session = unsaved::session(store);
+                writer.own_session(session.clone());
+                unsaved::start_write(store, &session, rows)
+            });
+        let flushed = writer.ask_flush().ok();
+        let files = written.and_then(|written| {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            written.recv_timeout(left).ok()
+        });
+        let saved = flushed
+            .and_then(|answer| answer.wait_until(deadline))
+            .is_some_and(|result| result.is_ok());
+        match (saved, files) {
+            (true, Some(files)) => unsaved::remove(&files),
+            (true, None) => {}
+            (false, Some(files)) if !files.is_empty() => {
+                log::warn!("Drafts not saved at shutdown were kept in recovery files");
+            }
+            (false, _) => log::error!("Drafts not saved at shutdown could not be kept"),
+        }
+        writer.detach();
+    }
+
+    /// Quit without saving: drops the store without waiting for its
+    /// writer, and cancels every edit it was still to write.
+    pub(crate) fn quit_without_saving(&mut self) {
+        if let Some(writer) = std::mem::take(self).writer {
+            writer.cancel();
+        }
+    }
+
+    /// Recovery files whose import failed (no room, a busy store), with the
+    /// reason: a Retry tries them again.
+    pub(crate) fn waiting_recovery(&self) -> Vec<(std::path::PathBuf, String)> {
+        self.writer
+            .as_ref()
+            .map(Writer::waiting)
+            .unwrap_or_default()
+    }
+
+    /// Recovery files kept because they could not be read back.
+    pub(crate) fn damaged_recovery(&self) -> Vec<std::path::PathBuf> {
+        self.writer
+            .as_ref()
+            .map(Writer::damaged)
+            .unwrap_or_default()
+    }
+
+    /// Takes a background flush's result. Returns whether reopening made
+    /// previously unreadable rows available; the edits made while the
+    /// flush was out stay on top of them.
+    pub(crate) fn end_flush(&mut self, result: io::Result<Option<Drafts>>) -> io::Result<bool> {
+        // A file opened after the flush left takes nothing from it.
+        let Some(since) = self.flushing.take() else {
+            return result.map(|_| false);
+        };
+        let Some(mut rows) = result? else {
+            return Ok(false);
+        };
+        apply_changes(&mut rows, &since);
+        self.drafts = rows;
+        self.unreadable = false;
+        Ok(true)
+    }
+
+    /// Saves on the calling thread, which waits: only for the tests.
+    /// Returns whether reopening made previously unreadable rows available.
+    #[cfg(test)]
+    pub(crate) fn flush(&mut self) -> io::Result<bool> {
+        let Some(writer) = &self.writer else {
+            return Ok(false);
+        };
+        let Some(rows) = writer.flush()? else {
+            return Ok(false);
+        };
+        self.drafts = rows;
+        self.unreadable = false;
+        Ok(true)
+    }
 }
 
-fn decode_row(row: &[u8]) -> Option<(String, String)> {
-    let row = std::str::from_utf8(row).ok()?;
-    let (id, draft) = row.trim_end_matches(['\r', '\n']).split_once('\t')?;
-    if draft.len() > MAX_DRAFT_BYTES * 2 {
-        return None;
+fn apply_changes(drafts: &mut Drafts, changes: &Changes) {
+    for (key, value) in changes {
+        if value.is_empty() {
+            drafts.remove(key);
+        } else {
+            drafts.insert(key.clone(), value.clone());
+        }
     }
-    Some((decode_hex(id)?, decode_hex(draft)?))
 }
 
 pub(crate) fn accepts_edit(bytes: usize, replaced: usize, inserted: usize) -> bool {
     bytes.saturating_sub(replaced).saturating_add(inserted) <= MAX_DRAFT_BYTES
 }
 
-fn decode_hex(text: &str) -> Option<String> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = text
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = char::from(pair[0]).to_digit(16)?;
-            let low = char::from(pair[1]).to_digit(16)?;
-            Some(((high << 4) | low) as u8)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    String::from_utf8(bytes).ok()
-}
-
-fn write(path: &Path, drafts: &BTreeMap<String, SharedString>) -> io::Result<()> {
-    let staging = path.with_extension(format!("tmp-{}", std::process::id()));
-    (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staging)?;
-        let result = (|| {
-            let mut writer = io::BufWriter::new(&mut file);
-            writeln!(writer, "{VERSION}")?;
-            for (id, draft) in drafts {
-                write_hex(&mut writer, id)?;
-                writer.write_all(b"\t")?;
-                write_hex(&mut writer, draft)?;
-                writer.write_all(b"\n")?;
-            }
-            writer.flush()
-        })();
-        let result = result
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&staging, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&staging);
-        }
-        result
-    })()
-}
-
-fn write_hex(writer: &mut impl Write, text: &str) -> io::Result<()> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buffer = [0; 8192];
-    for chunk in text.as_bytes().chunks(buffer.len() / 2) {
-        let encoded = &mut buffer[..chunk.len() * 2];
-        for (pair, &byte) in encoded.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-            pair[0] = HEX[usize::from(byte >> 4)];
-            pair[1] = HEX[usize::from(byte & 15)];
-        }
-        writer.write_all(encoded)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn draft_limit_counts_replaced_and_inserted_utf8_bytes() {
-        for (current, removed, added, accepted) in [
-            (0, 0, MAX_DRAFT_BYTES, true),
-            (0, 0, MAX_DRAFT_BYTES + 1, false),
-            (MAX_DRAFT_BYTES, 0, "🙂".len(), false),
-            (MAX_DRAFT_BYTES, 4, "🙂".len(), true),
-            (MAX_DRAFT_BYTES, 4, 5, false),
-            (MAX_DRAFT_BYTES, 2, 0, true),
-        ] {
-            assert_eq!(accepts_edit(current, removed, added), accepted);
-        }
-    }
-
-    #[test]
-    fn a_damaged_or_oversized_row_does_not_hide_later_drafts() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("drafts");
-        let mut disk = fs::File::create(&path)?;
-        writeln!(disk, "{VERSION}")?;
-        disk.write_all(b"61\t6f6e65\n62\t\xff\n63\t")?;
-        disk.write_all(&vec![b'0'; MAX_ROW_BYTES + 1])?;
-        disk.write_all(b"\n64\t74776f\n")?;
-        let mut file = DraftFile::open(path.clone());
-        for (id, draft) in [("a", "one"), ("b", ""), ("c", ""), ("d", "two")] {
-            assert_eq!(file.get(&ThreadId::new(id)), draft);
-        }
-        file.set(&ThreadId::new("a"), "updated");
-        file.flush();
-        assert_eq!(DraftFile::open(path).get(&ThreadId::new("a")), "updated");
-        Ok(())
-    }
-
-    #[test]
-    fn drafts_survive_reopening_and_malformed_rows() -> io::Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("avcode-composer-drafts-{}", std::process::id()));
-        let id = ThreadId::new("a thread");
-        let other = ThreadId::new("another thread");
-        let mut file = DraftFile::open(path.clone());
-        file.set(&id, "Loose text\nwith\tUnicode 💬");
-        file.set(&other, "Second draft");
-        file.flush();
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&path)?
-            .write_all(b"malformed\n31\tZ3\n")?;
-        let mut file = DraftFile::open(path.clone());
-        assert_eq!(file.get(&id), "Loose text\nwith\tUnicode 💬");
-        assert_eq!(file.get(&other), "Second draft");
-        assert_eq!(file.get(&ThreadId::new("1")), "");
-        file.set(&id, "");
-        file.flush();
-        assert_eq!(DraftFile::open(path.clone()).get(&id), "");
-        fs::write(&path, "avcode drafts 2\n")?;
-        let mut file = DraftFile::open(path.clone());
-        file.set(&id, "new");
-        file.flush();
-        assert_eq!(fs::read_to_string(&path)?, "avcode drafts 2\n");
-        fs::remove_file(path)
-    }
-}
+mod tests;

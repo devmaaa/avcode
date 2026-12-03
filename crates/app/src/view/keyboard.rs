@@ -3,7 +3,6 @@
 use gpui_kit::*;
 
 use super::WorkspaceView;
-use super::thread_setup::Menu;
 
 impl WorkspaceView {
     pub(super) fn route_keystroke(
@@ -12,14 +11,18 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(menu) = self.menu {
+        if self.menu.is_some() {
             if key.key == "tab" && !key.modifiers.platform && !key.modifiers.control {
                 cx.stop_propagation();
-                let backwards = key.modifiers.shift;
-                let composer = (backwards && menu == Menu::ActiveMode)
-                    .then(|| self.input.read(cx).focus_handle(cx));
-                advance_past_menu(backwards, composer, window, cx);
+                advance_past_menu(key.modifiers.shift, window, cx);
             }
+            return;
+        }
+        if self.shelf_key(key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.filter_focused(window, cx) {
             return;
         }
         if self.route_shell_key(key, window, cx) {
@@ -51,7 +54,7 @@ impl WorkspaceView {
             && !key.modifiers.platform
             && !key.modifiers.control
             && let Some(text) = &key.key_char
-            && !self.allow_draft_edit(text.len(), cx)
+            && !self.allow_draft_edit(text.len(), window, cx)
         {
             cx.stop_propagation();
             return;
@@ -73,7 +76,7 @@ impl WorkspaceView {
         {
             return;
         }
-        if !self.allow_draft_edit(text.len(), cx) {
+        if !self.allow_draft_edit(text.len(), window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -86,19 +89,12 @@ impl WorkspaceView {
     }
 }
 
-fn advance_past_menu(
-    backwards: bool,
-    previous: Option<FocusHandle>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn advance_past_menu(backwards: bool, window: &mut Window, cx: &mut App) {
     // A click can open the menu from a different tab stop than its trigger.
     window.defer(cx, move |window, cx| {
         window.dispatch_action(Box::new(base::actions::Cancel), cx);
         window.on_next_frame(move |window, cx| {
-            if let Some(focus) = previous {
-                focus.focus(window, cx);
-            } else if backwards {
+            if backwards {
                 window.focus_prev(cx);
             } else {
                 window.focus_next(cx);

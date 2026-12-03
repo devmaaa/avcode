@@ -2,13 +2,14 @@
 //! database message in a texture card, so a failed start still looks like
 //! avcode.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Failure, StartupView, State};
+use super::{Failed, Failure, StartupView, State};
 use crate::assets;
+use crate::surface::texture_button::{Tone, adopt};
 use crate::surface::{TextureCard, card_description, card_footer, card_header, etched_separator};
 use crate::theme::scale::{border, control, icon, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind};
@@ -22,17 +23,21 @@ impl Failure {
     /// person; damage or a missing folder is a failure.
     fn state(self) -> StateKind {
         match self {
-            Self::Locked | Self::Newer => StateKind::Attention,
+            Self::AlreadyOpen
+            | Self::Locked
+            | Self::Newer
+            | Self::DiskFull { .. }
+            | Self::UpgradeCopyConflict => StateKind::Attention,
             Self::Damaged | Self::Unavailable => StateKind::Failure,
         }
     }
 }
 
 impl StartupView {
-    fn failure(&self, failure: Failure, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let (title, detail) = failure.words();
+    fn failure(&self, failure: &Failed, cx: &Context<Self>) -> impl IntoElement {
+        let (title, detail) = failure.reason.words();
         let palette = Palette::of(cx);
-        let state = failure.state();
+        let state = failure.reason.state();
         div()
             .id("database-startup-failure")
             .test_support()
@@ -75,44 +80,62 @@ impl StartupView {
                                     .pl(icon::SM + space::SM)
                                     .pb(space::XS)
                                     .whitespace_normal(),
-                            ),
+                            )
+                            .when_some(failure.copy_detail(), |header, copy| {
+                                header.child(
+                                    card_description(copy, cx)
+                                        .pl(icon::SM + space::SM)
+                                        .pb(space::XS)
+                                        .whitespace_normal(),
+                                )
+                            }),
                     )
-                    .child(etched_separator(window, cx))
+                    .child(etched_separator(cx))
                     .child(self.actions(cx)),
             )
     }
 
     fn actions(&self, cx: &Context<Self>) -> Div {
         card_footer()
-            .child(
+            .child(adopt(
+                "startup-quit",
                 Button::new("startup-quit")
-                    .ghost()
                     .label("Quit")
                     .on_click(|_, _, cx| cx.quit()),
-            )
+                Tone::Ghost,
+                radius::SM,
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap(space::SM)
                     .when_some(self.directory.clone(), |row, directory| {
-                        row.child(
-                            Button::new("startup-data-folder")
-                                .secondary()
-                                .label("Open data folder")
-                                .on_click(move |_, _, cx| {
-                                    if let Some(folder) =
-                                        directory.ancestors().find(|path| path.is_dir())
-                                    {
-                                        cx.open_with_system(folder);
-                                    }
-                                }),
-                        )
+                        let button = Button::new("startup-data-folder")
+                            .label("Open data folder")
+                            .on_click(move |_, _, cx| {
+                                if let Some(folder) =
+                                    directory.ancestors().find(|path| path.is_dir())
+                                {
+                                    cx.open_with_system(folder);
+                                }
+                            });
+                        row.child(adopt(
+                            "startup-data-folder",
+                            button,
+                            Tone::Raised,
+                            radius::SM,
+                            cx,
+                        ))
                     })
-                    .child(
+                    .child(adopt(
+                        "startup-retry",
                         Button::new("startup-retry")
-                            .primary()
                             .label("Try again")
                             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
-                    ),
+                        Tone::Primary,
+                        radius::SM,
+                        cx,
+                    )),
             )
     }
 }
@@ -122,13 +145,31 @@ impl Render for StartupView {
         let palette = Palette::of(cx);
         let content = match &self.state {
             State::Ready(view) => return view.clone().into_any_element(),
-            State::Opening => div()
+            State::Opening(upgrading) => v_flex()
+                .gap(space::XS)
+                .items_center()
+                .max_w(MESSAGE_WIDTH)
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .text_color(palette.text.muted)
-                .child("Opening threads…")
+                .child(if upgrading.is_some() {
+                    "Upgrading saved threads…"
+                } else {
+                    "Opening threads…"
+                })
+                .when_some(
+                    upgrading.as_ref().and_then(|upgrade| upgrade.copy.as_ref()),
+                    |line, path| {
+                        line.child("Previous store copy location").child(
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .child(path.display().to_string()),
+                        )
+                    },
+                )
                 .into_any_element(),
-            State::Failed(failure) => self.failure(*failure, window, cx).into_any_element(),
+            State::Failed(failure) => self.failure(failure, cx).into_any_element(),
         };
         v_flex()
             .size_full()
@@ -184,6 +225,6 @@ fn startup_title(window: &Window, cx: &App) -> impl IntoElement {
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("avcode"),
+                .child(layout::BRAND_WORD),
         )
 }

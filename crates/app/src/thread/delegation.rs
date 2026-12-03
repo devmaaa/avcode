@@ -8,18 +8,23 @@ use avcode_events::{
 };
 
 use super::{Applied, Item, Thread};
+use crate::thread_index::counted::Counted;
 
+pub(crate) mod index;
 mod presentation;
+pub(crate) mod state;
 pub(crate) mod wake;
 pub(crate) use presentation::{CardState, refusal};
 
 #[derive(Debug, Default)]
 pub(crate) struct Delegations {
-    records: HashMap<DelegationId, Delegation>,
+    records: Counted<DelegationId, Delegation>,
     by_tool: HashMap<ToolCallId, DelegationId>,
     by_child: HashMap<ThreadId, DelegationId>,
     order: Vec<DelegationId>,
     wakes: HashMap<WakeId, DelegationWake>,
+    /// What drawing reads instead of the history ([`index`]).
+    index: index::Index,
     pub(crate) assignment_parent: Option<ThreadId>,
 }
 
@@ -31,6 +36,8 @@ pub(crate) struct Delegation {
     pub(crate) parent_mode: PermissionMode,
     pub(crate) stopped_by_parent: bool,
     pub(crate) item: Option<usize>,
+    /// Where the request stands in the thread's order of requests.
+    position: Option<usize>,
     requested_at: u64,
     settled_at: Option<u64>,
 }
@@ -38,6 +45,13 @@ pub(crate) struct Delegation {
 impl Delegations {
     pub(crate) fn get(&self, id: &DelegationId) -> Option<&Delegation> {
         self.records.get(id)
+    }
+
+    /// Records handed out since start, by any path: a scan of the history
+    /// in place of an index shows here.
+    #[cfg(any(test, feature = "snapshots"))]
+    pub(crate) fn records_read(&self) -> usize {
+        self.records.reads()
     }
 
     pub(crate) fn for_tool(&self, id: &ToolCallId) -> Option<&Delegation> {
@@ -52,6 +66,7 @@ impl Delegations {
         self.wakes.get(id)
     }
 
+    #[cfg(any(test, feature = "snapshots"))]
     pub(crate) fn ordered(&self) -> impl Iterator<Item = (&DelegationId, &Delegation)> {
         self.order.iter().filter_map(|id| Some((id, self.get(id)?)))
     }
@@ -76,8 +91,10 @@ impl Delegations {
         self.by_tool
             .insert(request.tool_call.clone(), request.id.clone());
         if prior.is_none() {
+            card.position = Some(self.order.len());
             self.order.push(request.id.clone());
         }
+        self.index_member(&request.id, (request.cohort, request.turn));
         Applied::Changed(item)
     }
 
@@ -86,7 +103,9 @@ impl Delegations {
         self.by_child
             .insert(link.child.clone(), link.delegation.clone());
         card.link = Some(link.clone());
-        card.changed()
+        let changed = card.changed();
+        self.forget_member_order(&link.delegation);
+        changed
     }
 
     fn change(&mut self, id: &DelegationId, state: &DelegationState, time: u64) -> Applied {
@@ -105,7 +124,9 @@ impl Delegations {
             card.settled_at = Some(time);
         }
         card.state = Some(state.clone());
-        card.changed()
+        let changed = card.changed();
+        self.reindex(id);
+        changed
     }
 
     fn stop(&mut self) {
@@ -122,7 +143,8 @@ impl Delegations {
                 || (prior.state == avcode_events::WakeState::Deferred
                     && wake.state == avcode_events::WakeState::Claimed)
         }) {
-            self.wakes.insert(wake.id.clone(), wake.clone());
+            let previous = self.wakes.insert(wake.id.clone(), wake.clone());
+            self.index_wake(previous.as_ref(), wake);
         }
     }
 }

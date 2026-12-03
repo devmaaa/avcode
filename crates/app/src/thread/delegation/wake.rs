@@ -5,7 +5,10 @@ use avcode_events::{DelegationWake, WakeDeferral, WakeFailure, WakeState};
 pub(crate) fn label(wake: &DelegationWake) -> Option<&'static str> {
     Some(match wake.state {
         WakeState::Claimed => "Results queued for delivery",
-        WakeState::Dispatched => "Sent to the harness. Waiting for it to accept the results.",
+        WakeState::Dispatched => "Waiting for the harness to confirm receipt.",
+        WakeState::Unconfirmed => {
+            "The harness may already have received these results. Resending may give it the results twice."
+        }
         WakeState::Delivered => "Results delivered",
         WakeState::Deferred => match wake.deferral {
             Some(WakeDeferral::Restart) => "Results are waiting because avcode restarted.",

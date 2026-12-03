@@ -34,6 +34,17 @@ pub(crate) fn titled(
     detail: Option<SharedString>,
     cx: &App,
 ) -> Div {
+    let detail = detail.map(|detail| body(cx).child(detail).into_any_element());
+    titled_with(kind, title, detail, cx)
+}
+
+/// `titled` with a detail element of its own, such as exact values.
+pub(crate) fn titled_with(
+    kind: Kind,
+    title: impl Into<SharedString>,
+    detail: Option<AnyElement>,
+    cx: &App,
+) -> Div {
     let palette = Palette::of(cx);
     let tone = palette.state.tone(kind.state);
     let title_color = if kind.state == StateKind::Neutral {
@@ -51,8 +62,13 @@ pub(crate) fn titled(
                     .text_color(title_color)
                     .child(title.into()),
             )
-            .children(detail.map(|detail| body(cx).child(detail))),
+            .children(detail),
     )
+}
+
+/// The text style of a note's detail, for a detail element of its own.
+pub(crate) fn detail(cx: &App) -> Div {
+    body(cx)
 }
 
 /// The row frame: the icon on the first line, content beside it.

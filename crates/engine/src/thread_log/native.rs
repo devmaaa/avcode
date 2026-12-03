@@ -2,26 +2,88 @@
 
 use std::collections::{HashMap, HashSet};
 
-use avcode_events::{NativeTimelineGapReason, Seq, ThreadEvent, ThreadLogEntry};
+#[cfg(test)]
+use avcode_events::ThreadLogEntry;
+use avcode_events::{NativeTimelineGapReason, Seq, ThreadEvent};
+use avcode_storage::NativeOwner;
+
+use crate::thread_log::LogError;
+use crate::thread_store::ThreadStore;
 
 #[derive(Default)]
-pub(super) struct Ownership {
+pub(crate) struct Ownership {
     pub(super) turn: Option<Seq>,
+    pub(super) scope: Option<Seq>,
     starts: HashMap<String, Seq>,
     gaps: HashSet<String>,
 }
 
 impl Ownership {
-    pub(super) fn from_log(entries: &[ThreadLogEntry]) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_log(entries: &[ThreadLogEntry]) -> Self {
         let mut scope = Self::default();
         for entry in entries {
             match &entry.event {
                 event if event.opens_turn() => scope.turn = Some(entry.seq),
                 ThreadEvent::TurnEnd { .. } => scope.turn = None,
+                ThreadEvent::HarnessSessionReset => scope.reset(entry.seq),
                 event => scope.remember(event),
             }
         }
         scope
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner(&self, id: &str) -> NativeOwner {
+        NativeOwner {
+            turn: self.starts.get(id).copied(),
+            gap: self.gaps.contains(id),
+        }
+    }
+
+    pub(super) async fn load(
+        &mut self,
+        store: &ThreadStore,
+        thread: &avcode_events::ThreadId,
+        events: &[ThreadEvent],
+    ) -> Result<(), LogError> {
+        let mut ids = HashSet::new();
+        for event in events {
+            match event {
+                ThreadEvent::Subagent {
+                    parent: Some(parent),
+                    ..
+                } => {
+                    ids.insert(parent.clone());
+                }
+                ThreadEvent::NativeSubagentEntry { id, .. }
+                | ThreadEvent::NativeTimelineGap { id, .. } => {
+                    ids.insert(id.clone());
+                }
+                ThreadEvent::HarnessSessionReset => break,
+                _ => {}
+            }
+        }
+        self.starts.clear();
+        self.gaps.clear();
+        if !ids.is_empty() {
+            for (id, NativeOwner { turn, gap }) in store
+                .native_owners(thread, self.scope, ids.into_iter().collect())
+                .await?
+            {
+                self.associate(&id, turn);
+                if gap {
+                    self.gaps.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset(&mut self, seq: Seq) {
+        self.starts.clear();
+        self.gaps.clear();
+        self.scope = Some(seq);
     }
 
     pub(super) fn attribute(
@@ -71,10 +133,6 @@ impl Ownership {
             }
             ThreadEvent::NativeTimelineGap { id, .. } => {
                 self.gaps.insert(id.clone());
-            }
-            ThreadEvent::HarnessSessionReset => {
-                self.starts.clear();
-                self.gaps.clear();
             }
             _ => {}
         }

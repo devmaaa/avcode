@@ -1,33 +1,39 @@
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 mod notices;
+pub(crate) mod reveal;
 
 use super::WorkspaceView;
 use super::shell::Page;
 use super::sidebar::SidebarResize;
-use crate::surface::{EmptyState, KeyCap};
-use crate::theme::scale::{space, typography};
+use crate::composer::dock::choice;
+use crate::surface::texture_button::{self, Dress, Scale, Tone};
+use crate::surface::{EmptyState, EtchedSeparatorVertical, KeyCap};
+use crate::theme::scale::{radius, space, typography};
 use crate::thread_tab::{Replay, ThreadTab};
 use crate::title_row::{RowAction, TitleRow};
 use crate::{composer, conversation, preferences, theme, thread_index, thread_status};
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.present_permissions(cx);
-        self.prepare_question(window, cx);
+        self.clock_frame();
+        let permission_deadline = self.prepare_decisions(window, cx);
+        self.settle_copy_notice(cx);
         let index = self.active_index();
         if let Some(index) = index {
             let tab = &mut self.tabs[index];
             tab.flush_streamed_search();
+            let shown = tab.conversation_copy();
             if let Some(open) = &mut tab.native {
-                open.sync(&tab.copy.borrow());
+                open.sync(&shown.borrow());
             } else {
                 tab.sync_list();
             }
         }
+        self.fit_dock_editor(window, cx);
         let tab = index.map(|index| &self.tabs[index]);
         let panel_available = window.viewport_size().width >= theme::PANEL_BREAKPOINT;
         let show_panel = self.panel
@@ -36,7 +42,7 @@ impl Render for WorkspaceView {
             && self.shell.page != Page::Attention;
         let main_width = window.viewport_size().width - self.visible_sidebar_width(window);
         let colors = cx.theme();
-        v_flex()
+        let layout = v_flex()
             .id("workspace")
             .relative()
             .size_full()
@@ -46,11 +52,13 @@ impl Render for WorkspaceView {
             .line_height(typography::BODY.line_height)
             .font_family(colors.font_family.clone())
             .capture_key_down(cx.listener(Self::question_key_down))
+            .capture_key_down(cx.listener(Self::deck_key_down))
             .capture_key_down(cx.listener(Self::permission_key_down))
             .capture_action(cx.listener(Self::guard_draft_paste))
             .on_drop(cx.listener(|this, _: &SidebarResize, _, cx| this.finish_sidebar_resize(cx)))
             .child(self.title_row(tab, show_panel, panel_available, window, cx))
             .children(self.connection_notice(cx))
+            .children(self.draft_store_notice(window, cx))
             .children(self.list_failure(window, cx))
             .child(
                 h_flex()
@@ -65,7 +73,9 @@ impl Render for WorkspaceView {
                             .then(|| self.sidebar(window, cx)),
                     )
                     .child(match self.new_thread.draft.as_ref() {
-                        Some(draft) => self.start_form(draft, cx).into_any_element(),
+                        Some(draft) => self
+                            .start_form(draft, main_width, window, cx)
+                            .into_any_element(),
                         None if self.shell.page == Page::Attention => self
                             .attention_page(main_width, window.scale_factor(), cx)
                             .into_any_element(),
@@ -79,27 +89,51 @@ impl Render for WorkspaceView {
                             .into_any_element(),
                     })
                     .when(show_panel, |row| {
-                        row.child(
+                        row.child(EtchedSeparatorVertical).child(
                             div()
                                 .id("right-panel")
                                 .test_support()
                                 .w(theme::PANEL)
                                 .h_full()
                                 .flex_none()
-                                .border_l_1()
-                                .border_color(colors.border)
                                 .bg(colors.sidebar),
                         )
                     }),
             )
             .children(self.shell_notice(window, cx))
+            .children(self.critical_save_line(false, cx))
             .children(self.switcher_overlay(window, cx))
-            .children(self.delete_overlay(window, cx))
-            .children(self.stop_overlay(window, cx))
+            .children(self.dir_picker_overlay(window, cx))
+            .children(self.settings_modal_overlay(window, cx))
+            .children(self.delete_overlay(cx))
+            .children(self.stop_overlay(cx))
+            // Last, so it is painted after every label of the frame.
+            .child(self.shell.clock.frame_marker());
+        self.wake_permission_reviews(permission_deadline, cx);
+        layout
     }
 }
 
 impl WorkspaceView {
+    fn prepare_decisions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::time::Instant> {
+        self.sync_dock_owner();
+        let surface = self
+            .visible_thread_index()
+            .map(|index| super::dock::Surface::of(&self.tabs[index]));
+        if self.dock.measured.begin(surface) {
+            self.permissions.thread.clear();
+        }
+        self.restart_moved_card();
+        let deadline = self.present_permissions(cx);
+        self.sync_dock(window, cx);
+        self.prepare_question(window, cx);
+        deadline
+    }
+
     fn connection_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         self.conversation.disconnected.then(|| {
             div()
@@ -133,28 +167,29 @@ impl WorkspaceView {
             let summary = self.summary(&tab.info.id);
             let title = summary.map_or_else(|| "Thread".into(), thread_index::title);
             let folder = summary.and_then(|thread| thread.working_directory.as_deref());
-            return conversation::native::render(
-                tab,
-                open,
-                &title,
-                folder,
-                self.draw_decision_card(tab, width, window, cx),
-                cx,
-            );
+            let measured = self.dock.measured.clone();
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .on_children_prepainted(move |bounds, window, _| {
+                    if let Some(area) = bounds.first() {
+                        measured.record_area(*area, window);
+                    }
+                })
+                .child(conversation::native::render(
+                    tab,
+                    open,
+                    &title,
+                    folder,
+                    self.native_decision_card(tab, width, window, cx),
+                    cx,
+                ))
+                .into_any_element();
         }
-        let archived = self
-            .summary(&tab.info.id)
-            .is_some_and(|thread| thread.archived);
-        let ready = tab.ready() && !archived && self.can_use(&tab.info.driver);
-        let archived_notice =
-            SharedString::from("Restore this thread from Archive to send another message.");
-        let draft_notice =
-            SharedString::from("Drafts can contain up to 1 MiB. This edit was skipped.");
-        let notice = tab
-            .draft_limit_notice
-            .then_some(&draft_notice)
-            .or(tab.notice.as_ref())
-            .or(archived.then_some(&archived_notice));
+        let ready = self.composer_open(tab);
+        let _ = colors;
+        let measured = self.dock.measured.clone();
         v_flex()
             .flex_1()
             .h_full()
@@ -164,48 +199,81 @@ impl WorkspaceView {
             .children(composer::search_bar::render(
                 &tab.conversation.search,
                 &self.conversation.search,
-                tab.history.partial(),
+                tab.history.unsearched(),
                 cx,
             ))
-            .child(self.thread_history(tab, cx))
+            // The thread scrolls at full height; the dock floats over its
+            // bottom, and the thread's padding keeps its last line clear.
             .child(
                 div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(colors.border)
+                    .on_children_prepainted(move |bounds, window, _| {
+                        if let Some(area) = bounds.first() {
+                            measured.record_area(*area, window);
+                        }
+                    })
+                    .id("thread-body")
+                    .relative()
+                    .overflow_hidden()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().absolute().inset_0().child(self.thread_history(
+                        tab,
+                        self.thread_padding(tab),
+                        cx,
+                    )))
                     .child(composer::render(
                         tab,
                         &self.input,
-                        composer::Controls {
-                            action: self.turn_action(tab, ready, cx),
-                            ready,
-                            notice: notice.cloned(),
-                            retry_save: tab.failed_to_save(),
-                            mode: self.active_mode_control(tab, cx).into_any_element(),
-                            model: self.thread_model(tab),
-                            delegation: composer::delegation_controls::render(tab, self, cx),
-                            permission: self.draw_decision_card(tab, width, window, cx),
-                        },
+                        self.thread_controls(tab, ready, width, window, cx),
                         cx,
                     )),
             )
             .into_any_element()
     }
 
-    fn thread_history(&self, tab: &ThreadTab, cx: &Context<Self>) -> Div {
+    /// A native timeline's own request card, drawn outside the deck and
+    /// measured the same way.
+    fn native_decision_card(
+        &self,
+        tab: &ThreadTab,
+        width: Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let measured = self.dock.measured.clone();
+        *tab.conversation.deck_frame.borrow_mut() = composer::deck::fit::Frame {
+            visible: measured.visible(&tab.info.id),
+            ..composer::deck::fit::Frame::default()
+        };
+        let card = self.draw_decision_card(tab, width, window, cx)?;
+        let id = self
+            .permissions
+            .thread
+            .value()
+            .map(|(key, _, _)| key.id.clone())?;
+        Some(self.measure_front(
+            (tab.info.id.clone(), composer::deck::Card::Decision(id)),
+            card,
+        ))
+    }
+
+    fn thread_history(&self, tab: &ThreadTab, padding: Pixels, cx: &Context<Self>) -> Div {
+        let (padding, covered) = reveal::find_viewport(tab, &self.dock.measured, padding);
         let history = match tab.replay {
             Replay::Ready => conversation::render(
                 tab,
                 self.summary(&tab.info.id)
                     .and_then(|thread| thread.working_directory.as_deref()),
+                self.reply(tab),
                 cx.weak_entity(),
+                padding,
             )
             .into_any_element(),
             Replay::Waiting => centered().child("Opening thread…").into_any_element(),
             Replay::Failed => centered()
-                .child(
+                .child(texture_button::adopt_dressed(
+                    "retry-replay",
                     Button::new("retry-replay")
-                        .secondary()
                         .label("Retry opening thread")
                         .disabled(self.conversation.disconnected)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -213,26 +281,65 @@ impl WorkspaceView {
                                 this.select_thread(&id, window, cx);
                             }
                         })),
-                )
+                    Dress::new(Tone::Raised, Scale::Regular)
+                        .unavailable(self.conversation.disconnected),
+                    radius::SM,
+                    cx,
+                ))
                 .into_any_element(),
         };
         v_flex()
-            .relative()
-            .flex_1()
-            .min_h_0()
+            .absolute()
+            .inset_0()
+            .bottom(covered)
             .child(history)
             .children(self.history_actions(tab, cx))
     }
 
-    fn thread_model(&self, tab: &ThreadTab) -> Option<SharedString> {
+    /// The model the harness reported in use, by its catalogue name.
+    pub(in crate::view) fn thread_model(&self, tab: &ThreadTab) -> Option<SharedString> {
         let copy = tab.copy.borrow();
-        copy.model()
+        let summary = self.summary(&tab.info.id);
+        let id = copy
+            .model()
+            .or_else(|| summary.and_then(|thread| thread.model.as_deref()))
+            .filter(|model| !model.is_empty())?;
+        Some(choice::model_name(self.thread_catalogue(tab), id).into())
+    }
+
+    /// The catalogue a thread uses, by the engine's rule.
+    pub(in crate::view) fn thread_catalogue(
+        &self,
+        tab: &ThreadTab,
+    ) -> Option<&avcode_events::HarnessCatalogue> {
+        let delegated = self
+            .summary(&tab.info.id)
+            .and_then(|thread| thread.delegated_harness);
+        self.catalogues
+            .get(&crate::catalogues::key_for(&tab.info.driver, delegated))
+    }
+
+    /// Who answers in `tab`, for the line above each reply.
+    fn reply(&self, tab: &ThreadTab) -> conversation::Reply {
+        conversation::Reply {
+            harness: crate::discovery::label(&tab.info.driver).into(),
+        }
+    }
+
+    /// The thread's reasoning level, when the harness reported one, as a
+    /// word for the model control ("High").
+    pub(in crate::view) fn thread_reasoning(&self, tab: &ThreadTab) -> Option<SharedString> {
+        let level = tab
+            .copy
+            .borrow()
+            .models()
+            .reported_level
+            .clone()
             .or_else(|| {
                 self.summary(&tab.info.id)
-                    .and_then(|thread| thread.model.as_deref())
-            })
-            .filter(|model| !model.is_empty())
-            .map(|model| model.to_owned().into())
+                    .and_then(|thread| thread.reasoning_level.clone())
+            })?;
+        choice::level_name(self.thread_catalogue(tab), &level).map(Into::into)
     }
 
     fn history_actions(&self, tab: &ThreadTab, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -242,15 +349,23 @@ impl WorkspaceView {
         if tab.replay != Replay::Ready || self.conversation.disconnected {
             return None;
         }
-        let button = match tab.history.retry() {
-            Some(PageKind::CatchUp | PageKind::Older) => Button::new("retry-history")
-                .label("Couldn’t load history. Retry")
-                .on_click(cx.listener(|this, _, _, cx| this.retry_history(cx))),
+        let (id, button) = match tab.history.retry() {
+            Some(kind) if kind != PageKind::Newest => (
+                "retry-history",
+                Button::new("retry-history")
+                    .label("Couldn’t load history. Retry")
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_history(cx))),
+            ),
             _ if tab.history.has_older() => {
                 let id = tab.info.id.clone();
-                Button::new("load-older-history")
-                    .label("Load older history")
-                    .on_click(cx.listener(move |this, _, _, cx| this.load_older_near_top(&id, cx)))
+                (
+                    "load-older-history",
+                    Button::new("load-older-history")
+                        .label("Load older history")
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.load_older_near_top(&id, cx)),
+                        ),
+                )
             }
             _ => return None,
         };
@@ -259,37 +374,14 @@ impl WorkspaceView {
                 .absolute()
                 .top(space::XS)
                 .right(space::LG)
-                .child(button.secondary().small()),
+                .child(texture_button::adopt(
+                    id,
+                    button.small(),
+                    Tone::Raised,
+                    radius::SM,
+                    cx,
+                )),
         )
-    }
-
-    fn turn_action(&self, tab: &ThreadTab, ready: bool, cx: &Context<Self>) -> Button {
-        if tab.can_stop() {
-            Button::new("stop")
-                .secondary()
-                .label(if tab.stopping() {
-                    "Stopping…"
-                } else {
-                    "Stop"
-                })
-                .disabled(tab.stopping())
-                .tooltip("Stop the turn · ⌘.")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.stop_active_turn(window, cx);
-                }))
-        } else {
-            Button::new("send")
-                .primary()
-                .label("Send")
-                .tooltip("Send · ↵ · New line · ⇧↵")
-                .disabled(
-                    !ready
-                        || self.conversation.disconnected
-                        || tab.sending()
-                        || self.input.read(cx).value().trim().is_empty(),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.submit_draft(window, cx)))
-        }
     }
 
     fn empty_state(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -311,21 +403,28 @@ impl WorkspaceView {
                 .detail("Choose a thread in the list, find one by name, or start a new one.")
         };
         let new_thread = Button::new("empty-new-thread")
-            .primary()
             .label("New thread")
             .tooltip("New thread · ⌘N")
             .child(KeyCap::new("⌘N").on_accent())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_new_thread(None, window, cx);
             }));
+        let new_thread = texture_button::adopt(
+            "empty-new-thread",
+            new_thread,
+            Tone::Primary,
+            radius::SM,
+            cx,
+        );
         let switcher = Button::new("empty-switcher")
-            .ghost()
             .label("Switch threads")
             .tooltip("Switch threads · ⌘K")
             .child(KeyCap::new("⌘K"))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_switcher(window, cx);
             }));
+        let switcher =
+            texture_button::adopt("empty-switcher", switcher, Tone::Ghost, radius::SM, cx);
         centered()
             .child(
                 state
@@ -351,6 +450,7 @@ impl WorkspaceView {
         let (folder, title, meta) = self.title_row_context(tab, panel_available);
         let (back, forward) = self.shell.history.available();
         let mut row = TitleRow::new(sidebar_visible, sidebar_width, title)
+            .parent(self.parent_crumb(tab, cx))
             .working_directory(folder)
             .meta(meta)
             .history(back, forward)
@@ -459,7 +559,9 @@ impl WorkspaceView {
                 .folder
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned());
-            return (folder, title.into(), None);
+            // The design's New Thread title row ends with the folder's path.
+            let meta = folder.clone().map(SharedString::from);
+            return (folder, title.into(), meta);
         }
         if self.shell.page == Page::Attention {
             return (None, "Needs you".into(), None);
@@ -470,10 +572,17 @@ impl WorkspaceView {
         let summary = self.summary(&tab.info.id);
         let folder = summary.and_then(|thread| thread.working_directory.clone());
         let title = summary.map_or_else(|| "New thread".into(), thread_index::title);
-        let meta = panel_available
-            .then(|| tab.copy.borrow().usage().map(thread_status::usage))
-            .flatten()
-            .map(SharedString::from);
+        // The model answering, as the design ends the row, with how full
+        // its context is; the usage while no model is known.
+        let copy = tab.copy.borrow();
+        let meta = match self.thread_model(tab) {
+            Some(model) => Some(crate::context_fill::meta(&model, copy.usage()).into()),
+            None => panel_available
+                .then(|| copy.usage().map(thread_status::usage))
+                .flatten()
+                .map(SharedString::from),
+        };
+        drop(copy);
         (folder, title.into(), meta)
     }
 }

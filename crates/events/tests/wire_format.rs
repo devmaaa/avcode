@@ -230,6 +230,7 @@ fn thread_events_have_a_fixed_shape() {
 
     assert_eq!(
         round_trip(&ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Cancelled,
             detail: None,
@@ -263,6 +264,7 @@ fn engine_events_and_commands_have_a_fixed_shape() {
 
     assert_eq!(
         round_trip(&Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(3),
             driver: DriverSpec::Scripted {
@@ -285,6 +287,7 @@ fn engine_events_and_commands_have_a_fixed_shape() {
 fn a_claude_thread_selects_the_configured_driver() {
     assert_eq!(
         round_trip(&Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(4),
             driver: DriverSpec::Claude,
@@ -598,12 +601,14 @@ fn discovery_has_a_fixed_shape() {
         (
             DiscoveryResult::Failed {
                 reason: DiscoveryFailure::RelativeHome,
+                harnesses: vec![],
             },
             json!({ "type": "failed", "reason": "relative_home" }),
         ),
         (
             DiscoveryResult::Failed {
                 reason: DiscoveryFailure::ProbeDirectoryUnavailable,
+                harnesses: vec![],
             },
             json!({ "type": "failed", "reason": "probe_directory_unavailable" }),
         ),
@@ -623,18 +628,23 @@ fn discovery_has_a_fixed_shape() {
         login: LoginState::SignedIn {
             kind: LoginKind::SubscriptionLogin,
         },
+        readiness: avcode_events::Readiness::Ready,
     };
     assert_eq!(
         round_trip(&EngineEvent::DiscoveryFinished {
             result: DiscoveryResult::Completed {
+                warning: None,
                 harnesses: vec![
                     HarnessDiscovery {
                         harness: Harness::ClaudeCode,
                         installations: vec![installation],
+                        selected: Some(0),
+                        ..HarnessDiscovery::default()
                     },
                     HarnessDiscovery {
                         harness: Harness::Codex,
-                        installations: vec![]
+                        installations: vec![],
+                        ..HarnessDiscovery::default()
                     },
                 ],
             },
@@ -642,10 +652,11 @@ fn discovery_has_a_fixed_shape() {
         json!({
             "type": "discovery_finished",
             "result": { "type": "completed", "harnesses": [
-                { "harness": "claude_code", "installations": [{
+                { "harness": "claude_code", "selected": 0, "installations": [{
                     "executable": "/example/bin/claude", "real_path": "/example/claude",
                     "version": { "type": "known", "version": "2.1.118" },
                     "login": { "type": "signed_in", "kind": "subscription_login" },
+                    "readiness": { "type": "ready" },
                 }] },
                 { "harness": "codex", "installations": [] },
             ] },
@@ -684,7 +695,7 @@ fn unknown_discovery_values_keep_the_rest_of_the_picture() {
         }] },
     })).unwrap();
     let EngineEvent::DiscoveryFinished {
-        result: DiscoveryResult::Completed { harnesses },
+        result: DiscoveryResult::Completed { harnesses, .. },
     } = event
     else {
         panic!("expected a discovery result, got {event:?}");
@@ -727,6 +738,7 @@ fn discovery_preserves_non_utf8_paths() {
         real_path: path.into(),
         version: VersionState::Unknown,
         login: LoginState::Unknown,
+        readiness: avcode_events::Readiness::Unknown,
     };
     let wire = round_trip(&installation);
     assert_eq!(wire["executable"]["Unix"][9], 255);
@@ -867,7 +879,8 @@ fn replay_pages_and_recovery_markers_have_a_fixed_shape() {
             request: Some(RequestId(9)),
             page: Some(ReplayPage {
                 before: Some(Seq(42)),
-                limit: 12
+                limit: 12,
+                forward: false
             }),
         })
         .unwrap(),
@@ -942,4 +955,130 @@ fn harness_update_needed_keeps_its_wire_shape() {
         serde_json::to_value(RejectionKind::HarnessUpdateNeeded).unwrap(),
         "harness_update_needed"
     );
+}
+
+#[test]
+fn permission_answers_pin_the_optional_review_sequence_and_changed_reason() {
+    let legacy = json!({
+        "type": "answer_permission", "thread": "thread", "id": "permission",
+        "outcome": {"outcome": "selected", "option": "allow"}, "request": 2
+    });
+    for reviewed in [None, Some(Seq(18))] {
+        let mut expected = legacy.clone();
+        if let Some(seq) = reviewed {
+            expected["reviewed_through"] = json!(seq.0);
+        }
+        let command = serde_json::from_value::<Command>(expected.clone()).unwrap();
+        assert!(
+            matches!(command, Command::AnswerPermission { reviewed_through, .. }
+            if reviewed_through == reviewed)
+        );
+        assert_eq!(serde_json::to_value(&command).unwrap(), expected);
+    }
+    let failure = json!({
+        "type": "command_rejected", "thread": "thread", "request": 2,
+        "kind": "permission_review_changed", "reason": "the permission request changed after it was reviewed"
+    });
+    let event = serde_json::from_value::<EngineEvent>(failure.clone()).unwrap();
+    assert!(matches!(
+        event,
+        EngineEvent::CommandRejected {
+            kind: RejectionKind::PermissionReviewChanged,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(event).unwrap(), failure);
+}
+
+#[test]
+fn stop_facts_declined_requests_and_title_limits_have_a_fixed_shape() {
+    use avcode_events::{DriverSpec, ThreadInfo, ThreadSummary};
+
+    assert_eq!(
+        round_trip(&ThreadEvent::TurnStopRequested),
+        json!({ "type": "turn_stop_requested" })
+    );
+    assert_eq!(
+        round_trip(&ThreadEvent::PermissionDeclinedAtLimit {
+            tool_call: ToolCallId::new("t1"),
+            subagent: None,
+        }),
+        json!({ "type": "permission_declined_at_limit", "tool_call": "t1" })
+    );
+    assert_eq!(
+        round_trip(&ThreadEvent::PermissionDeclinedAtLimit {
+            tool_call: ToolCallId::new("t1"),
+            subagent: Some("helper".into()),
+        }),
+        json!({ "type": "permission_declined_at_limit", "tool_call": "t1", "subagent": "helper" })
+    );
+    assert_eq!(
+        serde_json::to_value(RejectionKind::TitleTooLong).unwrap(),
+        json!("title_too_long")
+    );
+    assert_eq!(
+        serde_json::to_value(avcode_events::DelegationRefusal::WaitingLimit).unwrap(),
+        json!("waiting_limit")
+    );
+
+    let mut summary = ThreadSummary::new(
+        ThreadInfo {
+            id: ThreadId::new("child"),
+            parent: None,
+            driver: DriverSpec::Claude,
+        },
+        "Stopping".into(),
+        10,
+    );
+    let older = round_trip(&summary);
+    assert!(
+        older.get("stop_requested").is_none(),
+        "written only when set"
+    );
+    summary.stop_requested = true;
+    let wire = round_trip(&summary);
+    assert_eq!(wire["stop_requested"], json!(true));
+    // An older summary and a value a newer avcode wrote read as not requested.
+    for value in [None, Some(json!("soon")), Some(json!({ "by": "person" }))] {
+        let mut record = older.clone();
+        if let Some(value) = value {
+            record["stop_requested"] = value;
+        }
+        let read: ThreadSummary = serde_json::from_value(record).expect("reads");
+        assert!(!read.stop_requested);
+    }
+}
+
+#[test]
+fn a_thread_title_is_limited_in_characters() {
+    use avcode_events::{MAX_THREAD_TITLE_CHARS, title_fits};
+
+    assert_eq!(MAX_THREAD_TITLE_CHARS, 120);
+    assert!(title_fits(&"é".repeat(120)), "240 bytes, 120 characters");
+    assert!(!title_fits(&"é".repeat(121)));
+    assert!(title_fits(""));
+}
+
+#[test]
+fn a_failed_save_leaves_a_dead_turn_that_neither_waits_nor_stops() {
+    use avcode_events::{DriverSpec, ThreadActivity, ThreadInfo, ThreadSummary};
+
+    let mut summary = ThreadSummary::new(
+        ThreadInfo {
+            id: ThreadId::new("child"),
+            parent: None,
+            driver: DriverSpec::Claude,
+        },
+        "Stopping".into(),
+        10,
+    );
+    summary.activity = ThreadActivity::Running;
+    summary.stop_requested = true;
+    summary.turn_started_at_ms = Some(10);
+    summary.active_step = Some("Read file".into());
+    summary.mark_save_failed();
+    assert_eq!(summary.activity, ThreadActivity::Failed);
+    assert!(!summary.stop_requested);
+    assert_eq!(summary.turn_started_at_ms, None);
+    assert_eq!(summary.active_step, None);
 }

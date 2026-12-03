@@ -55,7 +55,7 @@ impl<'a> Probe<'a> {
     pub(crate) fn spawn(&self, args: &[&str], use_stdin: bool) -> Result<Process, ProbeFailure> {
         let variables = self
             .environment
-            .variables_for(self.executable, self.search_dirs)
+            .variables_for(self.harness, self.executable, self.search_dirs)
             .map_err(|_| ProbeFailure::Spawn {
                 kind: ProbeIoKind::InvalidInput,
             })?;
@@ -132,8 +132,22 @@ pub(crate) struct Process {
 
 impl Process {
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
-        command.process_group(0).kill_on_drop(true);
-        let child = command.spawn()?;
+        command.process_group(0);
+        Self::spawn_group_leader(command)
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn spawn_in_session(command: &mut Command) -> io::Result<Self> {
+        // SAFETY: setsid is async-signal-safe. The callback only calls it and
+        // converts its errno. The new session and process group both use the PID.
+        unsafe {
+            command.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
+        }
+        Self::spawn_group_leader(command)
+    }
+
+    fn spawn_group_leader(command: &mut Command) -> io::Result<Self> {
+        let child = command.kill_on_drop(true).spawn()?;
         let group = child
             .id()
             .and_then(|id| i32::try_from(id).ok())

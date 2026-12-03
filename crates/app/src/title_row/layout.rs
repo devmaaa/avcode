@@ -6,16 +6,19 @@ use gpui_kit::{Pixels, px};
 use crate::theme::scale::{control, space};
 
 /// Horizontal offset of macOS traffic lights from the window's left edge.
-pub(crate) const TRAFFIC_LIGHT_X: Pixels = px(12.);
+pub(crate) const TRAFFIC_LIGHT_X: Pixels = px(14.);
 /// Vertical offset of macOS traffic lights from the window's top edge.
 ///
-/// AppKit's buttons are 14 points tall, so `12 + 14 + 12` centres them in the
-/// 38 point [`control::TITLE_ROW`]. Only a live window confirms it.
-pub(crate) const TRAFFIC_LIGHT_Y: Pixels = px(12.);
+/// AppKit's buttons are 14 points tall, so `15 + 14 + 15` centres them in the
+/// 44 point [`control::TITLE_ROW`]. Only a live window confirms it.
+pub(crate) const TRAFFIC_LIGHT_Y: Pixels = px(15.);
 
-/// Left clearance reserved for macOS traffic lights (`12px` margin + `60px`
-/// button cluster + `6px` gap before the sidebar toggle button).
-pub(crate) const TRAFFIC_LIGHT_INSET: Pixels = px(78.);
+/// Space between the sidebar toggle and the sidebar's rail (10px).
+pub(crate) const SIDEBAR_TOGGLE_INSET: Pixels = px(10.);
+
+/// Left clearance reserved for macOS traffic lights (`14px` margin + `60px`
+/// button cluster + `6px` gap before the first control).
+pub(crate) const TRAFFIC_LIGHT_INSET: Pixels = px(80.);
 /// Left edge inset when traffic lights are absent (macOS full screen or other OS).
 pub(crate) const FULLSCREEN_LEFT_INSET: Pixels = space::MD;
 
@@ -29,17 +32,20 @@ pub(crate) const BRAND_MARK_HEIGHT: Pixels = px(10.);
 /// Gap between the mark and the name, tighter than the spacing scale's
 /// smallest group gap because the two read as one word.
 pub(crate) const BRAND_GAP: Pixels = px(5.);
+/// The word beside the mark. The mark already reads "AV", so together they
+/// spell the app's name.
+pub(crate) const BRAND_WORD: &str = "code";
 /// Height of the hairline rules that separate groups in the row.
 pub(crate) const RULE_HEIGHT: Pixels = px(14.);
 
-/// Minimum width past the left inset needed to show the `avcode` wordmark beside
-/// the mark, sidebar toggle and back/forward buttons inside the sidebar segment.
-const BRAND_TEXT_MIN_CONTENT: Pixels = px(164.);
-/// Minimum window width to keep the `avcode` wordmark when the sidebar is hidden.
+/// Minimum width past the left inset needed to show the brand word beside the
+/// mark, sidebar toggle and back/forward buttons inside the sidebar segment.
+const BRAND_TEXT_MIN_CONTENT: Pixels = px(150.);
+/// Minimum window width to keep the brand word when the sidebar is hidden.
 const HIDDEN_BRAND_MIN_WINDOW: Pixels = px(580.);
 /// Width reserved for the left cluster (toggle + brand + back/forward) when the
 /// sidebar is hidden, excluding the traffic-light inset.
-const HIDDEN_CLUSTER_WITH_BRAND: Pixels = px(164.);
+const HIDDEN_CLUSTER_WITH_BRAND: Pixels = px(150.);
 const HIDDEN_CLUSTER_COMPACT: Pixels = px(114.);
 /// Minimum remaining breadcrumb width required to show both working folder and title.
 const FOLDER_MIN_BREADCRUMB: Pixels = px(180.);
@@ -72,6 +78,16 @@ pub(crate) struct TitleRowLayout {
 }
 
 /// Compute the leading left inset for the title row's first control.
+/// The title bar's side padding: 18, or 14 in windows up to 920 wide.
+#[must_use]
+pub(crate) fn content_inset(window_width: Pixels) -> Pixels {
+    if window_width > crate::theme::PANEL_BREAKPOINT {
+        px(18.)
+    } else {
+        px(14.)
+    }
+}
+
 #[must_use]
 pub(crate) fn left_inset(macos: bool, fullscreen: bool) -> Pixels {
     if macos && !fullscreen {

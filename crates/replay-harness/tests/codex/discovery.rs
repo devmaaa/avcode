@@ -39,8 +39,10 @@ async fn a_refresh_enables_codex_after_sign_in_and_launches_with_the_selected_en
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut steps = handshake();
-    steps.extend(open("workspace-write", "untrusted", "user", None));
-    steps.extend([turn(3, PROMPT), emit("answer.ndjson")]);
+    steps.extend(choice::model_list(2));
+    steps.extend(open_at(3, "workspace-write", "untrusted", "user", None));
+    let (_, answer) = split("answer.ndjson", "turn/started", false);
+    steps.extend([turn(4, PROMPT), turn_reply(4, "turn-1"), answer]);
     let mut replay_plan = plan(&steps);
     replay_plan["env"] = json!([["AVCODE_REPLAY_VALUE", "chosen"]]);
     fs::write(project.join("replay.json"), replay_plan.to_string()).unwrap();
@@ -83,19 +85,33 @@ async fn a_refresh_enables_codex_after_sign_in_and_launches_with_the_selected_en
         thread,
         seq: Seq::FIRST,
         directory,
+        catalogues: Vec::new(),
     };
     replay.prompt(PROMPT);
     let events = replay.until_end().await;
     assert_eq!(end(&events, StopReason::Completed), None);
     assert_eq!(text(&events), "Hello, world.");
+    // Discovery found 0.171.0 and no catalogue was held, so the driver asked.
+    let [catalogue] = replay.catalogues.as_slice() else {
+        panic!("expected one reported catalogue: {:?}", replay.catalogues);
+    };
+    assert_eq!(catalogue.harness_version.as_deref(), Some("0.171.0"));
+    assert_eq!(catalogue.default_model.as_deref(), Some("large"));
 }
 
 async fn discovered_codex(events: &mut EngineEvents) -> avcode_events::Installation {
+    let event = loop {
+        match next(events).await {
+            // A sign-in change marks the saved catalogue stale before the result.
+            EngineEvent::HarnessCatalogueChanged { .. } => {}
+            event => break event,
+        }
+    };
     let EngineEvent::DiscoveryFinished {
-        result: DiscoveryResult::Completed { harnesses },
-    } = next(events).await
+        result: DiscoveryResult::Completed { harnesses, .. },
+    } = event
     else {
-        panic!("expected isolated discovery to finish");
+        panic!("expected isolated discovery to finish, got {event:?}");
     };
     harnesses
         .into_iter()

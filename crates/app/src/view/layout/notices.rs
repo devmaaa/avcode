@@ -1,16 +1,108 @@
 //! The two shell-wide messages: list failure and the dismissible notice.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
 use gpui_kit::*;
 
 use super::super::WorkspaceView;
+use crate::surface::texture_button::{self, Dress, Scale, Tone};
 use crate::surface::{IconButton, TextureCard, banner};
 use crate::theme;
 use crate::theme::scale::{border, control, icon, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind, SurfaceRole};
 
 impl WorkspaceView {
+    pub(super) fn draft_store_notice(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let drafts = &self.conversation.drafts;
+        let (notice_id, text, state, button) = if drafts.failed() {
+            let text = if drafts.unreadable() {
+                "Saved drafts are unavailable. You can keep editing and retry saving."
+            } else {
+                "Couldn’t save your drafts. Unsaved edits are held in avcode."
+            };
+            let retry = Button::new("retry-drafts")
+                .small()
+                .label("Retry")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.retry_draft_store(window, cx);
+                }));
+            (
+                "draft-store-failure",
+                SharedString::from(text),
+                StateKind::Failure,
+                texture_button::adopt("retry-drafts", retry, Tone::Raised, radius::SM, cx),
+            )
+        } else if let Some((_, why)) = drafts.waiting_recovery().into_iter().next() {
+            let retry = Button::new("retry-waiting-recovery")
+                .small()
+                .label("Retry")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.retry_draft_store(window, cx);
+                }));
+            (
+                "waiting-recovery-notice",
+                SharedString::from(format!(
+                    "Drafts kept at an earlier shutdown are waiting to be offered: {why}. Free some space, then Retry."
+                )),
+                StateKind::Attention,
+                texture_button::adopt(
+                    "retry-waiting-recovery",
+                    retry,
+                    Tone::Raised,
+                    radius::SM,
+                    cx,
+                ),
+            )
+        } else if let Some(kept) = drafts.damaged_recovery().into_iter().next() {
+            let shown = kept.clone();
+            let open = Button::new("show-damaged-recovery")
+                .small()
+                .label("Show file")
+                .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&shown)));
+            (
+                "damaged-recovery-notice",
+                damaged_words(&kept).into(),
+                StateKind::Attention,
+                texture_button::adopt("show-damaged-recovery", open, Tone::Raised, radius::SM, cx),
+            )
+        } else if self.new_thread.draft.is_none() && drafts.next_recovery(None).is_some() {
+            let open = Button::new("review-earlier-drafts")
+                .small()
+                .label("Open New Thread")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_new_thread(None, window, cx);
+                }));
+            (
+                "draft-recovery-notice",
+                SharedString::from("Earlier drafts are available in New Thread."),
+                StateKind::Attention,
+                texture_button::adopt("review-earlier-drafts", open, Tone::Raised, radius::SM, cx),
+            )
+        } else {
+            return None;
+        };
+        let tone = Palette::of(cx).state.tone(state);
+        Some(
+            banner(
+                message(text, tone.mark.into(), tone.foreground.into()),
+                [button.into_any_element()],
+            )
+            .id(notice_id)
+            .test_support()
+            .role(Role::Alert)
+            .flex_none()
+            .px(space::MD)
+            .py(space::XXS)
+            .bg(tone.background)
+            .border_b(border::hairline(window.scale_factor()))
+            .border_color(tone.border),
+        )
+    }
+
     pub(super) fn shell_notice(
         &self,
         window: &Window,
@@ -69,13 +161,14 @@ impl WorkspaceView {
         let retrying = self.pending_list.is_some();
         let retry = Button::new("retry-list")
             .small()
-            .secondary()
             .label(if retrying { "Retrying…" } else { "Retry" })
             .disabled(retrying)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.refresh_threads();
                 cx.notify();
             }));
+        let dress = Dress::new(Tone::Raised, Scale::Small).unavailable(retrying);
+        let retry = texture_button::adopt_dressed("retry-list", retry, dress, radius::SM, cx);
         Some(
             banner(
                 message(
@@ -118,4 +211,12 @@ fn message(text: SharedString, mark: Hsla, color: Hsla) -> Div {
                 .text_color(color)
                 .child(text),
         )
+}
+
+/// Where a recovery file that could not be read back is kept.
+fn damaged_words(kept: &std::path::Path) -> String {
+    format!(
+        "Some unsaved drafts couldn’t be read back. The file is kept untouched at {}.",
+        kept.display()
+    )
 }

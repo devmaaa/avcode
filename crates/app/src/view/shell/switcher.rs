@@ -49,6 +49,28 @@ impl Command {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope {
+    Threads,
+    Archive,
+}
+
+impl Scope {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Threads => "Threads",
+            Self::Archive => "Archive",
+        }
+    }
+
+    pub(super) fn other(self) -> Self {
+        match self {
+            Self::Threads => Self::Archive,
+            Self::Archive => Self::Threads,
+        }
+    }
+}
+
 pub(super) struct ResultRow {
     pub(super) target: Target,
     pub(super) title: String,
@@ -59,6 +81,7 @@ pub(super) fn search(
     threads: &thread_index::Summaries,
     history: &History,
     query: &str,
+    scope: Scope,
 ) -> Vec<ResultRow> {
     let query = query.trim().to_lowercase();
     let words: Vec<_> = query.split_whitespace().collect();
@@ -68,7 +91,7 @@ pub(super) fn search(
     }
     let mut results: Vec<_> = threads
         .values()
-        .filter(|thread| !thread.archived)
+        .filter(|thread| thread.archived == (scope == Scope::Archive))
         .filter_map(|thread| {
             let rank = if words.is_empty() {
                 0
@@ -137,7 +160,11 @@ fn thread_result(thread: &ThreadSummary) -> ResultRow {
     ResultRow {
         target: Target::Thread(thread.info.id.clone()),
         title: thread_index::title(thread),
-        detail: thread_detail(thread),
+        detail: if thread.archived {
+            format!("Archived · {}", thread_detail(thread))
+        } else {
+            thread_detail(thread)
+        },
     }
 }
 
@@ -191,26 +218,40 @@ mod tests {
                 1,
             );
             thread.working_directory = Some(folder.into());
+            thread.archived = id.0 == "archived";
             (id, Rc::new(thread))
         };
         let threads = [
             make("a", "Review release", "/code/field-notes"),
             make("b", "Field notes", "/code"),
+            make("archived", "Past release", "/code/past-project"),
         ]
         .into_iter()
         .collect();
         let mut history = History::default();
         history.visit(&ThreadId::new("a"));
-        assert_eq!(search(&threads, &history, "")[0].title, "Review release");
-        assert_eq!(search(&threads, &history, "FIELD")[0].title, "Field notes");
         assert_eq!(
-            search(&threads, &history, "codex release")[0].title,
+            search(&threads, &history, "", Scope::Threads)[0].title,
             "Review release"
         );
         assert_eq!(
-            search(&threads, &history, "archived")[0].target,
+            search(&threads, &history, "FIELD", Scope::Threads)[0].title,
+            "Field notes"
+        );
+        assert_eq!(
+            search(&threads, &history, "codex release", Scope::Threads)[0].title,
+            "Review release"
+        );
+        assert_eq!(
+            search(&threads, &history, "archived", Scope::Threads)[0].target,
             Target::Command(Command::Archived)
         );
-        assert!(search(&threads, &history, "missing word").is_empty());
+        assert!(search(&threads, &history, "missing word", Scope::Threads).is_empty());
+        for query in ["past-project", "Past release"] {
+            assert!(search(&threads, &history, query, Scope::Threads).is_empty());
+            let archived = search(&threads, &history, query, Scope::Archive);
+            assert_eq!(archived[0].title, "Past release");
+            assert!(archived[0].detail.starts_with("Archived · "));
+        }
     }
 }

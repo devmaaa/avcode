@@ -14,14 +14,27 @@ use gpui_kit::{ClipboardItem, InputEvent as _, KeyDownEvent, Keystroke, Pixels, 
 
 use super::{Fixture, Result};
 
+mod assignment;
+mod every_value;
+mod exact_view;
+mod grants;
+mod history;
 mod input;
+mod pictures;
+mod reads;
+mod refusals;
+mod sample;
+mod unicode;
+mod values;
+mod versions;
+mod withheld;
 
 const SCRIPT: &str = "review-two-commands";
 const TITLE: &str = "Read README\u{202e}";
 const COMMAND: &str =
     "printf 'actual command' && printf 'copy the exact input and review its arguments'";
 
-const SCENES: &[&str] = &[
+pub(super) const SCENES: &[&str] = &[
     "permission-review-settling",
     "permission-review-sending",
     "permission-review-resolved",
@@ -33,14 +46,27 @@ const SCENES: &[&str] = &[
 ];
 
 pub(super) fn check() -> Result<()> {
+    every_value::check()?;
+    grants::check()?;
+    exact_view::check()?;
+    pictures::check()?;
+    sample::check()?;
+    unicode::check()?;
+    values::check()?;
+    reads::check()?;
+    refusals::check()?;
     held_key()?;
     double_click()?;
     attention_order()?;
     retry_save()?;
     draft_limit()?;
     input::check()?;
+    withheld::check()?;
+    versions::check()?;
+    assignment::check()?;
+    history::check()?;
     log::info!(
-        "Permission, save retry and draft limit checks passed (5 cases, plus 4 full-input scenarios in 4 display configurations)."
+        "Permission, save retry and draft limit checks passed (5 cases, a withheld input, 4 full-input scenarios in 4 display configurations, and 8 stale controls)."
     );
     Ok(())
 }
@@ -55,7 +81,7 @@ fn configured(two: bool, long: bool) -> EngineConfig {
         let command = match (long, n) {
             (true, _) => format!(
                 "{}printf 'end'",
-                "printf 'reading replay entries' &&\n".repeat(8)
+                "printf 'reading replay entries' &&\n".repeat(36)
             ),
             (_, 0) => COMMAND.to_owned(),
             _ => "printf 'second command'".into(),
@@ -82,7 +108,8 @@ fn open(fixture: &mut Fixture, count: usize) -> Result<ThreadId> {
     fixture.prompt("Review the prepared tool input")?;
     fixture.wait("permission cards", |view| {
         view.active_tab()
-            .is_some_and(|tab| tab.copy.borrow().pending_count() == count)
+            .is_some_and(|tab| tab.decisions.order().len() == count)
+            && !view.snapshot_permission_evidence_pending()
     })?;
     Ok(id)
 }
@@ -307,6 +334,14 @@ pub(super) fn captures(
     output: &Path,
     label: &str,
 ) -> Result<bool> {
+    if requested == "permission-unicode-performance" {
+        unicode::measure(dimensions)?;
+        return Ok(true);
+    }
+    if requested == "permission-unicode" {
+        unicode::captures(modes, dimensions, output, label)?;
+        return Ok(true);
+    }
     if input::captures(requested, modes, dimensions, output, label)? {
         return Ok(true);
     }
@@ -319,28 +354,46 @@ pub(super) fn captures(
     {
         for &(theme, mode) in modes {
             let path = output.join(format!("{scene}-{theme}-{label}.png"));
-            let mut fixture = Fixture::with_config(
-                configured(
-                    true,
-                    matches!(
-                        scene,
-                        "permission-review-long" | "permission-review-expanded"
-                    ),
-                ),
-                dimensions,
-                mode,
-            )?;
-            if scene == "permission-review-draft-limit" {
-                fixture.start(SCRIPT, None)?;
-            } else {
-                open(&mut fixture, 2)?;
-            }
-            scene_state(scene, &mut fixture)?;
+            let mut fixture = prepared_scene(scene, dimensions, mode)?;
             fixture.capture(&path)?;
             log::info!("saved {}", path.display());
         }
     }
     Ok(true)
+}
+
+pub(super) fn prepared_scene(
+    scene: &str,
+    dimensions: Size<Pixels>,
+    mode: ThemeMode,
+) -> Result<Fixture> {
+    if let Some(scene) = scene.strip_prefix("permission-full-input-") {
+        return input::prepared_scene(scene, dimensions, mode);
+    }
+    let mut fixture = Fixture::with_config(
+        configured(
+            true,
+            matches!(
+                scene,
+                "permission-review-long" | "permission-review-expanded"
+            ),
+        ),
+        dimensions,
+        mode,
+    )?;
+    if scene == "permission-review-draft-limit" {
+        fixture.start(SCRIPT, None)?;
+    } else {
+        open(&mut fixture, 2)?;
+    }
+    scene_state(scene, &mut fixture)?;
+    Ok(fixture)
+}
+
+pub(super) fn input_scenes() -> impl Iterator<Item = String> {
+    input::SCENES
+        .iter()
+        .map(|name| format!("permission-full-input-{name}"))
 }
 
 fn scene_state(scene: &str, fixture: &mut Fixture) -> Result<()> {

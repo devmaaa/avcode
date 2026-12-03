@@ -4,8 +4,11 @@ mod delegation_control;
 mod gates;
 mod permissions;
 mod questions;
+mod reply_delivery;
 mod retirement;
+mod stop_fact;
 mod stop_progress;
+mod stop_races;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -31,6 +34,7 @@ fn make_engine_config() -> EngineConfig {
 fn create(engine: &Engine, request: u64, initial_prompt: Option<&str>) {
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(request),
             driver: DriverSpec::Scripted {
                 script: "lifecycle-test".into(),
@@ -191,13 +195,19 @@ async fn a_cancelled_opening_is_durable_and_never_calls_the_driver() {
         let entries = through_end(&mut events, &thread).await;
         assert!(matches!(
             &entries[..],
-            [ThreadLogEntry {
-                event: ThreadEvent::TurnEnd {
-                    reason: StopReason::Cancelled,
+            [
+                ThreadLogEntry {
+                    event: ThreadEvent::TurnStopRequested,
                     ..
                 },
-                ..
-            }]
+                ThreadLogEntry {
+                    event: ThreadEvent::TurnEnd {
+                        reason: StopReason::Cancelled,
+                        ..
+                    },
+                    ..
+                }
+            ]
         ));
     }
 }
@@ -301,22 +311,35 @@ async fn a_forced_stop_crosses_the_deadline_and_reopens_with_a_fresh_session() {
     let thread = started(&mut events, 1).await;
     prompt(&engine, &thread, "ignore", 2);
     observe(&mut events, |event| matches!(event, EngineEvent::Thread { entry: ThreadLogEntry { event: ThreadEvent::MessageChunk { text }, .. }, .. } if text == "0:ignore")).await;
-    stop(&engine, &thread, 3);
-    for request in 4..260 {
+    let mut first = Vec::new();
+    for request in 3..260 {
         stop(&engine, &thread, request);
+        read_stop_reply(&mut events, &thread, RequestId(request), &mut first).await;
     }
-    let first = through_end(&mut events, &thread).await;
+    if !matches!(
+        first.last().map(|entry| &entry.event),
+        Some(ThreadEvent::TurnEnd { .. })
+    ) {
+        first.extend(through_end(&mut events, &thread).await);
+    }
     assert_eq!(retired_sessions.try_recv(), Ok(0));
+    // 257 stops of one turn write one fact.
     assert!(matches!(
         &first[..],
-        [ThreadLogEntry {
-            event: ThreadEvent::TurnEnd {
-                reason: StopReason::Cancelled,
-                detail: Some(_),
+        [
+            ThreadLogEntry {
+                event: ThreadEvent::TurnStopRequested,
                 ..
             },
-            ..
-        }]
+            ThreadLogEntry {
+                event: ThreadEvent::TurnEnd {
+                    reason: StopReason::Cancelled,
+                    detail: Some(_),
+                    ..
+                },
+                ..
+            }
+        ]
     ));
     prompt(&engine, &thread, "next", 260);
     let second = through_end(&mut events, &thread).await;
@@ -330,6 +353,28 @@ async fn a_forced_stop_crosses_the_deadline_and_reopens_with_a_fresh_session() {
             ..
         }
     ));
+}
+
+async fn read_stop_reply(
+    events: &mut EngineEvents,
+    thread: &ThreadId,
+    request: RequestId,
+    entries: &mut Vec<ThreadLogEntry>,
+) {
+    within(async {
+        while let Some(event) = events.recv().await {
+            if event.request_id() == Some(request) {
+                return;
+            }
+            if let EngineEvent::Thread { thread: id, entry } = event
+                && &id == thread
+            {
+                entries.push(entry);
+            }
+        }
+        panic!("the event stream closed before a Stop reply");
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -260,3 +260,37 @@ pub(super) fn buttons(cx: &App) -> Div {
             ),
         )
 }
+
+/// The Pip Meter at each level, beside the word that names the level.
+pub(super) fn pip_meters(cx: &App) -> Div {
+    let palette = Palette::of(cx);
+    let levels = [
+        ("Default", None),
+        ("Low", Some(0)),
+        ("Medium", Some(1)),
+        ("High", Some(2)),
+        ("Max", Some(3)),
+    ];
+    v_flex()
+        .gap(space::SM)
+        .child(heading("Pip Meter, reasoning level", cx))
+        .child(
+            TextureCard::raised().rounded(radius::MD).child(
+                h_flex()
+                    .px(space::MD)
+                    .py(space::SM)
+                    .justify_between()
+                    .children(levels.into_iter().map(|(label, level)| {
+                        h_flex()
+                            .gap(space::XS)
+                            .child(
+                                div()
+                                    .text_size(typography::SMALL.size)
+                                    .text_color(palette.text.secondary)
+                                    .child(label),
+                            )
+                            .child(crate::surface::PipMeter::new(level, 4))
+                    })),
+            ),
+        )
+}

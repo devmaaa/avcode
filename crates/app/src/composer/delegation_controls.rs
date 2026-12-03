@@ -7,7 +7,9 @@ use gpui_kit::*;
 use super::status_strip;
 use crate::conversation::delegation::command::{Notice, Operation};
 use crate::conversation::note;
-use crate::theme::scale::{column, space, typography};
+use crate::surface::press::Press;
+use crate::surface::texture_button::{Dress, Scale, Tone, adopt_dressed};
+use crate::theme::scale::{column, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind};
 use crate::thread::delegation::Delegations;
 use crate::thread_tab::ThreadTab;
@@ -61,9 +63,13 @@ pub(crate) fn render(
     let held = can_deliver
         .then(|| copy.delegations.held_wake_label())
         .flatten();
+    let may_repeat = can_deliver && overview.resend_may_repeat;
     let reopened = can_deliver && held.is_none() && copy.delegations.has_recovered_results();
-    let explanation =
-        held.or(reopened.then_some("Delegated results are waiting after avcode reopened."));
+    let explanation = if may_repeat {
+        Some("Resending may give the harness the results twice.")
+    } else {
+        held.or(reopened.then_some("Delegated results are waiting after avcode reopened."))
+    };
     let label = waiting.clone().or_else(|| {
         can_deliver.then(|| {
             if explanation.is_some() {
@@ -80,7 +86,12 @@ pub(crate) fn render(
             tab,
             view,
             Operation::Deliver,
-            "Deliver results now".into(),
+            if may_repeat {
+                "Resend results"
+            } else {
+                "Deliver results now"
+            }
+            .into(),
             cx,
         )
     });
@@ -105,16 +116,7 @@ pub(crate) fn render(
                     .children(deliver)
                     .children(stop),
             )
-            // Why the results wait, under the strip's word: the strip's
-            // mark already carries the tone.
-            .children(explanation.map(|text| {
-                div()
-                    .pl(column::NOTE_INDENT)
-                    .text_size(typography::SMALL.size)
-                    .line_height(typography::SMALL.line_height)
-                    .text_color(Palette::of(cx).text.muted)
-                    .child(text)
-            }))
+            .children(explanation.map(|text| explanation_line(text, cx)))
             .children(
                 commands
                     .notice
@@ -124,17 +126,28 @@ pub(crate) fn render(
     })
 }
 
+/// Why the results wait, under the strip's word: the strip's mark already
+/// carries the tone.
+fn explanation_line(text: &'static str, cx: &Context<WorkspaceView>) -> Div {
+    div()
+        .pl(column::NOTE_INDENT)
+        .text_size(typography::SMALL.size)
+        .line_height(typography::SMALL.line_height)
+        .text_color(Palette::of(cx).text.muted)
+        .child(text)
+}
+
 fn stop_button(
     tab: &ThreadTab,
     count: usize,
     view: &WorkspaceView,
     cx: &Context<WorkspaceView>,
-) -> Button {
+) -> Press<Button> {
     let parent = tab.info.id.clone();
     let control = view.delegation_control(&parent, &Operation::Stop);
     let noun = if count == 1 { "thread" } else { "threads" };
-    Button::new("stop-delegation-subtree")
-        .outline()
+    let unavailable = control.pending || control.unavailable;
+    let button = Button::new("stop-delegation-subtree")
         .small()
         .flex_none()
         .label(if control.pending {
@@ -143,10 +156,12 @@ fn stop_button(
             format!("Stop {count} {noun}")
         })
         .tooltip("Stop this thread and its descendants")
-        .disabled(control.pending || control.unavailable)
+        .disabled(unavailable)
         .on_click(cx.listener(move |view, _, window, cx| {
             view.ask_subtree_stop(&parent, count, window, cx);
-        }))
+        }));
+    let dress = Dress::new(Tone::Danger, Scale::Small).unavailable(unavailable);
+    adopt_dressed("stop-delegation-subtree", button, dress, radius::SM, cx)
 }
 
 /// The dock's status: waiting on threads in the working tone, results ready
@@ -195,15 +210,19 @@ fn command_button(
     action: Operation,
     label: String,
     cx: &Context<WorkspaceView>,
-) -> Button {
+) -> Press<Button> {
     let parent = tab.info.id.clone();
     let control = view.delegation_control(&parent, &action);
-    let (id, pending) = match action {
-        Operation::Deliver => ("deliver-delegation-results", "Requesting delivery…"),
-        _ => ("stop-delegation-subtree", "Requesting stop…"),
+    let (id, pending, tone) = match action {
+        Operation::Deliver => (
+            "deliver-delegation-results",
+            "Requesting delivery…",
+            Tone::Raised,
+        ),
+        _ => ("stop-delegation-subtree", "Requesting stop…", Tone::Danger),
     };
-    Button::new(id)
-        .outline()
+    let unavailable = control.pending || control.unavailable;
+    let button = Button::new(id)
         .small()
         .flex_none()
         .label(if control.pending {
@@ -211,8 +230,10 @@ fn command_button(
         } else {
             label
         })
-        .disabled(control.pending || control.unavailable)
+        .disabled(unavailable)
         .on_click(cx.listener(move |view, _, _, cx| {
             view.send_delegation_command(&parent, action.clone(), cx);
-        }))
+        }));
+    let dress = Dress::new(tone, Scale::Small).unavailable(unavailable);
+    adopt_dressed(id, button, dress, radius::SM, cx)
 }

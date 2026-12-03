@@ -14,10 +14,19 @@ use avcode_events::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "claude/choice.rs"]
+mod choice;
+#[path = "claude/gaps.rs"]
+mod gaps;
 #[path = "claude/native.rs"]
 mod native;
 
 const PROMPT: &str = "Read the greeting.\nKeep it brief.";
+#[path = "backpressure_support/mod.rs"]
+mod backpressure_support;
+
+#[path = "claude/backpressure.rs"]
+mod backpressure;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 struct Replay {
@@ -46,6 +55,7 @@ impl Replay {
         )
         .unwrap();
         let _ = engine.send(Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(1),
             driver: DriverSpec::Claude,
@@ -94,14 +104,25 @@ impl Replay {
     }
 
     async fn event(&mut self) -> ThreadEvent {
-        let event = next(&mut self.events).await;
-        let EngineEvent::Thread { thread, entry } = event else {
-            panic!("expected a thread event, got {event:?}");
-        };
-        assert_eq!(thread, self.thread);
-        assert_eq!(entry.seq, self.seq);
-        self.seq = self.seq.next();
-        entry.event
+        loop {
+            let event = next(&mut self.events).await;
+            // A command's receipt can arrive between entries.
+            if matches!(event, EngineEvent::CommandCompleted { .. }) {
+                continue;
+            }
+            let EngineEvent::Thread { thread, entry } = event else {
+                panic!("expected a thread event, got {event:?}");
+            };
+            assert_eq!(thread, self.thread);
+            assert_eq!(entry.seq, self.seq);
+            self.seq = self.seq.next();
+            if !matches!(
+                entry.event,
+                ThreadEvent::TurnContext { .. } | ThreadEvent::MessageItem { .. }
+            ) {
+                return entry.event;
+            }
+        }
     }
 
     async fn until_end(&mut self) -> Vec<ThreadEvent> {
@@ -363,7 +384,7 @@ async fn permission(allow: bool) {
             json!({
                 "behavior": "deny", "message": "Permission was rejected in avcode.",
             }),
-            ToolStatus::Failed,
+            ToolStatus::Declined,
             "The command was rejected.",
         )
     };
@@ -401,12 +422,15 @@ async fn permission(allow: bool) {
         .unwrap()
         .id;
     let outcome = PermissionOutcome::Selected { option };
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: None,
-        thread: replay.thread.clone(),
-        id: id.clone(),
-        outcome: outcome.clone(),
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: outcome.clone(),
+        });
     let events = replay.until_end().await;
     assert_eq!(
         events[0],
@@ -452,12 +476,12 @@ async fn expect_permission(
     };
     assert_eq!(call.id, tool_call);
     if call.id.0 == "tool-print" {
-        assert_eq!(
-            target,
-            Some(avcode_events::PermissionTarget::CommandLine {
-                command: "printf done".into()
-            })
-        );
+        use avcode_events::{PermissionDescription, PermissionTarget};
+        assert!(matches!(target, Some(PermissionTarget::Review {
+            description: PermissionDescription::Described { tool },
+            target: Some(target), ..
+        }) if tool == "Bash" &&
+            matches!(target.as_ref(), PermissionTarget::CommandLine { command } if command == "printf done")));
     }
     (call, id, options)
 }
@@ -557,7 +581,7 @@ async fn crashed_harness_reports_one_safe_line_and_thread_stays_alive() {
         after: None,
     });
     assert!(
-        matches!(next(&mut replay.events).await, EngineEvent::ThreadReplay { entries, .. } if entries.len() == events.len() + 1)
+        matches!(next(&mut replay.events).await, EngineEvent::ThreadReplay { entries, .. } if entries.len() as u64 == replay.seq.0 - Seq::FIRST.0)
     );
     write_plan(
         replay.directory.path(),
@@ -592,23 +616,26 @@ async fn oversized_unterminated_line_is_bounded() {
 }
 
 #[tokio::test]
-async fn turn_budget_is_bytes_only() {
+async fn a_turn_can_receive_sixty_four_mib_of_stdout() {
     let mut replay = Replay::start(&[
         message(PROMPT), started("prompt"),
-        json!({ "repeat": { "text": "{\"type\":\"keep_alive\"}\n", "count": 16_385 } }),
+        json!({ "repeat": { "text": format!("{{\"type\":\"keep_alive\",\"pad\":\"{}\"}}\n", "x".repeat(65_536)), "count": 1024 } }),
         emit("follow-up.ndjson"),
-        offer("Use the byte budget.", "second"), started("second"),
-        json!({ "repeat": { "text": format!("{{\"type\":\"keep_alive\",\"pad\":\"{}\"}}\n", "x".repeat(65_536)), "count": 512 } }),
-        json!("hang"),
     ]).await;
     replay.prompt(PROMPT);
-    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
-    replay.prompt("Use the byte budget.");
-    assert!(
-        end(&replay.until_end().await, StopReason::Failed)
-            .unwrap()
-            .contains("stdout budget")
-    );
+    // This burst yields no thread events while the harness is writing.
+    let ending = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let EngineEvent::Thread { entry, .. } = replay.events.recv().await.unwrap()
+                && matches!(entry.event, ThreadEvent::TurnEnd { .. })
+            {
+                break entry.event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end(&[ending], StopReason::Completed), None);
 }
 
 #[tokio::test]
@@ -628,6 +655,7 @@ async fn restart_resumes_the_saved_claude_harness_session() {
     );
     let (engine, mut events) = open_saved_claude(&database);
     let _ = engine.send(Command::StartThread {
+        choice: Default::default(),
         initial_prompt: None,
         request: RequestId(1),
         driver: DriverSpec::Claude,

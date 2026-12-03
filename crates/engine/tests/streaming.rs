@@ -46,6 +46,7 @@ async fn burst(config: EngineConfig) -> Burst {
     let mut threads = Vec::new();
     for id in 0..THREADS {
         let _ = engine.send(Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(id as u64),
             driver: DriverSpec::Scripted {

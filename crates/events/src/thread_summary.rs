@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    PermissionId, PermissionMode, PermissionOption, QuestionId, Seq, ThreadInfo, ToolCallId,
+    ModelChoice, PermissionId, PermissionMode, PermissionOption, QuestionId, Seq, ThreadInfo,
+    ToolCallId,
 };
 
 /// The information needed to list a thread, without reading its log.
@@ -10,8 +11,16 @@ pub struct ThreadSummary {
     #[serde(flatten)]
     pub info: ThreadInfo,
     pub title: String,
+    /// The model the harness last reported in use, or the delegated
+    /// selection before it reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The reasoning level the harness last reported in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_level: Option<String>,
+    /// The person's choice, as last recorded in the thread log.
+    #[serde(default, skip_serializing_if = "ModelChoice::is_harness_default")]
+    pub model_choice: ModelChoice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<String>,
     /// The mode in force, as last recorded in the thread log.
@@ -26,6 +35,16 @@ pub struct ThreadSummary {
     pub activity_order: u64,
     #[serde(default, skip_serializing_if = "ThreadActivity::is_idle")]
     pub activity: ThreadActivity,
+    /// A stop was requested for the running turn
+    /// ([`crate::ThreadEvent::TurnStopRequested`]). Never set without a
+    /// running turn: the turn's end clears it, and a new turn starts
+    /// without it.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "set_or_not"
+    )]
+    pub stop_requested: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_permissions: Vec<PendingPermissionSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -50,6 +69,10 @@ pub struct ThreadSummary {
     /// Latest turn end, permission request that needed attention, or manual unread position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_attention_seq: Option<Seq>,
+    /// How the last turn ended; `None` while a turn runs, before the first
+    /// one ends, and in summaries saved before avcode kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_end: Option<crate::TurnEnding>,
 }
 
 impl ThreadSummary {
@@ -58,12 +81,15 @@ impl ThreadSummary {
             info,
             title,
             model: None,
+            reasoning_level: None,
+            model_choice: ModelChoice::default(),
             working_directory: None,
             permission_mode: PermissionMode::default(),
             created_at_ms,
             updated_at_ms: created_at_ms,
             activity_order: 0,
             activity: ThreadActivity::Idle,
+            stop_requested: false,
             pending_permissions: Vec::new(),
             pending_questions: Vec::new(),
             unread: false,
@@ -75,7 +101,20 @@ impl ThreadSummary {
             delegations: None,
             delegated_harness: None,
             last_attention_seq: None,
+            last_turn_end: None,
         }
+    }
+
+    /// The summary once saving the thread's turn failed: the turn is dead,
+    /// so nothing in it waits, runs or is stopping. The log is unchanged;
+    /// the repair at the next start closes the turn.
+    pub fn mark_save_failed(&mut self) {
+        self.activity = ThreadActivity::Failed;
+        self.stop_requested = false;
+        self.pending_permissions.clear();
+        self.pending_questions.clear();
+        self.turn_started_at_ms = None;
+        self.active_step = None;
     }
 }
 
@@ -85,6 +124,7 @@ pub enum ThreadActivity {
     #[default]
     Idle,
     Running,
+    Stalled,
     WaitingForPermission,
     WaitingForChildren,
     Failed,
@@ -127,6 +167,18 @@ pub struct PendingQuestionSummary {
 
 fn first_seq() -> Seq {
     Seq::FIRST
+}
+
+/// Reads a flag that only `true` sets: a value a newer avcode wrote in its
+/// place reads as not set rather than failing the summary.
+fn set_or_not<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Set(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(matches!(Flag::deserialize(reader)?, Flag::Set(true)))
 }
 
 fn is_false(value: &bool) -> bool {

@@ -82,8 +82,10 @@ fn native_slot(thread: &Thread, agent: &NativeSubagent) -> usize {
         .and_then(|call| thread.tool_calls.get(call))
         .copied();
     if let Some(start) = agent.owning_turn_start {
-        let first = thread.item_sequences.partition_point(|seq| *seq < start);
-        if thread.item_sequences.get(first) == Some(&start)
+        let first = thread
+            .item_openings
+            .partition_point(|&(seq, _)| seq < start);
+        if thread.item_seq(first) == Some(start)
             && matches!(
                 thread.items.get(first),
                 Some(super::Item::User { .. } | super::Item::Engine { .. })

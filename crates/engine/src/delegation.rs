@@ -1,9 +1,9 @@
 //! Engine-owned delegation state, independent of the caller's transport.
 
-pub(crate) mod catalogue;
 pub(crate) mod channel;
 pub(crate) mod policy;
 pub(crate) mod result;
+pub(crate) mod routes;
 
 use std::collections::{HashMap, HashSet};
 

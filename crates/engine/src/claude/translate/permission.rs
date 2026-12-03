@@ -9,12 +9,32 @@ use crate::driver::PermissionDetails;
 
 use super::{
     Action, Notice, Permission, Translation, Translator, child_entry, inspect_fields, parent_tool,
-    string, tools,
+    permission_contract, string, tools,
 };
 
 impl Translator {
+    pub(super) fn harness_denial(&mut self, frame: &Value, out: &mut Translation) {
+        let owner = parent_tool(frame)
+            .map(|id| self.subagents.resolve(id))
+            .or_else(|| self.subagents.task_owner(string(frame, "agent_id")?))
+            .map(str::to_owned);
+        if let Some(id) = owner {
+            if let Some(event) = self
+                .children
+                .get_mut(&id)
+                .and_then(|child| child.tools.harness_denial(frame))
+            {
+                out.events.push(child_entry(&id, event));
+            }
+        } else if frame["agent_id"].is_null() {
+            out.events.extend(self.root.tools.harness_denial(frame));
+        }
+    }
+
     pub(super) fn permission(&mut self, frame: &Value, out: &mut Translation) {
-        let Some(request_id) = string(frame, "request_id").filter(|id| !id.is_empty()) else {
+        let Some(request_id) =
+            string(frame, "request_id").filter(|id| crate::thread_log::bounded_harness_id(id))
+        else {
             out.notices.push(Notice::MissingData("control request id"));
             return;
         };
@@ -23,22 +43,17 @@ impl Translator {
             return;
         }
         let request = &frame["request"];
+        if (!frame["parent_tool_use_id"].is_null() && parent_tool(frame).is_none())
+            || string(request, "tool_use_id")
+                .is_some_and(|id| !id.is_empty() && !crate::thread_log::bounded_harness_id(id))
+        {
+            out.action = Some(Action::UnsupportedControl(request_id.to_owned()));
+            return;
+        }
         inspect_fields(
             request,
             "control request",
-            &[
-                "subtype",
-                "tool_name",
-                "tool_use_id",
-                "input",
-                "permission_suggestions",
-                "blocked_path",
-                "decision_reason",
-                "title",
-                "description",
-                "display_name",
-                "agent_id",
-            ],
+            permission_contract::REQUEST_FIELDS,
             out,
         );
         if request["subtype"] == "can_use_tool" && request["tool_name"] == "AskUserQuestion" {
@@ -46,14 +61,9 @@ impl Translator {
             return;
         }
         out.action = match string(request, "subtype") {
-            Some("can_use_tool") if request["input"].is_object() => self
+            Some("can_use_tool") => self
                 .permission_tool(frame, request_id, out)
                 .map(Action::Permission),
-            Some("can_use_tool") => {
-                out.notices
-                    .push(Notice::MissingData("permission tool input"));
-                None
-            }
             _ => {
                 out.notices
                     .push(Notice::UnknownMessage("control request subtype"));
@@ -111,11 +121,23 @@ impl Translator {
         } else {
             self.root.tools.permission_tool(request, request_id, out)
         }?;
+        let name = string(request, "tool_name").unwrap_or_default();
+        let description = permission_contract::describe(request, name);
+        if description.is_err() {
+            out.notices
+                .push(Notice::MissingData("complete permission input"));
+        }
         Some(Permission {
+            description,
+            extra: crate::permission_contract::extras(
+                request,
+                permission_contract::REQUEST_FIELDS,
+                true,
+            ),
             request_id: request_id.to_owned(),
             tool_call,
             input: request["input"].clone(),
-            name: string(request, "tool_name").unwrap_or_default().to_owned(),
+            name: name.to_owned(),
             subagent,
             additional_scope: !request["blocked_path"].is_null()
                 || tools::permission_paths(request).next().is_some(),
@@ -140,8 +162,27 @@ impl Translator {
 }
 
 impl Permission {
+    pub(in crate::claude) fn undescribed(&self) -> bool {
+        self.description.is_err()
+    }
+
+    pub(in crate::claude) fn extra_shape(&self) -> Option<String> {
+        let fields = self.extra.as_object()?;
+        (!fields.is_empty()).then(|| crate::permission_contract::shape(&self.extra))
+    }
+
+    fn has_extras(&self) -> bool {
+        self.extra
+            .as_object()
+            .is_some_and(|fields| fields.values().any(|value| !value.is_null()))
+    }
+
     pub(in crate::claude) fn avcode_tool(&self, server: Option<&str>) -> Option<&str> {
-        if self.additional_scope || self.subagent.is_some() {
+        if self.description.is_err()
+            || self.additional_scope
+            || self.subagent.is_some()
+            || self.has_extras()
+        {
             return None;
         }
         crate::tool_server::own_tool(server, &self.name)
@@ -155,6 +196,8 @@ impl Permission {
             target: self.target(),
             ..PermissionDetails::default()
         }
+        .describe(&self.name, self.description)
+        .review_extras(&self.extra)
     }
 
     fn target(&self) -> Option<avcode_events::PermissionTarget> {
@@ -201,7 +244,7 @@ impl Permission {
 }
 
 // Only grant unambiguous HTTP(S) hosts. Unusual URL syntax can still be allowed once.
-fn fetch_host(url: &str) -> Option<String> {
+pub(super) fn fetch_host(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         || url
@@ -257,6 +300,8 @@ mod tests {
             input,
             subagent: None,
             additional_scope: false,
+            description: Ok(()),
+            extra: Value::Null,
         }
         .details()
         .grant

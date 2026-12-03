@@ -9,6 +9,8 @@ mod cases;
 mod client;
 #[path = "tool_server/compatibility.rs"]
 mod compatibility;
+#[path = "tool_server/delivery.rs"]
+mod delivery;
 #[path = "tool_server/lifecycle.rs"]
 mod lifecycle;
 #[path = "tool_server/limits.rs"]
@@ -74,7 +76,7 @@ impl Replay {
         let directory = scratch();
         let path = directory.path().canonicalize().unwrap();
         let executable = prepare_home(&path);
-        let mut plan = plans::plan(&path, &driver, body, wake);
+        let mut plan = plans::plan_with_mode(&path, &driver, mode, body, wake);
         if defer_bridge {
             let first = plan["steps"]
                 .as_array_mut()
@@ -92,6 +94,7 @@ impl Replay {
         let (engine, mut events) = start(config).unwrap();
         engine
             .send(Command::StartThread {
+                choice: Default::default(),
                 request: RequestId(1),
                 driver,
                 parent: None,
@@ -150,7 +153,8 @@ impl Replay {
             .find(|option| option.kind == decision)
             .unwrap();
         self.engine
-            .send(Command::AnswerPermission {
+            .answer_fixture_permission(Command::AnswerPermission {
+                reviewed_through: None,
                 thread: self.root.clone(),
                 id,
                 outcome: PermissionOutcome::Selected { option: option.id },

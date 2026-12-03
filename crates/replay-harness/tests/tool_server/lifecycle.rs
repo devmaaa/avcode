@@ -50,6 +50,7 @@ impl Running {
         self.replay
             .engine
             .send(Command::StartThread {
+                choice: Default::default(),
                 request: RequestId(2),
                 driver: DriverSpec::Antigravity,
                 parent: None,
@@ -122,18 +123,18 @@ async fn denied_permission_and_read_only_return_typed_refusals() {
     ask.replay
         .permission(PermissionOptionKind::RejectOnce, Some("avcode:delegate"))
         .await;
-    assert_refusal(&ask.bridge.result(2).await, "person_refused", "person");
+    assert_refusal(&ask.bridge.result(2).await, "person_refused", None);
     let mut retry = client::launch(3, "Different title", true);
     retry["params"]["arguments"]["request_id"] = json!("another-id");
     retry["params"]["arguments"]["permission_mode"] = json!("read_only");
     retry["params"]["arguments"]["assignment"] = json!("  CHECK   wide. ");
     ask.bridge.send(retry).await;
-    assert_refusal(&ask.bridge.result(3).await, "person_refused", "person");
+    assert_refusal(&ask.bridge.result(3).await, "person_refused", None);
     let mut retry = client::launch(4, "Deny", false);
     retry["params"]["arguments"]["request_id"] = json!("denied-id");
     retry["params"]["arguments"]["assignment"] = json!("  CHECK   wide. ");
     ask.bridge.send(retry).await;
-    assert_refusal(&ask.bridge.result(4).await, "person_refused", "person");
+    assert_refusal(&ask.bridge.result(4).await, "person_refused", None);
     ask.bridge.close().await;
     drop(ask.gate);
     ask.replay.finished_root().await;
@@ -147,19 +148,38 @@ async fn denied_permission_and_read_only_return_typed_refusals() {
         1
     );
 
-    let mut read = Running::start(PermissionMode::ReadOnly, completed_child()).await;
-    read.bridge.send(client::launch(2, "Read only", true)).await;
+    let directory = scratch();
+    let path = directory.path().join("finish-read-only-turn");
+    let gate = File::create(&path).unwrap();
+    gate.lock().unwrap();
+    // Codex can verify a Read only sandbox. Antigravity rejects that mode.
+    let mut read = Replay::with_targets(
+        DriverSpec::Codex,
+        PermissionMode::ReadOnly,
+        vec![
+            json!({"mcp_proxy":"ctl"}),
+            plans::stdout(&json!({"method":"item/agentMessage/delta","params":{
+                "threadId":"codex-thread","turnId":"turn-1","itemId":"ready","delta":"Bridge ready."
+            }})),
+            json!({"lock":path}),
+        ],
+        false,
+        [(Harness::Codex, completed_child())],
+    )
+    .await;
+    wait_ready(&mut read).await;
+    let mut bridge = client::Direct::connect(&read.directory.path().join("ctl")).await;
+    bridge.send(client::launch(2, "Read only", true)).await;
     assert_refusal(
-        &read.bridge.result(2).await,
+        &bridge.result(2).await,
         "permission_ceiling",
-        "read_only",
+        Some("read_only"),
     );
-    read.bridge.close().await;
-    drop(read.gate);
-    read.replay.finished_root().await;
+    bridge.close().await;
+    drop(gate);
+    read.finished_root().await;
     assert!(
         !read
-            .replay
             .observed
             .iter()
             .any(|event| matches!(event, EngineEvent::Thread { entry, .. }
@@ -191,11 +211,11 @@ async fn turn_end_withdraws_approval_and_idle_tool_calls_are_refused() {
     running.gate.unlock().unwrap();
     running.withdrawn(&waiting).await;
     assert_eq!(
-        running.bridge.result(2).await["structuredContent"]["code"],
+        client::payload(&running.bridge.result(2).await)["code"],
         "no_active_turn"
     );
     let result = running.bridge.call(3, "capabilities", json!({})).await;
-    assert_eq!(result["structuredContent"]["code"], "no_active_turn");
+    assert_eq!(client::payload(&result)["code"], "no_active_turn");
 }
 
 #[tokio::test]
@@ -245,12 +265,17 @@ async fn loss_of_the_engine_resolves_a_forwarded_call_and_then_reports_unavailab
     });
     let mut bridge = client::Direct::open(Some(&ticket)).await;
     bridge
-        .send(client::launch(2, "Stop the engine", false))
+        .send(client::tool(
+            2,
+            "cancel",
+            json!({"delegation_id":"child"}),
+            false,
+        ))
         .await;
     let error = bridge.result(2).await;
-    assert_eq!(error["structuredContent"]["code"], "engine_unavailable");
+    assert_unconfirmed(&error);
     let offline = bridge.call(3, "capabilities", json!({})).await;
-    assert_eq!(offline["structuredContent"]["code"], "engine_unavailable");
+    assert_eq!(client::payload(&offline)["code"], "engine_unavailable");
     bridge.close().await;
     endpoint.await.unwrap();
 }
@@ -263,10 +288,25 @@ async fn absent_socket_still_negotiates_and_answers_in_stdio() {
         .await;
     assert_eq!(bridge.result(2).await, json!({"tools":[]}));
     assert_eq!(
-        bridge.call(3, "capabilities", json!({})).await["structuredContent"]["code"],
+        client::payload(&bridge.call(3, "capabilities", json!({})).await)["code"],
         "engine_unavailable"
     );
+    let cancel = bridge
+        .call(4, "cancel", json!({"delegation_id":"child"}))
+        .await;
+    assert_unconfirmed(&cancel);
     bridge.close().await;
+}
+
+fn assert_unconfirmed(result: &Value) {
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        client::payload(result),
+        json!({
+            "code":"engine_unavailable",
+            "message":"Tell the person the stop is unconfirmed because avcode is unavailable."
+        })
+    );
 }
 
 #[tokio::test]
@@ -306,6 +346,20 @@ async fn handshake_overload_has_one_protocol_error_and_keeps_the_live_bridge() {
 #[tokio::test]
 async fn a_retry_while_waiting_reuses_the_launch_and_explicit_conflicts_are_refused() {
     let mut running = Running::start(PermissionMode::Ask, completed_child()).await;
+    running
+        .bridge
+        .send(client::request(6, "tools/list", json!({})))
+        .await;
+    let list = running.bridge.result(6).await;
+    let description = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "avcode_delegate")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("Retry delivery in the same turn with identical arguments."));
     let mut first = client::launch(2, "Retry", false);
     first["params"]["arguments"]["request_id"] = json!("same-request");
     let mut retry = first.clone();
@@ -324,12 +378,12 @@ async fn a_retry_while_waiting_reuses_the_launch_and_explicit_conflicts_are_refu
     let first = running.bridge.result(2).await;
     let second = running.bridge.result(3).await;
     assert_eq!(first, second);
-    assert_eq!(first["structuredContent"]["type"], "delegated");
+    assert!(client::payload(&first)["delegation_id"].is_string());
     retry["id"] = json!(5);
     retry["params"]["arguments"]["title"] = json!("Different");
     running.bridge.send(retry).await;
     assert_eq!(
-        running.bridge.result(5).await["structuredContent"]["code"],
+        client::payload(&running.bridge.result(5).await)["code"],
         "request_conflict"
     );
 }
@@ -378,6 +432,7 @@ async fn a_child_harness_has_no_registration_and_cannot_present_its_parents_capa
     parent
         .engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(2),
             driver: DriverSpec::Antigravity,
             parent: Some(parent.root.clone()),
@@ -426,8 +481,8 @@ fn ready() -> Value {
     }}))
 }
 
-fn assert_refusal(result: &Value, code: &str, reason: &str) {
+fn assert_refusal(result: &Value, code: &str, reason: Option<&str>) {
     assert_eq!(result["isError"], true);
-    assert_eq!(result["structuredContent"]["code"], code);
-    assert_eq!(result["structuredContent"]["refusal"], reason);
+    assert_eq!(client::payload(result)["code"], code);
+    assert_eq!(client::payload(result)["refusal"].as_str(), reason);
 }

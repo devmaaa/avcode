@@ -91,6 +91,9 @@ impl EngineTask {
             }
             return Ok(None);
         }
+        if !manual && self.defer_automatic_wake(parent).await? {
+            return Ok(None);
+        }
         let id = WakeId(uuid::Uuid::new_v4().to_string());
         let (wake, text) = result_wake(&ledger, cohort, id);
         self.claim_wake(parent, ledger, wake, text, manual).await
@@ -200,25 +203,35 @@ impl EngineTask {
         }
     }
 
-    pub(super) async fn wake_dispatched(&mut self, origin: Origin, id: WakeId) {
-        let mut ledger = self.ledger(&origin.thread);
-        let Some(wake) = ledger.wakes.iter_mut().find(|wake| {
-            wake.id == id && wake.turn == Some(origin.turn) && wake.state == WakeState::Claimed
-        }) else {
-            return;
-        };
-        wake.state = WakeState::Dispatched;
-        let event = ThreadEvent::DelegationWakeChanged(wake.clone());
-        let _ = self.save_ledger(&origin.thread, ledger, vec![event]).await;
-    }
-
-    pub(super) async fn wake_accepted(&mut self, origin: Origin, id: WakeId) {
+    pub(super) async fn record_wake_attempt(
+        &mut self,
+        origin: Origin,
+        id: WakeId,
+        state: WakeState,
+    ) -> bool {
         let mut ledger = self.ledger(&origin.thread);
         let Some(wake) = ledger
             .wakes
             .iter_mut()
             .find(|wake| wake.id == id && wake.turn == Some(origin.turn) && wake.state.in_flight())
         else {
+            return false;
+        };
+        if wake.state == state {
+            return true;
+        }
+        wake.state = state;
+        let event = ThreadEvent::DelegationWakeChanged(wake.clone());
+        self.save_ledger(&origin.thread, ledger, vec![event])
+            .await
+            .is_ok()
+    }
+
+    pub(super) async fn wake_accepted(&mut self, origin: Origin, id: WakeId) {
+        let mut ledger = self.ledger(&origin.thread);
+        let Some(wake) = ledger.wakes.iter_mut().find(|wake| {
+            wake.id == id && wake.turn == Some(origin.turn) && wake.state == WakeState::Dispatched
+        }) else {
             return;
         };
         wake.state = WakeState::Delivered;
@@ -248,6 +261,58 @@ impl EngineTask {
         }
     }
 
+    pub(super) fn wake_receipt_candidates(&self, thread: &ThreadId) -> Vec<WakeId> {
+        const MOST_RECENT: usize = 16;
+        let Some(ledger) = self.delegation.roots.get(thread) else {
+            return Vec::new();
+        };
+        ledger
+            .wakes
+            .iter()
+            .rev()
+            .filter(|wake| {
+                wake.state == WakeState::Unconfirmed
+                    && assignments(ledger)
+                        .any(|item| !item.reported && wake.delegations.contains(&item.status.id))
+            })
+            .take(MOST_RECENT)
+            .map(|wake| wake.id.clone())
+            .collect()
+    }
+
+    pub(super) async fn confirm_wake_receipts(&mut self, parent: &ThreadId, ids: &[WakeId]) {
+        let mut ledger = self.ledger(parent);
+        let mut confirmed = Vec::new();
+        for wake in &mut ledger.wakes {
+            if wake.state == WakeState::Unconfirmed && ids.contains(&wake.id) {
+                wake.state = WakeState::Delivered;
+                wake.failure = None;
+                wake.deferral = None;
+                confirmed.push(wake.clone());
+            }
+        }
+        if confirmed.is_empty() {
+            return;
+        }
+        for item in ledger
+            .requests
+            .iter_mut()
+            .filter_map(|receipt| receipt.assignment.as_mut())
+        {
+            if confirmed
+                .iter()
+                .any(|wake| wake.delegations.contains(&item.status.id))
+            {
+                item.reported = true;
+            }
+        }
+        let events = confirmed
+            .into_iter()
+            .map(ThreadEvent::DelegationWakeChanged)
+            .collect();
+        let _ = self.save_ledger(parent, ledger, events).await;
+    }
+
     pub(super) async fn end_wake(
         &mut self,
         parent: &ThreadId,
@@ -262,6 +327,7 @@ impl EngineTask {
         else {
             return;
         };
+        let may_have_reached = wake.state == WakeState::Dispatched;
         match outcome {
             DelegationOutcome::Cancelled | DelegationOutcome::Interrupted => {
                 wake.state = WakeState::Deferred;
@@ -279,6 +345,9 @@ impl EngineTask {
                     WakeFailure::MissingAcknowledgement
                 });
             }
+        }
+        if may_have_reached {
+            wake.state = WakeState::Unconfirmed;
         }
         let wake = wake.clone();
         let cohort = cohort_mut(&mut ledger, wake.cohort);
@@ -307,7 +376,7 @@ pub(super) fn record_blocked_wakes(ledger: &mut DelegationLedger) -> Vec<ThreadE
                 result_wake(ledger, cohort, WakeId(uuid::Uuid::new_v4().to_string()));
             if ledger.wakes.iter().any(|prior| {
                 prior.cohort == cohort
-                    && matches!(prior.state, WakeState::Deferred | WakeState::Failed)
+                    && prior.state.held()
                     && prior.delegations == wake.delegations
             }) {
                 return None;

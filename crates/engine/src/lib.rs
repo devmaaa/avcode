@@ -12,6 +12,7 @@
 //! then publishes it.
 
 mod acp;
+mod catalogue;
 mod claude;
 mod codex;
 mod delegation;
@@ -25,6 +26,7 @@ mod harness_version;
 mod late_frames;
 #[cfg(test)]
 mod lifecycle_tests;
+mod permission_contract;
 mod permission_policy;
 mod permission_target;
 mod permissions;
@@ -33,6 +35,10 @@ mod question_notice;
 mod question_replies;
 mod questions;
 mod scripted;
+#[cfg(any(test, feature = "snapshots"))]
+pub mod stress_data;
+#[cfg(test)]
+mod test_log;
 mod thread_folder;
 mod thread_log;
 mod thread_mode;
@@ -41,14 +47,17 @@ mod thread_store;
 mod thread_task;
 mod thread_turn;
 mod tool_server;
+mod tool_settlement;
 mod turn_stop;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub use avcode_storage::previous_store_copy;
 use std::sync::Arc;
 use std::time::Duration;
 
-use avcode_events::Command;
+use avcode_events::{Command, ThreadId};
 use tokio::sync::mpsc;
 
 use crate::harness_process::ProcessGroups;
@@ -57,7 +66,10 @@ use crate::turn_stop::{Incoming, TurnStops};
 
 pub use crate::acp::AcpConfig;
 pub use crate::claude::ClaudeConfig;
+#[cfg(feature = "snapshots")]
+pub use crate::claude::measure as session_measure;
 pub use crate::codex::CodexConfig;
+pub use crate::codex::diagnostic as codex_diagnostic;
 pub use crate::discovery_environment::DiscoveryEnvironment;
 pub use crate::driver::{
     BoxFuture, DriverError, DriverSession, PermissionDetails, PermissionReply, Prompt,
@@ -68,7 +80,9 @@ pub use crate::scripted::{
     MARKDOWN_TOUR, Script, ScriptDelegation, ScriptDelegationMatch, ScriptStep, ScriptTool,
 };
 pub use crate::thread_log::{LogError, LogStore, MemoryLog, MemoryStore, ThreadLog};
-pub use crate::thread_store::opening::{DatabaseOpenError, DatabaseOpenFailure};
+pub use crate::thread_store::opening::{
+    DataFolderLease, DatabaseOpenError, DatabaseOpenFailure, StorageUpgradeNotice,
+};
 pub use avcode_discovery::Environment as ProbeEnvironment;
 
 /// How to start the engine.
@@ -82,9 +96,10 @@ pub struct EngineConfig {
 
 struct DriverConfig {
     scripts: scripted::Scripts,
-    delegation_catalogue: delegation::catalogue::Catalogue,
+    delegation_routes: delegation::routes::Routes,
     script_delay_factor: f64,
     cancel_grace: Duration,
+    idle_timeout: Duration,
     groups: ProcessGroups,
     antigravity: Option<AcpConfig>,
     claude: Option<ClaudeConfig>,
@@ -94,7 +109,7 @@ struct DriverConfig {
     #[cfg(test)]
     test_session_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
-    test_ids: std::collections::VecDeque<avcode_events::ThreadId>,
+    test_ids: std::collections::VecDeque<ThreadId>,
 }
 
 impl Default for EngineConfig {
@@ -106,9 +121,10 @@ impl Default for EngineConfig {
             tool_server_base: None,
             drivers: DriverConfig {
                 scripts: scripted::Scripts::default(),
-                delegation_catalogue: delegation::catalogue::Catalogue::default(),
+                delegation_routes: delegation::routes::Routes::default(),
                 script_delay_factor: 1.0,
                 cancel_grace: Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5 * 60),
                 groups: ProcessGroups::default(),
                 antigravity: None,
                 claude: None,
@@ -181,7 +197,7 @@ impl EngineConfig {
         let name = format!("delegation:{harness:?}:{model}");
         self.drivers.scripts.insert(name.clone(), script);
         self.drivers
-            .delegation_catalogue
+            .delegation_routes
             .register(harness, model, name);
         self
     }
@@ -232,6 +248,14 @@ impl EngineConfig {
 /// The caller does not need Tokio: [`Engine::send`] never blocks, and
 /// [`EngineEvents`] can be awaited from any executor.
 pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
+    start_with_upgrade_notice(config, None)
+}
+
+/// Starts the engine, optionally reporting a thread database upgrade before startup finishes.
+pub fn start_with_upgrade_notice(
+    config: EngineConfig,
+    notice: Option<StorageUpgradeNotice>,
+) -> std::io::Result<(Engine, EngineEvents)> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("avcode-engine")
@@ -243,8 +267,8 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
         StorageConfig::Disk(path) => Some(path.clone()),
         StorageConfig::Memory(_) => None,
     };
-    let (store, threads, storage_thread) =
-        match ThreadStore::start(config.storage, event_tx.clone()) {
+    let (store, mut threads, storage_thread) =
+        match ThreadStore::start_with_upgrade_notice(config.storage, event_tx.clone(), notice) {
             Ok(started) => started,
             Err(error) => {
                 runtime.shutdown_background();
@@ -278,6 +302,10 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
         _ => (None, None),
     };
     let groups = config.drivers.groups.clone();
+    let kept_upgrade_copy = threads.kept_upgrade_copy.take();
+    if let Some(journal) = threads.process_journal.take() {
+        groups.set_journal(journal);
+    }
     let stops = TurnStops::default();
     let task = engine_task::EngineTask::new(
         config.drivers,
@@ -297,6 +325,7 @@ pub fn start(config: EngineConfig) -> std::io::Result<(Engine, EngineEvents)> {
             storage_thread,
             socket_path,
             events: event_tx,
+            kept_upgrade_copy,
         },
         events,
     ))
@@ -312,15 +341,77 @@ pub struct Engine {
     storage_thread: Option<StorageThread>,
     socket_path: Option<tool_server::SocketPath>,
     events: event_delivery::EventSender,
+    kept_upgrade_copy: Option<PathBuf>,
 }
 
 impl Engine {
+    /// The older copy that was kept because startup could not verify its descent.
+    pub fn kept_upgrade_copy(&self) -> Option<&Path> {
+        self.kept_upgrade_copy.as_deref()
+    }
+
+    /// Startup guidance for a previous store copy that could not be retired.
+    pub fn kept_upgrade_copy_notice(&self) -> Option<String> {
+        self.kept_upgrade_copy()
+            .map(avcode_storage::kept_upgrade_copy_notice)
+    }
+
     /// Sends a command. Never blocks; the answer arrives as engine events.
-    pub fn send(&self, command: Command) -> Result<(), EngineStopped> {
+    pub fn send(&self, command: Command) -> Result<(), EngineSendError> {
+        self.send_with_start_id(command, None)
+    }
+
+    /// Prepared harness tests use this to issue a version for their known fixture before answering.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn answer_fixture_permission(&self, mut command: Command) -> Result<(), EngineSendError> {
+        if self.runtime.is_none() || !matches!(command, Command::AnswerPermission { .. }) {
+            return Err(EngineStopped);
+        }
+        if !self.events.admit(&mut command)? {
+            return Ok(());
+        }
+        let request = command.request_id();
+        self.commands
+            .send(Incoming {
+                command,
+                turn: None,
+                stop_answer: turn_stop::StopAnswer::Idle,
+                start_id: None,
+                fixture_permission: true,
+            })
+            .map_err(|_| {
+                self.events.release_admission(request);
+                EngineStopped
+            })
+    }
+
+    /// Assigns an identity before a first-message draft records its start.
+    pub fn new_thread_id() -> ThreadId {
+        ThreadId::new(uuid::Uuid::new_v4().to_string())
+    }
+
+    /// Sends a start command with an identity already recorded by the app.
+    pub fn send_with_start_id(
+        &self,
+        mut command: Command,
+        start_id: Option<ThreadId>,
+    ) -> Result<(), EngineSendError> {
         if self.runtime.is_none() {
             return Err(EngineStopped);
         }
-        self.stops.send(&self.commands, command)
+        if !self.events.admit(&mut command)? {
+            return Ok(());
+        }
+        let request = command.request_id();
+        self.stops
+            .send(&self.commands, command, start_id)
+            .inspect_err(|_| self.events.release_admission(request))
+    }
+
+    /// Shares the existing owner lock once with the app's draft store.
+    pub fn take_data_folder_lease(&mut self) -> Option<DataFolderLease> {
+        self.storage_thread.as_mut()?.take_lease()
     }
 
     /// Synchronously stops all harness process groups and closes the engine.
@@ -336,17 +427,26 @@ impl Engine {
     }
 }
 
-/// The engine no longer accepts commands.
+/// The engine did not accept a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EngineStopped;
+pub enum EngineSendError {
+    Stopped,
+    /// The command can be retried after reading more engine events.
+    Busy,
+}
 
-impl fmt::Display for EngineStopped {
+pub use EngineSendError::Stopped as EngineStopped;
+
+impl fmt::Display for EngineSendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the engine has stopped")
+        f.write_str(match self {
+            Self::Stopped => "the engine has stopped",
+            Self::Busy => "the engine is busy; read pending replies and retry the command",
+        })
     }
 }
 
-impl std::error::Error for EngineStopped {}
+impl std::error::Error for EngineSendError {}
 
 impl Drop for Engine {
     fn drop(&mut self) {

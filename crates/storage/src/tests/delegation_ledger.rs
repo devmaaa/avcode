@@ -7,7 +7,7 @@ use super::*;
 
 fn pinned_ledger() -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "requests": [{
             "turn": 2,
             "args": {"client_request_id":"review","task":"Review the replay"},
@@ -119,7 +119,8 @@ fn load(store: &Store, root: &ThreadId) -> DelegationLedger {
     assert_eq!(rows.len(), 1);
     let (id, saved) = rows.pop().unwrap();
     assert_eq!(&id, root);
-    let SavedDelegationLedger::Available(ledger) = saved else {
+    let (SavedDelegationLedger::Available(ledger) | SavedDelegationLedger::Legacy(ledger)) = saved
+    else {
         panic!("expected a supported ledger, got {saved:?}");
     };
     ledger

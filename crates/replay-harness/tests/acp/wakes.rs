@@ -21,7 +21,7 @@ async fn an_acp_wake_is_delivered_after_the_prompt_reply() {
 }
 
 #[tokio::test]
-async fn an_acp_wake_is_delivered_on_its_first_update_before_the_reply() {
+async fn an_unattributed_update_cannot_acknowledge_an_acp_wake() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let mut steps = wake_plan(path);
@@ -35,14 +35,18 @@ async fn an_acp_wake_is_delivered_on_its_first_update_before_the_reply() {
     let root = seed_completed_cohort(path);
     let (engine, mut events) = start(config(path)).unwrap();
     deliver(&engine, &root);
+    let mut delivered = false;
     loop {
         if let EngineEvent::Thread { thread, entry } = next(&mut events).await
             && thread == root
-            && matches!(entry.event, ThreadEvent::DelegationWakeChanged(wake) if wake.state == WakeState::Delivered)
         {
-            break;
+            delivered |= matches!(&entry.event, ThreadEvent::DelegationWakeChanged(wake) if wake.state == WakeState::Delivered);
+            if matches!(entry.event, ThreadEvent::MessageChunk { .. }) {
+                break;
+            }
         }
     }
+    assert!(!delivered);
     engine
         .send(Command::CancelTurn {
             thread: root.clone(),
@@ -113,6 +117,7 @@ async fn a_restart_recovers_a_running_child_while_discovery_remains_blocked() {
             DelegationOverview {
                 unfinished: 1,
                 results_waiting: 0,
+                resend_may_repeat: false,
             },
             Vec::new(),
         )
@@ -343,6 +348,7 @@ fn save_unacknowledged_claim(path: &Path, root: &ThreadId) -> WakeId {
             DelegationOverview {
                 unfinished: 0,
                 results_waiting: 1,
+                resend_may_repeat: false,
             },
             vec![
                 entry(
@@ -467,6 +473,10 @@ async fn observe_wake(
 }
 
 fn seed_completed_cohort(directory: &Path) -> ThreadId {
+    seed_with_excerpt(directory, "Ready to share.")
+}
+
+fn seed_with_excerpt(directory: &Path, excerpt: &str) -> ThreadId {
     let mut store = Store::open(directory.join("threads.sqlite")).unwrap();
     let root = ThreadId::new("root");
     let child = ThreadId::new("child");
@@ -485,7 +495,7 @@ fn seed_completed_cohort(directory: &Path) -> ThreadId {
         state: DelegationState::Settled {
             result: DelegationResult {
                 outcome: DelegationOutcome::Completed,
-                excerpt: "Ready to share.".into(),
+                excerpt: excerpt.into(),
                 truncated: false,
                 child_end: Some(Seq(2)),
             },
@@ -515,6 +525,7 @@ fn seed_completed_cohort(directory: &Path) -> ThreadId {
                 entry(
                     2,
                     ThreadEvent::TurnEnd {
+                        failure: None,
                         stop_origin: None,
                         reason: StopReason::Completed,
                         detail: None,
@@ -558,8 +569,8 @@ fn seed_completed_cohort(directory: &Path) -> ThreadId {
                     ..DelegationLedger::default()
                 },
                 overview: DelegationOverview {
-                    unfinished: 0,
                     results_waiting: 1,
+                    ..DelegationOverview::default()
                 },
                 child: Some((record(child, Some(root.clone()), directory), Vec::new())),
             },
@@ -594,5 +605,126 @@ fn record(id: ThreadId, parent: Option<ThreadId>, directory: &Path) -> ThreadRec
         created_at_ms: 1,
         updated_at_ms: 1,
         projection: Default::default(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod partial_wake {
+    use super::*;
+    const PIPE: usize = 64 * 1024;
+    // At least the stand-in's 8 KiB stdin buffer, so the read bypasses it.
+    const FIRST_READ: usize = 16 * 1024;
+    const FREE_AFTER_FIRST_TURN: usize = 1000;
+
+    fn prompt_line_len(text: &str) -> usize {
+        let mut message = json!({"jsonrpc":"2.0","id":4,"method":"session/prompt"});
+        message["params"] = json!({"sessionId":SESSION,"prompt":[{"type":"text","text":text}]});
+        serde_json::to_vec(&message).unwrap().len() + 1
+    }
+
+    #[tokio::test]
+    async fn a_normal_wake_written_in_part_stays_possibly_delivered() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        // Leave the first prompt's unread tail in the pipe so only a few bytes of
+        // the wake fit before the harness closes its input.
+        let overhead = prompt_line_len("");
+        let target = PIPE + FIRST_READ - FREE_AFTER_FIRST_TURN;
+        let first = "a".repeat(target - overhead);
+        assert_eq!(prompt_line_len(&first), target);
+        let mut steps = wake_plan(path);
+        steps.extend([
+            json!({"lock":"partial.lock"}),
+            json!({"read_input_prefix":FIRST_READ}),
+            completed(4),
+            // The cached turn sets its mode again before the wake. Answer it
+            // without reading, so the request stays in the nearly full pipe.
+            json!({"wait_file":"mode-reply"}),
+            response(5, &json!({})),
+            json!({"wait_file":"close-now"}),
+            json!("close_input"),
+            json!({"wait_file":"release-partial"}),
+        ]);
+        write_plan(path, &steps);
+        // A normal result near the 2 KiB excerpt limit makes the wake larger
+        // than PIPE_BUF, so the kernel may write it in part.
+        let root = seed_with_excerpt(path, &"r".repeat(1900));
+        let (mut engine, mut events) = start(config(path)).unwrap();
+        engine
+            .send(Command::SendPrompt {
+                request: None,
+                thread: root.clone(),
+                text: first,
+            })
+            .unwrap();
+        loop {
+            let event = next(&mut events).await;
+            if let EngineEvent::Thread { thread, entry } = event
+                && thread == root
+                && let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event
+            {
+                assert_eq!(reason, StopReason::Completed, "{detail:?}");
+                break;
+            }
+        }
+        deliver(&engine, &root);
+        let mut opening_seen = false;
+        let mut final_wake = None;
+        let mut stop = None;
+        while final_wake.is_none() || stop.is_none() {
+            let event = next(&mut events).await;
+            match event {
+                EngineEvent::Thread { thread, entry } if thread == root => match entry.event {
+                    // Dispatch is saved in the ledger without its own event; the
+                    // write follows it. Close the harness's input once the wake
+                    // turn has started and its write has had time to block.
+                    ThreadEvent::TurnContext { .. } if !opening_seen => {
+                        opening_seen = true;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        fs::write(path.join("mode-reply"), "").unwrap();
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        fs::write(path.join("close-now"), "").unwrap();
+                    }
+                    ThreadEvent::DelegationWakeChanged(wake)
+                        if wake.turn.is_some() && !wake.state.in_flight() =>
+                    {
+                        final_wake = Some(wake);
+                    }
+                    ThreadEvent::TurnEnd { reason, detail, .. } => stop = Some((reason, detail)),
+                    _ => {}
+                },
+                EngineEvent::CommandRejected { reason, .. } => panic!("wake rejected: {reason:?}"),
+                _ => {}
+            }
+        }
+        let wake = final_wake.unwrap();
+        let (reason, detail) = stop.unwrap();
+        assert!(opening_seen);
+        assert_eq!(reason, StopReason::Failed);
+        assert_eq!(
+            wake.state,
+            WakeState::Unconfirmed,
+            "a partly written wake may have reached the harness"
+        );
+        let detail = detail.unwrap();
+        assert!(
+            detail.contains("may have received") || detail.contains("could not confirm"),
+            "{detail}"
+        );
+        backpressure_support::assert_retired(path).await;
+        engine.shutdown();
+        let store = Store::open(path.join("threads.sqlite")).unwrap();
+        let overview = store
+            .thread(&root)
+            .unwrap()
+            .unwrap()
+            .summary()
+            .delegations
+            .unwrap();
+        assert_eq!(overview.results_waiting, 1);
+        assert!(
+            overview.resend_may_repeat,
+            "a resend must carry the warning"
+        );
     }
 }

@@ -3,31 +3,38 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use avcode_events::{PermissionMode, PermissionOutcome, StopReason, ThreadEvent, ToolCallId};
+use avcode_events::{
+    PermissionMode, PermissionOutcome, StopReason, ThreadEvent, ToolCallId, ToolStatus,
+};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::Mode;
-use super::connection::{Connection, Frame};
+use super::connection::{CONTROL_WAIT, Connection, Frame, RoutedPrompt};
 use super::error::Error;
 use super::mode::StartupMode;
 use super::protocol;
 use super::question;
 use super::translate::{Action, History, Permission, Translation, Translator};
-use crate::driver::Turn;
+use crate::driver::{Turn, progress::Progress};
+use crate::harness_process::Writes;
 use crate::question_replies::QuestionReplies;
 
+mod live;
+mod mode_wait;
 mod questions;
+mod startup;
 
 const MAX_PERMISSIONS: usize = 32;
 const MAX_NOTICES: usize = 10;
 pub(super) struct Exchange<'a> {
+    writes: Writes,
     connection: &'a Connection,
     tool_server: Option<&'a str>,
     turn: &'a Turn,
     session_id: &'a mut String,
-    frames: mpsc::Receiver<Frame>,
+    route: RoutedPrompt,
     queued: VecDeque<Frame>,
     updates: watch::Receiver<PermissionMode>,
     mode: Mode,
@@ -37,34 +44,47 @@ pub(super) struct Exchange<'a> {
     questions: QuestionReplies<String, question::Reply>,
     notices: usize,
     started: bool,
+    acknowledged: bool,
     mode_change_pending: bool,
+    end_after_mode: Option<Result<StopReason, Error>>,
+    progress: Progress,
 }
 
 impl<'a> Exchange<'a> {
     pub(super) fn new(
         connection: &'a Connection,
         turn: &'a Turn,
-        frames: mpsc::Receiver<Frame>,
+        route: RoutedPrompt,
         history: History,
         prompt_id: &str,
         session_id: &'a mut String,
     ) -> Self {
+        let mut translator = Translator::with_history(history, prompt_id);
+        translator.session_changed(session_id);
         Self {
+            writes: Writes::new(
+                connection.process.input.clone(),
+                CONTROL_WAIT,
+                turn.output_budget(),
+            ),
             connection,
             tool_server: None,
             turn,
             session_id,
-            frames,
+            route,
             queued: VecDeque::new(),
             updates: turn.permission_mode_updates(),
             mode: connection.mode(),
-            translator: Translator::with_history(history, prompt_id),
+            translator,
             replies: JoinSet::new(),
             permissions: HashMap::new(),
             questions: QuestionReplies::default(),
             notices: 0,
             started: false,
+            acknowledged: false,
             mode_change_pending: false,
+            end_after_mode: None,
+            progress: Progress::new(),
         }
     }
 
@@ -73,103 +93,104 @@ impl<'a> Exchange<'a> {
         self
     }
 
+    pub(super) async fn run_until_stop(
+        &mut self,
+        prompt: Value,
+        startup: bool,
+        id: &str,
+        grace: Duration,
+    ) -> (Result<StopReason, Error>, bool) {
+        tokio::select! {
+            biased;
+            () = self.turn.cancelled() => {
+                let confirmed = self.interrupt(&protocol::interrupt_id(id), grace).await;
+                (Ok(StopReason::Cancelled), confirmed)
+            }
+            result = self.run(prompt, startup) => {
+                let settled = self.close_questions().await.is_ok();
+                let written = self.finish_writes().await;
+                let result = result.and_then(|reason| written.map(|()| reason));
+                let keep = settled && matches!(result, Ok(_) | Err(Error::TurnFailed(_) | Error::PromptNotStarted));
+                (result, keep)
+            }
+        }
+    }
+
     pub(super) async fn run(&mut self, prompt: Value, startup: bool) -> Result<StopReason, Error> {
         self.before_prompt(startup).await?;
-        self.connection.send_prompt(prompt).await?;
-        loop {
-            tokio::select! {
-                biased;
-                Ok(()) = self.updates.changed() => self.sync_mode(false).await?,
-                frame = next_frame(&mut self.queued, &mut self.frames) => {
-                    if let Some(reason) = self.read_frame(frame).await? {
-                        return Ok(reason);
-                    }
-                }
-                Some(Ok((request, outcome))) = self.replies.join_next() => {
-                    self.answer_permission(&request, &outcome).await?;
-                }
-                (id, reply, outcome) = self.questions.next() => {
-                    self.reply_to_question(&id, reply, outcome).await?;
-                }
-            }
-            tokio::task::yield_now().await;
+        self.turn.may_write_prompt().await.map_err(Error::Saving)?;
+        if self.turn.is_cancelled() {
+            self.turn.prompt_not_written();
+            return Ok(StopReason::Cancelled);
         }
+        self.route.may_write();
+        let write = write_prompt(self.connection, self.turn, prompt);
+        let output = self.read_live();
+        crate::harness_process::with_writer(write, output).await
     }
 
     async fn read_frame(&mut self, frame: Option<Frame>) -> Result<Option<StopReason>, Error> {
         match frame {
+            Some(Frame::InitialMode(mode)) => self.initial_mode(mode).await?,
+            Some(Frame::ReportedMode(mode)) => self.reported_mode(mode).await?,
+            other => return self.read_output_frame(other).await,
+        }
+        Ok(None)
+    }
+
+    async fn read_output_frame(
+        &mut self,
+        frame: Option<Frame>,
+    ) -> Result<Option<StopReason>, Error> {
+        match frame {
             Some(Frame::Output(line)) => {
                 if let Some((reason, detail)) = self.output(&line, false).await? {
                     if reason == StopReason::Failed {
-                        return Err(Error::TurnFailed(
-                            detail.unwrap_or_else(|| "Claude Code reported a turn error".into()),
-                        ));
+                        return Err(Error::TurnFailed(detail.unwrap_or_else(|| {
+                            crate::driver::DriverError::new("Claude Code reported a turn error")
+                        })));
                     }
                     return Ok(Some(reason));
                 }
             }
-            Some(Frame::BudgetExceeded) => return Err(Error::TurnBudget),
-            Some(Frame::DidNotStart) => return Err(Error::PromptNotStarted),
+            Some(Frame::DidNotStart) => {
+                self.turn.prompt_not_taken_up();
+                return Err(Error::PromptNotStarted);
+            }
+            Some(Frame::PromptUncertain) => return Err(Error::PromptUncertain),
+            Some(Frame::EarlyOutputLost) => self.turn.emit(ThreadEvent::EngineNotice {
+                text: "Earlier Claude Code output exceeded the amount avcode could hold while confirming the prompt.".into(),
+            }),
+            Some(Frame::SettingsNotApplied(scope)) => return Err(Error::SettingsNotApplied(scope)),
+            Some(Frame::SessionNotice(text)) => self.turn.emit(ThreadEvent::EngineNotice { text: text.into() }),
+            Some(Frame::McpUnavailable) => self.turn.emit(ThreadEvent::ToolServerUnavailable),
             Some(Frame::Started) => self.mark_started(),
             Some(Frame::SessionChanged(id)) => self.save_session(id).await?,
             Some(Frame::InterruptAck(_)) => {}
-            Some(Frame::InitialMode(reported)) => self.initial_mode(reported).await?,
-            Some(Frame::ReportedMode(reported)) => self.reported_mode(reported).await?,
+            Some(Frame::InitialMode(_) | Frame::ReportedMode(_)) => {}
+            None if !self.started => return Err(self.connection.reader_error().after_possible_delivery()),
             None => return Err(self.connection.reader_error()),
         }
         Ok(None)
     }
 
-    async fn answer_permission(
+    fn answer_permission(
         &mut self,
         request: &Permission,
         outcome: &PermissionOutcome,
     ) -> Result<(), Error> {
         if self.permissions.remove(&request.request_id).is_some() {
-            self.connection
-                .send(protocol::permission_answer(request, outcome))
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn before_prompt(&mut self, startup: bool) -> Result<(), Error> {
-        let confirmed = self.check_queued_modes().await?;
-        match self.sync_mode(startup && !confirmed).await {
-            Err(Error::ModeRejected)
-                if !startup && self.turn.permission_mode() == PermissionMode::FullAccess =>
+            self.writes
+                .send(protocol::permission_answer(request, outcome))?;
+            if matches!(outcome, PermissionOutcome::Selected { option } if option.0 == protocol::REJECT)
+                && let Some(event) = self
+                    .translator
+                    .decline_tool(&request.tool_call, request.subagent.as_deref())
             {
-                // Claude may require bypass to be enabled at launch. No prompt
-                // was sent, so a new process can resume with the explicit flag.
-                return Err(Error::PromptNotSent(Box::new(Error::ModeRejected)));
+                self.turn.emit(event);
             }
-            result => result?,
         }
-        self.check_queued_modes().await?;
         Ok(())
-    }
-
-    async fn check_queued_modes(&mut self) -> Result<bool, Error> {
-        let mut confirmed = false;
-        while let Some(frame) = self
-            .queued
-            .pop_front()
-            .or_else(|| self.frames.try_recv().ok())
-        {
-            match frame {
-                Frame::InitialMode(reported) => {
-                    self.initial_mode(reported).await?;
-                    confirmed = true;
-                }
-                Frame::ReportedMode(reported) => self.reported_mode(reported).await?,
-                Frame::SessionChanged(id) => self.save_session(id).await?,
-                other => {
-                    self.queued.push_front(other);
-                    break;
-                }
-            }
-        }
-        Ok(confirmed)
     }
 
     async fn save_session(&mut self, id: String) -> Result<(), Error> {
@@ -177,6 +198,7 @@ impl<'a> Exchange<'a> {
             .replace_harness_session(id.clone())
             .await
             .map_err(Error::Saving)?;
+        self.translator.session_changed(&id);
         *self.session_id = id;
         Ok(())
     }
@@ -264,51 +286,41 @@ impl<'a> Exchange<'a> {
         result
     }
 
-    async fn wait_for_mode(&mut self, desired: Mode) -> Result<(), Error> {
-        let reply = self.connection.set_mode(desired);
-        tokio::pin!(reply);
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut reply => return result,
-                frame = self.frames.recv() => {
-                    let frame = frame.ok_or_else(|| self.connection.reader_error())?;
-                    if matches!(frame, Frame::BudgetExceeded) {
-                        return Err(Error::TurnBudget);
-                    }
-                    // The acknowledgement is on this same stream. Pull frames
-                    // through the bounded route until it arrives, preserving
-                    // their wire order within the turn's stdout byte budget.
-                    self.queued.push_back(frame);
-                }
-            }
-        }
+    pub(super) async fn finish_writes(&mut self) -> Result<(), Error> {
+        self.writes.finish().await.map_err(Error::from)
     }
 
     pub(super) async fn interrupt(&mut self, id: &str, grace: Duration) -> bool {
+        self.turn.allow_stop_output();
         self.replies.abort_all();
+        self.translator.cancelling();
         tokio::time::timeout(grace, self.confirm_interrupt(id))
             .await
             .is_ok_and(|confirmed| confirmed)
     }
 
     async fn confirm_interrupt(&mut self, id: &str) -> bool {
-        if self.mode_change_pending
-            || *self.updates.borrow() != self.mode.0
-            || self.connection.send(protocol::interrupt(id)).await.is_err()
-        {
+        let mut reusable = !self.mode_change_pending && *self.updates.borrow() == self.mode.0;
+        if self.writes.send(protocol::interrupt(id)).is_err() {
             return false;
         }
         if self.close_questions().await.is_err() {
             return false;
         }
         let mut acknowledged = false;
-        let mut ended = false;
+        let mut ended = self
+            .end_after_mode
+            .take()
+            .is_some_and(|result| result.is_ok());
         loop {
             let frame = tokio::select! {
                 biased;
-                _ = self.updates.changed() => return false,
-                frame = next_frame(&mut self.queued, &mut self.frames) => match frame {
+                Ok(()) = self.updates.changed() => {
+                    reusable = false;
+                    continue;
+                }
+                _ = self.writes.ended() => return false,
+                frame = next_frame(&mut self.queued, &mut self.route.frames) => match frame {
                     Some(frame) => frame,
                     None => return false,
                 },
@@ -321,11 +333,21 @@ impl<'a> Exchange<'a> {
                         return false;
                     }
                 }
-                Frame::InitialMode(_)
-                | Frame::ReportedMode(_)
-                | Frame::InterruptAck(false)
-                | Frame::DidNotStart
-                | Frame::BudgetExceeded => {
+                Frame::SessionNotice(text) => self
+                    .turn
+                    .emit(ThreadEvent::EngineNotice { text: text.into() }),
+                Frame::McpUnavailable => self.turn.emit(ThreadEvent::ToolServerUnavailable),
+                Frame::DidNotStart => {
+                    self.turn.prompt_not_taken_up();
+                    self.turn.emit(ThreadEvent::EngineNotice {
+                        text: Error::PromptNotStarted.into_driver_error().to_string(),
+                    });
+                    return false;
+                }
+                Frame::InitialMode(_) | Frame::SettingsNotApplied(_) | Frame::ReportedMode(_) => {
+                    reusable = false;
+                }
+                Frame::InterruptAck(false) | Frame::PromptUncertain | Frame::EarlyOutputLost => {
                     return false;
                 }
                 Frame::Output(line) => match self.output(&line, true).await {
@@ -335,7 +357,10 @@ impl<'a> Exchange<'a> {
                 },
             }
             if acknowledged && ended {
-                return matches!(self.updates.has_changed(), Ok(false))
+                let written = self.finish_writes().await.is_ok();
+                return reusable
+                    && written
+                    && matches!(self.updates.has_changed(), Ok(false))
                     && !self.connection.is_closed();
             }
             tokio::task::yield_now().await;
@@ -347,14 +372,25 @@ impl<'a> Exchange<'a> {
     }
 
     fn mark_started(&mut self) {
-        if !std::mem::replace(&mut self.started, true) {
+        self.started = true;
+        self.acknowledge_prompt();
+    }
+
+    fn acknowledge_prompt(&mut self) {
+        if !std::mem::replace(&mut self.acknowledged, true) {
             self.turn.acknowledge_prompt();
         }
     }
 
-    pub(super) fn finish(mut self) -> History {
-        for event in self.translator.finish() {
+    pub(super) fn finish(mut self, reason: StopReason) -> History {
+        for event in self.translator.finish(reason) {
             self.turn.emit(event);
+        }
+        if reason == StopReason::Completed {
+            self.turn
+                .keep_native_tools_open(self.translator.unfinished_background());
+            self.turn
+                .keep_root_tools_open(self.translator.unfinished_shells());
         }
         self.translator.into_history()
     }
@@ -363,38 +399,67 @@ impl<'a> Exchange<'a> {
         &mut self,
         line: &[u8],
         cancelling: bool,
-    ) -> Result<Option<(StopReason, Option<String>)>, Error> {
+    ) -> Result<Option<(StopReason, Option<crate::driver::DriverError>)>, Error> {
         self.mark_started();
-        let Ok(value) = serde_json::from_slice(line) else {
+        let Ok(value) = crate::permission_contract::decode(line) else {
             self.notice(format_args!("invalid JSON"));
             return Ok(None);
         };
+        if value["session_id"]
+            .as_str()
+            .is_some_and(|id| id != self.session_id)
+            && (value["type"] == "conversation_reset"
+                || !value["task_id"].is_null()
+                || !value["parent_tool_use_id"].is_null()
+                || !value["agent_id"].is_null())
+        {
+            return Ok(None);
+        }
         let Translation {
             events,
             notices,
             action,
             ..
         } = self.translator.translate(&value);
+        if !events.is_empty() || matches!(action, Some(Action::Permission(_) | Action::Question(_)))
+        {
+            self.progress.received(self.turn);
+        }
         for notice in notices {
             self.notice(format_args!("{notice}"));
         }
-        for event in events {
-            self.turn.emit(event);
-        }
+        self.turn.emit_frame(events);
         match action {
             Some(Action::End { reason, detail }) => return Ok(Some((reason, detail))),
             Some(Action::Permission(request)) => {
+                if log::log_enabled!(log::Level::Debug) {
+                    if let Some(shape) = request.extra_shape() {
+                        self.notice(format_args!("Extra permission fields: {shape}"));
+                    }
+                    if request.undescribed() {
+                        self.notice(format_args!(
+                            "Undescribed permission shape: {}",
+                            crate::permission_contract::shape(&value["request"])
+                        ));
+                    }
+                }
                 if !cancelling && let Some(tool) = request.avcode_tool(self.tool_server) {
-                    self.connection
-                        .send(protocol::allow_permission(&request))
-                        .await?;
+                    self.writes.send(protocol::allow_permission(&request))?;
                     self.turn
                         .emit(ThreadEvent::ToolServerPermissionAllowed { tool: tool.into() });
                 } else if cancelling || self.permissions.len() >= MAX_PERMISSIONS {
-                    self.connection
-                        .send(protocol::deny_permission(&request.request_id))
-                        .await?;
-                    self.finish_permission_tool(&request.tool_call, request.subagent.as_deref());
+                    self.writes
+                        .send(protocol::deny_permission(&request.request_id))?;
+                    let status = if cancelling {
+                        ToolStatus::Stopped
+                    } else {
+                        ToolStatus::Declined
+                    };
+                    self.finish_permission_tool(
+                        &request.tool_call,
+                        request.subagent.as_deref(),
+                        status,
+                    );
                 } else {
                     self.request_permission(request);
                 }
@@ -404,12 +469,10 @@ impl<'a> Exchange<'a> {
                 self.questions.withdraw(self.turn, &id);
             }
             Some(Action::Question(ask)) => {
-                self.ask_question(ask, cancelling).await?;
+                self.ask_question(ask, cancelling)?;
             }
             Some(Action::UnsupportedControl(id)) => {
-                self.connection
-                    .send(protocol::unsupported_control(&id))
-                    .await?;
+                self.writes.send(protocol::unsupported_control(&id))?;
             }
             None => {}
         }
@@ -442,12 +505,21 @@ impl<'a> Exchange<'a> {
         if let Some(pending) = self.permissions.remove(id) {
             pending.handle.abort();
             self.turn.withdraw_permission(id.to_owned());
-            self.finish_permission_tool(&pending.tool, pending.subagent.as_deref());
+            self.finish_permission_tool(
+                &pending.tool,
+                pending.subagent.as_deref(),
+                ToolStatus::Stopped,
+            );
         }
     }
 
-    fn finish_permission_tool(&mut self, tool: &ToolCallId, subagent: Option<&str>) {
-        if let Some(update) = self.translator.finish_permission(tool, subagent) {
+    fn finish_permission_tool(
+        &mut self,
+        tool: &ToolCallId,
+        subagent: Option<&str>,
+        status: ToolStatus,
+    ) {
+        if let Some(update) = self.translator.finish_permission(tool, subagent, status) {
             self.turn.emit(update);
         }
     }
@@ -464,6 +536,30 @@ struct PendingPermission {
     handle: AbortHandle,
     tool: ToolCallId,
     subagent: Option<String>,
+}
+
+async fn write_prompt(connection: &Connection, turn: &Turn, prompt: Value) -> Result<(), Error> {
+    connection
+        .send_prompt(prompt, turn)
+        .await
+        .inspect_err(|error| {
+            if matches!(error, Error::PromptNotSent(_)) {
+                turn.prompt_not_written();
+            }
+        })
+        .map_err(|error| match error {
+            Error::PromptNotSent(_) => error,
+            _ => error.after_possible_delivery(),
+        })
+}
+
+async fn next_output(
+    turn: &Turn,
+    queued: &mut VecDeque<Frame>,
+    frames: &mut mpsc::Receiver<Frame>,
+) -> Option<Frame> {
+    turn.output_ready().await;
+    next_frame(queued, frames).await
 }
 
 async fn next_frame(

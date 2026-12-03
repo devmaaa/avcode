@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::TestWindowExt as _;
@@ -12,6 +12,9 @@ use gpui_kit::{AppContext as _, HeadlessAppContext, Pixels, Size, WindowHandle, 
 use super::Result;
 use crate::startup::{Failure, StartupView};
 use crate::theme;
+
+mod draft_failure;
+mod draft_stall;
 
 const SCENES: &[(&str, Failure)] = &[
     ("startup-database-damaged", Failure::Damaged),
@@ -71,7 +74,11 @@ pub(super) fn verify() -> Result<()> {
     let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let folder = std::env::temp_dir().join(format!("avcode-shell-startup-{unique}"));
     fs::create_dir(&folder)?;
-    let result = damaged_retry(&folder).and_then(|()| locked_retry(&folder.join("locked")));
+    let result = damaged_retry(&folder)
+        .and_then(|()| locked_retry(&folder.join("locked")))
+        .and_then(|()| drafts_retry(&folder.join("drafts")))
+        .and_then(|()| draft_failure::check(&folder.join("draft-failure")))
+        .and_then(|()| draft_stall::check(&folder.join("draft-stall")));
     let cleanup = fs::remove_dir_all(folder);
     result.and_then(|()| Ok(cleanup?))
 }
@@ -104,7 +111,7 @@ fn locked_retry(folder: &Path) -> Result<()> {
     let original = fs::read(&database)?;
     let mut cx = headless(ThemeMode::Dark);
     let window = mount(folder, &mut cx)?;
-    assert_failure("Another app is using the thread database", window, &mut cx)?;
+    assert_failure("avcode is already open with this data", window, &mut cx)?;
     if fs::read(&database)? != original {
         return Err("opening a locked database changed its bytes".into());
     }
@@ -112,10 +119,93 @@ fn locked_retry(folder: &Path) -> Result<()> {
     click_retry(window, &mut cx)
 }
 
+fn drafts_retry(folder: &Path) -> Result<()> {
+    fs::create_dir(folder)?;
+    let database = folder.join("drafts.sqlite3");
+    fs::create_dir(&database)?;
+    let mut cx = headless(ThemeMode::Light);
+    let window = mount(folder, &mut cx)?;
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        if window.try_find("draft-store-failure").is_none() {
+            return Err("a failed draft store did not show Retry".into());
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+
+    fs::remove_dir(&database)?;
+    // Retry and closing New Thread save off the window's thread: the check
+    // lets that work run, and nothing else, before it reads the result.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("retry-drafts", cx);
+    })?;
+    until(
+        &mut cx,
+        Duration::from_secs(5),
+        "Retry to reopen the draft store",
+        |cx| {
+            Ok(cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("draft-store-failure").is_none()
+            })?)
+        },
+    )?;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("cmd-n", cx);
+        window.render_frame(cx);
+        window.input("A draft immediately before closing.", cx);
+        window.press("escape", cx);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })??;
+    // Well inside the writer's 300 ms save interval: the close saved it.
+    until(
+        &mut cx,
+        Duration::from_millis(250),
+        "closing New Thread to save the edit before the save interval",
+        |_| Ok(saved_draft(&database).ends_with("\nA draft immediately before closing.")),
+    )?;
+    log::info!("Draft Retry reopened the store and closing New Thread saved its edit");
+    Ok(())
+}
+
+/// Runs the window's work until `ready`, for at most `within`: a draft
+/// writer answers from its own thread.
+pub(super) fn until(
+    cx: &mut HeadlessAppContext,
+    within: Duration,
+    what: &str,
+    mut ready: impl FnMut(&mut HeadlessAppContext) -> Result<bool>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        cx.run_until_parked();
+        if ready(cx)? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The one draft row's text, or nothing while there is none.
+pub(super) fn saved_draft(database: &Path) -> String {
+    rusqlite::Connection::open(database)
+        .and_then(|sqlite| sqlite.query_row("SELECT value FROM drafts", [], |row| row.get(0)))
+        .unwrap_or_default()
+}
+
 fn mount(folder: &Path, cx: &mut HeadlessAppContext) -> Result<WindowHandle<base::Root>> {
     Ok(
         cx.open_window(size(theme::MIN_WIDTH, theme::MIN_HEIGHT), |window, cx| {
-            let view = StartupView::mount_at(Some(folder.to_owned()), false, window, cx);
+            let view = StartupView::mount_at(
+                Some(folder.to_owned()),
+                avcode_events::HarnessSet::NONE,
+                window,
+                cx,
+            );
             cx.new(|cx| base::Root::new(view, window, cx))
         })?,
     )

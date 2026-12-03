@@ -1,5 +1,6 @@
 //! Switch the visible textarea without replacing an open draft's editing state.
 
+use gpui_kit::EntityInputHandler as _;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
 
@@ -12,7 +13,7 @@ impl WorkspaceView {
         cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Send a message")
-                .auto_grow(2, 6)
+                .auto_grow(1, 6)
                 .submit_on_enter(true)
         })
     }
@@ -39,25 +40,77 @@ impl WorkspaceView {
         })
     }
 
+    /// Runs before an editor's own paste: keeps the draft within its limit,
+    /// pastes copied files as their paths and says what cannot be pasted.
     pub(super) fn guard_draft_paste(
         &mut self,
         _: &base::input::Paste,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input_is_focused(window, cx) {
+        let thread = self.input_is_focused(window, cx);
+        let first_message = self.new_thread.draft.is_some()
+            && self
+                .draft_input
+                .entity
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+        if !thread && !first_message {
             return;
         }
-        if let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(|clipboard| clipboard.text())
-            && !self.allow_draft_edit(text.len(), cx)
-        {
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            return;
+        };
+        let plan = crate::composer::paste::plan(clipboard.entries());
+        if thread && !self.allow_draft_edit(plan.inserted, window, cx) {
             cx.stop_propagation();
+            return;
         }
+        if !thread && !self.allow_first_message_edit(plan.inserted, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(notice) = plan.notice {
+            if thread {
+                if let Some(index) = self.active_index() {
+                    self.tabs[index].notice = Some(notice.into());
+                }
+            } else {
+                // Information, not a refused start.
+                self.change_draft(
+                    crate::new_thread::Edit::InputNotice(Some(notice.into())),
+                    cx,
+                );
+            }
+        }
+        let Some(text) = plan.replace else {
+            cx.notify();
+            return;
+        };
+        cx.stop_propagation();
+        let editor = if thread {
+            self.input.clone()
+        } else {
+            self.draft_input.entity.clone()
+        };
+        editor.update(cx, |input, cx| {
+            input.replace_text_in_range(None, &text, window, cx);
+        });
+        if thread {
+            self.changed_draft(window, cx);
+        } else {
+            self.changed_first_message(&editor, window, cx);
+        }
+        cx.notify();
     }
 
-    pub(super) fn allow_draft_edit(&mut self, inserted: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn allow_draft_edit(
+        &mut self,
+        inserted: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let input = self.input.read(cx);
         if crate::composer::drafts::accepts_edit(
             input.text().len(),
@@ -66,16 +119,32 @@ impl WorkspaceView {
         ) {
             return true;
         }
+        // GPUI can dispatch the next input before the previous Change is handled.
+        self.changed_draft(window, cx);
         if let Some(index) = self.active_index() {
-            let draft = input.value();
-            let tab = &mut self.tabs[index];
-            tab.draft_limit_notice = true;
-            if draft.len() <= crate::composer::drafts::MAX_DRAFT_BYTES && draft != tab.draft {
-                tab.draft = draft;
-                self.save_draft(index);
-            }
+            self.tabs[index].draft_limit_notice = true;
             cx.notify();
         }
+        false
+    }
+
+    /// The New Thread editor keeps its first message within the draft
+    /// limit as the thread's composer does, and says so.
+    fn allow_first_message_edit(&mut self, inserted: usize, cx: &mut Context<Self>) -> bool {
+        let input = self.draft_input.entity.read(cx);
+        if crate::composer::drafts::accepts_edit(
+            input.text().len(),
+            input.selected_range().len(),
+            inserted,
+        ) {
+            return true;
+        }
+        self.change_draft(
+            crate::new_thread::Edit::InputNotice(Some(
+                crate::composer::drafts::LIMIT_NOTICE.into(),
+            )),
+            cx,
+        );
         false
     }
 
@@ -96,7 +165,9 @@ impl WorkspaceView {
         let tab = &mut self.tabs[index];
         let draft = tab.draft.clone();
         let cursor = std::mem::take(&mut tab.draft_cursor);
+        let placeholder = crate::composer::placeholder(&tab.info.driver);
         self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
             if input.value() != draft {
                 input.set_value(draft, window, cx);
             }

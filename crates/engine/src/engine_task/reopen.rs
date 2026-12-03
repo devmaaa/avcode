@@ -1,9 +1,9 @@
-//! Reopens a saved thread and reconciles its log with its current mode limit.
+//! Reopens a saved task and reconciles its mode with the current ancestor ceiling.
 
 use avcode_events::{PermissionModeCause, RejectionKind, ThreadEvent, ThreadId};
 
 use crate::thread_log::recording::ThreadLogRecorder;
-use crate::thread_mode::{SessionModes, ThreadMode, from_log, known, parent_limit};
+use crate::thread_mode::{SessionModes, ThreadMode, known, parent_limit};
 use crate::thread_task::{ThreadAction, ThreadCommand, record_subtree_stop};
 
 use super::{EngineTask, Rejection};
@@ -49,6 +49,19 @@ impl EngineTask {
         self.open_saved(thread, command).await
     }
 
+    pub(super) async fn passive_log(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<ThreadLogRecorder, crate::LogError> {
+        let last = self.store.last_seq(thread).await?;
+        Ok(ThreadLogRecorder::new(
+            thread.clone(),
+            self.store.clone(),
+            last,
+            self.events.clone(),
+        ))
+    }
+
     pub(super) async fn open_saved(
         &mut self,
         thread: &ThreadId,
@@ -57,8 +70,25 @@ impl EngineTask {
         if !needs_reopening(&command.action)? {
             return Ok(());
         }
+        if matches!(&command.action, ThreadAction::RecordSubtreeStop(_))
+            && self.store.is_durable()
+            && self.store.control_if_ready(thread).await?.is_none()
+            && let ThreadAction::RecordSubtreeStop(recorded) = command.action
+        {
+            let mut log = self.passive_log(thread).await?;
+            record_subtree_stop(&mut log, recorded).await;
+            return Ok(());
+        }
+        self.open_prepared(thread, command).await
+    }
+
+    async fn open_prepared(
+        &mut self,
+        thread: &ThreadId,
+        command: ThreadCommand,
+    ) -> Result<(), Rejection> {
         let record = self.store.thread(thread).await?;
-        let (mut log, mut entries, mut repaired) =
+        let (mut log, control, mut repaired) =
             ThreadLogRecorder::open(&record, self.store.clone(), self.events.clone())
                 .await
                 .map_err(|error| {
@@ -67,7 +97,8 @@ impl EngineTask {
                         format!("could not open the thread log: {error}"),
                     )
                 })?;
-        let logged = from_log(&entries);
+        let logged = control.logged_mode;
+        let mut waiting_mode = control.waiting_mode;
         let saved = logged.min(known(record.permission_mode));
         let ancestors = self
             .modes
@@ -78,6 +109,7 @@ impl EngineTask {
         if effective < logged {
             // Reconcile a newer record or a narrowing whose first save failed.
             // This also replaces any older waiting choice before a prompt.
+            waiting_mode = None;
             repaired.push(
                 log.save(ThreadEvent::PermissionModeChanged {
                     requested: effective,
@@ -93,24 +125,14 @@ impl EngineTask {
                 let limit = parent_limit(&ancestors);
                 if effective > limit {
                     let limit = self.modes.narrow(&own, limit);
-                    let entry = log
-                        .save(ThreadEvent::PermissionModeChanged {
-                            requested: effective,
-                            effective: limit,
-                            cause: PermissionModeCause::Parent,
-                        })
-                        .await?;
-                    repaired.push(entry);
+                    log.save(ThreadEvent::PermissionModeChanged {
+                        requested: effective,
+                        effective: limit,
+                        cause: PermissionModeCause::Parent,
+                    })
+                    .await?;
                 }
-                log.publish_replay(
-                    entries
-                        .into_iter()
-                        .chain(repaired)
-                        .filter(|entry| after.is_none_or(|after| entry.seq > after))
-                        .collect(),
-                    after,
-                )
-                .await;
+                log.replay(after).await;
             }
             ThreadAction::RecordSubtreeStop(recorded) => {
                 for entry in repaired {
@@ -120,8 +142,7 @@ impl EngineTask {
             }
             action => {
                 for entry in repaired {
-                    log.publish_entry(entry.clone()).await;
-                    entries.push(entry);
+                    log.publish_entry(entry).await;
                 }
                 let folder =
                     Self::select_folder(&record.info.driver, record.working_directory.as_deref())?;
@@ -131,7 +152,7 @@ impl EngineTask {
                     ancestors,
                     self.modes.changed.clone(),
                     folder,
-                    &entries,
+                    waiting_mode,
                     SessionModes::read(&*session),
                 );
                 self.spawn(
@@ -152,15 +173,21 @@ impl EngineTask {
 
 fn needs_reopening(action: &ThreadAction) -> Result<bool, Rejection> {
     match action {
+        ThreadAction::StopBackground => Err(Rejection(
+            RejectionKind::NoTurnRunning,
+            "no turn is running".into(),
+        )),
         #[cfg(test)]
         ThreadAction::Cancel => Err(Rejection(
             RejectionKind::NoTurnRunning,
             "no turn is running".into(),
         )),
-        ThreadAction::AnswerPermission { .. } => Err(Rejection(
-            RejectionKind::PermissionNotWaiting,
-            "no permission request is waiting".into(),
-        )),
+        ThreadAction::AnswerPermission { .. } | ThreadAction::ReadPermissionReview { .. } => {
+            Err(Rejection(
+                RejectionKind::PermissionNotWaiting,
+                "no permission request is waiting".into(),
+            ))
+        }
         ThreadAction::AnswerQuestion { .. } => Err(Rejection(
             RejectionKind::QuestionNotWaiting,
             crate::questions::NO_QUESTION.into(),

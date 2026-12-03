@@ -63,6 +63,7 @@ fn seed(fixture: &mut Fixture, id: &ThreadId) -> Result<()> {
                 text: format!("Finished entry {index}."),
             },
             ThreadEvent::TurnEnd {
+                failure: None,
                 stop_origin: None,
                 reason: StopReason::Completed,
                 detail: None,
@@ -131,6 +132,7 @@ fn grow_tail(fixture: &mut Fixture, id: &ThreadId, list: &ListState) -> Result<(
         fixture,
         id,
         [ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Completed,
             detail: None,
@@ -223,6 +225,7 @@ fn background_replay(
     fixture.update(|view, window, cx| {
         view.apply_batch(
             vec![EngineEvent::ThreadReplay {
+                request: None,
                 thread: second.clone(),
                 entries: vec![ThreadLogEntry {
                     seq: next_seq,

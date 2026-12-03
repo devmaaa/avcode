@@ -412,6 +412,7 @@ fn withdrawn_from_queue() -> Result<()> {
             },
         ],
     )?;
+    mixed_queue_summary(&mut fixture, Some(id.clone()))?;
     fixture.permission_ready()?;
     if !visible(&mut fixture, "question-send")? || visible(&mut fixture, "permission-decision")? {
         return Err("the mixed queue did not start on the older question".into());
@@ -423,6 +424,7 @@ fn withdrawn_from_queue() -> Result<()> {
             outcome: QuestionOutcome::Withdrawn,
         }],
     )?;
+    mixed_queue_summary(&mut fixture, None)?;
     fixture.frame()?;
     if !visible(&mut fixture, "question-decision")? || visible(&mut fixture, "permission-decision")?
     {
@@ -440,6 +442,50 @@ fn withdrawn_from_queue() -> Result<()> {
         return Err("the next request was answerable before its own settling time".into());
     }
     Ok(())
+}
+
+fn mixed_queue_summary(
+    fixture: &mut Fixture,
+    question: Option<avcode_events::QuestionId>,
+) -> Result<()> {
+    use avcode_events::{
+        EngineEvent, PendingPermissionSummary, PendingQuestionSummary, PermissionId,
+        PermissionOption, PermissionOptionId, PermissionOptionKind, Seq, ToolCallId,
+    };
+    let mut summary = fixture
+        .read(|view| {
+            let tab = view.active_tab()?;
+            view.delegation_summary(&tab.info.id).cloned()
+        })
+        .ok_or("missing mixed queue thread")?;
+    summary.pending_questions = question
+        .into_iter()
+        .map(|id| PendingQuestionSummary {
+            id,
+            title: "Project".into(),
+            seq: Seq(2),
+            subagent: None,
+        })
+        .collect();
+    summary.pending_permissions = vec![PendingPermissionSummary {
+        id: PermissionId::new("next"),
+        tool_call: ToolCallId::new("next"),
+        title: "Continue".into(),
+        seq: Seq(3),
+        subagent: None,
+        options: vec![PermissionOption {
+            id: PermissionOptionId::new("continue"),
+            label: "Allow once".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        }],
+    }];
+    fixture.update(|view, window, cx| {
+        view.apply_batch(
+            vec![EngineEvent::ThreadSummaryChanged { summary }],
+            window,
+            cx,
+        );
+    })
 }
 
 fn unopened_question_summary() -> Result<()> {

@@ -4,10 +4,13 @@
 //! uses it when no SQLite file was configured.
 
 pub(crate) mod recording;
+pub(crate) mod retained_output;
 
 use std::fmt;
 
-use avcode_events::{RejectionKind, ReplayPage, Seq, ThreadId, ThreadLogEntry, ThreadLogPage};
+use avcode_events::{
+    RejectionKind, ReplayPage, Seq, ThreadEvent, ThreadId, ThreadLogEntry, ThreadLogPage,
+};
 
 /// Opens thread logs. Shared by the whole engine.
 pub trait LogStore: Send + Sync + fmt::Debug {
@@ -35,6 +38,13 @@ pub trait ThreadLog: Send + fmt::Debug {
 
     /// The entries after `after`, in order, or all of them for `None`.
     fn read_after(&self, after: Option<Seq>) -> Result<Vec<ThreadLogEntry>, LogError>;
+
+    fn read_entry(&self, seq: Seq) -> Result<Option<ThreadLogEntry>, LogError> {
+        Ok(self
+            .read_after(Some(Seq(seq.0.saturating_sub(1))))?
+            .into_iter()
+            .find(|entry| entry.seq == seq))
+    }
 
     fn read_page(&self, after: Option<Seq>, range: ReplayPage) -> Result<ThreadLogPage, LogError> {
         Ok(avcode_storage::page_from_entries(
@@ -102,14 +112,36 @@ impl LogStore for MemoryStore {
 #[derive(Debug, Default)]
 pub struct MemoryLog {
     entries: Vec<ThreadLogEntry>,
+    turn_boundaries: Vec<(Seq, Option<Seq>)>,
+}
+
+impl MemoryLog {
+    fn open_turn(&self, through: Seq) -> Option<Seq> {
+        let end = self
+            .turn_boundaries
+            .partition_point(|(seq, _)| *seq <= through);
+        self.turn_boundaries[..end]
+            .last()
+            .and_then(|(_, opens)| *opens)
+    }
 }
 
 impl ThreadLog for MemoryLog {
+    fn read_entry(&self, seq: Seq) -> Result<Option<ThreadLogEntry>, LogError> {
+        Ok(seq
+            .0
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.entries.get(index))
+            .cloned())
+    }
+
     fn read_page(&self, after: Option<Seq>, range: ReplayPage) -> Result<ThreadLogPage, LogError> {
-        Ok(avcode_storage::page_from_entries(
+        Ok(avcode_storage::page_from_indexed_entries(
             &self.entries,
             after,
             range,
+            |through| self.open_turn(through),
         ))
     }
 
@@ -132,6 +164,16 @@ impl ThreadLog for MemoryLog {
             }
             expected = expected.next();
         }
+        self.turn_boundaries
+            .extend(entries.iter().filter_map(|entry| {
+                if entry.event.opens_turn() {
+                    Some((entry.seq, Some(entry.seq)))
+                } else if matches!(entry.event, ThreadEvent::TurnEnd { .. }) {
+                    Some((entry.seq, None))
+                } else {
+                    None
+                }
+            }));
         self.entries.extend_from_slice(entries);
         Ok(())
     }
@@ -143,10 +185,17 @@ impl ThreadLog for MemoryLog {
     }
 }
 
+pub(crate) fn bounded_harness_id(id: &str) -> bool {
+    const MAX_BYTES: usize = 1024;
+    if id.len() > MAX_BYTES {
+        log::warn!("discarded an oversized harness identifier");
+        return false;
+    }
+    !id.trim().is_empty()
+}
+
 #[cfg(test)]
 mod tests {
-    use avcode_events::ThreadEvent;
-
     use super::*;
 
     fn entry(seq: u64) -> ThreadLogEntry {

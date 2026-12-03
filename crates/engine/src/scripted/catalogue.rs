@@ -10,6 +10,7 @@ use crate::driver::PermissionDetails;
 
 use super::{
     MARKDOWN_TOUR, Script, ScriptStep, charts, delegation_examples, native, questions, tools, tour,
+    worst_case,
 };
 
 pub(super) const LONG_THREAD: &str = "long-thread";
@@ -41,6 +42,11 @@ pub(super) const CATALOGUE: &[(&str, &str)] = &[
     ("cancelled-turn", "Cancel mid-stream"),
     ("burst", "Streaming burst"),
     (LONG_THREAD, "Thousand messages"),
+    (worst_case::WORST, "Worst case"),
+    (worst_case::EMPTY, "Worst case: empty"),
+    (worst_case::ONE, "Worst case: one of each"),
+    (worst_case::MAXIMUM, "Worst case: engine maximum"),
+    (worst_case::FAILED, "Worst case: failed turn"),
 ];
 
 const BEAT: Duration = Duration::from_millis(130);
@@ -66,6 +72,7 @@ pub(super) fn scripts() -> impl Iterator<Item = (&'static str, Script)> {
                 "cancelled-turn" => cancelled(),
                 "burst" => burst(),
                 LONG_THREAD => long_thread(),
+                name if name.starts_with(worst_case::WORST) => worst_case::script(name),
                 _ => delegation_examples::script(name),
             };
             (name, script)
@@ -78,16 +85,11 @@ fn permission() -> Script {
     let id = ToolCallId::new("permission-write");
     let command =
         "printf '%s\\n' '- Keep the cache local.' '- Verify the replay order.' > review-notes.md";
+    let mut call = ToolCall::new(id.clone(), "Write review-notes.md", ToolKind::Execute);
+    call.raw_input = Some(serde_json::json!({ "command": command }).to_string());
     let mut script = Script::new()
         .emit(BEAT, message("The report is ready to write."))
-        .emit(
-            BEAT,
-            ThreadEvent::ToolCall(ToolCall::new(
-                id.clone(),
-                "Write review-notes.md",
-                ToolKind::Execute,
-            )),
-        );
+        .emit(BEAT, ThreadEvent::ToolCall(call));
     script.steps.push(ScriptStep::Permission {
         after: BEAT,
         tool_call: id.clone(),

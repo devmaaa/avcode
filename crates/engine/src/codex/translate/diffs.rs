@@ -77,9 +77,15 @@ pub(super) fn raw_patch(changes: &Value) -> Option<String> {
 }
 
 pub(super) fn approval_paths(changes: &Value) -> Option<Vec<String>> {
-    let changes = changes.as_array()?;
+    let changes = changes.as_array()?.iter();
+    if changes.len() == 0 {
+        return None;
+    }
     let mut paths = Vec::new();
     for change in changes {
+        if !super::super::approval::contract::patch_shape(change) {
+            return None;
+        }
         paths.push(identity(change, "path")?.to_owned());
         let kind = &change["kind"];
         match field(kind, "type") {

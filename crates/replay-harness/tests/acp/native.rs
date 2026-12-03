@@ -42,7 +42,7 @@ async fn child_permission_is_answered_in_the_owning_thread() {
             &[
                 before,
                 json!({"expect":{"jsonrpc":"2.0","id":"child-permission",
-            "result":{"outcome":{"outcome":"selected","optionId":"yes"}}}}),
+            "result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
                 after,
             ],
         )
@@ -63,15 +63,18 @@ async fn child_permission_is_answered_in_the_owning_thread() {
                 assert_eq!(tool_call.0, "read");
                 let option = options
                     .into_iter()
-                    .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                    .find(|option| option.kind == PermissionOptionKind::RejectOnce)
                     .unwrap()
                     .id;
-                let _ = replay.engine.send(Command::AnswerPermission {
-                    request: None,
-                    thread: replay.thread.clone(),
-                    id,
-                    outcome: PermissionOutcome::Selected { option },
-                });
+                let _ = replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        request: None,
+                        thread: replay.thread.clone(),
+                        id,
+                        outcome: PermissionOutcome::Selected { option },
+                    });
                 break;
             }
             ThreadEvent::TurnEnd { reason, .. } => {
@@ -187,4 +190,88 @@ fn recording_through_permission() -> (Value, Value) {
         json!({"stdout":format!("{}\n", lines[..split].join("\n"))}),
         json!({"stdout":format!("{}\n", lines[split..].join("\n"))}),
     )
+}
+
+#[tokio::test]
+async fn gap_late_root_activity_and_permission_are_saved_without_opening_a_turn() {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[
+                completed(4),
+                json!({"wait_file":"release-late"}),
+                message("A child reported back."),
+                recording("permission-allow"),
+                json!({"expect":{"jsonrpc":"2.0","id":"permission-1",
+            "result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
+                message("The detached tool was refused."),
+            ],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    std::fs::write(replay.directory.path().join("release-late"), "").unwrap();
+    assert_eq!(
+        replay.event().await,
+        ThreadEvent::MessageChunk {
+            text: "A child reported back.".into()
+        }
+    );
+    let id = loop {
+        if let ThreadEvent::PermissionRequest { id, .. } = replay.event().await {
+            break id;
+        }
+    };
+    replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            thread: replay.thread.clone(),
+            request: None,
+            id,
+            reviewed_through: None,
+            outcome: PermissionOutcome::Selected {
+                option: avcode_events::PermissionOptionId::new("no"),
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        replay.event().await,
+        ThreadEvent::PermissionResolved { .. }
+    ));
+    assert_eq!(
+        replay.event().await,
+        ThreadEvent::MessageChunk {
+            text: "The detached tool was refused.".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn stop_while_idle_cancels_the_root_session_without_opening_a_turn() {
+    let mut replay = Replay::start(|dir| turn(dir, &[
+        completed(4),
+        json!({"wait_file":"release-background-command"}),
+        update(&json!({"sessionUpdate":"tool_call","toolCallId":"background","kind":"execute",
+            "title":"Command","status":"in_progress"})),
+        json!({"expect":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":SESSION}}}),
+    ])).await;
+    replay.prompt(PROMPT);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    std::fs::write(
+        replay.directory.path().join("release-background-command"),
+        "",
+    )
+    .unwrap();
+    assert!(matches!(replay.event().await, ThreadEvent::ToolCall(call)
+        if call.status == avcode_events::ToolStatus::Background));
+    replay.cancel();
+    assert!(
+        matches!(replay.event().await, ThreadEvent::ToolCallUpdate(update)
+        if update.status == Some(avcode_events::ToolStatus::Unresolved))
+    );
+    assert!(matches!(
+        replay.event().await,
+        ThreadEvent::EngineNotice { .. }
+    ));
 }

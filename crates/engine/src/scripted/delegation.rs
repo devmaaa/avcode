@@ -49,6 +49,7 @@ pub(super) enum WakeAcceptance {
     Accept,
     Fail,
     Hold,
+    HoldAfterDispatch,
 }
 
 impl Script {
@@ -81,6 +82,12 @@ impl Script {
     /// Simulates a wake whose prompt acceptance remains unknown.
     pub fn hold_before_accepting_wake(mut self) -> Self {
         self.wake_acceptance = WakeAcceptance::Hold;
+        self
+    }
+
+    /// Simulates a wake that may have reached the harness before it stopped replying.
+    pub fn hold_after_dispatching_wake(mut self) -> Self {
+        self.wake_acceptance = WakeAcceptance::HoldAfterDispatch;
         self
     }
 

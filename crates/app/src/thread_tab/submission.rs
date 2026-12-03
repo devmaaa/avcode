@@ -22,6 +22,7 @@ impl ThreadTab {
             return None;
         }
         self.notice = None;
+        self.return_while_running = false;
         Some(Command::SendPrompt {
             thread: self.info.id.clone(),
             text,
@@ -34,11 +35,39 @@ impl ThreadTab {
     }
 
     pub(crate) fn can_stop(&self) -> bool {
-        self.sending() || self.running() || self.stop.active()
+        self.sending() || self.running() || self.stop.active() || self.background_can_stop()
     }
 
+    fn background_can_stop(&self) -> bool {
+        use crate::thread::Item;
+        use avcode_events::{DriverSpec, ToolStatus};
+
+        if self.engine_gone || self.save_failed || self.info.driver != DriverSpec::Antigravity {
+            return false;
+        }
+        let copy = self.copy.borrow();
+        copy.native.has_background()
+            || copy.items().iter().any(|item| match item {
+                Item::Tool(call) => call.status == ToolStatus::Background,
+                Item::Permission { outcome, .. } => outcome.is_none(),
+                Item::Question { outcome, .. } => outcome.is_none(),
+                _ => false,
+            })
+    }
+
+    pub(crate) fn accept_stop(&mut self, request: RequestId) -> bool {
+        let accepted = self.stop.accept(request);
+        if accepted && !self.running() && !self.sending() {
+            self.stop.end();
+        }
+        accepted
+    }
+
+    /// Whether the turn is stopping: this window asked to stop it, or the
+    /// thread's log says a stop reached it, whoever asked
+    /// (`ThreadEvent::TurnStopRequested`).
     pub(crate) fn stopping(&self) -> bool {
-        self.stop.active()
+        self.stop.active() || (!self.save_failed && self.copy.borrow().stop_requested())
     }
 
     pub(crate) fn prepare_stop(&mut self, request: RequestId) -> Option<Command> {
@@ -71,6 +100,10 @@ impl ThreadTab {
         self.stop.end();
         self.stop_seeding();
         self.history.disconnect();
+        self.tool_review.borrow_mut().interrupted();
+        for input in self.permission_inputs.values_mut() {
+            input.interrupted();
+        }
         if self.replay == Replay::Waiting {
             self.replay = Replay::Failed;
         }

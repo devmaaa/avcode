@@ -4,11 +4,35 @@ use std::fmt;
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use avcode_storage::StorageError;
+use tokio::sync::oneshot;
 
 mod owner_lock;
-pub(super) use owner_lock::OwnerLock;
+use owner_lock::OwnerLock;
+
+/// Keeps the engine's owner lock held while another local database is open.
+#[derive(Debug, Clone)]
+pub struct DataFolderLease {
+    _lock: Arc<OwnerLock>,
+}
+
+/// A single progress notification while the engine is opening its thread store.
+#[derive(Debug)]
+pub struct StorageUpgradeNotice(oneshot::Sender<Option<PathBuf>>);
+
+impl StorageUpgradeNotice {
+    /// The notified path names the previous-schema copy, when saving one.
+    pub fn channel() -> (Self, oneshot::Receiver<Option<PathBuf>>) {
+        let (sender, receiver) = oneshot::channel();
+        (Self(sender), receiver)
+    }
+
+    pub(super) fn send(self, copy: Option<&Path>) {
+        let _ = self.0.send(copy.map(Path::to_owned));
+    }
+}
 
 /// Why the engine could not open its database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +42,8 @@ pub enum DatabaseOpenFailure {
     Locked,
     NewerSchema { found: i32, supported: i32 },
     Damaged,
+    DiskFull { additional_bytes: u64 },
+    UpgradeCopyConflict,
     LocationUnavailable,
 }
 
@@ -44,7 +70,15 @@ impl DatabaseOpenError {
     }
 
     pub(super) fn storage(path: &Path, cause: StorageError) -> Self {
+        if let Some(additional_bytes) = cause.additional_space_to_open() {
+            return Self::new(
+                path,
+                DatabaseOpenFailure::DiskFull { additional_bytes },
+                cause,
+            );
+        }
         let kind = match cause {
+            StorageError::UpgradeCopyConflict(_) => DatabaseOpenFailure::UpgradeCopyConflict,
             StorageError::Locked(_) => DatabaseOpenFailure::Locked,
             StorageError::NewerSchema { found, supported } => {
                 DatabaseOpenFailure::NewerSchema { found, supported }
@@ -75,14 +109,18 @@ impl std::error::Error for DatabaseOpenError {
     }
 }
 
-pub(super) fn lock_database(path: &Path) -> Result<(PathBuf, OwnerLock), DatabaseOpenError> {
-    let unavailable =
-        |error| DatabaseOpenError::new(path, DatabaseOpenFailure::LocationUnavailable, error);
+pub(super) fn lock_database(path: &Path) -> Result<(PathBuf, DataFolderLease), DatabaseOpenError> {
+    let unavailable = |error| DatabaseOpenError::storage(path, StorageError::Io(error));
     let path = canonical_database_path(path).map_err(unavailable)?;
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     match OwnerLock::acquire(lock_path.into()) {
-        Ok(lock) => Ok((path, lock)),
+        Ok(lock) => Ok((
+            path,
+            DataFolderLease {
+                _lock: Arc::new(lock),
+            },
+        )),
         Err(TryLockError::WouldBlock) => Err(DatabaseOpenError::new(
             &path,
             DatabaseOpenFailure::AlreadyRunning,
@@ -143,11 +181,11 @@ fn a_child_retaining_the_descriptor_cannot_delay_reopening() {
     let (_, lock) = lock_database(&path).unwrap();
     // Pass the same open file description to a gated child. This is the
     // descriptor a forked child can retain until close-on-exec runs.
-    assert!(lock.closes_on_exec());
+    assert!(lock._lock.closes_on_exec());
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", "printf 'ready\\n'; kill -STOP $$"])
-        .stdin(Stdio::from(lock.duplicate().unwrap()))
+        .stdin(Stdio::from(lock._lock.duplicate().unwrap()))
         .stdout(Stdio::piped());
     let mut child = command.spawn().unwrap();
     let mut ready = String::new();
@@ -162,4 +200,28 @@ fn a_child_retaining_the_descriptor_cannot_delay_reopening() {
     assert_eq!(ready, "ready\n");
     killed.unwrap();
     assert!(reopened.is_ok(), "{reopened:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn disk_full_keeps_the_required_space_at_the_startup_boundary() {
+    let path = Path::new("threads.sqlite");
+    for cause in [
+        StorageError::InsufficientSpace {
+            additional_bytes: 123_456,
+        },
+        StorageError::Io(io::ErrorKind::StorageFull.into()),
+        StorageError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        )),
+    ] {
+        let additional_bytes = cause.additional_space_to_open().unwrap();
+        let error = DatabaseOpenError::storage(path, cause);
+        assert_eq!(
+            error.kind,
+            DatabaseOpenFailure::DiskFull { additional_bytes }
+        );
+        assert_eq!(error.path, path);
+    }
 }

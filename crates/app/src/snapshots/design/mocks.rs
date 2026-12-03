@@ -1,12 +1,13 @@
 //! Gallery mocks built only from the primitives: the texture card anatomy, a
 //! tool card, a permission card and dense sidebar rows.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::foundation::heading;
+use crate::surface::texture_button::{self, Tone};
 use crate::surface::{
     IconButton, StatusPill, TextureCard, card_content, card_description, card_footer, card_header,
     card_title, etched_separator,
@@ -14,7 +15,7 @@ use crate::surface::{
 use crate::theme::scale::{border, concentric_radius, control, icon, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind, SurfaceRole};
 
-pub(super) fn texture_card(window: &Window, cx: &App) -> Div {
+pub(super) fn texture_card(cx: &App) -> Div {
     let palette = Palette::of(cx);
     v_flex().gap(space::SM).child(heading("Texture card: header, content, footer", cx)).child(
         TextureCard::raised()
@@ -35,7 +36,7 @@ pub(super) fn texture_card(window: &Window, cx: &App) -> Div {
                         .child(StatusPill::new(StateKind::Success, "Ready")),
                 ),
             )
-            .child(etched_separator(window, cx))
+            .child(etched_separator(cx))
             .child(
                 card_content().child(
                     TextureCard::sunken()
@@ -50,7 +51,7 @@ pub(super) fn texture_card(window: &Window, cx: &App) -> Div {
                         ),
                 ),
             )
-            .child(etched_separator(window, cx))
+            .child(etched_separator(cx))
             .child(
                 card_footer()
                     .child(
@@ -87,7 +88,7 @@ fn code_well(text: &'static str, outer: Pixels, inset: Pixels, cx: &App) -> Text
         )
 }
 
-pub(super) fn tool_card(window: &Window, cx: &App) -> Div {
+pub(super) fn tool_card(cx: &App) -> Div {
     let palette = Palette::of(cx);
     v_flex()
         .gap(space::SM)
@@ -122,7 +123,7 @@ pub(super) fn tool_card(window: &Window, cx: &App) -> Div {
                             IconButton::new("tool-copy", "icons/copy.svg", "Copy output").compact(),
                         ),
                 )
-                .child(etched_separator(window, cx))
+                .child(etched_separator(cx))
                 .child(div().p(space::SM).child(code_well(
                     "test result: ok. 72 passed; 0 failed; finished in 0.04s",
                     radius::MD,
@@ -132,7 +133,7 @@ pub(super) fn tool_card(window: &Window, cx: &App) -> Div {
         )
 }
 
-pub(super) fn permission_card(window: &Window, cx: &App) -> Div {
+pub(super) fn permission_card(cx: &App) -> Div {
     let palette = Palette::of(cx);
     v_flex()
         .gap(space::SM)
@@ -158,7 +159,7 @@ pub(super) fn permission_card(window: &Window, cx: &App) -> Div {
                                 .icon(StatusPill::default_icon(StateKind::Attention)),
                         ),
                 )
-                .child(etched_separator(window, cx))
+                .child(etched_separator(cx))
                 .child(
                     v_flex()
                         .p(space::SM)
@@ -172,18 +173,22 @@ pub(super) fn permission_card(window: &Window, cx: &App) -> Div {
                         .child(
                             h_flex()
                                 .gap(space::SM)
-                                .child(
-                                    Button::new("allow-once")
-                                        .primary()
-                                        .small()
-                                        .label("Allow once"),
-                                )
-                                .child(
+                                .child(texture_button::adopt(
+                                    "allow-once",
+                                    Button::new("allow-once").small().label("Allow once"),
+                                    Tone::Primary,
+                                    radius::SM,
+                                    cx,
+                                ))
+                                .child(texture_button::adopt(
+                                    "allow-thread",
                                     Button::new("allow-thread")
-                                        .outline()
                                         .small()
                                         .label("Allow for thread"),
-                                )
+                                    Tone::Raised,
+                                    radius::SM,
+                                    cx,
+                                ))
                                 .child(div().flex_1())
                                 .child(
                                     div()

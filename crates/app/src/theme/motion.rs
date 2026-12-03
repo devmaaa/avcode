@@ -1,12 +1,23 @@
 //! Motion durations, easing curves and reduced-motion helpers.
 //!
 //! Motion is restrained and short (<= 240ms). High-frequency keyboard actions
-//! (switcher open/close, shortcuts, theme switches) always use [`INSTANT`].
-//! Never use `ease-in` for UI transitions; entrances and interactive feedback
-//! decelerate via [`ease_out`].
+//! (moving through a list, switching threads, paging requests, the switcher)
+//! always use [`INSTANT`]. Never use `ease-in` for UI transitions; entrances
+//! and interactive feedback decelerate via [`ease_out`].
 //!
-//! Where motion is used, and with which token:
+//! The durations are the approved prototype's, by what moves:
 //!
+//! - A control under the pointer sinks to [`PRESS_SINK`] (a row to
+//!   [`ROW_SINK`]) over [`PRESS`], and comes back as fast.
+//! - A texture button's fill, ring, shadow and ink fade over [`CONTROL`]; a
+//!   root row's over [`ROW`]; a child row's and a navigator row's over
+//!   [`CHILD_ROW`].
+//! - A folder's icon gives way to its chevron over [`SWAP`]; the chevron
+//!   turns and the folder guide brightens over
+//!   [`FOLD`]; a pill's chevron flips over [`TURN`].
+//! - A shelf rises from the composer's edge over
+//!   [`SHELF_IN`]; a dialog's scrim fades in over [`SCRIM_IN`] and the
+//!   dialog rises into place over [`MODAL_IN`].
 //! - A card arriving by the composer (permission, question) and a notice
 //!   arriving above it fade in and rise [`APPEAR_RISE`] over [`APPEAR`].
 //! - Content under an opened disclosure fades in over [`DISCLOSURE`].
@@ -15,29 +26,59 @@
 //! - The choices of a newly presented request rise from
 //!   [`SETTLING_OPACITY`] to full strength over the request's settling time,
 //!   so they read as "not yet" and arrive ready.
-//! - Hover and press fills change at once: they are seen tens of times a
-//!   minute.
-//! - The switcher, menus and dialogs open at once: they answer the keyboard.
 //!
-//! Streamed text never animates. Every animation is a one-shot GPUI
-//! animation, so an idle window stops drawing when it ends, and GPUI renders
-//! the end state at once when [`App::reduce_motion`] is set. [`follow_system`]
-//! sets it from the system's Reduce motion setting.
+//! A move that changes its mind halfway turns back from where it is
+//! ([`Tween`]). Leaving is immediate: what closes is gone at once, as in the
+//! prototype. Streamed text never animates, and nothing moves under the
+//! pointer when content arrives. Motion only shows an action: the click acts
+//! on its first frame. GPUI renders the end state at once when
+//! [`App::reduce_motion`] is set, and every duration here collapses to zero
+//! through [`duration_for`]; [`follow_system`] sets it from the system's
+//! Reduce motion setting.
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod tween;
 use std::time::Duration;
+
+pub(crate) use tween::Tween;
 
 use gpui_kit::{App, Pixels, px};
 
 /// Zero duration for keyboard shortcuts, command switcher and theme flips.
 pub(crate) const INSTANT: Duration = Duration::ZERO;
-/// Crisp micro-feedback for button press, hover tint and focus cues (120ms).
+/// Short reveals: content under an opened disclosure (120ms).
 pub(crate) const FAST: Duration = Duration::from_millis(120);
-/// Standard UI transitions: popovers, dropdowns, disclosure reveals, exits (180ms).
+/// Arrivals in the column: cards, notices, settled marks (180ms).
 pub(crate) const NORMAL: Duration = Duration::from_millis(180);
 /// Infrequent panel or modal transitions where spatial continuity helps (240ms).
 pub(crate) const DELIBERATE: Duration = Duration::from_millis(240);
+
+/// A press: the control sinks and comes back (`transform 90ms`).
+pub(crate) const PRESS: Duration = Duration::from_millis(90);
+/// How far a pressed button sinks (`scale(0.96)`).
+pub(crate) const PRESS_SINK: f32 = 0.96;
+/// How far a pressed row sinks (`.dir-row:active`, `scale(0.99)`).
+pub(crate) const ROW_SINK: f32 = 0.99;
+/// A texture button's fill, ring, shadow and ink (`--dur-fast`, 130ms).
+pub(crate) const CONTROL: Duration = Duration::from_millis(130);
+/// A root row's, a folder header's and a shelf row's fill and ink, and
+/// the quiet actions that appear on them (100ms).
+pub(crate) const ROW: Duration = Duration::from_millis(100);
+/// A child row's and a navigator row's fill and ink (90ms).
+pub(crate) const CHILD_ROW: Duration = Duration::from_millis(90);
+/// A folder's icon giving way to its chevron (110ms).
+pub(crate) const SWAP: Duration = Duration::from_millis(110);
+/// A folder's chevron turning and its guide brightening (140ms).
+pub(crate) const FOLD: Duration = Duration::from_millis(140);
+/// A pill's chevron flipping while its shelf is open (150ms).
+pub(crate) const TURN: Duration = Duration::from_millis(150);
+/// A shelf rising from the composer (150ms).
+pub(crate) const SHELF_IN: Duration = Duration::from_millis(150);
+/// A dialog's scrim fading in (140ms).
+pub(crate) const SCRIM_IN: Duration = Duration::from_millis(140);
+/// A dialog rising into place (160ms).
+pub(crate) const MODAL_IN: Duration = Duration::from_millis(160);
 
 /// A card or notice arriving in the column (180ms).
 pub(crate) const APPEAR: Duration = NORMAL;
@@ -167,6 +208,14 @@ mod tests {
         assert!(APPEAR <= DELIBERATE && DISCLOSURE <= APPEAR && SETTLE <= APPEAR);
         assert!(APPEAR_RISE <= px(8.));
         const { assert!(SETTLING_OPACITY < SETTLING_STILL_OPACITY && SETTLING_STILL_OPACITY < 1.0) };
+    }
+
+    #[test]
+    fn feedback_is_quicker_than_entrances() {
+        assert!(PRESS < ROW && ROW < CONTROL && CONTROL < FOLD && FOLD < TURN);
+        assert!(CHILD_ROW <= ROW && SWAP < FOLD && TURN <= SHELF_IN);
+        assert!(SCRIM_IN < MODAL_IN && MODAL_IN <= APPEAR);
+        const { assert!(PRESS_SINK < ROW_SINK && ROW_SINK < 1.0) };
     }
 
     #[test]

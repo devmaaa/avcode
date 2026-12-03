@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::protocol::{Message, identity};
 
+pub(super) const HOOK_COMPLETED: &str = "hook/completed";
 pub(super) const METHOD: &str = "mcpServer/startupStatus/updated";
 const BACKLOG: usize = 8;
 const FAILURES: usize = 64;
@@ -47,13 +48,35 @@ impl Backlog {
         ) else {
             return;
         };
-        if self.0.len() == BACKLOG {
-            self.0.pop_front();
-        }
-        self.0.push_back(Message::Notification {
+        self.push_message(Message::Notification {
             method: METHOD.into(),
             params: json!({"threadId":thread,"name":name,"status":status}),
         });
+    }
+
+    pub(super) fn push_hook(&mut self, params: &Value) {
+        let run = &params["run"];
+        let (Some(thread), Some(id), Some(status @ ("blocked" | "stopped"))) = (
+            identity(params, "threadId"),
+            identity(run, "id"),
+            run["status"].as_str(),
+        ) else {
+            return;
+        };
+        if params["turnId"].is_null() && run["eventName"] == "sessionStart" {
+            self.push_message(Message::Notification {
+                method: HOOK_COMPLETED.into(),
+                params: json!({"threadId":thread,"turnId":null,
+                    "run":{"id":id,"eventName":"sessionStart","status":status}}),
+            });
+        }
+    }
+
+    fn push_message(&mut self, message: Message) {
+        if self.0.len() == BACKLOG {
+            self.0.pop_front();
+        }
+        self.0.push_back(message);
     }
 
     pub(super) fn drain(&mut self) -> impl Iterator<Item = Message> + '_ {

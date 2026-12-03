@@ -11,6 +11,7 @@
 pub(crate) mod layout;
 
 mod clusters;
+mod crumb;
 mod label;
 mod render;
 
@@ -21,7 +22,9 @@ use gpui_kit::*;
 
 use crate::surface::IconButton;
 
-type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub(crate) use crumb::ParentCrumb;
+
+pub(crate) type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// Window options for a window that draws its own title row: the title bar is
 /// transparent, the traffic lights sit centred in the row's height, and the
@@ -134,6 +137,7 @@ pub(crate) struct TitleRow {
     sidebar_width: Pixels,
     working_directory: Option<String>,
     title: SharedString,
+    parent: Option<ParentCrumb>,
     meta: Option<SharedString>,
     can_go_back: bool,
     can_go_forward: bool,
@@ -165,6 +169,7 @@ impl TitleRow {
             sidebar_width,
             working_directory: None,
             title,
+            parent: None,
             meta: None,
             can_go_back: false,
             can_go_forward: false,
@@ -181,6 +186,14 @@ impl TitleRow {
     #[must_use]
     pub(crate) fn working_directory(mut self, path: Option<String>) -> Self {
         self.working_directory = path;
+        self
+    }
+
+    /// In a child thread, the way back up to its parent: the row shows
+    /// `Parent / <child>` in place of the title and folder.
+    #[must_use]
+    pub(crate) fn parent(mut self, parent: Option<ParentCrumb>) -> Self {
+        self.parent = parent;
         self
     }
 

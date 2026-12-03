@@ -51,6 +51,16 @@ impl Timeline {
         self.starts.get(&item).copied()
     }
 
+    /// The time to draw above prompt `item`: only where the day changed or
+    /// more than an hour passed since the turn before (never above the
+    /// first), with that previous time.
+    pub(crate) fn rule(&self, item: usize) -> Option<(u64, u64)> {
+        let at = self.time(item)?;
+        let position = self.prompts.binary_search(&item).ok()?;
+        let before = self.time(*self.prompts.get(position.checked_sub(1)?)?)?;
+        crate::conversation::turn::needs_rule(before, at).then_some((before, at))
+    }
+
     pub(crate) fn prompts(&self) -> &[usize] {
         &self.prompts
     }
@@ -179,7 +189,8 @@ impl Activity {
                         && !native.replaces_tool(index, &items[index]) =>
                 {
                     counts.record(call);
-                    if call.status == ToolStatus::Failed || (running && !call.status.is_finished())
+                    if matches!(call.status, ToolStatus::Failed | ToolStatus::Background)
+                        || (running && !call.status.is_finished())
                     {
                         self.important.push(index);
                     }
@@ -227,7 +238,7 @@ impl Outcomes {
     fn record(&mut self, call: &ToolCall) {
         match call.status {
             ToolStatus::Failed => self.failed += 1,
-            ToolStatus::InProgress => {
+            ToolStatus::InProgress | ToolStatus::Background => {
                 self.unfinished += 1;
                 self.in_progress += 1;
             }

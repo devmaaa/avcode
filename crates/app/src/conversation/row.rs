@@ -6,17 +6,22 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::theme::scale::{border, column, radius, space, typography};
+use crate::surface::texture_button::{self, Tone};
+use crate::theme::scale::{border, bubble, column, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind};
 use crate::thread::{Item, Thread};
 use crate::view::WorkspaceView;
-use crate::{markdown, thread_status, tool_card};
+use crate::{markdown, thread_status};
 
 use super::{delegation, disclosure, native, note, turn};
 
 mod activity;
+mod ending;
 mod permissions;
 mod questions;
+mod reply;
+mod strip;
+mod tool_review;
 
 use permissions::audit_line;
 
@@ -29,7 +34,10 @@ pub(super) struct Row<'a> {
     pub(super) running: bool,
     pub(super) focused_item: Option<usize>,
     pub(super) working_directory: Option<&'a str>,
-    pub(super) hit: Option<&'a (usize, usize, String)>,
+    pub(super) hit: Option<&'a super::search::Occurrence>,
+    /// Who answers, for the line above a reply; none in a subagent's view.
+    pub(super) reply: Option<&'a super::Reply>,
+    pub(super) tool_review: &'a crate::thread::tool_review::ToolReview,
 }
 
 impl Row<'_> {
@@ -48,7 +56,12 @@ impl Row<'_> {
         ) {
             return div().into_any_element();
         }
-        let key = ("thread-row", self.index);
+        let key = (
+            "thread-row",
+            self.thread
+                .item_seq(self.index)
+                .map_or(self.index, |seq| seq.0 as usize),
+        );
         div()
             .id(key)
             .test_support()
@@ -60,7 +73,11 @@ impl Row<'_> {
                     .mx_auto()
                     .px(column::GUTTER)
                     .pb(
-                        if self.is_note(item)
+                        if self.thread.timeline.group(self.index + 1).is_some()
+                            && !self.is_note(item)
+                        {
+                            strip::ABOVE
+                        } else if self.is_note(item)
                             && self
                                 .thread
                                 .items()
@@ -73,7 +90,7 @@ impl Row<'_> {
                         },
                     )
                     .when(self.index == 0, |row| row.pt(column::TOP))
-                    .when(self.hit.is_some_and(|hit| hit.0 == self.index), |row| {
+                    .when(self.hit.is_some_and(|hit| hit.item == self.index), |row| {
                         row.bg(Palette::of(cx).control.selected)
                     })
                     .child(window.with_element_namespace(key, |window| {
@@ -81,11 +98,40 @@ impl Row<'_> {
                             self.activity(group, expanded, activity_open, window, cx)
                                 .into_any_element()
                         } else {
-                            self.render(item, expanded.contains(&self.index), window, cx)
+                            self.reveal_anchor(
+                                self.index,
+                                self.render(item, expanded.contains(&self.index), window, cx),
+                            )
                         }
                     })),
             )
             .into_any_element()
+    }
+
+    fn reveal_anchor(&self, index: usize, element: AnyElement) -> AnyElement {
+        if self.focused_item == Some(index) {
+            crate::view::reveal_anchor(self.view, self.tab, index, element)
+        } else {
+            element
+        }
+    }
+
+    fn session_reset(&self, cx: &App) -> Div {
+        let notice = thread_status::session_reset(self.after_rebind());
+        note::titled(
+            note::Kind::new("icons/rotate-cw.svg", StateKind::Attention),
+            notice.title,
+            Some(notice.detail.into()),
+            cx,
+        )
+    }
+
+    /// Whether this row directly follows a change of working folder.
+    fn after_rebind(&self) -> bool {
+        self.index
+            .checked_sub(1)
+            .and_then(|previous| self.thread.items().get(previous))
+            .is_some_and(|item| matches!(item, Item::WorkingFolderRebound(_)))
     }
 
     /// Rows avcode writes sit closer together, so a run of them reads as one
@@ -96,10 +142,12 @@ impl Row<'_> {
             | Item::Permission { .. }
             | Item::Question { .. }
             | Item::QuestionNotice(_)
+            | Item::EngineNotice(_)
             | Item::WorkingFolderRebound(_)
             | Item::HarnessSessionReset
             | Item::ToolServerUnavailable
             | Item::ToolServerPermissionAllowed(_)
+            | Item::PermissionsDeclined(_)
             | Item::HistoryNotice(_) => true,
             Item::TurnEnd { reason, detail, .. } => {
                 turn::ending(*reason, detail.as_deref()).next.is_none()
@@ -154,30 +202,15 @@ impl Row<'_> {
             .remove(&self.index)
             .unwrap_or_else(|| div().into_any_element()),
             Item::User { text } => self.user(text, window, cx).into_any_element(),
+            Item::Message { text } if text.is_empty() => div().into_any_element(),
             Item::Message { text } => self.message(text, window, cx).into_any_element(),
-            Item::Thought { text } => self.thought(text, expanded, cx).into_any_element(),
-            Item::Tool(call) => v_flex()
-                .w_full()
-                .child(tool_card::render(
-                    tool_card::Call {
-                        call,
-                        expanded,
-                        running: self.running,
-                        working_directory: self.working_directory,
-                    },
-                    self.disclosure(),
-                    window,
-                    cx,
-                ))
-                .when(self.native.is_some(), |row| {
-                    row.children(
-                        self.thread
-                            .permissions_changed_by(self.index)
-                            .iter()
-                            .map(|&item| self.permission(&self.thread.items()[item], cx)),
-                    )
-                })
+            Item::Thought { text } => self
+                .disclosed_text("Reasoning", text, expanded, cx)
                 .into_any_element(),
+            Item::WithdrawnMessage { text } => self
+                .disclosed_text("Withdrawn answer", text, expanded, cx)
+                .into_any_element(),
+            Item::Tool(call) => self.tool(call, expanded, window, cx),
             Item::Question {
                 request, outcome, ..
             } => self.question(request, outcome.as_ref(), expanded, cx),
@@ -205,32 +238,45 @@ impl Row<'_> {
                 cx,
             )
             .into_any_element(),
-            Item::HarnessSessionReset => note::titled(
-                note::Kind::new("icons/rotate-cw.svg", StateKind::Attention),
-                thread_status::SESSION_RESET,
-                None,
+            Item::HarnessSessionReset => self.session_reset(cx).into_any_element(),
+            Item::EngineNotice(text) => note::line(
+                note::Kind::new("icons/triangle-alert.svg", StateKind::Attention),
+                text.clone(),
                 cx,
             )
+            .id("engine-notice")
+            .test_support()
+            .role(Role::Status)
             .into_any_element(),
             Item::ToolServerUnavailable => note::line(
                 note::Kind::new("icons/info.svg", StateKind::Neutral),
-                "This harness could not be given avcode’s tools.",
+                crate::thread_markdown::TOOL_SERVER_UNAVAILABLE,
                 cx,
             )
             .into_any_element(),
             Item::ToolServerPermissionAllowed(tool) => note::line(
                 note::Kind::new("icons/info.svg", StateKind::Neutral),
-                format!("Allowed the harness to call {tool}."),
+                crate::thread_markdown::tool_server_allowed(tool),
                 cx,
             )
+            .into_any_element(),
+            Item::PermissionsDeclined(count) => note::line(
+                note::Kind::new("icons/triangle-alert.svg", StateKind::Attention),
+                crate::permission::declined_at_limit(*count),
+                cx,
+            )
+            .id("permissions-declined")
+            .test_support()
+            .role(Role::Status)
             .into_any_element(),
             Item::HistoryNotice(notice) => history_notice(*notice, cx).into_any_element(),
             Item::TurnEnd {
                 reason,
+                failure,
                 detail,
                 stop_origin,
             } => self
-                .ending(*reason, detail.as_deref(), *stop_origin, cx)
+                .ending(*reason, (*failure, detail.as_deref()), *stop_origin, cx)
                 .into_any_element(),
         }
     }
@@ -238,7 +284,11 @@ impl Row<'_> {
     fn user(&self, text: &str, window: &mut Window, cx: &mut App) -> Div {
         let palette = Palette::of(cx);
         let hairline = border::hairline(window.scale_factor());
-        let time = self.thread.timeline.time(self.index).map(turn::time_label);
+        let time = self
+            .thread
+            .timeline
+            .rule(self.index)
+            .map(|(before, at)| turn::rule_label(before, at));
         v_flex()
             .gap(space::SM)
             .children(time.map(|label| {
@@ -265,12 +315,13 @@ impl Row<'_> {
                             .test_support()
                             .max_w(column::BUBBLE)
                             .min_w_0()
-                            .px(space::MD)
-                            .py(space::SM)
-                            .bg(palette.surface.raised.background)
-                            .border(hairline)
-                            .border_color(palette.surface.raised.border_inner)
-                            .rounded(radius::LG)
+                            .px(bubble::PAD_X)
+                            .py(bubble::PAD_Y)
+                            .bg(palette.surface.sidebar.background)
+                            .border(border::STANDARD)
+                            .border_color(palette.surface.edge_soft)
+                            .rounded(bubble::RADIUS)
+                            .rounded_br(bubble::TAIL)
                             .child(markdown::message(
                                 markdown::Message {
                                     text,
@@ -279,6 +330,7 @@ impl Row<'_> {
                                     streaming: false,
                                     hit: self.hit_in_message(),
                                     root: self.working_directory,
+                                    revision: 0,
                                 },
                                 window,
                                 cx,
@@ -290,7 +342,11 @@ impl Row<'_> {
     fn message(&self, text: &str, window: &mut Window, cx: &mut App) -> Div {
         let streaming = self.running && self.index + 1 == self.thread.items().len();
         let (opening, text) = self.thread.answers.display_parts(self.index, text);
-        h_flex()
+        let meta = self
+            .reply
+            .zip(self.thread.reply_metadata(self.index))
+            .map(|(reply, metadata)| reply::meta(reply, metadata, cx));
+        let body = h_flex()
             .group("message-actions")
             .w_full()
             .gap(space::XS)
@@ -309,29 +365,33 @@ impl Row<'_> {
                             streaming,
                             hit: self.hit_in_message(),
                             root: self.working_directory,
+                            revision: self.thread.text_revision(self.index),
                         },
                         window,
                         cx,
                     )),
             )
-            .child(self.copy_button(window, cx))
+            .child(self.copy_button(window, cx));
+        v_flex().w_full().gap(reply::GAP).children(meta).child(body)
     }
 
-    fn hit_in_message(&self) -> Option<(usize, &str)> {
+    fn hit_in_message(&self) -> Option<markdown::Hit<'_>> {
         self.hit
-            .filter(|hit| hit.0 == self.index)
-            .map(|(_, ordinal, query)| (*ordinal, query.as_str()))
+            .filter(|hit| hit.item == self.index)
+            .map(|hit| markdown::Hit {
+                part: hit.part,
+                ordinal: hit.ordinal,
+                query: &hit.query,
+            })
     }
 
-    fn thought(&self, text: &str, expanded: bool, cx: &App) -> Div {
+    fn disclosed_text(&self, label: &'static str, text: &str, expanded: bool, cx: &App) -> Div {
         v_flex()
             .w_full()
             .items_start()
-            .child(disclosure::line(
-                self.disclosure(),
-                expanded,
-                None,
-                "Reasoning",
+            .child(disclosure::pressed(
+                ("disclose", self.index),
+                disclosure::line(self.disclosure(), expanded, None, label, cx),
                 cx,
             ))
             .when(expanded, |area| {
@@ -352,59 +412,20 @@ impl Row<'_> {
         v_flex()
             .w_full()
             .items_start()
-            .child(disclosure::line(
-                self.disclosure(),
-                expanded,
-                None,
-                format!("Plan · {done} of {} done", steps.len()),
+            .child(disclosure::pressed(
+                ("disclose", self.index),
+                disclosure::line(
+                    self.disclosure(),
+                    expanded,
+                    None,
+                    format!("Plan · {done} of {} done", steps.len()),
+                    cx,
+                ),
                 cx,
             ))
             .when(expanded, |plan| {
                 plan.child(thread_status::plan(steps, cx).w_full())
             })
-    }
-
-    fn ending(
-        &self,
-        reason: avcode_events::StopReason,
-        detail: Option<&str>,
-        origin: Option<avcode_events::StopOrigin>,
-        cx: &App,
-    ) -> Div {
-        if let Some(label) = origin.and_then(turn::stop_origin_label) {
-            return note::line(thread_status::end_kind(reason, false), label, cx);
-        }
-        let end = turn::ending(reason, detail);
-        if end.next.is_none() {
-            return thread_status::end(reason, detail, cx);
-        }
-        let view = self.view.clone();
-        let tab = self.tab.clone();
-        let index = self.index;
-        let kind = thread_status::end_kind(reason, end.error);
-        v_flex()
-            .w_full()
-            .items_start()
-            .gap(space::XS)
-            .child(note::titled(
-                kind,
-                end.title,
-                end.detail
-                    .map(|detail| SharedString::from(detail.to_owned())),
-                cx,
-            ))
-            .children(end.next.map(|next| {
-                Button::new(("edit-prompt", index))
-                    .outline()
-                    .small()
-                    .ml(column::NOTE_INDENT)
-                    .label(next)
-                    .on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.edit_turn_prompt(&tab, index, window, cx);
-                        });
-                    })
-            }))
     }
 
     pub(super) fn disclosure(&self) -> Button {
@@ -441,13 +462,12 @@ impl Row<'_> {
             .opacity(0.)
             .group_hover("message-actions", |style| style.opacity(1.))
             .when(focus.is_focused(window), |style| style.opacity(1.))
-            .child(
+            .child(texture_button::adopt(
+                ("copy-message-face", index),
                 Button::new(("copy-message", index))
-                    .ghost()
                     .small()
                     .track_focus(&focus)
                     .icon(Icon::default().path("icons/copy.svg"))
-                    .text_color(Palette::of(cx).text.muted)
                     .accessibility_label("Copy message as Markdown")
                     .tooltip("Copy message as Markdown")
                     .on_click(move |_, _, cx| {
@@ -459,7 +479,10 @@ impl Row<'_> {
                             }
                         });
                     }),
-            )
+                Tone::Ghost,
+                radius::SM,
+                cx,
+            ))
     }
 }
 

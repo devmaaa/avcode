@@ -8,8 +8,11 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::driver::Turn;
 
-use super::super::approval::{Approval, Kind};
+use super::Exchange;
+
+use super::super::approval::{Approval, Kind, mcp};
 use super::super::protocol::RequestId;
+use super::super::translate::McpStart;
 
 const MAX_PERMISSIONS: usize = 32;
 
@@ -23,9 +26,18 @@ struct Pending {
     task: AbortHandle,
     thread: String,
     kind: Kind,
+    waiting_mcp: Option<Box<mcp::Waiting>>,
 }
 
 impl Permissions {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn contains(&self, id: &RequestId) -> bool {
+        self.pending.contains_key(id)
+    }
+
     pub(super) fn is_full(&self) -> bool {
         self.pending.len() >= MAX_PERMISSIONS
     }
@@ -52,6 +64,7 @@ impl Permissions {
                 task: handle,
                 thread: approval.thread,
                 kind: approval.kind,
+                waiting_mcp: approval.waiting_mcp,
             },
         );
     }
@@ -94,6 +107,20 @@ impl Permissions {
         }
     }
 
+    pub(super) fn close_child(&mut self, turn: &Turn, child: &str) -> Vec<Value> {
+        let mut declined = Vec::new();
+        self.pending.retain(|id, pending| {
+            if pending.thread != child {
+                return true;
+            }
+            pending.task.abort();
+            turn.withdraw_permission(id.key());
+            declined.push(pending.kind.decline(id));
+            false
+        });
+        declined
+    }
+
     pub(super) fn clear(&mut self, turn: &Turn, thread: &str, interrupting: bool) -> Vec<Value> {
         let mut declined = Vec::new();
         for (id, pending) in self.pending.drain() {
@@ -104,5 +131,27 @@ impl Permissions {
             }
         }
         declined
+    }
+}
+
+impl Exchange<'_> {
+    pub(super) fn describe_waiting_mcp(&mut self, starts: Vec<McpStart>) {
+        if self.cancel_deadline.is_some() {
+            return;
+        }
+        for start in starts {
+            let waiting = self
+                .permissions
+                .pending
+                .iter_mut()
+                .filter_map(|(id, pending)| {
+                    let waiting = pending.waiting_mcp.as_ref()?;
+                    (pending.thread == start.thread && waiting.turn == start.turn)
+                        .then_some((id, &mut pending.waiting_mcp))
+                });
+            if let Some((id, details)) = self.translator.bind_started_mcp(&start, waiting) {
+                self.turn.describe_permission(id.key(), start.tool, details);
+            }
+        }
     }
 }

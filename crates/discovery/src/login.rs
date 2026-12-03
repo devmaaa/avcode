@@ -19,31 +19,42 @@ pub(crate) async fn check(probe: &Probe<'_>) -> Result<LoginState, ProbeFailure>
     .inspect_err(|_| probe.classify_failed_output(&output))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct ClaudeStatus<'a> {
+struct ClaudeStatus {
     logged_in: bool,
-    auth_method: &'a str,
+    auth_method: String,
 }
 
 fn claude(output: &Output) -> Result<LoginState, ProbeFailure> {
     let code = login_exit_code(output.code)?;
-    let status = claude_status(&output.stdout)?;
-    let contrary = claude_status(&output.stderr).ok();
-    check_other_stream(status, contrary, &output.stderr)?;
-    confirm(code, status)
+    let status: ClaudeStatus = json_object::decode(&output.stdout)?;
+    if let Ok(other) = json_object::decode::<ClaudeStatus>(&output.stderr)
+        && other != status
+    {
+        return Err(ProbeFailure::UnrecognizedOutput);
+    }
+    let login = claude_status(&status)?;
+    check_other_stream(login, None, &output.stderr)?;
+    confirm(code, login)
 }
 
-fn claude_status(bytes: &[u8]) -> Result<LoginState, ProbeFailure> {
-    let status: ClaudeStatus<'_> = json_object::decode(bytes)?;
-    let kind = match (status.logged_in, status.auth_method) {
+fn claude_status(status: &ClaudeStatus) -> Result<LoginState, ProbeFailure> {
+    let kind = match (status.logged_in, status.auth_method.as_str()) {
         (false, "none") => return Ok(LoginState::NotSignedIn),
         (true, "claude.ai") => LoginKind::SubscriptionLogin,
         (true, "api_key" | "api_key_helper") => LoginKind::ApiKey,
-        (true, "oauth_token" | "third_party") => LoginKind::Unspecified,
+        (true, method) if valid_unfamiliar_method(method) => LoginKind::Unspecified,
         _ => return Err(ProbeFailure::UnrecognizedOutput),
     };
     Ok(LoginState::SignedIn { kind })
+}
+
+fn valid_unfamiliar_method(method: &str) -> bool {
+    !method.is_empty()
+        && method.trim() == method
+        && method != "none"
+        && !method.chars().any(char::is_control)
 }
 
 const API_KEY_NOTICE: &str = "Authentication is checked when you send a request.";
@@ -179,12 +190,29 @@ mod tests {
             (
                 r#"{"loggedIn":true,"authMethod":"future"}"#,
                 0,
-                Err(ProbeFailure::UnrecognizedOutput),
+                Ok(LoginState::SignedIn {
+                    kind: LoginKind::Unspecified,
+                }),
             ),
             (
                 r#"{"loggedIn":true,"loggedIn":false,"authMethod":"none"}"#,
                 1,
                 Err(ProbeFailure::UnrecognizedOutput),
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"none"}"#,
+                0,
+                Err(ProbeFailure::UnrecognizedOutput),
+            ),
+            (
+                r#"{"loggedIn":false,"authMethod":"future"}"#,
+                1,
+                Err(ProbeFailure::UnrecognizedOutput),
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"future"}"#,
+                1,
+                Err(ProbeFailure::UnexpectedExit { code: Some(1) }),
             ),
             ("malformed", 0, Err(ProbeFailure::UnrecognizedOutput)),
         ];
@@ -299,6 +327,19 @@ mod tests {
             claude(&sample(claude_status, "Authentication required", 0)),
             Err(ProbeFailure::UnrecognizedOutput)
         );
+    }
+
+    #[test]
+    fn claude_rejects_contradictory_status_even_when_both_methods_are_unfamiliar() {
+        let future = r#"{"loggedIn":true,"authMethod":"future"}"#;
+        let other = r#"{"loggedIn":true,"authMethod":"another"}"#;
+        let signed_out = r#"{"loggedIn":false,"authMethod":"none"}"#;
+        for contradiction in [other, signed_out] {
+            assert_eq!(
+                claude(&sample(future, contradiction, 0)),
+                Err(ProbeFailure::UnrecognizedOutput)
+            );
+        }
     }
 
     #[test]

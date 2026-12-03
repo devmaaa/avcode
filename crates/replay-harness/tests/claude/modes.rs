@@ -294,12 +294,15 @@ async fn claude_command_grants_answer_later_requests_with_once_only_options() {
         .unwrap()
         .id
         .clone();
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: None,
-        thread: replay.thread.clone(),
-        id,
-        outcome: PermissionOutcome::Selected { option },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id,
+            outcome: PermissionOutcome::Selected { option },
+        });
     let events = replay.until_end().await;
     let grants: Vec<_> = events
         .iter()
@@ -344,14 +347,17 @@ async fn native_accept_edits_asks_the_person_and_offers_no_file_grant() {
             PermissionOptionKind::RejectOnce
         ],
     );
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: None,
-        thread: replay.thread.clone(),
-        id: id.clone(),
-        outcome: PermissionOutcome::Selected {
-            option: options[1].id.clone(),
-        },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: PermissionOutcome::Selected {
+                option: options[1].id.clone(),
+            },
+        });
     let events = replay.until_end().await;
     assert_eq!(
         events[0],

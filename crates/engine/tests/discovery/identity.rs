@@ -57,10 +57,16 @@ if [ "$1" = -p ]; then printf 'launched\n' >> "$AVCODE_TEST_ROOT/replacement-lau
     });
     loop {
         if let EngineEvent::Thread { entry, .. } = next(&mut events).await
-            && let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event
+            && let ThreadEvent::TurnEnd {
+                reason,
+                failure,
+                detail,
+                ..
+            } = entry.event
         {
             assert_eq!(reason, StopReason::Failed);
             assert!(detail.unwrap().contains("executable changed"));
+            assert_eq!(failure, Some(avcode_events::TurnFailure::DiscoveryStale));
             break;
         }
     }
@@ -115,10 +121,16 @@ exit 1
         .unwrap();
     loop {
         if let EngineEvent::Thread { entry, .. } = next(&mut events).await
-            && let ThreadEvent::TurnEnd { reason, detail, .. } = entry.event
+            && let ThreadEvent::TurnEnd {
+                reason,
+                failure,
+                detail,
+                ..
+            } = entry.event
         {
             assert_eq!(reason, StopReason::Failed);
             assert!(detail.unwrap().contains("another installation"));
+            assert_eq!(failure, Some(avcode_events::TurnFailure::SelectionChanged));
             break;
         }
     }

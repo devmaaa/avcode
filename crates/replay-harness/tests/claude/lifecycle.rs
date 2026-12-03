@@ -95,7 +95,7 @@ async fn withdraw_closes_the_permission_before_the_turn_ends() {
     assert!(
         rest.iter()
             .any(|event| matches!(event, ThreadEvent::ToolCallUpdate(update)
-        if update.id.0 == "tool" && update.status == Some(ToolStatus::Failed)))
+        if update.id.0 == "tool" && update.status == Some(ToolStatus::Stopped)))
     );
 }
 
@@ -124,14 +124,18 @@ async fn cancelling_a_pending_permission_preserves_the_process_after_ack_and_res
     replay.prompt(PROMPT);
     let (_, id, options) = expect_permission(&mut replay).await;
     replay.cancel();
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: Some(RequestId(2)),
-        thread: replay.thread.clone(),
-        id: id.clone(),
-        outcome: PermissionOutcome::Selected {
-            option: options[0].id.clone(),
-        },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: Some(RequestId(2)),
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            outcome: PermissionOutcome::Selected {
+                option: options[0].id.clone(),
+            },
+        });
+    assert_eq!(replay.event().await, ThreadEvent::TurnStopRequested);
     assert_eq!(
         replay.event().await,
         ThreadEvent::PermissionResolved {
@@ -171,25 +175,28 @@ async fn subagent_permission_updates_the_tool_from_its_tagged_result() {
     replay.prompt(PROMPT);
     let (tool, id, options) = expect_permission(&mut replay).await;
     assert_eq!(tool.id.0, "child-tool");
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: None,
-        thread: replay.thread.clone(),
-        id,
-        outcome: PermissionOutcome::Selected {
-            option: options
-                .iter()
-                .find(|option| option.kind == PermissionOptionKind::RejectOnce)
-                .unwrap()
-                .id
-                .clone(),
-        },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id,
+            outcome: PermissionOutcome::Selected {
+                option: options
+                    .iter()
+                    .find(|option| option.kind == PermissionOptionKind::RejectOnce)
+                    .unwrap()
+                    .id
+                    .clone(),
+            },
+        });
     let events = replay.until_end().await;
     assert!(
         events
             .iter()
             .any(|event| matches!(event, ThreadEvent::ToolCallUpdate(update)
-        if update.id == tool.id && update.status == Some(ToolStatus::Failed)
+        if update.id == tool.id && update.status == Some(ToolStatus::Declined)
         && update.raw_output.as_deref() == Some("\"child tool denied\"")))
     );
     assert_eq!(end(&events, StopReason::Completed), None);
@@ -349,6 +356,7 @@ async fn claude_requires_a_working_folder_when_starting_a_thread() {
             avcode_events::RejectionKind::WorkingFolderUnusable
         };
         let _ = engine.send(Command::StartThread {
+            choice: Default::default(),
             initial_prompt: None,
             request: RequestId(1),
             driver: DriverSpec::Claude,
@@ -396,7 +404,7 @@ async fn initialize_rejection_ends_the_turn_before_sending_a_prompt() {
 }
 
 #[tokio::test]
-async fn a_missing_resume_can_be_reported_after_initialize() {
+async fn a_missing_resume_after_possible_delivery_does_not_resend() {
     let (mut replay, old_id) = start_then_exit().await;
     let fresh = plan_with_handshake(
         &[message("Start fresh."), started("prompt"), success()],
@@ -419,11 +427,14 @@ async fn a_missing_resume_can_be_reported_after_initialize() {
     replay.prompt("Start fresh.");
     let events = replay.until_end().await;
     assert!(matches!(
-        events.get(1),
-        Some(ThreadEvent::HarnessSessionReset)
+        events.last(),
+        Some(ThreadEvent::TurnEnd {
+            failure: Some(avcode_events::TurnFailure::PromptUncertain),
+            ..
+        })
     ));
-    assert_eq!(end(&events, StopReason::Completed), None);
-    assert_ne!(saved_id(replay.directory.path()), old_id);
+    assert!(!events.contains(&ThreadEvent::HarnessSessionReset));
+    assert_eq!(saved_id(replay.directory.path()), old_id);
 }
 
 #[tokio::test]
@@ -522,6 +533,7 @@ async fn a_resume_replacement_is_recorded_and_used_at_the_next_process_launch() 
     let (engine, mut events) = open_saved_claude(&database);
     engine
         .send(Command::StartThread {
+            choice: Default::default(),
             request: RequestId(1),
             driver: DriverSpec::Claude,
             working_directory: dir.path().to_str().map(str::to_owned),
@@ -584,4 +596,106 @@ async fn finish_saved(events: &mut EngineEvents) -> usize {
         .iter()
         .filter(|event| **event == ThreadEvent::HarnessSessionReset)
         .count()
+}
+
+#[tokio::test]
+async fn startup_noise_is_bounded_across_many_complete_frames() {
+    let noise = format!("{}\n", "x".repeat(512 * 1024));
+    let mut replay = Replay::start(&[]).await;
+    let raw = plan(
+        &args(None),
+        &[json!({"repeat":{"text":noise,"count":65}}), json!("hang")],
+    );
+    std::fs::write(replay.directory.path().join("replay.json"), raw.to_string()).unwrap();
+    replay.prompt(PROMPT);
+    assert_eq!(
+        end(&replay.until_end().await, StopReason::Failed),
+        Some("Claude Code exceeded the 32 MiB stdout budget during setup")
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_native_task_uses_its_original_timeline_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("threads.sqlite");
+    write_plan(
+        dir.path(),
+        &[
+            message(PROMPT),
+            started("prompt"),
+            frame(
+                &json!({"type":"assistant","message":{"id":"agent-launch","content":[
+                    {"type":"tool_use","id":"original-agent-tool","name":"Agent","input":{"description":"Review"}}
+                ]}}),
+            ),
+            frame(
+                &json!({"type":"system","subtype":"task_started","session_id":"{{session}}",
+                    "task_id":"stable-agent-task","tool_use_id":"original-agent-tool","task_type":"local_agent"
+                }),
+            ),
+            success(),
+        ],
+        None,
+    );
+    let (engine, mut events) = open_saved_claude(&database);
+    engine
+        .send(Command::StartThread {
+            choice: Default::default(),
+            request: RequestId(1),
+            driver: DriverSpec::Claude,
+            working_directory: dir.path().to_str().map(str::to_owned),
+            parent: None,
+            permission_mode: PermissionMode::Ask,
+            initial_prompt: None,
+        })
+        .unwrap();
+    let EngineEvent::ThreadStarted { thread, .. } = next(&mut events).await else {
+        panic!("expected the thread to start");
+    };
+    engine
+        .send(Command::SendPrompt {
+            thread: thread.id.clone(),
+            text: PROMPT.into(),
+            request: None,
+        })
+        .unwrap();
+    assert_eq!(finish_saved(&mut events).await, 0);
+    let id = saved_id(dir.path());
+    drop(engine);
+
+    write_plan(
+        dir.path(),
+        &[
+            message("Resume the subagent."),
+            started("prompt"),
+            frame(
+                &json!({"type":"system","subtype":"task_started","session_id":id,
+                    "task_id":"stable-agent-task","tool_use_id":"new-agent-tool","task_type":"local_agent"
+                }),
+            ),
+            frame(
+                &json!({"type":"assistant","parent_tool_use_id":"new-agent-tool","agent_id":"stable-agent-task",
+                    "message":{"id":"agent-answer","content":[{"type":"text","text":"Resumed activity."}]}
+                }),
+            ),
+            success(),
+        ],
+        Some(&id),
+    );
+    let (engine, mut events) = open_saved_claude(&database);
+    engine
+        .send(Command::SendPrompt {
+            thread: thread.id,
+            text: "Resume the subagent.".into(),
+            request: None,
+        })
+        .unwrap();
+    let log = claude_entries_through(&mut events, |event| {
+        matches!(event, ThreadEvent::TurnEnd { .. })
+    })
+    .await;
+    assert!(log.iter().any(|entry| matches!(&entry.event,
+        ThreadEvent::NativeSubagentEntry { id, item: avcode_events::NativeSubagentItem::MessageChunk { text }, .. }
+        if id == "original-agent-tool" && text == "Resumed activity."
+    )));
 }

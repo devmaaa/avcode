@@ -1,12 +1,15 @@
 //! Native subagents at the point they were started: rows in one child card,
 //! each opening the subagent's read-only timeline.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 
 use crate::conversation::child_card::{self, Child};
 use crate::conversation::disclosure;
+use crate::surface::press::looks;
+use crate::surface::texture_button;
+use crate::theme::motion;
 use crate::theme::scale::space;
 use crate::theme::tokens::{Palette, StateKind};
 use crate::thread::native::State;
@@ -50,59 +53,61 @@ pub(in crate::conversation) fn cards(
             },
             cx,
         );
+        let button = Button::new(key.clone())
+            .w_full()
+            .small()
+            .h_auto()
+            .p_0()
+            .track_focus(&focus)
+            .accessibility_label(format!(
+                "Open {}, {}. {description} {}",
+                agent.title,
+                state.label(),
+                gap.unwrap_or_default()
+            ))
+            .child(
+                child_card::row_frame()
+                    .pl(space::MD + space::MD * (*depth).min(4) as f32)
+                    .children(gap.map(|text| {
+                        crate::conversation::note::line(
+                            crate::conversation::note::Kind::new(
+                                "icons/triangle-alert.svg",
+                                StateKind::Attention,
+                            ),
+                            text,
+                            cx,
+                        )
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .gap(space::SM)
+                            .child(div().flex_1().min_w_0().child(content))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .h(crate::theme::scale::control::PILL_HEIGHT)
+                                    .flex()
+                                    .items_center()
+                                    .child(disclosure::mark(
+                                        "icons/chevron-right.svg",
+                                        palette.text.muted,
+                                    )),
+                            ),
+                    ),
+            )
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.open_native(&tab, &id, Some(focus.clone()), window, cx);
+                });
+            });
+        // A row of the child card: the hover fill fades in over a child
+        // row's time and the row sinks a little when pressed.
+        let look = looks::row(palette, palette.text.secondary);
         rows.push(
-            Button::new(key)
-                .w_full()
-                .ghost()
-                .small()
-                .h_auto()
-                .rounded_none()
-                .p_0()
-                .track_focus(&focus)
-                .accessibility_label(format!(
-                    "Open {}, {}. {description} {}",
-                    agent.title,
-                    state.label(),
-                    gap.unwrap_or_default()
-                ))
-                .child(
-                    child_card::row_frame()
-                        .pl(space::MD + space::MD * (*depth).min(4) as f32)
-                        .children(gap.map(|text| {
-                            crate::conversation::note::line(
-                                crate::conversation::note::Kind::new(
-                                    "icons/triangle-alert.svg",
-                                    StateKind::Attention,
-                                ),
-                                text,
-                                cx,
-                            )
-                        }))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_start()
-                                .gap(space::SM)
-                                .child(div().flex_1().min_w_0().child(content))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .h(crate::theme::scale::control::PILL_HEIGHT)
-                                        .flex()
-                                        .items_center()
-                                        .child(disclosure::mark(
-                                            "icons/chevron-right.svg",
-                                            palette.text.muted,
-                                        )),
-                                ),
-                        ),
-                )
-                .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        view.open_native(&tab, &id, Some(focus.clone()), window, cx);
-                    });
-                })
+            texture_button::adopt_look(key, button, look, motion::CHILD_ROW, px(0.), cx)
                 .into_any_element(),
         );
     }

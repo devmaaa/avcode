@@ -212,3 +212,104 @@ fn send(app: &App, thread: &ThreadId, text: &str) {
         })
         .unwrap();
 }
+
+#[tokio::test]
+async fn six_serial_children_measure_automatic_parent_turns() {
+    // A parent cannot launch while idle. In the first case each result turn
+    // launches its successor and ends before that child's assignment settles.
+    let idle = serial_request(Script::new(), 0);
+    measure_serial_wakes(idle.clone().on_wake(idle), false, 6).await;
+
+    let running = (0..6).fold(Script::new(), |script, index| {
+        gated(serial_request(script, index), &format!("continue-{index}"))
+    });
+    measure_serial_wakes(running.on_wake(Script::new()), true, 1).await;
+}
+
+fn serial_request(script: Script, index: usize) -> Script {
+    let key = format!("serial-{index}");
+    report(
+        launch(script, &key, request(&key, Harness::Antigravity)),
+        &key,
+    )
+}
+
+async fn measure_serial_wakes(script: Script, hold_parent: bool, expected: usize) {
+    let mut app = App::start(EngineConfig::default().script("serial", script));
+    let root = app.root("serial", PermissionMode::FullAccess).await;
+    let mut after = avcode_events::Seq(0);
+    for index in 0..6 {
+        let (opening, link) = app
+            .entry(&root, |entry| match &entry.event {
+                ThreadEvent::DelegatedThreadLinked(link) if entry.seq > after => {
+                    Some((entry.seq, link.clone()))
+                }
+                _ => None,
+            })
+            .await;
+        after = opening;
+        let child_gate = app.permission(&link.child, "log-repair").await;
+        let parent_gate = if hold_parent {
+            Some(app.permission(&root, &format!("continue-{index}")).await)
+        } else {
+            app.entry(&root, |entry| {
+                (entry.seq > opening && matches!(entry.event, ThreadEvent::TurnEnd { .. }))
+                    .then_some(())
+            })
+            .await;
+            None
+        };
+        app.answer(&link.child, child_gate, "allow");
+        app.result(&root, &link).await;
+        if let Some(parent_gate) = parent_gate {
+            assert!(!app.live(&root).iter().any(is_wake_opening));
+            app.answer(&root, parent_gate, "allow");
+        }
+    }
+    let last = app
+        .entry(&root, |entry| match &entry.event {
+            ThreadEvent::DelegationWakeChanged(wake)
+                if wake.state == WakeState::Delivered && (entry.seq > after || hold_parent) =>
+            {
+                Some(wake.clone())
+            }
+            _ => None,
+        })
+        .await;
+    delivery::after_wake_end(&mut app, &root, &last).await;
+    assert_serial_wakes(&app.replay(&root).await, &last, expected);
+}
+
+fn assert_serial_wakes(log: &[ThreadLogEntry], last: &DelegationWake, expected: usize) {
+    assert_eq!(
+        log.iter().filter(|entry| is_wake_opening(entry)).count(),
+        expected
+    );
+    let delivered: Vec<_> = log
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            ThreadEvent::DelegationWakeChanged(wake) if wake.state == WakeState::Delivered => {
+                Some(wake)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered
+            .iter()
+            .map(|wake| wake.delegations.len())
+            .sum::<usize>(),
+        6
+    );
+    assert!(delivered.iter().all(|wake| wake.cohort == last.cohort));
+}
+
+fn is_wake_opening(entry: &ThreadLogEntry) -> bool {
+    matches!(
+        entry.event,
+        ThreadEvent::EngineMessage {
+            source: avcode_events::EngineMessageSource::DelegationResults { .. },
+            ..
+        }
+    )
+}

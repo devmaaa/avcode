@@ -6,12 +6,17 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+snapshots = ["dep:rusqlite"]
+test-support = ["avcode-storage/test-support"]
+
 [dependencies]
 avcode-discovery.workspace = true
 avcode-events.workspace = true
 avcode-mcp-bridge.workspace = true
 avcode-storage.workspace = true
 log.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -28,6 +33,7 @@ rustix = { workspace = true, features = ["fs"] }
 libc.workspace = true
 
 [dev-dependencies]
+avcode-engine = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 env_logger.workspace = true
 rusqlite.workspace = true

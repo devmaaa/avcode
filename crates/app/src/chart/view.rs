@@ -46,6 +46,9 @@ pub(crate) enum ChartBlock {
 }
 
 /// Turn a `chart` code block into a chart node; every other node is left to Markdown.
+/// What a `chart` block shows while its fence is still open.
+const UNCLOSED: &str = "Drawing chart…";
+
 pub(crate) fn parse_block(
     node: &markdown_ast::Node,
     cx: &MarkdownParseContext<'_>,
@@ -59,7 +62,7 @@ pub(crate) fn parse_block(
     let source = SharedString::from(code.value.clone());
     if !cx.node_source(node).is_some_and(fence::is_closed) {
         let block = ChartBlock::Unclosed { source };
-        return Some(MarkdownNode::new(BLOCK_NAME, block).text("Drawing chart…"));
+        return Some(MarkdownNode::new(BLOCK_NAME, block).text(UNCLOSED));
     }
     let hash = cache::hash_body(&code.value);
     let outcome = cache::parse_cached(&code.value);

@@ -6,12 +6,18 @@ mod catalogue;
 mod charts;
 mod delegation;
 mod delegation_examples;
+mod model_choice;
 mod native;
+#[cfg(test)]
+pub(crate) mod permission_review;
 #[cfg(test)]
 mod playback;
 pub(crate) mod questions;
 mod tools;
 mod tour;
+#[cfg(feature = "snapshots")]
+mod waiting_decisions;
+mod worst_case;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -24,6 +30,7 @@ use avcode_events::{
 use crate::driver::{BoxFuture, DriverError, DriverSession, PermissionDetails, Prompt, Turn};
 
 pub use delegation::{ScriptDelegation, ScriptDelegationMatch, ScriptTool};
+pub(crate) use model_choice::demo_catalogue;
 
 /// The name of the built-in script that shows a streamed markdown answer and a
 /// tool call.
@@ -42,6 +49,8 @@ pub struct Script {
 /// One step of a script. Each waits for its delay, then acts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptStep {
+    /// Wait for the recorder to commit the events already emitted.
+    FlushOutput,
     /// Emit a thread event.
     Emit {
         after: Duration,
@@ -88,6 +97,12 @@ pub enum ScriptStep {
     },
     #[cfg(test)]
     QuestionBoundary(questions::testing::Boundary),
+    #[cfg(test)]
+    PermissionBoundary(permission_review::Boundary),
+    #[cfg(feature = "snapshots")]
+    WaitingDecisions(usize),
+    #[cfg(feature = "snapshots")]
+    WaitingChunks(usize),
     /// Return a driver error, which the thread task records as a failed turn.
     Fail {
         after: Duration,
@@ -99,6 +114,18 @@ pub enum ScriptStep {
 impl Script {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub fn waiting_decisions(mut self, entries: usize) -> Self {
+        self.steps.push(ScriptStep::WaitingDecisions(entries));
+        self
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub fn waiting_chunks(mut self, chunks: usize) -> Self {
+        self.steps.push(ScriptStep::WaitingChunks(chunks));
+        self
     }
 
     pub fn steps(&self) -> &[ScriptStep] {
@@ -169,6 +196,12 @@ impl Script {
     pub fn report_permission_mode(mut self, after: Duration, mode: PermissionMode) -> Self {
         self.steps
             .push(ScriptStep::ReportPermissionMode { after, mode });
+        self
+    }
+
+    /// Separate zero-delay bursts without exhausting the outstanding-output budget.
+    pub fn flush_output(mut self) -> Self {
+        self.steps.push(ScriptStep::FlushOutput);
         self
     }
 
@@ -256,6 +289,9 @@ pub(crate) struct ScriptedSession {
     script: Script,
     /// Multiplies every delay; 0 plays the script at once.
     delay_factor: f64,
+    catalogue: avcode_events::HarnessCatalogue,
+    reporter: Option<crate::catalogue::Reporter>,
+    honoured: avcode_events::ModelChoice,
 }
 
 impl ScriptedSession {
@@ -263,6 +299,39 @@ impl ScriptedSession {
         Self {
             script,
             delay_factor,
+            catalogue: demo_catalogue(),
+            reporter: None,
+            honoured: avcode_events::ModelChoice::default(),
+        }
+    }
+
+    /// Chooses from this catalogue and reports it at the start of each turn.
+    pub(crate) fn with_catalogue(
+        mut self,
+        catalogue: avcode_events::HarnessCatalogue,
+        reporter: crate::catalogue::Reporter,
+    ) -> Self {
+        self.catalogue = catalogue;
+        self.reporter = Some(reporter);
+        self
+    }
+
+    /// Reports the catalogue, then what this turn runs on when the choice
+    /// changed since the last turn.
+    fn honour(&mut self, turn: &Turn) {
+        if let Some(reporter) = self
+            .reporter
+            .as_ref()
+            .filter(|_| !self.catalogue.is_empty())
+        {
+            reporter.report(self.catalogue.clone());
+        }
+        let choice = turn.model_choice();
+        if *choice != self.honoured {
+            for event in model_choice::honour(&self.catalogue, choice) {
+                turn.emit(event);
+            }
+            self.honoured = choice.clone();
         }
     }
 
@@ -270,11 +339,19 @@ impl ScriptedSession {
         let script = match prompt.origin {
             Some(EngineMessageSource::DelegationResults { .. }) => {
                 match self.script.wake_acceptance {
-                    delegation::WakeAcceptance::Accept => turn.acknowledge_prompt(),
+                    delegation::WakeAcceptance::Accept => {
+                        turn.may_write_prompt().await?;
+                        turn.acknowledge_prompt();
+                    }
                     delegation::WakeAcceptance::Fail => {
                         return Err(DriverError::new(
                             "The scripted driver could not accept the wake.",
                         ));
+                    }
+                    delegation::WakeAcceptance::HoldAfterDispatch => {
+                        turn.may_write_prompt().await?;
+                        turn.cancelled().await;
+                        return Ok(StopReason::Cancelled);
                     }
                     delegation::WakeAcceptance::Hold => {
                         turn.cancelled().await;
@@ -303,9 +380,13 @@ impl ScriptedSession {
                 | ScriptStep::ReportPermissionMode { after, .. }
                 | ScriptStep::Question { after, .. }
                 | ScriptStep::Fail { after, .. } => *after,
-                ScriptStep::Delegation(_) => Duration::ZERO,
+                ScriptStep::Delegation(_) | ScriptStep::FlushOutput => Duration::ZERO,
+                #[cfg(feature = "snapshots")]
+                ScriptStep::WaitingDecisions(_) | ScriptStep::WaitingChunks(_) => Duration::ZERO,
                 #[cfg(test)]
-                ScriptStep::QuestionBoundary(_) => Duration::ZERO,
+                ScriptStep::QuestionBoundary(_) | ScriptStep::PermissionBoundary(_) => {
+                    Duration::ZERO
+                }
             };
             let delay = after.mul_f64(self.delay_factor);
             if !delay.is_zero() {
@@ -332,8 +413,16 @@ async fn play_step(
     delay_factor: f64,
 ) -> Result<bool, DriverError> {
     let (call, options, details, allowed, rejected) = match step {
+        ScriptStep::FlushOutput => {
+            turn.flush_output().await?;
+            return Ok(true);
+        }
         ScriptStep::Delegation(step) => return bindings.play(step, turn).await,
         ScriptStep::Emit { event, .. } => {
+            turn.output_ready().await;
+            if turn.is_cancelled() {
+                return Ok(false);
+            }
             turn.emit(event.clone());
             return Ok(true);
         }
@@ -352,6 +441,16 @@ async fn play_step(
         }
         #[cfg(test)]
         ScriptStep::QuestionBoundary(boundary) => return boundary.play(turn).await,
+        #[cfg(test)]
+        ScriptStep::PermissionBoundary(boundary) => return Ok(boundary.play(turn).await),
+        #[cfg(feature = "snapshots")]
+        ScriptStep::WaitingDecisions(entries) => {
+            return waiting_decisions::play(turn, *entries).await;
+        }
+        #[cfg(feature = "snapshots")]
+        ScriptStep::WaitingChunks(chunks) => {
+            return crate::stress_data::live::play(turn, *chunks).await;
+        }
         ScriptStep::AskPermissions { requests, .. } => return Ok(permissions(turn, requests).await),
         ScriptStep::AskPermission {
             tool_call, options, ..
@@ -402,7 +501,14 @@ async fn play_step(
 async fn permissions(turn: &Turn, requests: &[(ToolCallId, Vec<PermissionOption>)]) -> bool {
     let replies: Vec<_> = requests
         .iter()
-        .map(|(tool, options)| turn.request_permission(tool.clone(), options.clone()))
+        .map(|(tool, options)| {
+            turn.request_permission_with_details(
+                tool.clone(),
+                options.clone(),
+                None,
+                described_permission(PermissionDetails::default()),
+            )
+        })
         .collect();
     for reply in replies {
         tokio::select! {
@@ -414,13 +520,29 @@ async fn permissions(turn: &Turn, requests: &[(ToolCallId, Vec<PermissionOption>
     true
 }
 
+fn described_permission(details: PermissionDetails) -> PermissionDetails {
+    if matches!(
+        details.target,
+        Some(avcode_events::PermissionTarget::Review { .. })
+    ) {
+        details
+    } else {
+        details.prepared()
+    }
+}
+
 async fn permission(
     turn: &Turn,
     call: &ToolCallId,
     options: &[PermissionOption],
     details: PermissionDetails,
 ) -> Option<bool> {
-    let reply = turn.request_permission_with_details(call.clone(), options.to_vec(), None, details);
+    let reply = turn.request_permission_with_details(
+        call.clone(),
+        options.to_vec(),
+        None,
+        described_permission(details),
+    );
     let outcome = tokio::select! {
         biased;
         () = turn.cancelled() => return None,
@@ -455,6 +577,7 @@ impl DriverSession for ScriptedSession {
         prompt: Prompt,
         turn: Turn,
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
+        self.honour(&turn);
         Box::pin(self.play(prompt, turn))
     }
 }

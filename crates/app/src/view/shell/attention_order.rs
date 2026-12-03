@@ -1,25 +1,37 @@
 //! The arrival order and the layout reservation for resolved requests.
 
-use std::{rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
 use avcode_events::{PendingPermissionSummary, ThreadId, ThreadSummary};
 
-use super::attention_review::Review;
-use crate::view::permissions::{Key, SETTLING_TIME};
+use crate::permission::allow_rule::Presented;
+use crate::view::permissions::{DecisionKey, Key, SETTLING_TIME};
 
 #[derive(Default)]
 pub(in crate::view) struct Order {
     pub(super) cards: Vec<Entry>,
+    pub(super) viewport: Rc<RefCell<Vec<DecisionKey>>>,
+    open: bool,
 }
 
 pub(super) struct Entry {
     pub(super) key: Key,
     pub(super) thread: Rc<ThreadSummary>,
     pub(super) request: PendingPermissionSummary,
-    pub(super) review: Review,
-    pub(super) shown: Option<Instant>,
+    pub(super) shown: Rc<Cell<Option<Instant>>>,
     pub(super) resolved: bool,
     pub(super) expanded: bool,
+    /// What the page last drew of the review: the permission rule's
+    /// "shown" fact.
+    pub(super) presented: Rc<Cell<Option<Presented>>>,
+    pub(super) review_visible: Rc<Cell<bool>>,
+    pub(super) last_review: RefCell<Option<Rc<crate::permission::subject::Review>>>,
+    pub(super) review_scroll: crate::permission::scroll::ReviewScroll,
+    pub(super) answer_bounds: Rc<Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     discard_at: Option<Instant>,
 }
 
@@ -48,10 +60,14 @@ impl Order {
                 key,
                 thread: Rc::clone(summary),
                 request: request.clone(),
-                review: Review::default(),
-                shown: None,
+                shown: Rc::default(),
                 resolved: false,
                 expanded: false,
+                presented: Rc::default(),
+                review_visible: Rc::default(),
+                last_review: RefCell::default(),
+                review_scroll: Default::default(),
+                answer_bounds: Rc::default(),
                 discard_at: None,
             });
         }
@@ -70,47 +86,36 @@ impl Order {
         }
     }
 
-    pub(in crate::view) fn refresh_tool(
-        &mut self,
-        thread: &ThreadId,
-        owner: Option<&str>,
-        tool: &avcode_events::ToolCallId,
-    ) -> bool {
-        let mut first = None;
-        for (index, entry) in self.cards.iter_mut().enumerate() {
-            if !entry.resolved
-                && &entry.key.thread == thread
-                && &entry.request.tool_call == tool
-                && entry.request.subagent.as_deref() == owner
-            {
-                entry.review = Review::default();
-                first.get_or_insert(index);
-            }
-        }
-        if let Some(index) = first {
-            self.reflow_at(index);
-        }
-        first.is_some()
-    }
-
     pub(in crate::view) fn present(&mut self, open: bool, now: Instant) -> Option<Instant> {
+        if !std::mem::replace(&mut self.open, open) && !open {
+            return None;
+        }
+        if !open {
+            self.viewport.borrow_mut().clear();
+        }
         let mut moved = false;
         let mut deadline = None;
         self.cards.retain_mut(|entry| {
             if entry.resolved {
                 let discard = *entry.discard_at.get_or_insert(now + SETTLING_TIME);
-                if !open || entry.shown.is_none() || now >= discard {
+                if !open || entry.shown.get().is_none() || now >= discard {
                     moved = true;
                     return false;
                 }
                 deadline = Some(deadline.map_or(discard, |time: Instant| time.min(discard)));
             } else if !open {
-                entry.shown = None;
-            } else if moved || entry.shown.is_none() {
-                entry.shown = Some(now);
+                entry.shown.set(None);
+                entry.presented.set(None);
+                entry.answer_bounds.set(None);
+                entry.review_visible.set(false);
+                entry.last_review.take();
+                entry.review_scroll.hide();
+            } else if moved || entry.shown.get().is_none() {
+                entry.shown.set(Some(now));
             }
             if let Some(settle) = entry
                 .shown
+                .get()
                 .map(|shown| shown + SETTLING_TIME)
                 .filter(|&time| time > now)
             {
@@ -121,11 +126,41 @@ impl Order {
         deadline
     }
 
+    /// Since when the card has been shown, while it can be answered. A
+    /// card whose details are still loading or could not be read can be
+    /// refused; the permission rule keeps it from being allowed.
     pub(in crate::view) fn answerable(&self, key: &Key) -> Option<Instant> {
         let entry = self.cards.iter().find(|entry| &entry.key == key)?;
-        (!entry.resolved && entry.review.details().is_some())
-            .then_some(entry.shown)
-            .flatten()
+        (!entry.resolved).then(|| entry.shown.get()).flatten()
+    }
+
+    pub(in crate::view) fn follows(&self, thread: &ThreadId) -> bool {
+        self.cards
+            .iter()
+            .any(|entry| &entry.key.thread == thread && !entry.resolved)
+    }
+
+    pub(in crate::view) fn presented(&self, key: &Key) -> Option<Presented> {
+        self.cards
+            .iter()
+            .find(|entry| &entry.key == key)?
+            .presented
+            .get()
+    }
+
+    pub(in crate::view) fn clear_presentation(&self, key: &Key) {
+        if let Some(entry) = self.cards.iter().find(|entry| &entry.key == key) {
+            entry.presented.set(None);
+        }
+    }
+
+    pub(in crate::view) fn review_deadline(&self, now: Instant) -> Option<Instant> {
+        self.cards
+            .iter()
+            .filter(|entry| !entry.resolved)
+            .filter_map(|entry| entry.presented.get()?.ready_at())
+            .filter(|time| *time > now)
+            .min()
     }
 
     pub(in crate::view) fn visible_keys(&self) -> impl Iterator<Item = &Key> {
@@ -150,7 +185,9 @@ impl Order {
             .iter()
             .position(|entry| entry.key == *key && !entry.resolved)
         {
-            self.cards[index].expanded = !self.cards[index].expanded;
+            let entry = &mut self.cards[index];
+            entry.expanded = !entry.expanded;
+            entry.review_scroll.hide();
             self.reflow_at(index);
         }
     }
@@ -158,7 +195,7 @@ impl Order {
     pub(super) fn reflow_at(&mut self, index: usize) {
         for entry in &mut self.cards[index..] {
             if !entry.resolved {
-                entry.shown = None;
+                entry.shown.set(None);
             }
         }
     }
@@ -221,8 +258,8 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(list.cards[0].shown, Some(resolved + settling));
+        assert_eq!(list.cards[0].shown.get(), Some(resolved + settling));
         list.present(false, resolved + settling);
-        assert_eq!(list.cards[0].shown, None);
+        assert_eq!(list.cards[0].shown.get(), None);
     }
 }

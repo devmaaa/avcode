@@ -52,7 +52,7 @@ pub(super) enum Message {
 
 impl Message {
     pub(super) fn decode(line: &[u8]) -> Option<(Self, bool)> {
-        let value = serde_json::from_slice::<Value>(line).ok()?;
+        let value = crate::permission_contract::decode(line).ok()?;
         let Value::Object(mut fields) = value else {
             return None;
         };
@@ -115,6 +115,14 @@ pub(super) fn initialized() -> Value {
     json!({ "method": "initialized" })
 }
 
+pub(super) fn list_models(cursor: Option<&str>) -> Value {
+    let mut params = json!({ "includeHidden": false });
+    if let Some(cursor) = cursor {
+        params["cursor"] = json!(cursor);
+    }
+    params
+}
+
 pub(super) fn thread_params(cwd: &str, settings: Settings, resume: Option<&str>) -> Value {
     // Codex goals can start another turn when the thread becomes idle.
     let mut params = json!({
@@ -149,6 +157,10 @@ pub(super) fn start_turn(
     })
 }
 
+pub(super) fn set_client_input(params: &mut Value, id: &str) {
+    params["clientUserMessageId"] = json!(id);
+}
+
 pub(super) fn interrupt(thread: &str, turn: &str) -> Value {
     json!({ "threadId": thread, "turnId": turn })
 }
@@ -164,7 +176,8 @@ pub(super) fn unsupported(id: &RequestId) -> Value {
 }
 
 pub(super) fn identity<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key)?.as_str().filter(|id| !id.trim().is_empty())
+    let id = value.get(key)?.as_str()?;
+    crate::thread_log::bounded_harness_id(id).then_some(id)
 }
 
 #[cfg(test)]
@@ -177,5 +190,18 @@ mod tests {
             initialize()["capabilities"]["optOutNotificationMethods"],
             json!(["turn/diff/updated"])
         );
+    }
+    #[test]
+    fn version_floor_is_checked_at_the_handshake() {
+        for (version, accepted) in crate::harness_version::CODEX_VERSIONS {
+            let result = json!({"userAgent": format!("codex_cli_rs/{version} (stand-in)")});
+            // Trailing whitespace delimits the launcher's version in the user agent.
+            let accepted = accepted == Some(true) || matches!(version, "0.171.0 " | "0.171.0\n");
+            assert_eq!(
+                require_turn_identity(&result).is_ok(),
+                accepted,
+                "{version}"
+            );
+        }
     }
 }

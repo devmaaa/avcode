@@ -15,10 +15,17 @@ gpui_kit::assets::icon_assets!(
         Pin,
         SquarePen,
         GitBranchPlus,
+        GitBranch,
         Pencil,
         MessageCircleQuestionMark,
         Archive,
-        SearchX
+        SearchX,
+        FolderPlus,
+        Star,
+        SlidersHorizontal,
+        ListFilter,
+        Terminal,
+        Hand
     ]
 );
 
@@ -29,6 +36,9 @@ pub(crate) struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(mark) = crate::surface::harness_mark::asset(path) {
+            return Ok(Some(Cow::Borrowed(mark)));
+        }
         if path == MARK {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../../../branding/mark.svg"

@@ -35,9 +35,11 @@ fn folder_keys_disambiguate_equal_names_and_descendants_keep_their_lineage() {
     prefs.collapsed.insert(Some("/home/notes".into()));
     let rows = Projection::build(&threads, &prefs, false);
     assert_eq!(rows.visible.len(), 3);
+    // A folder counts its own top-level threads: the child and grandchild
+    // sit under their parent's line.
     assert!(
         matches!(&rows.visible[0], Row::Folder(folder) if folder.name.as_ref() == "notes"
-        && folder.context.as_deref() == Some("/home") && folder.totals.threads == 3)
+        && folder.context.as_deref() == Some("/home") && folder.totals.threads == 1)
     );
     assert!(
         matches!(&rows.visible[1], Row::Folder(folder) if folder.context.as_deref() == Some("/work"))
@@ -85,24 +87,50 @@ fn sorting_keeps_pins_first_and_orders_siblings_by_the_chosen_time() {
 }
 
 #[test]
-fn a_child_with_newer_activity_stays_below_its_parent() {
+fn a_child_with_newer_activity_stays_below_its_parent_in_creation_order() {
     let mut parent = summary("parent", None, "/work");
     parent.activity_order = 1;
-    let mut earlier = summary("earlier", Some("parent"), "/work");
-    earlier.activity_order = 2;
-    let mut later = summary("later", Some("parent"), "/work");
-    later.activity_order = 3;
-    let rows = Projection::build(
-        &summaries([parent, earlier, later]),
-        &Preferences::default(),
-        false,
-    );
-    let order: Vec<_> = rows
-        .threads
-        .iter()
-        .map(|row| row.labels().title.as_ref())
-        .collect();
-    assert_eq!(order, ["parent", "later", "earlier"]);
+    // The child made first has the oldest activity, and the child with the
+    // newest activity was made between the other two: activity would put
+    // them in another order.
+    let mut first = summary("z-first", Some("parent"), "/work");
+    first.created_at_ms = 10;
+    first.activity_order = 2;
+    let mut second = summary("y-second", Some("parent"), "/work");
+    second.created_at_ms = 20;
+    second.activity_order = 4;
+    let mut third = summary("a-third", Some("parent"), "/work");
+    third.created_at_ms = 30;
+    third.activity_order = 3;
+    let mut tie = summary("b-tie", Some("parent"), "/work");
+    tie.created_at_ms = 30;
+    tie.activity_order = 5;
+    for sort in [Sort::Activity, Sort::Created] {
+        let rows = Projection::build(
+            &summaries([
+                parent.clone(),
+                first.clone(),
+                second.clone(),
+                third.clone(),
+                tie.clone(),
+            ]),
+            &Preferences {
+                sort,
+                ..Preferences::default()
+            },
+            false,
+        );
+        let order: Vec<_> = rows
+            .threads
+            .iter()
+            .map(|row| row.labels().title.as_ref())
+            .collect();
+        assert_eq!(
+            order,
+            ["parent", "z-first", "y-second", "a-third", "b-tie"],
+            "{sort:?}"
+        );
+    }
 }
 
 #[test]
@@ -228,7 +256,10 @@ fn changing_a_summary_does_not_format_labels_for_offscreen_threads() {
         summaries((0..2_000).map(|index| summary(&format!("replay-{index:04}"), None, "/work")));
     let id = ThreadId::new("replay-1000");
     let first = Projection::build(&threads, &Preferences::default(), false);
-    let mut changed = threads[&id].as_ref().clone();
+    let Some(thread) = threads.get(&id) else {
+        panic!("no thread {id}");
+    };
+    let mut changed = thread.as_ref().clone();
     changed.model = Some("new-model".into());
     threads.insert(id.clone(), Rc::new(changed));
     let second = Projection::build(&threads, &Preferences::default(), false);

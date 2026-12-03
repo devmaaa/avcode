@@ -23,3 +23,26 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
         WirePath::Native(path) => path.into(),
     })
 }
+
+pub(crate) mod optional {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct Borrowed<'a>(#[serde(serialize_with = "super::serialize")] &'a Path);
+
+    #[derive(Deserialize)]
+    struct Owned(#[serde(deserialize_with = "super::deserialize")] PathBuf);
+
+    pub(crate) fn serialize<S: Serializer>(
+        path: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        path.as_deref().map(Borrowed).serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<PathBuf>, D::Error> {
+        Ok(Option::<Owned>::deserialize(deserializer)?.map(|path| path.0))
+    }
+}

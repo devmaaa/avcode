@@ -100,6 +100,11 @@ pub(super) fn frame(value: &Value) -> Option<Frame<'_>> {
     }
 }
 
+/// A malformed reply can fail only the operation it clearly addresses.
+pub(super) fn addresses_response(value: &Value, expected: &Id) -> bool {
+    value.get("method").is_none() && value.get("id").and_then(Id::parse).as_ref() == Some(expected)
+}
+
 /// Invalid callbacks can get an error response. Malformed responses are
 /// discarded so an error from the peer never starts an error-response loop.
 pub(super) fn invalid_callback(value: &Value) -> Option<Value> {
@@ -143,6 +148,7 @@ pub(super) fn initialize() -> Value {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
             "subagents": {},
+            "session": {"compaction": {}},
             "elicitation": { "form": {} }
         }
     })

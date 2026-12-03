@@ -10,11 +10,13 @@ pub(super) struct TaskCompletion {
     pub task: String,
     pub tool: Option<String>,
     pub status: SubagentStatus,
+    pub summary: Option<String>,
+    pub exit_code: Option<i64>,
 }
 
 impl TaskCompletion {
     pub(super) fn from_frame(frame: &Value) -> Option<Self> {
-        if frame["type"] != "system" || frame["task_type"] == "local_bash" {
+        if frame["type"] != "system" {
             return None;
         }
         let status = match string(frame, "subtype")? {
@@ -31,6 +33,10 @@ impl TaskCompletion {
             task: task.to_owned(),
             tool,
             status: terminal_status(status)?,
+            summary: crate::question_form::bounded_text(&frame["summary"], 1024),
+            exit_code: frame["exit_code"]
+                .as_i64()
+                .or_else(|| frame["patch"]["exit_code"].as_i64()),
         })
     }
 }

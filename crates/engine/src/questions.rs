@@ -18,13 +18,36 @@ pub(crate) struct PendingQuestions {
 }
 
 impl PendingQuestions {
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     pub(crate) async fn ask(
         &mut self,
         log: &mut ThreadLogRecorder,
         request: AskedQuestion,
         turn_ended: bool,
     ) -> Result<(), LogError> {
-        let id = QuestionId(format!("q{}", log.next_seq()));
+        self.ask_scoped(log, request, turn_ended, "q").await
+    }
+
+    pub(crate) async fn ask_async(
+        &mut self,
+        log: &mut ThreadLogRecorder,
+        request: AskedQuestion,
+        turn_ended: bool,
+    ) -> Result<(), LogError> {
+        self.ask_scoped(log, request, turn_ended, "async-q").await
+    }
+
+    async fn ask_scoped(
+        &mut self,
+        log: &mut ThreadLogRecorder,
+        request: AskedQuestion,
+        turn_ended: bool,
+        prefix: &str,
+    ) -> Result<(), LogError> {
+        let id = QuestionId(format!("{prefix}{}", log.next_seq()));
         let event = ThreadEvent::QuestionRequested {
             id: id.clone(),
             question: request.question.clone(),
@@ -56,7 +79,8 @@ impl PendingQuestions {
         let outcome = match answer {
             QuestionAnswer::Declined => QuestionOutcome::Declined,
             QuestionAnswer::Answered { answers }
-                if valid_answers(&request.question.questions, &answers)
+                if (!id.is_asynchronous() || !answers.is_empty())
+                    && valid_answers(&request.question.questions, &answers)
                     && request
                         .form
                         .as_ref()
@@ -74,8 +98,16 @@ impl PendingQuestions {
             }
         };
         let (id, pending) = self.waiting.remove(index);
-        log.record(resolution(id, outcome.clone())).await?;
-        let _ = pending.reply.send(outcome);
+        log.record(resolution(id.clone(), outcome.clone())).await?;
+        if pending.reply.send(outcome).is_err() {
+            log.record(ThreadEvent::EngineNotice {
+                text: format!(
+                    "Question answer {} was saved but could not reach the harness.",
+                    id.0
+                ),
+            })
+            .await?;
+        }
         Ok(())
     }
 

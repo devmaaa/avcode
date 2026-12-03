@@ -312,3 +312,163 @@ async fn a_question_received_while_idle_leaves_a_sanitized_notice() {
         }
     );
 }
+
+#[tokio::test]
+async fn an_asynchronous_question_is_answerable_after_the_opening_turn_ends() {
+    let text = "<send_user_message_question_reply>\n[{\"answer\":\"dev\",\"question\":\"Which branch should I use?\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"branch-question\\\",0]\"}]\n</send_user_message_question_reply>";
+    let mut reply = turn(4, text);
+    reply["expect"]["params"]["clientUserMessageId"] = json!("{{reply-id}}");
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT), turn_reply(3, "turn-1"), emit("async-question.ndjson"),
+        reply, turn_reply(4, "answer-turn"),
+        frame(&json!({"method":"item/completed","params":{"threadId":SESSION,"turnId":"answer-turn","item":{
+            "type":"userMessage","id":"answer","clientId":"{{reply-id}}"
+        }}})),
+        turn_end("answer-turn", "completed"),
+    ]).await;
+    replay.prompt(PROMPT);
+    let (id, question) = next_question(&mut replay).await;
+    assert!(id.is_asynchronous());
+    assert_eq!(question.questions[0].options[1].label, "dev");
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    answer(&replay, id.clone(), "0", "dev");
+    let events = replay.until_end().await;
+    assert!(events.iter().any(
+        |event| matches!(event, ThreadEvent::QuestionResolved { id: answered,
+        outcome: QuestionOutcome::Answered { .. } } if answered == &id)
+    ));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ThreadEvent::EngineMessage {
+            source: avcode_events::EngineMessageSource::AsyncQuestionAnswer,
+            ..
+        }
+    )));
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, ThreadEvent::EngineNotice { .. }))
+    );
+    assert_eq!(end(&events, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn dismissing_an_asynchronous_question_while_idle_does_not_open_a_turn() {
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        emit("async-question.ndjson"),
+        turn(4, "Continue."),
+        turn_reply(4, "turn-2"),
+        turn_end("turn-2", "completed"),
+    ])
+    .await;
+    replay.prompt(PROMPT);
+    let (id, _) = next_question(&mut replay).await;
+    replay.until_end().await;
+    replay
+        .engine
+        .send(Command::AnswerQuestion {
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            answer: QuestionAnswer::Declined,
+            request: None,
+        })
+        .unwrap();
+    loop {
+        match replay.event().await {
+            ThreadEvent::QuestionResolved {
+                id: resolved,
+                outcome: QuestionOutcome::Declined,
+            } if resolved == id => {}
+            ThreadEvent::EngineNotice { text } if text.contains("dismissal was saved") => break,
+            ThreadEvent::TurnEnd { .. } => panic!("dismissing opened a new turn"),
+            _ => {}
+        }
+    }
+    replay.prompt("Continue.");
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_dismissal_steers_its_running_codex_turn_with_the_addressed_question() {
+    let text = "<send_user_message_question_reply>\n[{\"answer\":\"The user declined to answer this question.\",\"question\":\"Which branch?\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask\\\",0]\"}]\n</send_user_message_question_reply>";
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        frame(&json!({"method":"item/completed","params":{"threadId":SESSION,"turnId":"turn-1",
+            "item":{"id":"ask","type":"agentMessage","delivery":"async","text":"Which branch?",
+                "questions":[{"title":"Which branch?","options":["main","dev"]}]}
+        }})),
+        expect("turn/steer", 4, json!({"threadId":SESSION,"expectedTurnId":"turn-1",
+            "clientUserMessageId":"{{steer-receipt}}","input":[{"type":"text","text":text,"text_elements":[]}]
+        })),
+        frame(&json!({"id":4,"result":{"turnId":"turn-1"}})),
+        frame(&json!({"method":"item/started","params":{"threadId":SESSION,"turnId":"turn-1",
+            "item":{"id":"reply","type":"userMessage","clientId":"{{steer-receipt}}"}
+        }})),
+        turn_end("turn-1", "completed"),
+    ]).await;
+    replay.prompt(PROMPT);
+    let (id, _) = next_question(&mut replay).await;
+    replay
+        .engine
+        .send(Command::AnswerQuestion {
+            request: None,
+            thread: replay.thread.clone(),
+            id: id.clone(),
+            answer: QuestionAnswer::Declined,
+        })
+        .unwrap();
+    let events = replay.until_end().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::QuestionResolved {
+        id: saved, outcome: QuestionOutcome::Declined,
+    } if saved == &id))
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, ThreadEvent::EngineNotice { .. }))
+    );
+    assert_eq!(end(&events, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_repeated_async_completion_with_new_choices_withdraws_the_old_offer() {
+    let completed = |option: &str| {
+        frame(&json!({
+            "method":"item/completed", "params":{"threadId":SESSION,"turnId":"turn-1",
+                "item":{"id":"same-item","type":"agentMessage","delivery":"async",
+                    "questions":[{"title":"Which branch?","options":[option]}]}}
+        }))
+    };
+    let mut replay = Replay::start(&[
+        turn(3, PROMPT),
+        turn_reply(3, "turn-1"),
+        completed("old"),
+        completed("old"),
+        completed("new"),
+        turn_end("turn-1", "completed"),
+    ])
+    .await;
+    replay.prompt(PROMPT);
+    let (first, question) = next_question(&mut replay).await;
+    assert_eq!(question.questions[0].options[0].label, "old");
+    let entries = replay.until_end().await;
+    let changes: Vec<_> = entries
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ThreadEvent::QuestionRequested { .. } | ThreadEvent::QuestionResolved { .. }
+            )
+        })
+        .collect();
+    assert!(matches!(changes.as_slice(), [
+        ThreadEvent::QuestionResolved { id, outcome: QuestionOutcome::Withdrawn },
+        ThreadEvent::QuestionRequested { id: replacement, question },
+    ] if id == &first && replacement != &first && question.questions[0].options[0].label == "new"));
+}

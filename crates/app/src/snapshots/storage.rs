@@ -197,6 +197,26 @@ fn reopen_disk(fixture: &mut Fixture) -> Result<()> {
             paused.map(|row| row.summary.info.id.clone()),
         )
     });
+    // How each turn ended comes back from disk: the finished child's as
+    // completed, the turn open at shutdown as interrupted by the repair.
+    let endings = fixture.read(|view| {
+        let rows = view.thread_rows().unwrap_or_default();
+        let ending = |id: &Option<ThreadId>| {
+            rows.iter()
+                .find(|row| Some(&row.summary.info.id) == id.as_ref())
+                .and_then(|row| row.summary.last_turn_end)
+                .map(|end| end.reason)
+        };
+        (ending(&child), ending(&paused))
+    });
+    if endings
+        != (
+            Some(avcode_events::StopReason::Completed),
+            Some(avcode_events::StopReason::Interrupted),
+        )
+    {
+        return Err(format!("the saved endings read {endings:?} after a restart").into());
+    }
     fixture.open(&paused.ok_or("missing interrupted thread")?)?;
     fixture.wait("the shutdown interruption to be replayed", interrupted)?;
     if fixture.read(scenes::answer_len) != SAVED.len() {

@@ -38,6 +38,7 @@ pub enum EngineMessageSource {
         wake: WakeId,
         delegations: Vec<DelegationId>,
     },
+    AsyncQuestionAnswer,
     #[serde(other)]
     Unknown,
 }
@@ -200,6 +201,10 @@ pub enum DelegationRefusal {
     StorageUnavailable,
     Person,
     ReadOnly,
+    /// The parent thread already had [`crate::MAX_WAITING_PERMISSIONS`]
+    /// requests waiting, so the launch was never asked; it can be retried
+    /// once one is answered.
+    WaitingLimit,
     #[serde(other)]
     Unknown,
 }
@@ -329,6 +334,7 @@ pub enum WakeState {
     Delivered,
     Deferred,
     Dispatched,
+    Unconfirmed,
     Failed,
     #[default]
     #[serde(other)]
@@ -338,6 +344,10 @@ pub enum WakeState {
 impl WakeState {
     pub fn in_flight(self) -> bool {
         matches!(self, Self::Claimed | Self::Dispatched)
+    }
+
+    pub fn held(self) -> bool {
+        matches!(self, Self::Deferred | Self::Failed | Self::Unconfirmed)
     }
 }
 
@@ -367,4 +377,7 @@ pub enum WakeFailure {
 pub struct DelegationOverview {
     pub unfinished: usize,
     pub results_waiting: usize,
+    /// The next explicit wake may repeat results the harness already received.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resend_may_repeat: bool,
 }

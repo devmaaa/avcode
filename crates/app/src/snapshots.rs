@@ -3,15 +3,20 @@
 mod charts;
 mod contract;
 mod conversation_controls;
+mod corners;
 mod delegations;
 mod design;
 mod diffs;
+mod dock;
 mod engine_events;
 mod exercise;
 mod large_messages;
+mod markdown_stream;
 pub(crate) mod measure;
+mod motion;
 mod native_timelines;
 mod permission_review;
+mod prototype;
 mod questions;
 mod scenes;
 mod shell;
@@ -19,6 +24,8 @@ mod startup;
 mod storage;
 mod syntax;
 mod thread_setup;
+mod well;
+mod worst;
 
 use std::error::Error;
 use std::fs;
@@ -43,6 +50,9 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
     if command == "measure" {
         return measure::run(args);
     }
+    if command == shell::recovery_checks::CHILD {
+        return shell::recovery_checks::child(args);
+    }
     if command == "check-persistence" {
         return storage::check_persistence(args);
     }
@@ -50,6 +60,8 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
         return conversation_controls::run();
     }
     if command == "check-thread-controls" {
+        thread_setup::first_draft()?;
+        thread_setup::first_discovery()?;
         return thread_setup::keyboard();
     }
     if command == "check-shell" {
@@ -57,30 +69,26 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
             return shell::verify_terminal_scroll();
         }
         startup::verify()?;
+        shell::writer_waits::check()?;
+        shell::outcomes::check()?;
+        shell::recovery_checks::check()?;
+        shell::setting_checks::check()?;
         shell::verify_edges()?;
+        shell::sidebar_controls()?;
         return shell::keyboard();
     }
     if command == "check-charts" {
         return charts::check_scroll_cache();
     }
     let scene = args.next().unwrap_or_else(|| "all".into());
-    if scene == "engine-event-checks" {
-        return engine_events::check();
+    if scene == "dock-layout-checks" {
+        return dock::matrix::check(args);
     }
-    if scene == "native-checks" {
-        return native_timelines::check();
+    if scene == "dock-review-checks" {
+        return dock::third_pass::check();
     }
-    if scene == "delegation-checks" {
-        return delegations::check();
-    }
-    if scene == "contract-checks" {
-        return contract::check();
-    }
-    if scene == "question-checks" {
-        return questions::check();
-    }
-    if scene == "permission-review-checks" {
-        return permission_review::check();
+    if let Some(check) = scene_check(&scene) {
+        return check();
     }
     let appearance = args.next().unwrap_or_else(|| "both".into());
     let modes: &[(&str, ThemeMode)] = match appearance.as_str() {
@@ -138,6 +146,33 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
     Ok(())
 }
 
+type TextSystem = Arc<dyn gpui_kit::PlatformTextSystem>;
+type WrapText = fn(TextSystem) -> TextSystem;
+
+thread_local! {
+    /// Wraps the text system of the next fixtures' windows.
+    static WRAP_TEXT: std::cell::Cell<Option<WrapText>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The off-screen checks run as `snapshot NAME`.
+fn scene_check(scene: &str) -> Option<fn() -> Result<()>> {
+    Some(match scene {
+        "engine-event-checks" => engine_events::check,
+        "native-checks" => native_timelines::check,
+        "delegation-checks" => delegations::check,
+        "contract-checks" => contract::check,
+        "question-checks" => questions::check,
+        "dock-checks" => dock::check,
+        "corner-checks" => corners::check,
+        "permission-review-checks" => permission_review::check,
+        "motion-checks" => motion::check,
+        "tree-checks" => well::check,
+        "markdown-stream-checks" => markdown_stream::check,
+        _ => return None,
+    })
+}
+
 fn capture_galleries(
     scene: &str,
     modes: &[(&str, ThemeMode)],
@@ -148,6 +183,10 @@ fn capture_galleries(
     if questions::captures(scene, modes, dimensions, output, dimensions_label)?
         || contract::captures(scene, modes, dimensions, output, dimensions_label)?
         || permission_review::captures(scene, modes, dimensions, output, dimensions_label)?
+        || dock::matrix::limits::captures(scene, modes, dimensions, output, dimensions_label)?
+        || motion::captures(scene, modes, dimensions, output, dimensions_label)?
+        || well::captures(scene, modes, dimensions, output, dimensions_label)?
+        || worst::captures(scene, modes, dimensions, output, dimensions_label)?
     {
         return Ok(true);
     }
@@ -226,13 +265,22 @@ impl Fixture {
         show_discovery: bool,
         preferences: crate::data::PreferenceFile,
     ) -> Result<Self> {
+        let text_system = gpui_kit::platform::current_platform(true).text_system();
+        // A check can wrap the window's text system to see every line it
+        // shapes; the review's glyph probes keep the platform's own.
+        let window_text = WRAP_TEXT
+            .with(std::cell::Cell::get)
+            .map_or_else(|| text_system.clone(), |wrap| wrap(text_system.clone()));
         let mut cx = HeadlessAppContext::with_platform(
-            gpui_kit::platform::current_platform(true).text_system(),
+            window_text,
             Arc::new(crate::assets::AppAssets),
             gpui_kit::platform::current_headless_renderer,
         );
         cx.update(|cx| {
             gpui_kit::init(cx);
+            cx.set_global(crate::composer::permission_card::ReviewFontSystem(
+                text_system,
+            ));
             theme::install(mode, cx);
             // Pictures show the end state of every animation.
             cx.set_reduce_motion(true);
@@ -241,7 +289,12 @@ impl Fixture {
         let mut view = None;
         let window = cx.open_window(dimensions, |window, cx| {
             let root = cx.new(|cx| {
-                WorkspaceView::new(engine, events, show_discovery, preferences, window, cx)
+                let harnesses = if show_discovery {
+                    avcode_events::HarnessSet::ALL
+                } else {
+                    avcode_events::HarnessSet::NONE
+                };
+                WorkspaceView::new(engine, events, harnesses, preferences, window, cx)
             });
             view = Some(root.clone());
             cx.new(|cx| base::Root::new(root, window, cx))
@@ -307,6 +360,26 @@ impl Fixture {
         Ok(started.elapsed())
     }
 
+    /// Focuses the window, as the person coming back to it. A headless
+    /// window opens unfocused, like one left in the background.
+    fn focus_window(&mut self) -> Result<()> {
+        self.window(|window, _| window.activate_window())?;
+        self.cx.run_until_parked();
+        Ok(())
+    }
+
+    /// Takes focus away from the window, as the person switching to
+    /// another app: a second window takes it.
+    fn blur_window(&mut self) -> Result<()> {
+        let other = self
+            .cx
+            .open_window(size(px(10.), px(10.)), |_, cx| cx.new(|_| gpui_kit::Empty))?;
+        self.cx
+            .update_window(other.into(), |_, window, _| window.activate_window())?;
+        self.cx.run_until_parked();
+        Ok(())
+    }
+
     fn wait(&mut self, label: &str, mut ready: impl FnMut(&WorkspaceView) -> bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -343,7 +416,9 @@ impl Fixture {
     }
 
     fn permission_ready(&mut self) -> Result<()> {
-        self.frame()?;
+        self.wait("the visible permission evidence", |view| {
+            !view.snapshot_permission_evidence_pending()
+        })?;
         for _ in 0..2 {
             self.cx
                 .advance_clock(crate::view::permissions::SETTLING_TIME);

@@ -44,7 +44,8 @@ pub(crate) fn antigravity_handshake(name: &str, version: &str) -> Option<String>
     valid_version(version).then(|| version.to_owned())
 }
 
-fn valid_version(version: &str) -> bool {
+/// Whether a harness reported a bounded version with a valid release and suffixes.
+pub fn valid_version(version: &str) -> bool {
     if version.len() > 64 {
         return false;
     }
@@ -54,7 +55,9 @@ fn valid_version(version: &str) -> bool {
     parts
         .by_ref()
         .take(3)
-        .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|part| {
+            part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u64>().is_ok()
+        })
         .count()
         == 3
         && parts.next().is_none()
@@ -98,6 +101,11 @@ mod tests {
                 Harness::Codex,
                 "codex-cli 0.171.0-alpha.1+build.2\n",
                 Ok("0.171.0-alpha.1+build.2"),
+            ),
+            (
+                Harness::Codex,
+                "codex-cli 0.172.0+\n",
+                Err(ProbeFailure::UnrecognizedOutput),
             ),
             (Harness::Antigravity, "v1.5.12\n", Ok("1.5.12")),
             (

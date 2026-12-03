@@ -37,6 +37,11 @@ pub(in crate::conversation) fn engine_message(
             results(text).unwrap_or_else(|| text.to_owned()),
             "results",
         ),
+        EngineMessageSource::AsyncQuestionAnswer => (
+            "Answer to an asynchronous question".into(),
+            text.to_owned(),
+            "answer",
+        ),
         EngineMessageSource::Unknown => ("Engine message".into(), text.to_owned(), "message"),
     };
     let kind = match source {
@@ -68,7 +73,13 @@ pub(in crate::conversation) fn engine_message(
                             .child("· avcode"),
                     ),
             )
-            .child(folded_text(&body, label, expanded, row.disclosure(), cx))
+            .child(folded_text(
+                &body,
+                label,
+                expanded,
+                (("disclose", row.index).into(), row.disclosure()),
+                cx,
+            ))
             .children(wake_state(row, source).map(|state| note::body(cx).child(state))),
     )
 }
@@ -81,7 +92,7 @@ fn wake_state(row: &Row<'_>, source: &EngineMessageSource) -> Option<&'static st
 }
 
 // The engine frames the saved wake as one prose line and bounded JSON data.
-fn results(text: &str) -> Option<String> {
+pub(in crate::conversation) fn results(text: &str) -> Option<String> {
     let (_, payload) = text.split_once('\n')?;
     let rows: Vec<serde_json::Value> = serde_json::from_str(payload).ok()?;
     rows.iter()
@@ -96,7 +107,7 @@ fn result_section(result: &serde_json::Value) -> Option<String> {
         "completed" => "Done",
         "failed" => "Failed",
         "cancelled" => "Cancelled",
-        "interrupted" => "Stopped",
+        "interrupted" => "Interrupted",
         _ => "Ended",
     };
     let mut section = format!("{title} · {status}");

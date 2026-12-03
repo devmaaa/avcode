@@ -134,7 +134,7 @@ async fn explicit_uuid_tags_route_content_and_early_tools() {
     assert_eq!(text(&events), "Owned text.");
     assert!(events.iter().any(|event| matches!(event,
         ThreadEvent::ToolCallUpdate(update) if update.id.0 == "owned-tool"
-            && update.status == Some(ToolStatus::Failed)
+            && update.status == Some(ToolStatus::Unresolved)
     )));
     assert!(
         !serde_json::to_string(&events)
@@ -176,6 +176,13 @@ async fn sign_in_exit_uses_safe_guidance_and_keeps_the_saved_id() {
     .await;
     replay.prompt(PROMPT);
     let events = replay.until_end().await;
+    assert!(matches!(
+        events.last(),
+        Some(ThreadEvent::TurnEnd {
+            failure: Some(avcode_events::TurnFailure::SignIn),
+            ..
+        })
+    ));
     assert!(
         end(&events, StopReason::Failed)
             .unwrap()
@@ -222,12 +229,15 @@ async fn blocked_scope_requires_a_fresh_permission_and_shows_its_reason() {
         .find(|option| option.kind == PermissionOptionKind::AllowAlways)
         .unwrap()
         .id;
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: None,
-        thread: replay.thread.clone(),
-        id,
-        outcome: PermissionOutcome::Selected { option },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id,
+            outcome: PermissionOutcome::Selected { option },
+        });
     let mut events = Vec::new();
     let permission = loop {
         let event = replay.event().await;
@@ -246,14 +256,17 @@ async fn blocked_scope_requires_a_fresh_permission_and_shows_its_reason() {
     assert!(log.contains("/outside/shared"));
     assert!(log.contains("Path outside the thread"));
     assert!(log.contains("Review access outside the thread"));
-    let _ = replay.engine.send(Command::AnswerPermission {
-        request: None,
-        thread: replay.thread.clone(),
-        id: permission,
-        outcome: PermissionOutcome::Selected {
-            option: avcode_events::PermissionOptionId::new("reject_once"),
-        },
-    });
+    let _ = replay
+        .engine
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
+            request: None,
+            thread: replay.thread.clone(),
+            id: permission,
+            outcome: PermissionOutcome::Selected {
+                option: avcode_events::PermissionOptionId::new("reject_once"),
+            },
+        });
     assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
 }
 
@@ -290,7 +303,7 @@ async fn cancellation_settles_only_the_unfinished_foreground_tool() {
         outcomes,
         [
             ("finished", ToolStatus::Completed),
-            ("live", ToolStatus::Failed)
+            ("live", ToolStatus::Stopped)
         ]
     );
     assert_eq!(end(&events, StopReason::Cancelled), None);
@@ -369,7 +382,8 @@ async fn claude_permission_controls_have_fixed_choices_even_with_unusual_suggest
     );
     replay
         .engine
-        .send(Command::AnswerPermission {
+        .answer_fixture_permission(Command::AnswerPermission {
+            reviewed_through: None,
             thread: replay.thread.clone(),
             request: None,
             id,
@@ -379,4 +393,57 @@ async fn claude_permission_controls_have_fixed_choices_even_with_unusual_suggest
         })
         .unwrap();
     assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn final_assistant_replaces_answer_and_reasoning_across_a_tool_row() {
+    let mut replay = Replay::start(&[
+        message(PROMPT),
+        started("prompt"),
+        emit("authoritative-assistant.ndjson"),
+    ])
+    .await;
+    replay.prompt(PROMPT);
+    let live = replay.until_end().await;
+    assert_eq!(end(&live, StopReason::Completed), None);
+    replay
+        .engine
+        .send(Command::ReplayThread {
+            thread: replay.thread.clone(),
+            after: None,
+            request: Some(RequestId(100)),
+            page: Some(avcode_events::ReplayPage {
+                before: None,
+                limit: 20,
+                forward: false,
+            }),
+        })
+        .unwrap();
+    let EngineEvent::ThreadReplayPage { page, .. } = next(&mut replay.events).await else {
+        panic!("expected a history page");
+    };
+    let events: Vec<_> = page.entries.into_iter().map(|entry| entry.event).collect();
+    let tool = events
+        .iter()
+        .position(
+            |event| matches!(event, ThreadEvent::ToolCall(call) if call.id.0 == "corrected-tool"),
+        )
+        .unwrap();
+    for (item, corrected, text) in [
+        ("message_item", "message_corrected", "Keep bar"),
+        ("thought_item", "thought_corrected", ""),
+    ] {
+        let before = events[..tool]
+            .iter()
+            .find_map(|event| {
+                let wire = serde_json::to_value(event).unwrap();
+                (wire["type"] == item).then(|| wire["id"].clone())
+            })
+            .unwrap_or_else(|| panic!("missing {item} in {events:?}"));
+        assert!(events[tool + 1..].iter().any(|event| {
+            let wire = serde_json::to_value(event).unwrap();
+            wire["type"] == corrected && wire["id"] == before && wire["text"] == text
+        }));
+    }
+    assert_eq!(end(&events, StopReason::Completed), None);
 }

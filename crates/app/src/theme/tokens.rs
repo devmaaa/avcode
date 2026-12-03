@@ -84,12 +84,26 @@ pub(crate) struct SurfaceTokens {
     pub(crate) overlay: SurfaceLayer,
     /// Subtle backdrop scrim behind modal overlays.
     pub(crate) scrim: Rgba,
-    /// Top hairline of a two-tone etched separator inside a surface.
+    /// Top/left hairline of a two-tone etched separator inside or between surfaces.
     pub(crate) separator_top: Rgba,
-    /// Bottom highlight hairline of an etched separator inside a surface.
+    /// Bottom/right catch-light hairline of an etched separator.
     pub(crate) separator_bottom: Rgba,
-    /// Quiet structural divider between panes (sidebar edge, title row bottom).
+    /// Quiet structural divider between panes and card rings.
     pub(crate) divider: Rgba,
+    /// Quiet vertical guide line nesting threads inside a working folder.
+    pub(crate) folder_guide: Rgba,
+    /// Brightened vertical guide line for the active or hovered working folder.
+    pub(crate) folder_guide_active: Rgba,
+    /// Translucent ring of a control or card (`--edge`).
+    pub(crate) edge: Rgba,
+    /// The ring of a hovered or open control (`--edge-strong`).
+    pub(crate) edge_strong: Rgba,
+    /// The quietest ring, around the person's message and inline code
+    /// (`--edge-soft`).
+    pub(crate) edge_soft: Rgba,
+    /// Secondary panel fill: shelf columns and footers, tool strips
+    /// (`--paper-soft`).
+    pub(crate) paper_soft: Rgba,
 }
 
 impl SurfaceTokens {
@@ -141,6 +155,27 @@ pub(crate) struct ControlTokens {
     pub(crate) secondary_hover: Rgba,
 }
 
+/// The milled button fills: a raised texture button and the primary one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ButtonTokens {
+    pub(crate) top: Rgba,
+    pub(crate) bottom: Rgba,
+    pub(crate) hover_top: Rgba,
+    pub(crate) hover_bottom: Rgba,
+    pub(crate) primary_top: Rgba,
+    pub(crate) primary_bottom: Rgba,
+    pub(crate) primary_border: Rgba,
+}
+
+/// The three harness marks' tints: the prototype's neutral glyphs drawn in
+/// each harness's brand colour, always beside its name or in a labelled row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BrandTokens {
+    pub(crate) claude: Rgba,
+    pub(crate) codex: Rgba,
+    pub(crate) antigravity: Rgba,
+}
+
 /// Semantic state colors with accessible foreground, graphical mark (>= 3:1),
 /// tinted background and matching hairline border.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +218,8 @@ pub(crate) struct Palette {
     pub(crate) text: TextTokens,
     pub(crate) accent: AccentTokens,
     pub(crate) control: ControlTokens,
+    pub(crate) button: ButtonTokens,
+    pub(crate) brand: BrandTokens,
     pub(crate) state: StateTokens,
 }
 

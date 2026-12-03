@@ -199,3 +199,43 @@ async fn a_mode_reply_can_follow_more_frames_than_the_turn_queue_holds() {
         format!("{}middle{}end", "ab".repeat(2100), "cd".repeat(2100))
     );
 }
+
+#[tokio::test]
+async fn a_mode_reply_behind_six_hundred_thousand_frames_still_confirms() {
+    let delta = |text: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "type":"stream_event", "event":{"type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":text}}
+            })
+        )
+    };
+    let count = 600_000;
+    let mut replay = Replay::start(&[
+        message(PROMPT),
+        started("prompt"),
+        frame(
+            &json!({"type":"stream_event","event":{"type":"content_block_start",
+            "index":0,"content_block":{"type":"text","text":"start "}}}),
+        ),
+        set_mode("dontAsk"),
+        json!({"repeat":{"text":delta("ab"),"count":count}}),
+        modes::mode_ack("dontAsk"),
+        success(),
+    ])
+    .await;
+    replay.prompt(PROMPT);
+    loop {
+        if matches!(replay.event().await, ThreadEvent::MessageChunk { ref text } if text == "start ")
+        {
+            break;
+        }
+    }
+    narrow(&replay);
+    let events = tokio::time::timeout(Duration::from_secs(300), replay.until_end())
+        .await
+        .unwrap();
+    assert_eq!(end(&events, StopReason::Completed), None);
+    assert_eq!(text(&events), "ab".repeat(count));
+}

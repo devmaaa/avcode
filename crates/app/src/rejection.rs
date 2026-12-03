@@ -17,7 +17,7 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
     use RejectionKind::*;
 
     Some(match (kind, scope) {
-        (PermissionNotWaiting | QuestionNotWaiting, _) => return None,
+        (PermissionNotWaiting | PermissionReviewChanged | QuestionNotWaiting, _) => return None,
         (InvalidQuestionAnswer, _) => "Choose an offered option or enter a valid answer.",
         (ThreadNotFound, Scope::StartChild) => {
             "The parent thread is unavailable. Go back and choose another thread."
@@ -28,6 +28,7 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
             "Wait for this thread and its child threads to finish or stop them, then try again."
         }
         (TurnRunning, _) => "A turn is already running. Wait for it to finish or stop it.",
+        (PromptStopped, _) => "Stopped before sending. Your message is still here.",
         (NoTurnRunning, _) => "The turn has already ended.",
         (TurnFinishing, _) => "The turn is finishing.",
         (WorkingFolderRequired, Scope::Start | Scope::StartChild) => {
@@ -55,6 +56,11 @@ pub(crate) fn notice(kind: RejectionKind, scope: Scope) -> Option<&'static str> 
         (Storage, Scope::Thread) => {
             "Couldn’t read or save the thread. Check avcode’s data folder and try again."
         }
+        (Busy, _) => "avcode is busy. Try the read again.",
+        (ModelChoiceInvalid, _) => {
+            "This model or reasoning level can’t be passed to the harness. Choose another one."
+        }
+        (TitleTooLong, _) => "This title is too long. Shorten it and try again.",
         (ReplayGap, _) => REPLAY_GAP,
         (Other, _) => "Something went wrong, so try again.",
     })

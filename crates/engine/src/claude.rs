@@ -1,10 +1,14 @@
 //! The Claude driver keeps one stream-json process for a thread. If it must
 //! stop that process, a later turn can resume the same harness session.
 
+mod catalogue;
+mod choice;
 mod connection;
 mod correlation;
 mod error;
 mod exchange;
+#[cfg(feature = "snapshots")]
+pub mod measure;
 mod mode;
 mod process;
 mod protocol;
@@ -22,7 +26,7 @@ use uuid::Uuid;
 use crate::driver::{BoxFuture, DriverError, DriverSession, Prompt, Turn};
 use crate::harness_process::{LaunchGuard, ProcessGroups};
 
-use self::connection::{Connection, Frame};
+use self::connection::{Connection, RoutedPrompt};
 use self::error::Error;
 use self::exchange::Exchange;
 use self::mode::Mode;
@@ -34,6 +38,7 @@ pub struct ClaudeConfig {
     current_dir: Option<PathBuf>,
     environment: Option<Vec<(OsString, OsString)>>,
     launch: Option<LaunchGuard>,
+    version: Option<String>,
 }
 
 impl std::fmt::Debug for ClaudeConfig {
@@ -53,7 +58,21 @@ impl ClaudeConfig {
             current_dir: None,
             environment: None,
             launch: None,
+            version: None,
         }
+    }
+
+    /// Declares the release of this explicitly selected executable. The
+    /// engine then keeps the harness catalogue it reports under that release
+    /// and asks for one when it holds none. Discovery supplies the release
+    /// of a discovered executable.
+    pub fn harness_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    pub(crate) fn declared_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     /// Records a configured folder for callers migrating to per-thread folders.
@@ -84,6 +103,8 @@ pub(crate) struct ClaudeSession {
     tool_server: Option<(crate::tool_server::Registration, tempfile::NamedTempFile)>,
     session: HarnessSession,
     interrupt_grace: Duration,
+    reporter: Option<crate::catalogue::Reporter>,
+    saved_log: Option<(crate::thread_store::ThreadStore, avcode_events::ThreadId)>,
 }
 
 #[derive(Debug)]
@@ -91,6 +112,7 @@ struct HarnessSession {
     id: String,
     saved: bool,
     reset_pending: bool,
+    reasoning_reported: bool,
     history: translate::History,
 }
 
@@ -99,6 +121,7 @@ impl HarnessSession {
         Self {
             saved: saved_id.is_some(),
             reset_pending: false,
+            reasoning_reported: false,
             history: translate::History::default(),
             id: saved_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         }
@@ -128,7 +151,38 @@ impl ClaudeSession {
             session: HarnessSession::new(session_id),
             // Reserve the rest of the engine deadline for TERM and KILL.
             interrupt_grace: (cancel_grace / 2).min(Duration::from_secs(2)),
+            reporter: None,
+            saved_log: None,
         })
+    }
+
+    /// Reports the models Claude Code lists when it initializes.
+    pub(crate) fn with_catalogue(mut self, reporter: crate::catalogue::Reporter) -> Self {
+        self.reporter = Some(reporter);
+        self
+    }
+
+    pub(crate) fn with_saved_log(
+        mut self,
+        store: crate::thread_store::ThreadStore,
+        thread: avcode_events::ThreadId,
+    ) -> Self {
+        if self.session.saved {
+            self.saved_log = Some((store, thread));
+        }
+        self
+    }
+
+    async fn restore_native_tasks(&mut self) {
+        if let Some((store, thread)) = self.saved_log.take() {
+            match store.recent_entries(thread, 256).await {
+                Ok(entries) => self
+                    .session
+                    .history
+                    .restore_tasks(entries, &self.session.id),
+                Err(error) => log::debug!("Could not read the saved native task links: {error}"),
+            }
+        }
     }
 
     pub(crate) fn with_tool_server(
@@ -142,7 +196,7 @@ impl ClaudeSession {
         self
     }
 
-    async fn open(&self, mode: Mode) -> Result<Connection, Error> {
+    async fn open(&self, mode: Mode, turn: &Turn) -> Result<Connection, Error> {
         let (process, reader) = process::spawn(
             &self.config,
             &self.directory,
@@ -156,8 +210,21 @@ impl ClaudeSession {
         if let Some((registration, _)) = &self.tool_server {
             registration.attach_process(&process);
         }
-        let mut connection = Connection::new(process, reader, mode, self.session.id.clone());
-        connection.initialize().await?;
+        let mut connection = Connection::new(
+            process,
+            reader,
+            mode,
+            self.session.id.clone(),
+            self.tool_server
+                .as_ref()
+                .map(|(registration, _)| registration.name.clone()),
+        );
+        let reply = connection.initialize(Some(turn)).await?;
+        if let Some(reporter) = &self.reporter
+            && let Some(catalogue) = catalogue::from_initialize(&reply)
+        {
+            reporter.report(catalogue);
+        }
         Ok(connection)
     }
 
@@ -165,7 +232,7 @@ impl ClaudeSession {
         let connection = tokio::select! {
             biased;
             () = turn.cancelled() => return Ok(None),
-            opened = self.open_compatible(Mode(turn.permission_mode())) => opened.map_err(Error::classify_startup)?,
+            opened = self.open_compatible(Mode(turn.permission_mode()), turn) => opened.map_err(Error::classify_startup)?,
         };
         if self.session.reset_pending {
             // Record the loss of history before replacing the durable id.
@@ -181,15 +248,16 @@ impl ClaudeSession {
         Ok(Some(connection))
     }
 
-    async fn open_compatible(&mut self, mode: Mode) -> Result<Connection, Error> {
-        let result = self.open(mode).await;
+    async fn open_compatible(&mut self, mode: Mode, turn: &Turn) -> Result<Connection, Error> {
+        let result = self.open(mode, turn).await;
         if self.tool_server.is_some()
             && result
                 .as_ref()
                 .is_err_and(|error| error.tool_server_unsupported())
         {
             self.tool_server = None;
-            return self.open(mode).await;
+            turn.emit(ThreadEvent::ToolServerUnavailable);
+            return self.open(mode, turn).await;
         }
         result
     }
@@ -198,6 +266,7 @@ impl ClaudeSession {
         if turn.is_cancelled() {
             return Ok(StopReason::Cancelled);
         }
+        self.restore_native_tasks().await;
         let text = prompt.framed_text();
         // Take ownership from the session so dropping the turn future stops
         // its process group. Retry a cached connection only if no prompt
@@ -251,13 +320,21 @@ impl ClaudeSession {
         startup: bool,
     ) -> Result<StopReason, Error> {
         let id = Uuid::new_v4().to_string();
-        let Some(frames) = route_prompt(&connection, turn, &id, startup).await? else {
+        let Some(frames) = prepare_prompt(
+            &mut connection,
+            turn,
+            &id,
+            startup,
+            &mut self.session.reasoning_reported,
+        )
+        .await?
+        else {
             connection.stop().await;
             return Ok(StopReason::Cancelled);
         };
         let mut history = std::mem::take(&mut self.session.history);
         if startup {
-            history.clear_background_tasks();
+            history.reconnect();
         }
         for event in history.drain_late(&mut connection.late) {
             turn.emit(event);
@@ -275,20 +352,17 @@ impl ClaudeSession {
                 .as_ref()
                 .map(|(registration, _)| registration.name.as_str()),
         );
-        let (result, keep) = tokio::select! {
-            biased;
-            () = turn.cancelled() => {
-                let confirmed = exchange.interrupt(&protocol::interrupt_id(&id), self.interrupt_grace).await;
-                (Ok(StopReason::Cancelled), confirmed)
-            }
-            result = exchange.run(protocol::prompt(prompt, &id), startup) => {
-                let kept = exchange.close_questions().await.is_ok();
-                let keep = kept && matches!(result, Ok(_) | Err(Error::TurnFailed(_) | Error::PromptNotStarted));
-                (result, keep)
-            }
-        };
+        let (result, keep) = exchange
+            .run_until_stop(
+                protocol::prompt(prompt, &id),
+                startup,
+                &id,
+                self.interrupt_grace,
+            )
+            .await;
         let started = exchange.started();
-        self.session.history = exchange.finish();
+        self.session.history =
+            exchange.finish(result.as_ref().copied().unwrap_or(StopReason::Failed));
         if keep {
             self.connection = Some(connection);
         } else {
@@ -305,12 +379,57 @@ impl ClaudeSession {
     }
 }
 
+/// Passes the turn's model choice before the prompt. A process that cannot
+/// take the request is stopped; one that refuses a value keeps running.
+async fn apply_choice(
+    connection: &mut Connection,
+    turn: &Turn,
+    startup: bool,
+    reasoning_reported: &mut bool,
+) -> Result<(), Error> {
+    if startup && std::mem::take(reasoning_reported) {
+        turn.emit(ThreadEvent::ReasoningLevelCleared);
+    }
+    match connection.apply_choice(turn.model_choice(), turn).await {
+        Ok(events) => {
+            for event in events {
+                match &event {
+                    ThreadEvent::ReasoningLevelReported { .. } => *reasoning_reported = true,
+                    ThreadEvent::ReasoningLevelCleared => *reasoning_reported = false,
+                    _ => {}
+                }
+                turn.emit(event);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            connection.stop().await;
+            Err(if startup {
+                error.classify_startup()
+            } else {
+                Error::PromptNotSent(Box::new(error))
+            })
+        }
+    }
+}
+
+async fn prepare_prompt(
+    connection: &mut Connection,
+    turn: &Turn,
+    id: &str,
+    startup: bool,
+    reasoning_reported: &mut bool,
+) -> Result<Option<RoutedPrompt>, Error> {
+    apply_choice(connection, turn, startup, reasoning_reported).await?;
+    route_prompt(connection, turn, id, startup).await
+}
+
 async fn route_prompt(
     connection: &Connection,
     turn: &Turn,
     id: &str,
     startup: bool,
-) -> Result<Option<tokio::sync::mpsc::Receiver<Frame>>, Error> {
+) -> Result<Option<RoutedPrompt>, Error> {
     tokio::select! {
         biased;
         () = turn.cancelled() => Ok(None),

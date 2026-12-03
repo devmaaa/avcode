@@ -1,0 +1,4 @@
+# Claude Code prepared stream with a native subagent reusing a tool call id.
+{"type":"assistant","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_use","id":"same","name":"Bash","input":{"command":"printf old"}}]}}
+{"type":"user","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_result","tool_use_id":"same","content":"old"}]}}
+{"type":"stream_event","parent_tool_use_id":"parent","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"same","name":"Bash","input":{"command":"printf replacement"}}}}

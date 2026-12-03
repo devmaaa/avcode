@@ -22,6 +22,7 @@ pub(super) fn show(scene: &str, fixture: &mut Fixture) -> Result<()> {
         "native-nested" => events.extend(nested()),
         "native-open-settled" => events.extend(settled()),
         "native-open-interrupted" => events.push(ThreadEvent::TurnEnd {
+            failure: None,
             reason: StopReason::Interrupted,
             detail: None,
             stop_origin: None,
@@ -306,6 +307,7 @@ fn message(text: &str) -> ThreadEvent {
 
 fn done() -> ThreadEvent {
     ThreadEvent::TurnEnd {
+        failure: None,
         stop_origin: None,
         reason: StopReason::Completed,
         detail: None,

@@ -45,13 +45,16 @@ impl EngineTask {
             let script = self.config.scripts.get(script).ok_or_else(|| {
                 Rejection(RejectionKind::Other, format!("no script named {script:?}"))
             })?;
-            return Ok(Box::new(ScriptedSession::new(
-                script.clone(),
-                self.config.script_delay_factor,
-            )));
+            return Ok(Box::new(
+                ScriptedSession::new(script.clone(), self.config.script_delay_factor)
+                    .with_catalogue(self.scripted_catalogue(record), self.reporter(record, None)),
+            ));
         }
         if *driver == DriverSpec::Unknown {
-            return Err(Rejection(RejectionKind::Other, "unknown driver".into()));
+            return Err(Rejection(
+                RejectionKind::Other,
+                "this thread's saved driver metadata is invalid or unsupported".into(),
+            ));
         }
         let directory = record.working_directory.as_deref().ok_or_else(|| {
             Rejection(
@@ -59,7 +62,7 @@ impl EngineTask {
                 "a harness requires a working folder".into(),
             )
         })?;
-        let groups = self.config.groups.clone();
+        let groups = self.config.groups.with_thread(record.info.id.clone());
         let grace = self.config.cancel_grace;
         let saved = record.harness_session_id.clone();
         let tools = self.register_tool_server(record);
@@ -72,10 +75,13 @@ impl EngineTask {
                         .claude_config()
                         .map_err(|error| Rejection(error.kind(), error.to_string()))?,
                 };
+                let reporter = self.reporter(record, config.declared_version());
                 Box::new(
                     ClaudeSession::new(config, directory.into(), groups, grace, saved)
                         .map_err(not_ready)?
-                        .with_tool_server(tools),
+                        .with_saved_log(self.store.clone(), record.info.id.clone())
+                        .with_tool_server(tools)
+                        .with_catalogue(reporter),
                 )
             }
             DriverSpec::Codex => {
@@ -86,10 +92,12 @@ impl EngineTask {
                         .codex_config()
                         .map_err(|error| Rejection(error.kind(), error.to_string()))?,
                 };
+                let reporter = self.reporter(record, config.declared_version());
                 Box::new(
                     CodexSession::new(config, directory, groups, grace, saved)
                         .map_err(not_ready)?
-                        .with_tool_server(tools),
+                        .with_tool_server(tools)
+                        .with_catalogue(reporter),
                 )
             }
             DriverSpec::Antigravity => {
@@ -97,10 +105,12 @@ impl EngineTask {
                     Some(config) => config.clone(),
                     None => self.discovery.antigravity_config().map_err(not_ready)?,
                 };
+                let reporter = self.reporter(record, config.declared_version());
                 Box::new(
                     AcpSession::new(config, directory.into(), groups, grace, saved)
                         .map_err(not_ready)?
-                        .with_tool_server(tools),
+                        .with_tool_server(tools)
+                        .with_catalogue(reporter),
                 )
             }
             DriverSpec::Scripted { .. } | DriverSpec::Unknown => {

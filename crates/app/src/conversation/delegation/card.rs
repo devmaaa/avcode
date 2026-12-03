@@ -1,99 +1,134 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use avcode_events::{DelegationId, DelegationResult, DelegationState, ThreadSummary, TurnId};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use avcode_events::{DelegationId, DelegationState, Harness, ThreadSummary};
 use gpui_kit::*;
 
 use super::command::DelegationCommand;
-use crate::conversation::child_card::{self, Child};
+use super::well::{Cancel, Controls, File, Open, Title, WellRow};
+use crate::conversation::child_card;
 use crate::conversation::row::Row;
 use crate::conversation::turn::elapsed_label;
-use crate::theme::scale::{column, space};
-use crate::theme::tokens::{Palette, StateKind};
+use crate::surface::TextureCard;
+use crate::theme::tokens::StateKind;
 use crate::thread::questions::DecisionId;
 use crate::thread::{
     Item,
     delegation::{CardState, Delegation, refusal},
 };
+use crate::thread_index::agent::{self, Span};
+use crate::view::WorkspaceView;
 
-use super::{folded_text, harness_label};
-
-struct Card<'a> {
+pub(super) struct Card<'a> {
     item: usize,
     id: &'a DelegationId,
     record: &'a Delegation,
-    child: Option<ThreadSummary>,
     state: CardState,
+    /// Whether the delegation can still be cancelled
+    /// ([`Delegation::cancellable`]).
+    cancellable: bool,
+    /// The delegated thread's working span, once the app has its summary:
+    /// the well's time comes from it, as the sidebar's and the shelf's do.
+    child: Option<Span>,
 }
 
+/// The delegation record an item shows.
+fn record_at<'a>(row: &'a Row<'_>, item: usize) -> Option<(&'a DelegationId, &'a Delegation)> {
+    let Item::Delegation(id) = row.thread.items().get(item)? else {
+        return None;
+    };
+    Some((id, row.thread.delegations.get(id)?))
+}
+
+/// A delegation of a cohort stays in its well, finished or not; a refused
+/// one without a request shows while its state says so.
 pub(in crate::conversation) fn visible(row: &Row<'_>, item: usize, cx: &App) -> bool {
-    card(row, item, cx).is_some_and(|card| card.state.stays_visible())
+    record_at(row, item).is_some_and(|(_, record)| {
+        record.request.is_some()
+            || card(row, item, cx).is_some_and(|card| card.state.stays_visible())
+    })
 }
 
-pub(in crate::conversation) fn group_label(
-    row: &Row<'_>,
-    items: &[usize],
-    cx: &App,
-) -> Option<String> {
-    let states: Vec<_> = items
-        .iter()
-        .filter_map(|&item| card(row, item, cx).map(|card| card.state))
-        .collect();
-    (!states.is_empty()).then(|| cohort_label(&states))
-}
-
+/// One element per drawn delegation: a well under the first member of each
+/// cohort's turn (the other members leave their place empty), and the
+/// quiet note of a refusal that had no request.
 pub(in crate::conversation) fn cards(
     row: &Row<'_>,
     visible: &[usize],
     expanded: &HashSet<usize>,
-    window: &Window,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> HashMap<usize, AnyElement> {
-    cohorts(visible.iter().filter_map(|&item| card(row, item, cx)))
-        .into_iter()
-        .filter_map(|group| {
-            let first = group.first()?.item;
-            let edge = group
-                .iter()
-                .map(|card| tone(card.state))
-                .find(|tone| *tone == StateKind::Attention)
-                .or_else(|| {
-                    (group.len() == 1 && tone(group[0].state) == StateKind::Failure)
-                        .then_some(StateKind::Failure)
-                });
-            let rows = group
-                .into_iter()
-                .map(|card| {
-                    card.body(row, expanded.contains(&card.item), cx)
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
-            Some((
-                first,
-                child_card::group(rows, edge, window, cx).into_any_element(),
-            ))
-        })
-        .collect()
-}
-
-fn cohorts<'a>(cards: impl Iterator<Item = Card<'a>>) -> Vec<Vec<Card<'a>>> {
-    let mut groups = Vec::<Vec<_>>::new();
-    let mut by_turn = HashMap::<TurnId, usize>::new();
-    for card in cards {
-        if let Some(request) = &card.record.request {
-            let group = by_turn.entry(request.cohort).or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-            groups[*group].push(card);
-        } else {
-            groups.push(vec![card]);
+    let mut drawn = HashMap::new();
+    for &item in visible {
+        let Some((_, record)) = record_at(row, item) else {
+            continue;
+        };
+        let Some(request) = &record.request else {
+            if let Some(card) = card(row, item, cx) {
+                drawn.insert(item, refused(&card, window, cx).into_any_element());
+            }
+            continue;
+        };
+        let delegations = &row.thread.delegations;
+        let Some(members) = delegations.well((request.cohort, request.turn)) else {
+            continue;
+        };
+        let first = members
+            .members
+            .first()
+            .and_then(|id| delegations.get(id))
+            .and_then(|first| first.item);
+        if first == Some(item) {
+            let folded = expanded.contains(&item);
+            drawn.insert(
+                item,
+                super::cohort::well(row, item, members, folded, window, cx),
+            );
         }
     }
-    groups
+    drawn
+}
+
+/// A delegation the harness asked for and avcode refused before it had a
+/// request of its own: the quiet refusal note, as before the well.
+fn refused(card: &Card<'_>, window: &mut Window, cx: &mut App) -> TextureCard {
+    let note = child_card::row_frame().child(crate::conversation::note::titled(
+        // One tone for the mark, the word and the card's edge.
+        crate::conversation::note::Kind::new("icons/circle-x.svg", StateKind::Failure),
+        "Delegation refused",
+        match &card.record.state {
+            Some(DelegationState::Rejected { error }) => {
+                Some(refusal(error, card.record.parent_mode).to_owned().into())
+            }
+            _ => None,
+        },
+        cx,
+    ));
+    child_card::group(
+        [note.into_any_element()],
+        Some(StateKind::Failure),
+        window,
+        cx,
+    )
+}
+
+impl<'a> Card<'a> {
+    /// The row of `record`, whose delegated thread is `child` when known.
+    pub(super) fn of(
+        id: &'a DelegationId,
+        record: &'a Delegation,
+        child: Option<&ThreadSummary>,
+    ) -> Option<Self> {
+        Some(Self {
+            item: record.item?,
+            id,
+            record,
+            state: record.card_state(child),
+            cancellable: record.cancellable(child),
+            child: child.map(agent::span),
+        })
+    }
 }
 
 fn card<'a>(row: &'a Row<'_>, item: usize, cx: &App) -> Option<Card<'a>> {
@@ -101,334 +136,159 @@ fn card<'a>(row: &'a Row<'_>, item: usize, cx: &App) -> Option<Card<'a>> {
         return None;
     };
     let record = row.thread.delegations.get(id)?;
-    let child = record.link.as_ref().and_then(|link| {
-        row.view
-            .upgrade()?
-            .read(cx)
-            .delegation_summary(&link.child)
-            .cloned()
-    });
-    let state = record.card_state(child.as_ref());
+    let view = row.view.upgrade();
+    let child = record
+        .link
+        .as_ref()
+        .zip(view.as_ref())
+        .and_then(|(link, view)| view.read(cx).delegation_summary(&link.child));
+    let state = record.card_state(child);
+    let cancellable = record.cancellable(child);
     Some(Card {
         item,
         id,
         record,
-        child,
         state,
+        cancellable,
+        child: child.map(agent::span),
     })
 }
 
-fn cohort_label(states: &[CardState]) -> String {
-    let count = states.len();
-    let noun = if count == 1 { "thread" } else { "threads" };
-    let mut counts = Vec::new();
-    for &state in states {
-        if let Some((_, count)) = counts.iter_mut().find(|(kind, _)| *kind == state) {
-            *count += 1;
-        } else {
-            counts.push((state, 1));
-        }
-    }
-    let counts = counts
-        .into_iter()
-        .map(|(state, count)| format!("{count} {}", state.label().to_lowercase()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{count} delegated {noun}: {counts}")
-}
-
 impl Card<'_> {
-    fn body(&self, row: &Row<'_>, expanded: bool, cx: &App) -> Div {
-        let Some(request) = &self.record.request else {
-            return child_card::row_frame().child(crate::conversation::note::titled(
-                // One tone for the mark, the word and the card's edge.
-                crate::conversation::note::Kind::new("icons/circle-x.svg", StateKind::Failure),
-                "Delegation refused",
-                match &self.record.state {
-                    Some(DelegationState::Rejected { error }) => {
-                        Some(refusal(error, self.record.parent_mode).to_owned().into())
-                    }
-                    _ => None,
-                },
-                cx,
-            ));
-        };
-        let elapsed = elapsed_label(self.record.elapsed(now_ms()));
-        let metadata = format!(
-            "{} · {} · {elapsed}",
-            harness_label(request.selection.harness),
-            request.selection.model
-        );
-        let group = SharedString::from(format!("delegation-card-{}", self.item));
-        let needs_person = matches!(self.state, CardState::Asked | CardState::Waiting);
-        let actions = self.actions(row, cx).map(|actions| {
-            actions
-                .when(!needs_person, |actions| {
-                    actions
-                        .opacity(0.)
-                        .group_hover(group.clone(), |style| style.opacity(1.))
-                })
-                .into_any_element()
-        });
-        child_card::row_frame()
-            .group(group)
-            .child(child_card::content(
-                Child {
-                    mark: child_card::DELEGATED_MARK,
-                    title: crate::permission::visible_controls(&request.title)
-                        .into_owned()
-                        .into(),
-                    state: tone(self.state),
-                    state_label: self.state.label().into(),
-                    detail: Some(metadata.into()),
-                    actions,
-                },
-                cx,
-            ))
-            .children(
-                self.detail(row, expanded, cx)
-                    .map(|detail| detail.pl(column::NOTE_INDENT)),
-            )
-    }
-
-    fn detail(&self, row: &Row<'_>, expanded: bool, cx: &App) -> Option<Div> {
-        let colors = Palette::of(cx);
-        match self.record.state.as_ref() {
-            Some(DelegationState::Rejected { error }) => Some(
-                child_card::detail_line(refusal(error, self.record.parent_mode).to_owned(), cx)
-                    .whitespace_normal(),
-            ),
-            Some(DelegationState::Settled { result }) => {
-                Some(result_excerpt(row, self.item, result, expanded, cx))
-            }
-            _ => self
-                .live_step(row, cx)
-                .map(|title| child_card::detail_line(title, cx).text_color(colors.text.secondary)),
+    pub(super) fn well_row(&self, now: u64) -> WellRow {
+        let request = self.record.request.as_ref();
+        WellRow {
+            item: self.item,
+            title: Title::of(request.map_or("", |request| request.title.as_str())),
+            harness: request.map_or(Harness::Unknown, |request| request.selection.harness),
+            state: self.state,
+            elapsed: elapsed_label(self.elapsed(now)),
+            file: self.file(),
         }
     }
 
-    fn live_step(&self, row: &Row<'_>, cx: &App) -> Option<String> {
-        let child = self.child.as_ref()?;
-        if let Some(question) = child.pending_questions.first() {
-            return Some(crate::permission::visible_controls(&question.title).into_owned());
-        }
-        if let Some(permission) = child.pending_permissions.first() {
-            return Some(crate::permission::visible_controls(&permission.title).into_owned());
-        }
-        if self.state == CardState::Working {
-            return row
-                .view
-                .upgrade()?
-                .read(cx)
-                .delegated_active_step(&child.info.id);
-        }
+    /// The delegated thread's time as the sidebar shows it, or the
+    /// request's own until the app knows the thread.
+    fn elapsed(&self, now: u64) -> u64 {
+        self.child
+            .map_or_else(|| self.record.elapsed(now), |span| span.elapsed(now))
+    }
+
+    /// Whether the row offers Cancel: the parent's record still allows it,
+    /// and the row does not show a thread whose turn is over.
+    fn cancellable(&self) -> bool {
+        self.cancellable
+    }
+
+    /// Whether the row's time moves while it is shown.
+    pub(super) fn ticking(&self) -> bool {
+        self.child
+            .map_or(!self.record.settled(), |span| span.end.is_none())
+    }
+
+    /// The engine does not report which files a delegated thread works
+    /// on, so no row names one yet.
+    fn file(&self) -> Option<File> {
         None
     }
 
-    fn actions(&self, row: &Row<'_>, cx: &App) -> Option<Div> {
-        let operation = DelegationCommand::Cancel(self.id.clone());
-        let view = row.view.upgrade()?;
-        let state = view.read(cx).delegation_control(row.tab, &operation);
-        let open = self.record.link.as_ref().and_then(|link| {
-            let summary = self.child.as_ref()?;
-            let child = link.child.clone();
-            let permission = summary
-                .pending_permissions
-                .first()
-                .map(|request| request.id.clone());
-            let question = summary
-                .pending_questions
-                .first()
-                .map(|request| request.id.clone());
-            let (label, decision) = if let Some(question) = question {
-                ("Open question", Some(DecisionId::Question(question)))
-            } else if let Some(permission) = permission {
-                (
-                    "Review permission",
-                    Some(DecisionId::Permission(permission)),
-                )
-            } else {
-                ("Open thread", None)
+    pub(super) fn controls(&self, row: &Row<'_>, cx: &App) -> Controls {
+        let Some(view) = row.view.upgrade() else {
+            return Controls {
+                open: None,
+                cancel: None,
+                detail: None,
             };
-            let view = row.view.clone();
-            Some(
-                Button::new(("open-delegation", self.item))
-                    .outline()
-                    .small()
-                    .label(label)
-                    .accessibility_label(format!("{label} for {}", summary.title))
-                    .on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.open_delegated_thread(&child, decision.clone(), window, cx);
-                        });
-                    }),
-            )
+        };
+        let view = view.read(cx);
+        let child = self
+            .record
+            .link
+            .as_ref()
+            .and_then(|link| view.delegation_summary(&link.child));
+        let (waiting, step) = child.map_or((None, None), |child| waiting(child, self.state, view));
+        let open = self.record.link.as_ref().map(|link| Open {
+            child: link.child.clone(),
+            label: match waiting {
+                Some(DecisionId::Question(_)) => "Open question",
+                Some(DecisionId::Permission(_)) => "Review permission",
+                None => "Open thread",
+            },
+            decision: waiting.clone(),
         });
-        let actions = h_flex()
-            .flex_none()
-            .flex_wrap()
-            .gap(space::XS)
-            .children(open);
-        if self.state.can_cancel()
-            && let Some((keep, confirm)) = view
-                .read(cx)
-                .cancel_delegation_confirmation(row.tab, self.id)
-        {
-            return Some(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap(space::XS)
-                    .child(actions)
-                    .child(cancel_confirmation(
-                        row,
-                        self.id,
-                        keep,
-                        confirm,
-                        state.unavailable,
-                        cx,
-                    )),
-            );
+        let detail = match &self.record.state {
+            Some(DelegationState::Rejected { error }) => {
+                Some(refusal(error, self.record.parent_mode).to_owned())
+            }
+            // Who stopped it: what the well can say beyond "Cancelled".
+            _ if self.state == CardState::Cancelled => child
+                .and_then(|child| child.last_turn_end?.origin)
+                .and_then(stopped_by)
+                .map(str::to_owned)
+                .or(step),
+            _ => step,
+        };
+        let control = view.delegation_control(row.tab, &DelegationCommand::Cancel(self.id.clone()));
+        let confirm = self
+            .cancellable()
+            .then(|| view.cancel_delegation_confirmation(row.tab, self.id))
+            .flatten()
+            .map(|(keep, confirm)| (keep.clone(), confirm.clone()));
+        let cancel = (self.cancellable() || control.pending).then(|| Cancel {
+            id: self.id.clone(),
+            pending: control.pending,
+            unavailable: control.unavailable,
+            confirm,
+        });
+        Controls {
+            open,
+            cancel,
+            detail,
         }
-        let cancel = (self.state.can_cancel() || state.pending).then(|| {
-            let view = row.view.clone();
-            let parent = row.tab.clone();
-            let item = self.item;
-            let id = self.id.clone();
-            Button::new(("cancel-delegation", self.item))
-                .ghost()
-                .small()
-                .label(if state.pending {
-                    "Cancelling…"
-                } else {
-                    "Cancel delegation"
-                })
-                .disabled(state.pending || state.unavailable)
-                .accessibility_label(self.record.request.as_ref().map_or_else(
-                    || "Cancel delegation".to_owned(),
-                    |request| {
-                        format!(
-                            "Cancel delegation for {}",
-                            crate::permission::visible_controls(&request.title)
-                        )
-                    },
-                ))
-                .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        this.ask_cancel_delegation(&parent, &id, item, window, cx);
-                    });
-                })
-        });
-        Some(actions.children(cancel))
     }
 }
 
-fn cancel_confirmation(
-    row: &Row<'_>,
-    id: &DelegationId,
-    keep: &FocusHandle,
-    confirm: &FocusHandle,
-    unavailable: bool,
-    cx: &App,
-) -> Div {
-    let parent = row.tab.clone();
-    let id = id.clone();
-    let view = row.view.clone();
-    let keep_view = view.clone();
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .flex_wrap()
-        .gap(space::XS)
-        .child(
-            div()
-                .text_color(Palette::of(cx).text.secondary)
-                .child("Cancel this delegation?"),
-        )
-        .child(
-            Button::new("keep-delegation")
-                .ghost()
-                .small()
-                .label("Keep")
-                .track_focus(keep)
-                .on_click(move |_, window, cx| {
-                    let _ = keep_view.update(cx, |view, cx| view.keep_delegation(window, cx));
-                }),
-        )
-        .child(
-            Button::new("confirm-cancel-delegation")
-                .outline()
-                .small()
-                .label("Confirm")
-                .track_focus(confirm)
-                .accessibility_label("Confirm cancellation of this delegation")
-                .disabled(unavailable)
-                .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        view.confirm_cancel_delegation(&parent, &id, window, cx);
-                    });
-                }),
-        )
-}
-
-fn result_excerpt(
-    row: &Row<'_>,
-    item: usize,
-    result: &DelegationResult,
-    expanded: bool,
-    cx: &App,
-) -> Div {
-    let tab = row.tab.clone();
-    let view = row.view.clone();
-    let disclosure = Button::new(("delegation-result", item)).on_click(move |_, _, cx| {
-        let _ = view.update(cx, |this, cx| this.toggle_item(&tab, item, cx));
-    });
-    v_flex()
-        .w_full()
-        .gap(space::XS)
-        .when(!result.excerpt.is_empty(), |area| {
-            area.child(folded_text(
-                &result.excerpt,
-                "result",
-                expanded,
-                disclosure,
-                cx,
-            ))
-        })
-        .when(result.truncated, |area| {
-            area.child(child_card::detail_line(
-                "avcode recorded a shortened result.",
-                cx,
-            ))
-        })
-}
-
-fn tone(state: CardState) -> StateKind {
-    match state {
-        CardState::Asked | CardState::Waiting => StateKind::Attention,
-        CardState::Working | CardState::Starting | CardState::Stopping => StateKind::Working,
-        CardState::Done => StateKind::Success,
-        CardState::Failed | CardState::Refused => StateKind::Failure,
-        CardState::Stopped | CardState::Cancelled => StateKind::Neutral,
+/// Who stopped a cancelled delegated thread.
+fn stopped_by(origin: avcode_events::StopOrigin) -> Option<&'static str> {
+    use avcode_events::StopOrigin::*;
+    match origin {
+        Person => Some("Cancelled in its own thread."),
+        SubtreeStop => Some("Stopped with its parent's work."),
+        CancelledDelegation => Some("Cancelled from its parent thread."),
+        Unknown => None,
     }
 }
 
-fn now_ms() -> u64 {
+/// The child's first waiting request (a question before a permission),
+/// which opening it shows, and what it is doing for the row's tooltip: that
+/// request's title, or its running tool's.
+fn waiting(
+    child: &ThreadSummary,
+    state: CardState,
+    view: &WorkspaceView,
+) -> (Option<DecisionId>, Option<String>) {
+    let visible = |title: &str| crate::permission::visible_controls(title).into_owned();
+    if let Some(question) = child.pending_questions.first() {
+        return (
+            Some(DecisionId::Question(question.id.clone())),
+            Some(visible(&question.title)),
+        );
+    }
+    if let Some(permission) = child.pending_permissions.first() {
+        return (
+            Some(DecisionId::Permission(permission.id.clone())),
+            Some(visible(&permission.title)),
+        );
+    }
+    let step = (state == CardState::Working)
+        .then(|| view.delegated_active_step(&child.info.id))
+        .flatten();
+    (None, step)
+}
+
+pub(super) fn now_ms() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     u64::try_from(now.as_millis()).unwrap_or(u64::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CardState, cohort_label};
-
-    #[test]
-    fn cohort_label_counts_each_status_in_request_order() {
-        assert_eq!(
-            cohort_label(&[CardState::Working, CardState::Done, CardState::Working]),
-            "3 delegated threads: 2 working, 1 done"
-        );
-    }
 }

@@ -10,8 +10,10 @@ use crate::theme::scale::{icon, radius};
 use crate::theme::tokens::{Palette, StateKind};
 
 /// The fixed square at the start of a row. Idle leaves it empty so titles
-/// stay aligned; Unread draws an accent dot; the other states draw their
-/// Lucide icon in the state's mark colour.
+/// stay aligned; a waiting request is the attention dot with its halo,
+/// working is an ink ring, unread an ink dot, and the rarer states draw
+/// their Lucide icon in the state's mark colour. Each mark has its word in a
+/// tooltip, and each state its own shape.
 pub(in crate::view) fn status_mark(status: Status, id: SharedString, cx: &App) -> AnyElement {
     let palette = Palette::of(cx);
     let slot = div()
@@ -19,24 +21,44 @@ pub(in crate::view) fn status_mark(status: Status, id: SharedString, cx: &App) -
         .flex_none()
         .items_center()
         .justify_center()
-        .size(icon::XS);
-    let mark = match status.icon() {
-        Some(path) => svg()
-            .path(path)
-            .size(icon::XS)
-            .flex_none()
-            .text_color(palette.state.tone(status.state()).mark)
-            .into_any_element(),
-        None if status == Status::Unread => div()
-            .size(icon::DOT)
+        .size(icon::SM);
+    let mark = match status {
+        Status::Idle => return slot.into_any_element(),
+        Status::Waiting => crate::surface::attention_dot(cx).into_any_element(),
+        Status::Unread => div()
+            .size(UNREAD)
             .rounded(radius::PILL)
-            .bg(palette.accent.fill)
+            .bg(palette.text.primary)
             .into_any_element(),
-        None => return slot.into_any_element(),
+        Status::Working | Status::Stopping => {
+            crate::conversation::delegation::mark::ring(palette).into_any_element()
+        }
+        _ => match status.icon() {
+            Some(path) => svg()
+                .path(path)
+                .size(icon::XS)
+                .flex_none()
+                .text_color(palette.state.tone(status.state()).mark)
+                .into_any_element(),
+            None => return slot.into_any_element(),
+        },
     };
     with_tooltip(slot.id(id), status.label().into())
         .child(mark)
         .into_any_element()
+}
+
+const UNREAD: Pixels = px(5.5);
+
+/// The unread dot, after a delegated thread's title (its slot shows its
+/// state).
+pub(in crate::view) fn unread(cx: &App) -> impl IntoElement {
+    with_tooltip(div().id("unread").flex_none(), "Unread".into()).child(
+        div()
+            .size(UNREAD)
+            .rounded(radius::PILL)
+            .bg(Palette::of(cx).text.primary),
+    )
 }
 
 /// A pin before the time of a pinned thread.

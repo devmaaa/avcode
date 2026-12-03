@@ -4,7 +4,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{ListOffset, Pixels, Size, px};
 
 use super::{
-    Fixture, Result, charts, conversation_controls, diffs, shell, storage, syntax, thread_setup,
+    Fixture, Result, charts, conversation_controls, diffs, prototype, shell, storage, syntax,
+    thread_setup,
 };
 use crate::thread::Item;
 use crate::view::WorkspaceView;
@@ -44,6 +45,8 @@ enum Stage {
     Interrupted,
     ThreadSetup(thread_setup::Scene),
     Shell(shell::Scene),
+    Dock(super::dock::Scene),
+    Prototype(prototype::Scene),
     Chart(charts::Stage),
 }
 
@@ -74,6 +77,31 @@ const SCENES: &[Scene] = &[
         Stage::AllowThread,
     ),
     Scene::new("permission-rejected", "permission", Stage::Reject),
+    Scene::new(
+        "permission-deck",
+        "permission",
+        Stage::Dock(super::dock::Scene::Deck),
+    ),
+    Scene::new(
+        "permission-deck-tucked",
+        "permission",
+        Stage::Dock(super::dock::Scene::DeckTucked),
+    ),
+    Scene::new(
+        "permission-deck-shelf",
+        "permission",
+        Stage::Dock(super::dock::Scene::DeckShelf),
+    ),
+    Scene::new(
+        "harness-shelf",
+        "markdown-tour",
+        Stage::Dock(super::dock::Scene::HarnessShelf),
+    ),
+    Scene::new(
+        "harness-shelf-demos",
+        "markdown-tour",
+        Stage::Dock(super::dock::Scene::NewThreadDemos),
+    ),
     Scene::new("failed-turn", "failed-turn", Stage::Done),
     Scene::new("cancelled-turn", "cancelled-turn", Stage::Stop),
     Scene::new("burst", "burst", Stage::Done),
@@ -126,11 +154,23 @@ pub(super) fn named(name: &str) -> Result<Vec<Scene>> {
             .chain(syntax)
             .collect());
     }
-    let scenes = SCENES.iter().copied().chain(setup).chain(shell).chain(
-        syntax::SCENES
-            .iter()
-            .map(|&(scene, _)| Scene::new(scene, scene, Stage::Syntax)),
-    );
+    let prototype = prototype::SCENES
+        .iter()
+        .map(|&(name, stage)| Scene::new(name, "", Stage::Prototype(stage)));
+    if name == "prototype" {
+        return Ok(prototype.collect());
+    }
+    let scenes = SCENES
+        .iter()
+        .copied()
+        .chain(setup)
+        .chain(shell)
+        .chain(prototype)
+        .chain(
+            syntax::SCENES
+                .iter()
+                .map(|&(scene, _)| Scene::new(scene, scene, Stage::Syntax)),
+        );
     let diff_scenes = diffs::SCENES
         .iter()
         .map(|&scene| Scene::new(scene, scene, Stage::Diff(1)));
@@ -187,11 +227,9 @@ impl Scene {
 
     pub(super) fn fixture(self, dimensions: Size<Pixels>, mode: ThemeMode) -> Result<Fixture> {
         let config = EngineConfig::default();
-        if self.script == "diff-large" {
-            return Fixture::new("markdown-tour", 0., dimensions, mode);
-        }
         match self.stage {
             Stage::ThreadSetup(stage) => stage.fixture(dimensions, mode),
+            Stage::Prototype(stage) => stage.fixture(dimensions, mode),
             Stage::Chart(stage) => charts::fixture(self.script, stage, dimensions, mode),
             Stage::Empty | Stage::SavedTree => {
                 Fixture::with_config(storage::scripts(config), dimensions, mode)
@@ -224,6 +262,8 @@ impl Scene {
         match self.stage {
             Stage::ThreadSetup(stage) => return stage.play(fixture),
             Stage::Shell(stage) => return stage.play(fixture),
+            Stage::Prototype(stage) => return stage.play(fixture),
+            Stage::Dock(stage) => return super::dock::play(stage, fixture),
             Stage::Chart(stage) => return charts::play(self.script, stage, fixture),
             Stage::Empty => {
                 return fixture.wait("empty thread list", |view| {
@@ -251,12 +291,11 @@ impl Scene {
             return if row == 1_000 {
                 Ok(())
             } else {
-                scroll_to(fixture, row)
+                scroll_history_to(fixture, row / 2 + 1).map(|_| ())
             };
         }
         if self.script == "diff-large" {
-            diffs::apply_large(fixture)?;
-            return self.after_settled(fixture);
+            return diffs::play_large(fixture);
         }
         fixture.prompt(prompt(self.script))?;
         match self.stage {
@@ -396,19 +435,76 @@ pub(super) fn answer_len(view: &WorkspaceView) -> usize {
 }
 
 pub(super) fn history(fixture: &mut Fixture) -> Result<()> {
-    fixture.wait("history to contain 1,000 messages", |view| {
+    fixture.wait("the last of the 500 prepared turns", |view| {
         view.active_tab().is_some_and(|tab| {
             let thread = tab.copy.borrow();
-            thread.items().len() == 1_000 && !thread.turn_running()
+            !thread.turn_running()
+                && thread.timeline.prompts().last().is_some_and(|&index| {
+                    matches!(&thread.items()[index], Item::User { text }
+                        if text.contains("500"))
+                })
         })
     })
+}
+
+/// Goes to a prepared numbered turn through the same bounded page requests
+/// as the conversation. Returns the mounted item and the row test keys.
+pub(super) fn scroll_history_to(
+    fixture: &mut Fixture,
+    turn: usize,
+) -> Result<(usize, usize, usize)> {
+    for _ in 0..128 {
+        let (id, location, older) = fixture
+            .read(|view| {
+                let tab = view.active_tab()?;
+                let shown = tab.conversation_copy();
+                let thread = shown.borrow();
+                let mut prompts = thread.timeline.prompts().iter().filter_map(|&index| {
+                    let Item::User { text } = &thread.items()[index] else {
+                        return None;
+                    };
+                    Some((text.split("**").nth(1)?.parse::<usize>().ok()?, index))
+                });
+                let (first, index) = prompts.next()?;
+                let index = if first == turn {
+                    Some(index)
+                } else {
+                    prompts.find_map(|(number, item)| (number == turn).then_some(item))
+                };
+                let location = index.and_then(|index| {
+                    Some((
+                        index,
+                        thread.item_seq(index)?.0 as usize,
+                        thread.item_seq(index + 1)?.0 as usize,
+                    ))
+                });
+                Some((tab.info.id.clone(), location, first > turn))
+            })
+            .ok_or("no prepared prompts in the history window")?;
+        if let Some(location) = location {
+            scroll_to(fixture, location.0)?;
+            return Ok(location);
+        }
+        fixture.update(|view, _, cx| {
+            if older {
+                view.load_older_near_top(&id, cx);
+            } else {
+                view.load_newer_near_bottom(&id, cx);
+            }
+        })?;
+        fixture.wait("the adjacent history page", |view| {
+            view.active_tab().is_some_and(|tab| !tab.history.waiting())
+        })?;
+    }
+    Err("the prepared history turn was never mounted".into())
 }
 
 pub(super) fn scroll_to(fixture: &mut Fixture, row: usize) -> Result<()> {
     let (state, row) = fixture
         .read(|view| {
             view.active_tab().map(|tab| {
-                let thread = tab.copy.borrow();
+                let shown = tab.conversation_copy();
+                let thread = shown.borrow();
                 (
                     tab.list.clone(),
                     thread

@@ -1,3 +1,6 @@
+mod backpressure;
+mod modes;
+
 use super::*;
 use std::sync::Arc;
 
@@ -47,6 +50,7 @@ impl DriverSession for Overreaching {
     ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
         Box::pin(async move {
             turn.emit(ThreadEvent::TurnEnd {
+                failure: None,
                 stop_origin: None,
                 reason: StopReason::Completed,
                 detail: None,
@@ -107,14 +111,30 @@ async fn spawn_with_ancestors(
     ancestors: Vec<tokio::sync::watch::Receiver<PermissionMode>>,
     changed: tokio::sync::watch::Sender<()>,
 ) -> (mpsc::UnboundedSender<ThreadCommand>, crate::EngineEvents) {
+    spawn_with_store(session, ancestors, changed, Arc::new(MemoryStore)).await
+}
+
+async fn spawn_with_store(
+    session: Box<dyn DriverSession>,
+    ancestors: Vec<tokio::sync::watch::Receiver<PermissionMode>>,
+    changed: tokio::sync::watch::Sender<()>,
+    store: Arc<dyn crate::thread_log::LogStore>,
+) -> (mpsc::UnboundedSender<ThreadCommand>, crate::EngineEvents) {
+    spawn_task(session, ancestors, changed, store, false).await
+}
+
+async fn spawn_task(
+    session: Box<dyn DriverSession>,
+    ancestors: Vec<tokio::sync::watch::Receiver<PermissionMode>>,
+    changed: tokio::sync::watch::Sender<()>,
+    store: Arc<dyn crate::thread_log::LogStore>,
+    hold_permission_read: bool,
+) -> (mpsc::UnboundedSender<ThreadCommand>, crate::EngineEvents) {
     let (commands, inbox) = mpsc::unbounded_channel();
     let (events_tx, mut events) = crate::event_delivery::channel();
     let id = ThreadId::new("t");
-    let (store, _, storage) = ThreadStore::start(
-        StorageConfig::Memory(Arc::new(MemoryStore)),
-        events_tx.clone(),
-    )
-    .unwrap();
+    let (store, _, storage) =
+        ThreadStore::start(StorageConfig::Memory(store), events_tx.clone()).unwrap();
     store
         .create(
             ThreadRecord {
@@ -138,21 +158,82 @@ async fn spawn_with_ancestors(
         .await
         .unwrap();
     while events.try_recv().is_some() {}
-    let log = ThreadLogRecorder::new(id, store, None, events_tx);
+    let mut log = ThreadLogRecorder::new(id, store, None, events_tx);
+    if hold_permission_read {
+        log.hold_permission_read_for_test();
+    }
     let mode = ThreadMode::new(
         tokio::sync::watch::Sender::new(PermissionMode::Ask),
         ancestors,
         changed,
         crate::thread_folder::ThreadFolder::Scripted,
-        &[],
+        None,
         SessionModes::read(&*session),
     );
     let task = ThreadTask::new(session, inbox, log, mode, Duration::from_millis(50));
     tokio::spawn(async move {
-        task.run().await;
+        Box::pin(task.run()).await;
         drop(storage);
     });
     (commands, events)
+}
+
+#[tokio::test]
+async fn output_answers_and_stop_progress_while_a_permission_read_is_held() {
+    let (commands, mut events) = spawn_task(
+        Box::new(Stubborn),
+        Vec::new(),
+        tokio::sync::watch::Sender::new(()),
+        Arc::new(MemoryStore),
+        true,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        commands
+            .send(
+                ThreadAction::Prompt {
+                    text: "go".into(),
+                    recorded: None,
+                }
+                .into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            next_thread_event(&mut events).await,
+            ThreadEvent::UserMessage { .. }
+        ));
+        assert!(matches!(
+            next_thread_event(&mut events).await,
+            ThreadEvent::MessageChunk { .. }
+        ));
+        commands
+            .send(ThreadCommand {
+                action: ThreadAction::AnswerPermission {
+                    id: PermissionId::new("gone"),
+                    outcome: PermissionOutcome::Cancelled,
+                    reviewed_through: None,
+                    fixture_permission: false,
+                },
+                request: Some(RequestId(96)),
+                stop: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            next_non_summary(&mut events).await,
+            Some(EngineEvent::CommandRejected {
+                request: Some(RequestId(96)),
+                kind: RejectionKind::PermissionNotWaiting,
+                ..
+            })
+        ));
+        commands.send(ThreadAction::Cancel.into()).unwrap();
+        assert_eq!(
+            next_thread_event(&mut events).await,
+            ThreadEvent::TurnStopRequested
+        );
+    })
+    .await
+    .expect("the thread must progress without waiting for the held read");
 }
 
 async fn next_non_summary(events: &mut crate::EngineEvents) -> Option<EngineEvent> {
@@ -198,6 +279,10 @@ async fn a_driver_that_ignores_cancel_is_stopped_after_the_grace_period() {
     ));
 
     commands.send(ThreadAction::Cancel.into()).unwrap();
+    assert_eq!(
+        next_thread_event(&mut events).await,
+        ThreadEvent::TurnStopRequested
+    );
     let ThreadEvent::TurnEnd { reason, detail, .. } = next_thread_event(&mut events).await else {
         panic!("expected the turn to end");
     };
@@ -287,175 +372,12 @@ async fn reserved_events_from_a_driver_are_dropped_and_errors_fail_the_turn() {
     assert_eq!(
         next_thread_event(&mut events).await,
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: StopReason::Failed,
             detail: Some("harness exited".into()),
         }
     );
-}
-
-#[tokio::test]
-async fn an_unsupported_choice_clears_an_earlier_waiting_widening() {
-    let (commands, mut events) = spawn(Box::new(Stubborn)).await;
-    commands
-        .send(ThreadAction::SetPermissionMode(PermissionMode::FullAccess).into())
-        .unwrap();
-    assert_eq!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::PermissionModeWaiting {
-            requested: PermissionMode::FullAccess
-        }
-    );
-    commands
-        .send(ThreadAction::SetPermissionMode(PermissionMode::ReadOnly).into())
-        .unwrap();
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::PermissionModeChanged {
-            effective: PermissionMode::Ask,
-            ..
-        }
-    ));
-    assert!(matches!(
-        next_non_summary(&mut events).await.unwrap(),
-        EngineEvent::CommandRejected {
-            kind: RejectionKind::PermissionModeUnsupported,
-            ..
-        }
-    ));
-    commands
-        .send(
-            ThreadAction::Prompt {
-                text: "go".into(),
-                recorded: None,
-            }
-            .into(),
-        )
-        .unwrap();
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::UserMessage { .. }
-    ));
-}
-
-#[tokio::test]
-async fn an_unsupported_ancestor_limit_fails_a_running_turn() {
-    let parent = tokio::sync::watch::Sender::new(PermissionMode::FullAccess);
-    let changed = tokio::sync::watch::Sender::new(());
-    let (commands, mut events) = spawn_with_ancestors(
-        Box::new(Stubborn),
-        vec![parent.subscribe()],
-        changed.clone(),
-    )
-    .await;
-    commands
-        .send(
-            ThreadAction::Prompt {
-                text: "go".into(),
-                recorded: None,
-            }
-            .into(),
-        )
-        .unwrap();
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::UserMessage { .. }
-    ));
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::MessageChunk { .. }
-    ));
-    parent.send_replace(PermissionMode::ReadOnly);
-    changed.send_replace(());
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::PermissionModeChanged {
-            effective: PermissionMode::ReadOnly,
-            ..
-        }
-    ));
-    assert!(matches!(next_thread_event(&mut events).await,
-        ThreadEvent::TurnEnd { reason: StopReason::Failed, detail: Some(detail), .. }
-        if detail.contains("narrower permission mode")
-    ));
-    assert!(next_non_summary(&mut events).await.is_none());
-}
-
-struct ModeBlind;
-
-impl DriverSession for ModeBlind {
-    fn run_turn(&mut self, _: Prompt, _: Turn) -> BoxFuture<'_, Result<StopReason, DriverError>> {
-        Box::pin(async { Ok(StopReason::Completed) })
-    }
-}
-
-#[tokio::test]
-async fn a_driver_without_mode_support_cannot_start_a_turn() {
-    let (commands, mut events) = spawn(Box::new(ModeBlind)).await;
-    commands
-        .send(
-            ThreadAction::Prompt {
-                text: "go".into(),
-                recorded: None,
-            }
-            .into(),
-        )
-        .unwrap();
-    assert!(matches!(
-        next_non_summary(&mut events).await.unwrap(),
-        EngineEvent::CommandRejected {
-            kind: RejectionKind::PermissionModeUnsupported,
-            ..
-        }
-    ));
-}
-
-#[tokio::test]
-async fn a_driver_that_ignores_live_mode_changes_is_checked_after_the_turn() {
-    let (commands, mut events) = spawn(Box::new(EndsOnCancel)).await;
-    commands
-        .send(
-            ThreadAction::Prompt {
-                text: "go".into(),
-                recorded: None,
-            }
-            .into(),
-        )
-        .unwrap();
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::UserMessage { .. }
-    ));
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::MessageChunk { .. }
-    ));
-    commands
-        .send(ThreadAction::SetPermissionMode(PermissionMode::ReadOnly).into())
-        .unwrap();
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::PermissionModeChanged {
-            effective: PermissionMode::ReadOnly,
-            ..
-        }
-    ));
-    commands.send(ThreadAction::Cancel.into()).unwrap();
-    assert!(matches!(
-        next_thread_event(&mut events).await,
-        ThreadEvent::TurnEnd {
-            reason: StopReason::Cancelled,
-            ..
-        }
-    ));
-    assert!(matches!(
-        next_non_summary(&mut events).await.unwrap(),
-        EngineEvent::CommandRejected {
-            kind: RejectionKind::PermissionModeUnsupported,
-            ..
-        }
-    ));
-    assert!(next_non_summary(&mut events).await.is_none());
 }
 
 struct EndsOnCancel;
@@ -477,5 +399,74 @@ impl DriverSession for EndsOnCancel {
             turn.cancelled().await;
             Ok(StopReason::Cancelled)
         })
+    }
+}
+
+struct ExcessOutput {
+    by_bytes: bool,
+}
+
+impl DriverSession for ExcessOutput {
+    fn supported_permission_mode(&self, requested: PermissionMode) -> Option<PermissionMode> {
+        Some(requested)
+    }
+
+    fn run_turn(
+        &mut self,
+        _prompt: Prompt,
+        turn: Turn,
+    ) -> BoxFuture<'_, Result<StopReason, DriverError>> {
+        Box::pin(async move {
+            if self.by_bytes {
+                turn.emit(ThreadEvent::ThoughtChunk {
+                    text: "x".repeat(17 * 1024 * 1024),
+                });
+            } else {
+                for _ in 0..10_000 {
+                    turn.output_ready().await;
+                    turn.emit(ThreadEvent::ThoughtChunk { text: "x".into() });
+                }
+            }
+            let _reply =
+                turn.request_permission(avcode_events::ToolCallId::new("preserved"), vec![]);
+            Ok(StopReason::Completed)
+        })
+    }
+}
+
+#[tokio::test]
+async fn over_cap_frame_marks_output_incomplete_and_keeps_decision_requests() {
+    for by_bytes in [false, true] {
+        let (commands, mut events) = spawn(Box::new(ExcessOutput { by_bytes })).await;
+        commands
+            .send(
+                ThreadAction::Prompt {
+                    text: "go".into(),
+                    recorded: None,
+                }
+                .into(),
+            )
+            .unwrap();
+        let mut permission = None;
+        let mut incomplete = false;
+        loop {
+            match next_thread_event(&mut events).await {
+                ThreadEvent::PermissionRequest { id, .. } => permission = Some(id),
+                ThreadEvent::PermissionResolved { id, outcome, .. } => {
+                    assert_eq!(permission.as_ref(), Some(&id));
+                    assert_eq!(outcome, PermissionOutcome::Cancelled);
+                }
+                ThreadEvent::EngineNotice { text } if text.contains("output is incomplete") => {
+                    incomplete = true;
+                }
+                ThreadEvent::TurnEnd { reason, .. } => {
+                    assert_eq!(reason, StopReason::Completed, "by_bytes={by_bytes}");
+                    assert_eq!(incomplete, by_bytes);
+                    assert!(permission.is_some());
+                    break;
+                }
+                _ => {}
+            }
+        }
     }
 }

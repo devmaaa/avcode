@@ -12,20 +12,20 @@ use super::ProcessError;
 pub(super) const MAX_LINE: usize = 1024 * 1024;
 
 #[derive(Debug)]
-pub(super) struct Lines<R> {
+pub(crate) struct Lines<R> {
     reader: BufReader<R>,
     line: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> Lines<R> {
-    pub(super) fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self {
             reader: BufReader::with_capacity(8192, reader),
             line: Vec::new(),
         }
     }
 
-    pub(super) async fn next(&mut self) -> Result<Option<Vec<u8>>, ProcessError> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Vec<u8>>, ProcessError> {
         loop {
             let buffer = self.reader.fill_buf().await.map_err(ProcessError::Read)?;
             if buffer.is_empty() {
@@ -112,9 +112,22 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn stdout_budget_returns_a_typed_error_before_an_oversize_line_is_buffered() {
-        let input = vec![b'x'; MAX_LINE + 1];
-        let mut lines = Lines::new(input.as_slice());
-        assert!(matches!(lines.next().await, Err(ProcessError::LineLimit)));
+    async fn complete_lines_are_accepted_at_the_limit_and_partial_lines_are_discarded() {
+        for length in [MAX_LINE - 1, MAX_LINE, MAX_LINE + 1] {
+            for terminated in [false, true] {
+                let mut input = vec![b'x'; length];
+                if terminated {
+                    input.push(b'\n');
+                }
+                let mut lines = Lines::new(input.as_slice());
+                match (length > MAX_LINE, terminated) {
+                    (true, _) => {
+                        assert!(matches!(lines.next().await, Err(ProcessError::LineLimit)));
+                    }
+                    (false, true) => assert_eq!(lines.next().await.unwrap().unwrap().len(), length),
+                    (false, false) => assert!(lines.next().await.unwrap().is_none()),
+                }
+            }
+        }
     }
 }

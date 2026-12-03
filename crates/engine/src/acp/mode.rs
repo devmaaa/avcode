@@ -94,7 +94,7 @@ impl Names {
     pub(super) fn select(self, requested: PermissionMode, offered: &[String]) -> Option<Selection> {
         use PermissionMode as Mode;
         let mode = match requested {
-            Mode::Unknown | Mode::ReadOnly => Mode::ReadOnly,
+            Mode::Unknown | Mode::ReadOnly => return None,
             _ if requested >= Mode::AutoReview && offered.iter().any(|id| id == self.auto) => {
                 Mode::AutoReview
             }
@@ -153,8 +153,64 @@ impl Offer {
         names.select(requested, &self.available)
     }
 
-    pub(super) fn has_modes(&self) -> bool {
-        !self.available.is_empty()
+    pub(super) fn is_verified(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|value| self.available.contains(value))
+    }
+
+    pub(super) fn observe_setup(&mut self, update: &Value) -> Result<(), Error> {
+        match update["sessionUpdate"].as_str() {
+            Some("current_mode_update") if self.config.is_none() => {
+                let id = update["currentModeId"]
+                    .as_str()
+                    .filter(|id| crate::catalogue::valid_id(id))
+                    .ok_or(Error::ModeMismatch)?;
+                if self.available.is_empty() {
+                    self.available.push(id.to_owned());
+                }
+                if !self.available.iter().any(|mode| mode == id) {
+                    return Err(Error::ModeMismatch);
+                }
+                self.announce_legacy(id.to_owned());
+            }
+            Some("config_option_update") => {
+                self.apply_configuration(update)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_before_prompt(
+        &mut self,
+        names: Names,
+        held: PermissionMode,
+        update: &Value,
+    ) -> Result<(), Error> {
+        let id = if update["sessionUpdate"] == "current_mode_update" {
+            Some(
+                update["currentModeId"]
+                    .as_str()
+                    .ok_or(Error::ModeMismatch)?,
+            )
+        } else if config_option(update).is_some() {
+            self.apply_configuration(update)?;
+            if !self.is_verified() {
+                return Err(Error::ModeMismatch);
+            }
+            self.current.as_deref()
+        } else if update["configOptions"].is_array() && self.config.is_some() {
+            return Err(Error::ModeMismatch);
+        } else {
+            None
+        };
+        if let Some(id) = id
+            && names.announced(id).is_none_or(|mode| mode > held)
+        {
+            return Err(Error::ModeMismatch);
+        }
+        Ok(())
     }
 
     pub(super) fn apply_configuration(&mut self, update: &Value) -> Result<bool, Error> {
@@ -199,23 +255,28 @@ impl Offer {
                 }
             })
             .await?;
-        self.confirm(names, target, &result, &observation)
+        let confirmed = self.confirm(names, target, &result, &observation)?;
+        inbox.remember_configuration_reply(session, &result);
+        Ok(confirmed)
     }
 
-    pub(super) async fn change(
+    pub(super) fn change(
         &self,
         connection: &mut Connection,
         session: &str,
         target: Selection,
-    ) -> Result<Change, Error> {
+    ) -> (Change, Value) {
         let (method, params) = self.request(session, target);
-        let id = connection.request(method, params).await?;
-        Ok(Change {
-            id,
-            target,
-            method,
-            observation: Observation::default(),
-        })
+        let (id, message) = connection.next_request(method, params);
+        (
+            Change {
+                id,
+                target,
+                method,
+                observation: Observation::default(),
+            },
+            message,
+        )
     }
 
     fn request(&self, session: &str, target: Selection) -> (&'static str, Value) {
@@ -311,8 +372,8 @@ mod tests {
     fn each_mode_uses_the_closest_narrower_advertised_option() {
         let names = crate::acp::config::ANTIGRAVITY.modes;
         for (requested, offered, expected) in [
-            (ReadOnly, &["default"][..], Some((ReadOnly, "default"))),
-            (Unknown, &["default"], Some((ReadOnly, "default"))),
+            (ReadOnly, &["default"][..], None),
+            (Unknown, &["default"], None),
             (Ask, &["default", "auto"], Some((Ask, "default"))),
             (
                 AcceptEdits,

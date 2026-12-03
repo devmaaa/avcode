@@ -74,9 +74,12 @@ impl Fixture {
                     }
                     Message::Unregister(id) => server.unregister(id),
                     Message::Call(call) => {
-                        let _ = call.reply.send(Err(crate::delegation::policy::error(
-                            DelegationErrorCode::NoActiveTurn,
-                        )));
+                        let _ = call.reply.send(crate::tool_server::Reply {
+                            answer: Err(crate::delegation::policy::error(
+                                DelegationErrorCode::NoActiveTurn,
+                            )),
+                            delivery: None,
+                        });
                     }
                     Message::Sweep(_) => {}
                 }
@@ -238,7 +241,7 @@ async fn a_failed_accept_retries_while_a_bound_connection_still_calls_the_engine
     line.clear();
     stream.read_line(&mut line).await.unwrap();
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["structuredContent"]["code"],
+        super::payload(&serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"])["code"],
         "no_active_turn"
     );
     tokio::time::advance(std::time::Duration::from_millis(10)).await;

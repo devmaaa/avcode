@@ -27,6 +27,24 @@ impl WorkspaceView {
             self.open_switcher(window, cx);
             return true;
         }
+        if key.modifiers.platform && !key.modifiers.shift && key.key == "o" {
+            self.open_dir_picker(window, cx);
+            return true;
+        }
+        if key.modifiers.platform && !key.modifiers.shift && key.key == "," {
+            self.toggle_settings_modal(cx);
+            return true;
+        }
+        if self.shell.dir_picker.is_some() {
+            return self.dir_picker_key(key, window, cx);
+        }
+        if self.shell.settings_modal.is_some() {
+            if key.key == "escape" {
+                self.close_settings_modal(cx);
+                return true;
+            }
+            return false;
+        }
         if self.shell.switcher.is_some() {
             return self.switcher_key(key, window, cx);
         }

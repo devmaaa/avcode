@@ -32,6 +32,7 @@ pub struct AcpConfig {
     pub(super) executable: PathBuf,
     pub(super) harness: Harness,
     launch: Option<LaunchGuard>,
+    version: Option<String>,
 }
 
 impl std::fmt::Debug for AcpConfig {
@@ -49,7 +50,21 @@ impl AcpConfig {
             executable: executable.into(),
             harness: ANTIGRAVITY,
             launch: None,
+            version: None,
         }
+    }
+
+    /// Declares the release of this explicitly selected executable. The
+    /// engine then keeps the harness catalogue it reports under that release
+    /// and asks for one when it holds none. Discovery supplies the release
+    /// of a discovered executable.
+    pub fn harness_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    pub(crate) fn declared_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     pub(crate) fn discovered(mut self, launch: LaunchGuard) -> Self {
@@ -57,13 +72,32 @@ impl AcpConfig {
         self
     }
 
+    pub(super) fn update_needed(&self) -> bool {
+        use crate::harness_version::{MIN_ANTIGRAVITY_VERSION, supported};
+
+        self.launch.as_ref().is_some_and(LaunchGuard::update_needed)
+            || self
+                .version
+                .as_deref()
+                .and_then(|version| supported(version, MIN_ANTIGRAVITY_VERSION))
+                == Some(false)
+    }
+
+    pub(super) fn allows(&self, requested: avcode_events::PermissionMode) -> bool {
+        requested >= avcode_events::PermissionMode::Ask
+    }
+
     pub(super) fn launch(
         &self,
         folder: &Path,
         groups: &ProcessGroups,
     ) -> Result<connection::Connection, Error> {
-        let (process, reader) =
-            Process::launch(groups, self.launch.as_ref(), &self.executable, |plan| {
+        let (process, reader) = Process::launch(
+            groups,
+            avcode_events::Harness::Antigravity,
+            self.launch.as_ref(),
+            &self.executable,
+            |plan| {
                 let mut command =
                     Command::new(plan.map_or(&self.executable, |plan| &plan.executable));
                 if let Some(plan) = plan {
@@ -71,7 +105,8 @@ impl AcpConfig {
                 }
                 command.args(self.harness.args).current_dir(folder);
                 command
-            })?;
+            },
+        )?;
         Ok(connection::Connection::new(process, reader))
     }
 }

@@ -121,7 +121,7 @@ pub(super) fn delegated(fixture: &mut Fixture, samples: &mut Samples) -> Result<
     Ok(())
 }
 
-fn delegation(name: &str, turn: TurnId) -> [ThreadEvent; 3] {
+pub(super) fn delegation(name: &str, turn: TurnId) -> [ThreadEvent; 3] {
     let id = DelegationId(name.into());
     [
         ThreadEvent::DelegationRequested(DelegationRequest {
@@ -155,6 +155,7 @@ fn summaries(
     owner.delegations = Some(DelegationOverview {
         unfinished: remaining,
         results_waiting: 3 - remaining,
+        resend_may_repeat: false,
     });
     let name = CHILDREN[step / 20];
     let mut child = ThreadSummary::new(

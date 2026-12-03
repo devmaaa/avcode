@@ -298,7 +298,8 @@ async fn subtree_stop_fences_pending_launches_and_child_permissions() {
 async fn streaming_ten_thousand_chunks_keeps_result_and_parent_summary_updates_bounded() {
     let directory = tempfile::tempdir().unwrap();
     let chunk = "\"🙂\n";
-    let child = Script::new().stream_message(Duration::ZERO, &chunk.repeat(10_000), &[3]);
+    let message = chunk.repeat(10_000);
+    let child = Script::new().stream_message(Duration::ZERO, &message, &[3]);
     let config = EngineConfig::default()
         .database_path(directory.path().join("threads.db"))
         .script("parent", solo())
@@ -307,7 +308,12 @@ async fn streaming_ten_thousand_chunks_keeps_result_and_parent_summary_updates_b
     let root = app.root("parent", PermissionMode::FullAccess).await;
     let link = app.link(&root).await;
     let result = app.result(&root, &link).await;
-    assert!(result.truncated && result.excerpt.len() <= 2048 && result.excerpt.ends_with('…'));
+    assert_eq!(result.outcome, DelegationOutcome::Completed);
+    assert!(
+        result.truncated
+            && result.excerpt.len() <= 2048
+            && result.excerpt.contains(" bytes omitted] ")
+    );
     let wake = app.wake(&root, WakeState::Delivered).await;
     after_wake_end(&mut app, &root, &wake).await;
     let log = app.replay(&root).await;
@@ -372,4 +378,55 @@ fn send(app: &App, thread: &ThreadId, text: &str) {
         text: text.into(),
         request: None,
     });
+}
+
+#[tokio::test]
+async fn a_child_correction_before_its_first_chunk_reaches_the_parent_wake() {
+    let corrected = "Corrected child answer";
+    let child = Script::new()
+        .stream_message(Duration::ZERO, "Earlier child progress", &[3])
+        .emit(
+            Duration::ZERO,
+            ThreadEvent::ToolCall(avcode_events::ToolCall::new(
+                avcode_events::ToolCallId::new("tool"),
+                "Read file",
+                avcode_events::ToolKind::Read,
+            )),
+        )
+        .emit(
+            Duration::ZERO,
+            ThreadEvent::MessageItem { id: "first".into() },
+        )
+        .emit(
+            Duration::ZERO,
+            ThreadEvent::MessageCorrected {
+                id: "first".into(),
+                text: corrected.into(),
+                continued: false,
+            },
+        );
+    let config = EngineConfig::default()
+        .script("parent", solo())
+        .delegation_script(Harness::Antigravity, "prepared-wait", child);
+    let mut app = App::start(config);
+    let root = app.root("parent", PermissionMode::FullAccess).await;
+    let link = app.link(&root).await;
+    let result = app.result(&root, &link).await;
+    let child_log = app.replay(&link.child).await;
+    let shown = child_log.iter().find_map(|entry| match &entry.event {
+        ThreadEvent::MessageCorrected { id, text, .. } if id == "first" => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(
+        shown,
+        Some(corrected),
+        "the child log carries the corrected answer"
+    );
+    assert_eq!(
+        result.excerpt, corrected,
+        "the parent gets the corrected answer, not earlier progress"
+    );
+    let wake = app.wake(&root, WakeState::Delivered).await;
+    after_wake_end(&mut app, &root, &wake).await;
+    assert!(wake_text(&app.replay(&root).await).contains(corrected));
 }

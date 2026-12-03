@@ -31,6 +31,11 @@ async fn late_background_activity_is_saved_while_the_thread_is_idle() {
     assert!(matches!(replay.event().await,
         ThreadEvent::NativeSubagentEntry {
             id, owning_turn_start: Some(Seq(2)),
+            item: NativeSubagentItem::MessageItem { .. }
+        } if id == "agent-old"));
+    assert!(matches!(replay.event().await,
+        ThreadEvent::NativeSubagentEntry {
+            id, owning_turn_start: Some(Seq(2)),
             item: NativeSubagentItem::MessageChunk { text }
         } if id == "agent-old" && text == "Late answer."));
     assert!(matches!(replay.event().await, ThreadEvent::Subagent {
@@ -90,16 +95,26 @@ async fn native_permission_keeps_the_child_tool_and_original_control_request() {
                     .find(|option| option.kind == PermissionOptionKind::AllowOnce)
                     .unwrap()
                     .id;
-                let _ = replay.engine.send(Command::AnswerPermission {
-                    request: None,
-                    thread: replay.thread.clone(),
-                    id,
-                    outcome: PermissionOutcome::Selected { option },
-                });
+                let _ = replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        reviewed_through: None,
+                        request: None,
+                        thread: replay.thread.clone(),
+                        id,
+                        outcome: PermissionOutcome::Selected { option },
+                    });
                 break;
             }
-            ThreadEvent::TurnEnd { reason, .. } => {
-                panic!("turn ended before child permission: {reason:?}")
+            ThreadEvent::TurnEnd {
+                reason,
+                failure,
+                detail,
+                ..
+            } => {
+                panic!(
+                    "turn ended before child permission: {reason:?}, failure {failure:?}, detail {detail:?}"
+                )
             }
             _ => {}
         }

@@ -1,18 +1,23 @@
 //! Checks saved working folders off the window thread.
+//!
+//! Nothing looks at them on a timer. They are looked at when the thread
+//! list names a new folder, when the window is focused again, when a turn
+//! ends, when the person opens a thread, and on "Check again".
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use avcode_events::ThreadId;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use avcode_events::{ThreadActivity, ThreadId, ThreadSummary};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::WorkspaceView;
 mod rebind;
 use crate::surface::banner;
-use crate::theme::scale::{icon, space, typography};
+use crate::surface::texture_button::{Tone, adopt};
+use crate::theme::scale::{icon, radius, space, typography};
 use crate::theme::tokens::{Palette, StateKind};
 
 /// Answers whether a saved working folder still exists. The window asks the
@@ -23,6 +28,19 @@ type FolderProbe = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 /// The probe the app uses: an absolute path to a folder on disk.
 fn on_disk() -> FolderProbe {
     Arc::new(|path: &Path| path.is_absolute() && path.is_dir())
+}
+
+/// A turn ended between two summaries of one thread: the harness may have
+/// moved or removed its working folder, so the folders are looked at again.
+fn turn_ended(before: ThreadActivity, after: ThreadActivity) -> bool {
+    use ThreadActivity::{
+        Failed, Idle, Interrupted, Running, Stalled, WaitingForChildren, WaitingForPermission,
+        WaitingForQuestion,
+    };
+    matches!(
+        before,
+        Running | Stalled | WaitingForPermission | WaitingForQuestion | WaitingForChildren
+    ) && matches!(after, Idle | Failed | Interrupted)
 }
 
 /// The folders among `paths` that the probe does not find.
@@ -71,13 +89,22 @@ impl Folders {
         self.missing.insert(path);
     }
 
-    fn checked(&mut self, missing: HashSet<String>) {
+    /// Takes a probe's answer; whether a folder came or went.
+    fn checked(&mut self, missing: HashSet<String>) -> bool {
         self.check = None;
+        let changed = self.missing != missing;
         self.missing = missing;
+        changed
     }
 }
 
 impl WorkspaceView {
+    /// Whether `summary` ends a turn of a thread the window knows.
+    pub(in crate::view) fn ends_turn(&self, summary: &ThreadSummary) -> bool {
+        self.summary(&summary.info.id)
+            .is_some_and(|row| turn_ended(row.activity, summary.activity))
+    }
+
     pub(crate) fn check_working_folders(&mut self, force: bool, cx: &mut Context<Self>) {
         let paths: HashSet<_> = self
             .shell
@@ -90,13 +117,17 @@ impl WorkspaceView {
             return;
         }
         folders.requested.clone_from(&paths);
+        self.shell.clock.folders_looked();
+        let folders = &mut self.shell.folders;
         let probe = Arc::clone(&folders.probe);
         let check = cx.background_spawn(async move { missing_among(paths, probe.as_ref()) });
         folders.check = Some(cx.spawn(async move |this, cx| {
             let missing = check.await;
             let _ = this.update(cx, |view, cx| {
-                view.shell.folders.checked(missing);
-                cx.notify();
+                if view.shell.folders.checked(missing) {
+                    view.shell.clock.folder_redrew();
+                    cx.notify();
+                }
             });
         }));
     }
@@ -165,9 +196,15 @@ impl WorkspaceView {
             );
         let recheck = Button::new("recheck-working-folder")
             .small()
-            .secondary()
             .label("Check again")
             .on_click(cx.listener(|this, _, _, cx| this.check_working_folders(true, cx)));
+        let recheck = adopt(
+            "recheck-working-folder",
+            recheck,
+            Tone::Raised,
+            radius::SM,
+            cx,
+        );
         Some(
             v_flex()
                 .id("working-folder-missing")
@@ -202,7 +239,20 @@ impl WorkspaceView {
 mod tests {
     use std::path::Path;
 
-    use super::{Folders, HashSet, missing_among};
+    use avcode_events::ThreadActivity;
+
+    use super::{Folders, HashSet, missing_among, turn_ended};
+
+    #[test]
+    fn only_the_end_of_a_turn_looks_at_the_folders_again() {
+        use ThreadActivity::{Failed, Idle, Interrupted, Running, WaitingForPermission};
+        assert!(turn_ended(Running, Idle));
+        assert!(turn_ended(WaitingForPermission, Interrupted));
+        assert!(turn_ended(Running, Failed));
+        assert!(!turn_ended(Idle, Idle), "an idle summary again is no turn");
+        assert!(!turn_ended(Running, WaitingForPermission));
+        assert!(!turn_ended(Idle, Running));
+    }
 
     #[test]
     fn a_rejection_reports_the_affected_folder_and_recheck_can_clear_it() {

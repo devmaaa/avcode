@@ -1,6 +1,9 @@
 //! Translates one decoded message into thread events and protocol actions.
 
+mod background;
+mod compaction;
 mod diffs;
+mod hooks;
 mod native;
 mod permissions;
 mod presentation;
@@ -13,7 +16,7 @@ mod tools;
 
 use avcode_events::{
     PlanEntry, PlanEntryPriority, PlanEntryStatus, StopReason, ThreadEvent, ToolCall, ToolCallId,
-    ToolKind, Usage,
+    ToolKind, ToolStatus, Usage, UsageLimits,
 };
 use serde_json::Value;
 
@@ -29,6 +32,16 @@ pub(super) struct Translation {
     pub(super) events: Vec<ThreadEvent>,
     pub(super) action: Option<Action>,
     pub(super) notice: Option<&'static str>,
+    pub(super) tool_progress: bool,
+    pub(super) interrupted_children: Vec<String>,
+    pub(super) async_questions: Vec<super::async_questions::Update>,
+    pub(super) mcp_starts: Vec<McpStart>,
+}
+
+pub(super) struct McpStart {
+    pub(super) thread: String,
+    pub(super) turn: String,
+    pub(super) tool: ToolCallId,
 }
 
 pub(super) enum Action {
@@ -48,6 +61,7 @@ pub(super) enum Action {
 pub(super) struct Translator {
     root: Activity,
     native: Native,
+    working_folder: Option<String>,
 }
 
 struct Activity {
@@ -58,8 +72,9 @@ struct Activity {
     failure: Option<Failure>,
     retrying: Option<Failure>,
     startup_failures: u64,
-    rate_limits: Value,
-    limit_reports: u64,
+    rate_limits: Option<UsageLimits>,
+    compaction: compaction::Compaction,
+    background: background::Background,
 }
 
 impl Translator {
@@ -67,7 +82,13 @@ impl Translator {
         Self {
             root: Activity::new(thread, turn),
             native: Native::default(),
+            working_folder: None,
         }
+    }
+
+    pub(super) fn with_working_folder(mut self, folder: &str) -> Self {
+        self.working_folder = Some(folder.to_owned());
+        self
     }
 
     pub(super) fn turn_id(&self) -> &str {
@@ -82,12 +103,24 @@ impl Translator {
         }
     }
 
-    pub(super) fn closed(&mut self) -> Translation {
-        self.root.tools.finish()
+    pub(super) fn owns_thread(&self, thread: &str) -> bool {
+        self.root.thread == thread
+    }
+
+    pub(super) fn background_commands(&self) -> Vec<ToolCallId> {
+        self.root.background.ids()
+    }
+
+    pub(super) fn settle_background(&self) -> Vec<ThreadEvent> {
+        self.root.background.settle(&self.root.tools)
+    }
+
+    pub(super) fn drain_background(&mut self) -> Vec<ThreadEvent> {
+        std::mem::take(&mut self.root.background).settle(&self.root.tools)
     }
 
     pub(super) fn retire(mut self) -> Self {
-        self.root = Activity::new(self.root.thread, self.root.turn);
+        self.root = self.root.retire();
         self
     }
 }
@@ -102,8 +135,9 @@ impl Activity {
             failure: None,
             retrying: None,
             startup_failures: 0,
-            rate_limits: Value::Null,
-            limit_reports: 0,
+            rate_limits: None,
+            compaction: compaction::Compaction::default(),
+            background: background::Background::default(),
         }
     }
 
@@ -116,11 +150,16 @@ impl Activity {
             "item/agentMessage/delta" => self.text.delta(params, TextKind::Answer),
             "item/reasoning/summaryTextDelta" => self.text.delta(params, TextKind::Summary),
             "item/reasoning/textDelta" => self.text.delta(params, TextKind::Reasoning),
-            "item/commandExecution/outputDelta" => {
-                self.with_tool(params, |tools, id| tools.output(id, field(params, "delta")))
-            }
+            "item/commandExecution/outputDelta" => self.with_tool(params, |tools, id| {
+                tools.output(&id, field(params, "delta"))
+            }),
+            "item/mcpToolCall/progress" => self.with_tool(params, |tools, id| {
+                tools.mcp_progress(id, field(params, "message"))
+            }),
+            "thread/compacted" => self.compaction.marker(&self.thread, &self.turn),
+            "hook/completed" => self.hook_completed(params),
             "item/fileChange/patchUpdated" => {
-                self.with_tool(params, |tools, id| tools.patch(id, &params["changes"]))
+                self.with_tool(params, |tools, id| tools.patch(id, params))
             }
             "item/plan/delta" => self.with_tool(params, |tools, id| {
                 tools.plan(id, field(params, "delta"), false)
@@ -164,6 +203,8 @@ impl Activity {
                 "fromModel",
                 "toModel",
                 "reason",
+                "message",
+                "run",
             ],
         )
     }
@@ -189,7 +230,18 @@ impl Activity {
             return Translation::notice("ignored a thread item without an id");
         };
         let kind = field(value, "type");
-        let result = match kind {
+        if kind == "commandExecution" {
+            let id = tool_id(&self.thread, &self.turn, id);
+            if !self.background.matches_process(&id, value) {
+                return Translation::notice("ignored a completion for a different command process");
+            }
+            self.background.track(id, value, finished);
+        }
+        let mut result = match kind {
+            "contextCompaction" => {
+                self.compaction
+                    .item(tool_id(&self.thread, &self.turn, id), value, finished)
+            }
             "agentMessage" if finished => self.completed_message(id, value),
             "reasoning" if finished => self.text.final_reasoning(id, value),
             "plan" if finished => self.tools.plan(
@@ -203,6 +255,13 @@ impl Activity {
                 .tools
                 .item(tool_id(&self.thread, &self.turn, id), value, finished),
         };
+        if !finished && kind == "mcpToolCall" {
+            result.mcp_starts.push(McpStart {
+                thread: self.thread.clone(),
+                turn: self.turn.clone(),
+                tool: tool_id(&self.thread, &self.turn, id),
+            });
+        }
         result.fields(value, ITEM_FIELDS)
     }
 
@@ -219,14 +278,17 @@ impl Activity {
         else {
             return Translation::notice("ignored an incomplete Codex model reroute");
         };
-        self.notice_call(
+        let mut out = self.notice_call(
             "model-reroute",
             format!(
                 "Codex switched from {} to {} for this turn",
                 presentation::bounded(from),
                 presentation::bounded(to)
             ),
-        )
+        );
+        out.events
+            .push(ThreadEvent::TurnModelRerouted { model: to.into() });
+        out
     }
 
     fn notice_call(&self, id: &str, title: impl Into<String>) -> Translation {
@@ -235,7 +297,7 @@ impl Activity {
             title,
             ToolKind::Other,
         );
-        call.status = avcode_events::ToolStatus::Completed;
+        call.status = ToolStatus::Completed;
         Translation::with(ThreadEvent::ToolCall(call))
     }
 
@@ -249,20 +311,18 @@ impl Activity {
     }
 
     fn rate_limits(&mut self, params: &Value) -> Translation {
-        let windows = presentation::limit_windows(&params["rateLimits"]);
-        if windows.is_null() || windows == self.rate_limits {
+        let limits = &params["rateLimits"];
+        // A quota alias's display model does not establish which bucket this
+        // turn is metered against.
+        if !limits.is_object() || (!limits["limitId"].is_null() && limits["limitId"] != "codex") {
             return Translation::default();
         }
-        self.rate_limits = windows;
-        self.limit_reports += 1;
-        let mut notice = self.notice_call(
-            &format!("usage-limits-{}", self.limit_reports),
-            "Codex updated its usage limits",
-        );
-        if let Some(ThreadEvent::ToolCall(call)) = notice.events.first_mut() {
-            call.raw_output = Some(self.rate_limits.to_string());
+        let windows = presentation::limit_windows(limits);
+        if self.rate_limits.as_ref() == Some(&windows) {
+            return Translation::default();
         }
-        notice
+        self.rate_limits = Some(windows.clone());
+        Translation::with(ThreadEvent::UsageLimits(windows))
     }
 
     fn error(&mut self, params: &Value) -> Translation {
@@ -306,20 +366,38 @@ impl Activity {
         };
         let mut result = Translation::action(Action::End { reason, failure });
         for item in turn["items"].as_array().into_iter().flatten() {
-            if matches!(field(item, "type"), "agentMessage" | "reasoning" | "plan")
-                || matches!(
-                    field(item, "status"),
-                    "completed" | "declined" | "failed" | "interrupted"
-                )
-            {
+            if matches!(
+                field(item, "type"),
+                "agentMessage" | "reasoning" | "plan" | "contextCompaction"
+            ) || matches!(
+                field(item, "status"),
+                "completed" | "declined" | "failed" | "interrupted"
+            ) {
                 result.append(self.item(item, true));
+            } else if item["type"] == "commandExecution"
+                && item["status"] == "inProgress"
+                && let Some(id) = identity(item, "id")
+            {
+                let id = tool_id(&self.thread, &self.turn, id);
+                self.background.track(id.clone(), item, false);
+                result.append(self.tools.command_snapshot(id, item));
             }
         }
+        result.append(self.compaction.finish(reason));
         result.append(self.text.finish());
-        if reason != StopReason::Completed {
-            result.append(self.tools.finish());
-        }
-        if matches!(reason, StopReason::MaxTokens | StopReason::Refusal) {
+        let background = if reason == StopReason::Cancelled {
+            Vec::new()
+        } else {
+            self.background.ids()
+        };
+        result.append(
+            self.tools
+                .finish_output(crate::tool_settlement::status_on_end(reason), &background),
+        );
+        if matches!(
+            reason,
+            StopReason::ContextWindowExceeded | StopReason::Refusal
+        ) {
             result.append(self.notice_call("terminal-error", failure.message()));
         }
         result
@@ -329,6 +407,10 @@ impl Activity {
 impl Translation {
     fn append(&mut self, other: Self) {
         self.events.extend(other.events);
+        self.tool_progress |= other.tool_progress;
+        self.interrupted_children.extend(other.interrupted_children);
+        self.async_questions.extend(other.async_questions);
+        self.mcp_starts.extend(other.mcp_starts);
         self.notice = self.notice.or(other.notice);
     }
 
@@ -383,7 +465,7 @@ fn activity_turn(params: &Value) -> Option<&str> {
     identity(params, "turnId").or_else(|| identity(&params["turn"], "id"))
 }
 
-fn tool_id(thread: &str, turn: &str, item: &str) -> ToolCallId {
+pub(super) fn tool_id(thread: &str, turn: &str, item: &str) -> ToolCallId {
     // Prefix with lengths so ids remain distinct across turns and resets.
     ToolCallId::new(format!(
         "{}:{thread}{}:{turn}{item}",

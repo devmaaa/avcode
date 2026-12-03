@@ -85,6 +85,7 @@ pub(super) fn limit(fixture: &mut Fixture, scene: &str) -> Result<()> {
             ThreadEvent::DelegationRequested(request),
             refused,
             ThreadEvent::TurnEnd {
+                failure: None,
                 stop_origin: None,
                 reason: StopReason::Completed,
                 detail: None,

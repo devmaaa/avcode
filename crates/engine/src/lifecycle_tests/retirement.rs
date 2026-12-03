@@ -161,3 +161,52 @@ async fn a_prompt_while_the_driver_is_stopping_is_rejected_with_its_request_id()
         }
     ));
 }
+
+#[tokio::test]
+async fn an_idle_driver_retires_and_the_next_prompt_reopens_its_thread() {
+    let (retired, mut drops) = mpsc::unbounded_channel();
+    let mut config = make_engine_config();
+    config.drivers.idle_timeout = Duration::from_millis(80);
+    let ids = AtomicUsize::new(0);
+    config.drivers.test_driver = Some(Box::new(move || {
+        Box::new(TestDriver::new(ids.fetch_add(1, Ordering::Relaxed)).on_drop(retired.clone()))
+    }));
+    let (engine, mut events) = start(config).unwrap();
+    create(&engine, 1, Some("first"));
+    let thread = started(&mut events, 1).await;
+    let first = through_end(&mut events, &thread).await;
+    assert!(first.iter().any(|entry| matches!(&entry.event,
+        ThreadEvent::MessageChunk { text } if text == "0:first")));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), drops.recv())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    prompt(&engine, &thread, "second", 2);
+    let second = through_end(&mut events, &thread).await;
+    assert!(second.iter().any(|entry| matches!(&entry.event,
+        ThreadEvent::MessageChunk { text } if text == "1:second")));
+}
+
+#[tokio::test]
+async fn an_idle_driver_stays_open_during_known_background_work() {
+    let (retired, mut drops) = mpsc::unbounded_channel();
+    let mut config = make_engine_config();
+    config.drivers.idle_timeout = Duration::from_millis(60);
+    config.drivers.test_driver = Some(Box::new(move || {
+        Box::new(TestDriver::new(0).on_drop(retired.clone()))
+    }));
+    let (engine, mut events) = start(config).unwrap();
+    create(&engine, 1, Some("start background"));
+    let thread = started(&mut events, 1).await;
+    let _ = through_end(&mut events, &thread).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), drops.recv())
+            .await
+            .is_err()
+    );
+    prompt(&engine, &thread, "end background", 2);
+    let _ = through_end(&mut events, &thread).await;
+    assert_eq!(within(drops.recv()).await, Some(0));
+}

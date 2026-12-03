@@ -70,7 +70,7 @@ async fn a_question_survives_a_narrowing_with_many_buffered_frames() {
 
 #[tokio::test]
 async fn answers_echo_the_control_id_and_preserve_the_original_input() {
-    let input = json!({"questions":[
+    let input = json!({"metadata":{"source":"replay"},"questions":[
         {"question":"Which checks?","header":"Checks","multiSelect":true,"options":[{"label":"Tests"},{"label":"Lint"}]},
         {"question":"Which scope?","header":"Scope","multiSelect":false,"options":[{"label":"Workspace"}]}
     ]});
@@ -80,7 +80,9 @@ async fn answers_echo_the_control_id_and_preserve_the_original_input() {
     let mut replay = Replay::start(&[
         message(PROMPT),
         started("prompt"),
-        emit("question-multi.ndjson"),
+        frame(&json!({"type":"control_request","request_id":"check-choices","request":{
+            "subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"choose-checks","input":input
+        }})),
         exact(&json!({"type":"control_response","response":{
             "subtype":"success","request_id":"check-choices","response":{
                 "behavior":"allow","updatedInput":updated

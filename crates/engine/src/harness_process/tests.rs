@@ -16,6 +16,26 @@ fn shell(script: &str, groups: &ProcessGroups) -> (Process, Reader) {
 }
 
 #[tokio::test]
+async fn the_process_exit_is_observed_while_a_frame_waits_for_room() {
+    let groups = ProcessGroups::default();
+    let (process, mut reader) = shell("IFS= read -r go; printf 'last\n'; exit 9", &groups);
+    process.input.send_line(b"go".to_vec()).await.unwrap();
+    let frame = reader.receive().await.unwrap();
+    let pid = reader.group.pid();
+    reader
+        .while_routing(async {
+            leader::wait_for_exit(pid).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+        .await;
+    assert_eq!(frame, b"last");
+    assert!(matches!(reader.drain, ExitDrain::Draining));
+    assert!(
+        matches!(reader.receive().await, Err(ProcessError::Exit { status: Some(status), .. }) if status.code() == Some(9))
+    );
+}
+
+#[tokio::test]
 async fn a_buffered_reply_is_delivered_when_a_descendant_holds_stdout() {
     let groups = ProcessGroups::default();
     let (process, mut reader) = shell(
@@ -122,7 +142,7 @@ exit 7
     );
     assert_eq!(result.unwrap(), br#"{"id":2,"result":"final"}"#);
     let error = late_write.unwrap_err();
-    assert!(!error.line_sent);
+    assert!(!error.may_have_written);
     assert_eq!(error.source.kind(), io::ErrorKind::BrokenPipe);
     assert!(matches!(
         reader.receive().await,

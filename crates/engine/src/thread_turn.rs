@@ -9,27 +9,53 @@ use avcode_events::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::delegation::channel::{Journal, Notice, TurnPort, TurnStart};
+use crate::delegation::channel::{Invocation, Journal, Notice, TurnPort, TurnStart};
 use crate::delegation::policy::error;
 use crate::delegation::result::AnswerExcerpt;
+use crate::driver::output_budget::OutputBudget;
 use crate::driver::{DriverError, DriverSession, PermissionRequest, Turn, TurnOutput};
 use crate::permissions::PendingPermissions;
 use crate::questions::{NO_QUESTION, PendingQuestions};
 use crate::thread_log::LogError;
 use crate::thread_log::recording::ThreadLogRecorder;
-use crate::thread_mode::{ThreadMode, unsupported};
+use crate::thread_mode::ThreadMode;
+use crate::thread_task::background::BackgroundWork;
 use crate::thread_task::{ThreadAction, ThreadCommand, record_subtree_stop};
+use crate::tool_settlement::OpenTools;
+#[cfg(test)]
+use crate::turn_stop::RecorderBoundary;
 use crate::turn_stop::TurnStop;
 
+mod driver_events;
 mod driver_lifetime;
+mod finish;
 mod output_queue;
 
-use output_queue::{OutputQueue, is_chunk};
+use output_queue::OutputQueue;
 
 enum TurnExit {
     Returned(Result<StopReason, DriverError>),
     ForcedStop,
     UnsupportedMode,
+    StopOutputLimit,
+}
+
+enum AsyncAnswerReceipt {
+    Unconfirmed,
+    NotSent,
+    Received,
+}
+
+impl AsyncAnswerReceipt {
+    fn notice(&self) -> Option<&'static str> {
+        match self {
+            Self::Unconfirmed => {
+                Some("Codex did not confirm receipt of the saved question answer.")
+            }
+            Self::NotSent => Some("The saved question answer was not sent to Codex."),
+            Self::Received => None,
+        }
+    }
 }
 
 struct RunningTurn<'a> {
@@ -37,11 +63,16 @@ struct RunningTurn<'a> {
     mode: &'a mut ThreadMode,
     permissions: PendingPermissions,
     questions: PendingQuestions,
+    async_questions: &'a mut PendingQuestions,
+    async_answer_receipt: AsyncAnswerReceipt,
     stop: &'a TurnStop,
     cancel_grace: Duration,
     port: Option<TurnPort>,
     origin: Option<EngineMessageSource>,
     excerpt: AnswerExcerpt,
+    open_tools: OpenTools,
+    background: &'a mut BackgroundWork,
+    stop_noted: bool,
 }
 
 pub(crate) async fn run(
@@ -50,7 +81,12 @@ pub(crate) async fn run(
     log: &mut ThreadLogRecorder,
     mode: &mut ThreadMode,
     cancel_grace: Duration,
-    (start, stop): (TurnStart, &TurnStop),
+    (start, stop, async_questions, background): (
+        TurnStart,
+        &TurnStop,
+        &mut PendingQuestions,
+        &mut BackgroundWork,
+    ),
 ) -> Result<bool, LogError> {
     let (output_tx, output_rx) = mpsc::unbounded_channel();
     let mut output = OutputQueue {
@@ -59,19 +95,33 @@ pub(crate) async fn run(
     };
     let TurnStart { prompt, port } = start;
     let origin = prompt.origin.clone();
-    let driver_turn = Turn::new(output_tx, stop.driver_signal(), mode.updates()).with_wake_receipt(
-        matches!(origin, Some(EngineMessageSource::DelegationResults { .. })),
-    );
+    let output_budget = OutputBudget::default();
+    let driver_turn = Turn::new(output_tx, stop.driver_signal(), mode.updates())
+        .with_output_budget(output_budget)
+        .with_wake_receipt(matches!(
+            origin,
+            Some(EngineMessageSource::DelegationResults { .. })
+        ))
+        .with_reply_receipt(matches!(
+            origin,
+            Some(EngineMessageSource::AsyncQuestionAnswer)
+        ))
+        .with_model_choice(log.model_choice().clone());
     let mut active = RunningTurn {
         log,
         mode,
         permissions: PendingPermissions::default(),
         questions: PendingQuestions::default(),
+        async_questions,
+        async_answer_receipt: AsyncAnswerReceipt::Unconfirmed,
         stop,
         cancel_grace,
         port,
         origin,
         excerpt: AnswerExcerpt::default(),
+        open_tools: OpenTools::default(),
+        background,
+        stop_noted: false,
     };
     let exit = {
         let (ended, completion) = oneshot::channel();
@@ -87,23 +137,36 @@ pub(crate) async fn run(
     let Some(exit) = exit else {
         return Ok(false);
     };
-    stop.finish();
-    // Close first to bound the drain even if the driver spawned a reader.
-    output.inbox.close();
-    let retired = matches!(exit, TurnExit::UnsupportedMode | TurnExit::ForcedStop);
-    if retired {
-        drop(session.take());
-    }
-    if !matches!(exit, TurnExit::UnsupportedMode) {
-        while let Some(out) = output.try_recv() {
-            active.output(out, &mut output).await?;
-        }
-    }
-    active.finish(exit, retired).await?;
-    Ok(!retired)
+    active.finish_with_output(exit, session, output).await
 }
 
 impl RunningTurn<'_> {
+    async fn finish_with_output(
+        mut self,
+        exit: TurnExit,
+        session: &mut Option<Box<dyn DriverSession>>,
+        mut output: OutputQueue,
+    ) -> Result<bool, LogError> {
+        self.stop.finish();
+        // Close first to bound the drain even if the driver spawned a reader.
+        output.inbox.close();
+        self.note_stop().await?;
+        let retired = matches!(
+            exit,
+            TurnExit::UnsupportedMode | TurnExit::ForcedStop | TurnExit::StopOutputLimit
+        );
+        if retired {
+            drop(session.take());
+        }
+        if !matches!(exit, TurnExit::UnsupportedMode) {
+            while let Some(out) = output.try_recv() {
+                self.output(out, &mut output).await?;
+            }
+        }
+        self.finish(exit, retired).await?;
+        Ok(!retired)
+    }
+
     async fn drive(
         &mut self,
         inbox: &mut mpsc::UnboundedReceiver<ThreadCommand>,
@@ -114,6 +177,7 @@ impl RunningTurn<'_> {
         let mut stopping = self.stop.requests();
         let mut settled_pending = false;
         loop {
+            self.note_stop().await?;
             if let Ok(exit) = completion.try_recv() {
                 return Ok(Some(exit));
             }
@@ -134,7 +198,12 @@ impl RunningTurn<'_> {
                     None => return Ok(None),
                     Some(command) => self.command(command).await?,
                 },
-                Some(out) = output.recv() => self.output(out, output).await?,
+                () = self.log.finish_permission_read() => {},
+                Some(out) = output.recv() => {
+                    #[cfg(test)]
+                    self.stop.wait_at_selected_question(&out).await;
+                    self.output(out, output).await?;
+                },
             }
         }
     }
@@ -147,7 +216,7 @@ impl RunningTurn<'_> {
     }
 
     async fn apply_policy(&mut self) -> Result<(), LogError> {
-        if self.stop.cancelled() {
+        if self.note_stop().await? {
             return self.permissions.cancel(self.log).await;
         }
         self.permissions
@@ -155,15 +224,33 @@ impl RunningTurn<'_> {
             .await
     }
 
+    /// Writes the fact that a stop reached this turn, once, whatever asked
+    /// for it: the first time the turn sees the stop signal, and at the
+    /// latest before its end is saved. A stop that arrives after the driver
+    /// returned is refused by the signal and writes nothing.
+    async fn note_stop(&mut self) -> Result<bool, LogError> {
+        if !self.stop_noted && self.stop.cancelled() {
+            self.log.record(ThreadEvent::TurnStopRequested).await?;
+            self.stop_noted = true;
+        }
+        Ok(self.stop_noted)
+    }
+
     async fn end_pending(&mut self) -> Result<(), LogError> {
+        self.note_stop().await?;
         self.questions.end(self.log).await?;
         self.permissions.cancel(self.log).await
     }
 
     async fn command(&mut self, command: ThreadCommand) -> Result<(), LogError> {
+        #[cfg(test)]
+        self.stop.wait_at_recorder(RecorderBoundary::Command).await;
         self.log.request = command.request;
+        self.note_stop().await?;
         match command.action {
-            ThreadAction::Prompt { .. } | ThreadAction::Assignment { .. } => {
+            ThreadAction::Prompt { .. }
+            | ThreadAction::Assignment { .. }
+            | ThreadAction::StopBackground => {
                 self.log
                     .reject(RejectionKind::TurnRunning, "a turn is already running")
                     .await;
@@ -191,15 +278,25 @@ impl RunningTurn<'_> {
                     .ack
                     .send(Err(error(DelegationErrorCode::NoActiveTurn)));
             }
-            ThreadAction::AnswerPermission { id, outcome } => {
-                self.apply_policy().await?;
-                self.permissions
-                    .answer(self.log, &id, outcome, self.mode)
+            ThreadAction::AnswerPermission {
+                id,
+                outcome,
+                reviewed_through,
+                #[cfg(any(test, feature = "test-support"))]
+                fixture_permission,
+            } => {
+                #[cfg(any(test, feature = "test-support"))]
+                let reviewed_through =
+                    self.log
+                        .fixture_permission_version(&id, reviewed_through, fixture_permission);
+                self.answer_permission(&id, outcome, reviewed_through)
                     .await?;
-                self.apply_policy().await?;
             }
             ThreadAction::AnswerQuestion { id, answer } => {
                 self.answer_question(&id, answer).await?;
+            }
+            ThreadAction::ReadPermissionReview { id, seq } => {
+                self.log.read_permission_review(id, seq);
             }
             ThreadAction::Replay { after } => self.log.replay(after).await,
             ThreadAction::SetPermissionMode(requested) => {
@@ -207,13 +304,28 @@ impl RunningTurn<'_> {
                     .set(self.log, requested, Some(&mut self.permissions))
                     .await?;
             }
+            ThreadAction::SetModelChoice(choice) => self.log.choose_model(choice).await?,
             ThreadAction::Fence(done) => {
                 let _ = done.send(());
             }
             ThreadAction::Retire => {}
         }
+        self.log.complete_command();
         self.log.request = None;
         Ok(())
+    }
+
+    async fn answer_permission(
+        &mut self,
+        id: &avcode_events::PermissionId,
+        outcome: avcode_events::PermissionOutcome,
+        reviewed_through: Option<avcode_events::Seq>,
+    ) -> Result<(), LogError> {
+        self.apply_policy().await?;
+        self.permissions
+            .answer(self.log, id, outcome, reviewed_through, self.mode)
+            .await?;
+        self.apply_policy().await
     }
 
     async fn answer_question(
@@ -221,6 +333,9 @@ impl RunningTurn<'_> {
         id: &QuestionId,
         answer: QuestionAnswer,
     ) -> Result<(), LogError> {
+        if id.is_asynchronous() {
+            return self.async_questions.answer(self.log, id, answer).await;
+        }
         if !self.stop.running() {
             self.log
                 .reject(RejectionKind::QuestionNotWaiting, NO_QUESTION)
@@ -255,8 +370,9 @@ impl RunningTurn<'_> {
         let (approval, stop) = journal.apply(self.log, turn, None).await;
         self.stop_subtree_when(stop);
         if let Some(approval) = approval {
+            let stopping = self.note_stop().await?;
             self.permissions
-                .ask(self.log, approval, self.mode, false)
+                .ask(self.log, approval, self.mode, stopping)
                 .await?;
         }
         Ok(())
@@ -267,64 +383,66 @@ impl RunningTurn<'_> {
         output: TurnOutput,
         queue: &mut OutputQueue,
     ) -> Result<(), LogError> {
+        // A driver can produce stop-dependent output while the recorder is
+        // waiting on another write. A receipt or settlement follows the stop.
+        let stopping = self.note_stop().await?;
         match output {
-            TurnOutput::Event(
-                ThreadEvent::UserMessage { .. }
-                | ThreadEvent::EngineMessage { .. }
-                | ThreadEvent::DelegationChanged { .. }
-                | ThreadEvent::DelegationRequested(..)
-                | ThreadEvent::DelegatedThreadLinked(..)
-                | ThreadEvent::DelegationWakeChanged(..)
-                | ThreadEvent::SubtreeStopRequested
-                | ThreadEvent::PermissionRequest { .. }
-                | ThreadEvent::PermissionResolved { .. }
-                | ThreadEvent::QuestionRequested { .. }
-                | ThreadEvent::QuestionResolved { .. }
-                | ThreadEvent::PermissionModeChanged { .. }
-                | ThreadEvent::PermissionModeWaiting { .. }
-                | ThreadEvent::TurnEnd { .. },
-            ) => log::warn!(
-                "thread {}: a driver tried to write a reserved thread event",
-                self.log.id
-            ),
-            TurnOutput::Event(event) if is_chunk(&event) && self.log.batches_chunks() => {
-                let batch = queue.ready_chunks(event);
-                for event in &batch {
-                    self.capture(event);
-                }
-                self.log.record_batch(batch).await?;
+            TurnOutput::Flush(flushed) => {
+                let _ = flushed.send(());
             }
-            TurnOutput::Event(event) => {
-                self.capture(&event);
-                self.log.record(event).await?;
+            TurnOutput::Event(event) => self.record_event(event, queue).await?,
+            TurnOutput::BoundedEvent(event, _reservation) => {
+                self.record_event(event, queue).await?;
             }
-            TurnOutput::Delegation(invoke) => {
-                if let Some(port) = &self.port
-                    && self.stop.running()
-                {
-                    let _ = port
-                        .sender
-                        .send(Notice::Invoke(port.origin.clone(), invoke));
-                } else {
-                    invoke
-                        .reply
-                        .send(Err(error(DelegationErrorCode::NoActiveTurn)));
-                }
+            TurnOutput::RootToolsContinue(ids) => {
+                self.open_tools.keep_root_open(&ids);
+                self.background.keep_tools(ids);
             }
-            TurnOutput::PromptAccepted => self.notice_wake(Notice::WakeAccepted),
-            TurnOutput::PromptDispatched => self.notice_wake(Notice::WakeDispatched),
-            TurnOutput::Permission(request) => self.ask_permission(request).await?,
-            TurnOutput::PermissionWithdrawn(key) => {
-                self.permissions.withdraw(self.log, &key).await?;
-            }
-            TurnOutput::Question(request) => {
-                self.questions
-                    .ask(self.log, request, self.stop.cancelled())
+            TurnOutput::NativeToolsContinue(ids) => {
+                self.open_tools.keep_native_open(&ids);
+                self.background.keep_natives(&ids);
+                self.log
+                    .record(ThreadEvent::NativeWorkContinues { ids })
                     .await?;
             }
-            TurnOutput::QuestionWithdrawn(key) => {
-                self.questions.withdraw(self.log, &key).await?;
+            TurnOutput::Delegation(invoke) => self.forward_delegation(invoke),
+            TurnOutput::PromptAccepted => self.notice_wake(Notice::WakeAccepted),
+            TurnOutput::PromptNotTakenUp => {
+                self.notice_wake(Notice::WakeNotTakenUp);
+                self.async_answer_receipt = AsyncAnswerReceipt::NotSent;
             }
+            TurnOutput::PromptDispatched(saved) => {
+                self.notice_wake(|origin, wake| Notice::WakeDispatched(origin, wake, saved));
+            }
+            TurnOutput::WakeReceiptCandidates(done) => {
+                self.notice_delegation(|port| {
+                    Notice::WakeReceiptCandidates(port.origin.thread.clone(), done)
+                });
+            }
+            TurnOutput::ConfirmedWakeReceipts(ids) => {
+                self.notice_delegation(|port| {
+                    Notice::ConfirmedWakeReceipts(port.origin.thread.clone(), ids)
+                });
+            }
+            TurnOutput::Permission(request) => self.ask_permission(request).await?,
+            TurnOutput::PermissionChanged(change) => {
+                self.permissions.change(self.log, change, stopping).await?;
+            }
+            TurnOutput::Question(request) => {
+                self.questions.ask(self.log, request, stopping).await?;
+            }
+            TurnOutput::AsyncQuestion(request) => {
+                self.async_questions
+                    .ask_async(self.log, request, stopping)
+                    .await?;
+            }
+            TurnOutput::AsyncQuestionsClosed => {
+                std::mem::take(self.async_questions).end(self.log).await?;
+            }
+            TurnOutput::AsyncAnswerReceived => {
+                self.async_answer_receipt = AsyncAnswerReceipt::Received;
+            }
+            TurnOutput::QuestionWithdrawn(key) => self.withdraw_question(&key).await?,
             TurnOutput::QuestionsEnded(done) => {
                 self.questions.end(self.log).await?;
                 let _ = done.send(());
@@ -352,25 +470,40 @@ impl RunningTurn<'_> {
         Ok(())
     }
 
+    async fn withdraw_question(&mut self, key: &str) -> Result<(), LogError> {
+        self.questions.withdraw(self.log, key).await?;
+        self.async_questions.withdraw(self.log, key).await
+    }
+
+    fn forward_delegation(&self, invoke: Invocation) {
+        if let Some(port) = &self.port
+            && self.stop.running()
+        {
+            let _ = port
+                .sender
+                .send(Notice::Invoke(port.origin.clone(), invoke));
+        } else {
+            invoke
+                .reply
+                .send(Err(error(DelegationErrorCode::NoActiveTurn)));
+        }
+    }
+
     async fn ask_permission(&mut self, mut request: PermissionRequest) -> Result<(), LogError> {
+        #[cfg(test)]
+        self.stop
+            .wait_at_recorder(RecorderBoundary::Permission)
+            .await;
         if request.details.grant.as_deref() == Some(crate::delegation::GRANT) {
             request.details.grant = None;
         }
         if request.details.kind == avcode_events::ToolKind::Delegate {
             request.details.engine_decides = false;
         }
+        let stopping = self.note_stop().await?;
         self.permissions
-            .ask(self.log, request, self.mode, self.stop.cancelled())
+            .ask(self.log, request, self.mode, stopping)
             .await
-    }
-
-    fn capture(&mut self, event: &ThreadEvent) {
-        if matches!(
-            self.origin,
-            Some(EngineMessageSource::DelegatedAssignment { .. })
-        ) {
-            self.excerpt.observe(event);
-        }
     }
 
     fn notice_wake(
@@ -384,47 +517,9 @@ impl RunningTurn<'_> {
         }
     }
 
-    async fn finish(mut self, exit: TurnExit, retiring: bool) -> Result<(), LogError> {
-        self.end_pending().await?;
-        let (mut reason, detail) = match exit {
-            TurnExit::Returned(Ok(reason)) => (reason, None),
-            TurnExit::Returned(Err(error)) => (StopReason::Failed, Some(error.to_string())),
-            TurnExit::UnsupportedMode => {
-                (StopReason::Failed, Some(unsupported(self.mode.effective())))
-            }
-            TurnExit::ForcedStop => {
-                log::warn!(
-                    "thread {}: the driver did not stop within {:?} of a cancel",
-                    self.log.id,
-                    self.cancel_grace,
-                );
-                (
-                    StopReason::Cancelled,
-                    Some("the driver did not stop in time and was stopped by the engine".into()),
-                )
-            }
-        };
-        if self.stop.cancelled() {
-            reason = StopReason::Cancelled;
+    fn notice_delegation(&self, notice: impl FnOnce(&TurnPort) -> Notice) {
+        if let Some(port) = &self.port {
+            let _ = port.sender.send(notice(port));
         }
-        let end = self.log.next_seq();
-        let stop_origin = self.mode.has_parent().then(|| self.stop.origin()).flatten();
-        let event = ThreadEvent::TurnEnd {
-            stop_origin,
-            reason,
-            detail,
-        };
-        let entry = self
-            .log
-            .end(event, !retiring, self.stop.end_commit())
-            .await?;
-        if retiring {
-            self.log.publish_entry(entry).await;
-        }
-        if let Some(port) = self.port {
-            let result = self.excerpt.finish(reason, Some(end));
-            let _ = port.sender.send(Notice::Ended(port.origin, result));
-        }
-        Ok(())
     }
 }

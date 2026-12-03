@@ -2,27 +2,37 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::WorkspaceView;
 use super::shell::Page;
-use crate::surface::{EmptyState, IconButton};
+use crate::surface::{EmptyState, EtchedSeparator, EtchedSeparatorVertical, press, texture_button};
 use crate::theme;
-use crate::theme::scale::{border, control, space, typography};
+use crate::theme::scale::{self, control, space};
 use crate::theme::tokens::Palette;
 use crate::thread_index::Row;
 
 #[path = "sidebar/chrome.rs"]
 mod chrome;
+#[path = "sidebar/connector.rs"]
+mod connector;
+#[path = "sidebar/folder_row.rs"]
+mod folder_row;
 #[path = "sidebar/labels.rs"]
 mod labels;
 #[path = "sidebar/marks.rs"]
 pub(super) mod marks;
+#[path = "sidebar/parent_click.rs"]
+mod parent_click;
 #[path = "sidebar/rows.rs"]
 mod rows;
+#[path = "sidebar/top.rs"]
+mod top;
+#[path = "sidebar/way_up.rs"]
+mod way_up;
 
 #[derive(Clone, Copy)]
 pub(super) struct SidebarResize;
@@ -40,7 +50,7 @@ impl WorkspaceView {
         let width = self.visible_sidebar_width(window);
         let palette = Palette::of(cx);
         let ring = palette.accent.focus_ring;
-        v_flex()
+        h_flex()
             .id("sidebar")
             .test_support()
             .relative()
@@ -49,10 +59,17 @@ impl WorkspaceView {
             .flex_none()
             .bg(palette.surface.sidebar.background)
             .text_color(palette.text.primary)
-            .border_r(border::hairline(window.scale_factor()))
-            .border_color(palette.surface.divider)
-            .child(self.sidebar_list(cx))
-            .child(self.sidebar_footer(window, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.sidebar_top(cx))
+                    .child(EtchedSeparator)
+                    .child(self.sidebar_list(window, cx))
+                    .child(self.sidebar_footer(window, cx)),
+            )
+            .child(EtchedSeparatorVertical)
             .child(
                 div()
                     .id("sidebar-resize")
@@ -91,15 +108,40 @@ impl WorkspaceView {
         }
     }
 
-    fn sidebar_list(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The wall clock now, for times that move by the second while shown
+    /// (a running delegated thread's): the same clock the sidebar's clock
+    /// reads, so a snapshot's fixed clock holds them too.
+    pub(crate) fn seconds_now(&self) -> u64 {
+        self.shell.clock.now()
+    }
+
+    /// A drawn label moves by the second (a running delegated thread's
+    /// time): the window wakes in a second, and not otherwise.
+    pub(crate) fn shows_seconds(&self) {
+        self.shell.clock.shows_seconds();
+    }
+
+    /// A drawn label changes at `at` (milliseconds since the epoch).
+    pub(crate) fn label_changes_at(&self, at: u64) {
+        self.shell.clock.changes_at(at);
+    }
+
+    /// The width of the main pane beside the sidebar.
+    pub(crate) fn pane_width(&self, window: &Window) -> Pixels {
+        window.viewport_size().width - self.visible_sidebar_width(window)
+    }
+
+    fn sidebar_list(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let rows = Rc::clone(&self.shell.rows);
         let count = rows.visible.len();
         let focus = self.shell.focus.clone();
-        let list = uniform_list(
+        let sizes = Rc::clone(&rows.sizes);
+        let list = base::v_virtual_list(
+            cx.entity(),
             "thread-rows",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                let now = this.shell.now;
+            sizes,
+            move |this, range: std::ops::Range<usize>, window, cx| {
+                let now = this.shell.clock.now();
                 let cursor = this
                     .shell
                     .cursor
@@ -107,21 +149,26 @@ impl WorkspaceView {
                     .and_then(|key| this.shell.cursor_index(key))
                     .unwrap_or(0);
                 let focused = focus.is_focused(window);
+                let by_keyboard = window.last_input_was_keyboard();
                 range
                     .filter_map(|index| {
                         let row = rows.visible.get(index)?;
-                        let highlighted = focused && cursor == index;
+                        let pitch = *rows.pitches.get(index)?;
+                        let highlighted = rows::Cursor::on(focused && cursor == index, by_keyboard);
                         Some(match row {
                             Row::Folder(folder) => this
-                                .folder_row(folder, highlighted, window, cx)
+                                .folder_row(folder, highlighted, pitch, cx)
                                 .into_any_element(),
-                            Row::Thread(row) => this
-                                .thread_row(rows.threads.get(*row)?, highlighted, now, window, cx)
-                                .into_any_element(),
+                            Row::Thread(row) => {
+                                let row = rows.threads.get(*row)?;
+                                let last = row.depth == 0 || rows.last_sibling(index);
+                                this.thread_row(row, (highlighted, last), pitch, now, cx)
+                                    .into_any_element()
+                            }
                         })
                     })
                     .collect()
-            }),
+            },
         )
         .track_scroll(&self.shell.scroll)
         .flex_1()
@@ -136,16 +183,32 @@ impl WorkspaceView {
             .aria_label("Threads")
             .flex_1()
             .min_h_0()
-            .px(space::SM)
-            .child(self.list_header(cx))
-            .when(count > 0, |body| body.child(list))
+            .child(self.list_header(window, cx))
+            .when(count > 0, |body| {
+                // The list fills what is left; its parent must be a flex
+                // column, or the virtual list measures zero rows.
+                // The list's scroll bar stays in view while it overflows.
+                body.child(
+                    v_flex()
+                        .id("thread-rows-area")
+                        .test_support()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(list)
+                        .child(div().absolute().inset_0().child(
+                            crate::surface::vertical_scrollbar(self.shell.scroll.base_handle(), cx),
+                        )),
+                )
+            })
             .when(
                 count == 0 && (self.shell.loaded || !self.list_failed),
                 |body| {
                     body.child(
                         div()
-                            .px(space::SM)
-                            .py(space::XS)
+                            .px(space::MD)
+                            .py(space::SM)
                             .child(if !self.shell.loaded {
                                 EmptyState::new("Loading…").compact()
                             } else if self.shell.page == Page::Archived {
@@ -165,49 +228,50 @@ impl WorkspaceView {
     }
 }
 
-impl WorkspaceView {
-    /// The one line above the list: what the list shows, how many threads it
-    /// holds, and the new-thread button the title row does not have.
-    fn list_header(&self, cx: &Context<Self>) -> impl IntoElement {
-        let palette = Palette::of(cx);
-        let count = self.shell.rows.threads.len();
-        h_flex()
-            .h(control::LIST_ROW)
-            .flex_none()
-            .pl(space::SM)
-            .pr(space::XXS)
-            .gap(space::SM)
-            .text_size(typography::SMALL.size)
-            .line_height(typography::SMALL.line_height)
-            .text_color(palette.text.muted)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                if self.shell.page == Page::Archived {
-                    "Archived threads"
-                } else {
-                    "Threads"
-                },
-            ))
-            .children((count > 0).then(|| div().child(count.to_string())))
-            .child(div().flex_1())
-            .child(
-                IconButton::new("new-thread", "icons/square-pen.svg", "New thread · ⌘N")
-                    .compact()
-                    .track_focus(&self.new_thread_focus)
-                    .expanded(self.new_thread.draft.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new_thread(None, window, cx);
-                    })),
-            )
-    }
-}
-
-pub(super) fn tool(id: impl Into<ElementId>, label: &'static str, path: &'static str) -> Button {
-    Button::new(id)
-        .ghost()
-        .small()
+/// A quiet square control of the list's header: 24 points with the app's
+/// standard 16 point icon, one size for every tool on the line. Its face
+/// is painted by [`tool_face`].
+pub(super) fn tool(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    path: &'static str,
+    cx: &App,
+) -> Button {
+    let color = Palette::of(cx).text.muted;
+    texture_button::clear(Button::new(id), cx)
         .flex_none()
-        .size(control::ICON_BUTTON)
-        .icon(Icon::default().path(path))
+        .size(control::MIN_HIT_AREA)
+        .p_0()
+        .rounded(scale::radius::SM)
+        // The button's own padding would squeeze a flexible glyph.
+        .child(press::inked(
+            svg()
+                .path(path)
+                .flex_none()
+                .size(scale::icon::SM)
+                .text_color(color),
+        ))
         .accessibility_label(label)
         .tooltip(label)
+}
+
+/// A [`tool`] that is a button on its quiet face, its focus ring shown
+/// for keyboard focus only.
+pub(super) fn tool_button(
+    id: &'static str,
+    tool: Button,
+    selected: bool,
+    cx: &App,
+) -> press::Press<Button> {
+    texture_button::keyboard_ring(tool_face(id, tool, selected, cx))
+}
+
+/// The quiet face under a [`tool`], on while `selected`.
+pub(super) fn tool_face<E: IntoElement + 'static>(
+    id: &'static str,
+    tool: E,
+    selected: bool,
+    cx: &App,
+) -> press::Press<E> {
+    texture_button::quiet(id, tool, scale::radius::SM, selected, cx)
 }

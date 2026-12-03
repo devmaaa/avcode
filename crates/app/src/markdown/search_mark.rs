@@ -4,7 +4,7 @@ use gpui_kit::base::text::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
-use crate::conversation::search::occurrence;
+use super::drawn;
 
 struct Marked {
     state: Entity<TextViewState>,
@@ -55,11 +55,18 @@ pub(super) fn view(
             .as_ref()
             .is_none_or(|(previous, term)| *previous != ordinal || term != query)
     {
+        // Find counted the text this view draws (`drawn`), so the result is
+        // the same occurrence of the drawn text, once its parse has landed.
         let rendered = state.read(cx).rendered_text();
-        let range = occurrence(text, query, ordinal)
-            .and_then(|range| rendered.range_for_source(range))
-            .or_else(|| occurrence(rendered.as_str(), query, ordinal));
+        let range = (rendered.source() == text)
+            .then(|| drawn::nth(rendered.as_str(), query, ordinal))
+            .flatten();
         if let Some(range) = range {
+            #[cfg(feature = "snapshots")]
+            {
+                let painted = rendered.as_str().get(range.clone()).map(str::to_owned);
+                cx.set_global(Painted(painted));
+            }
             let color = cx.theme().selection;
             marked.update(cx, |marked, _| {
                 marked.painted = Some((ordinal, query.to_owned()));
@@ -74,6 +81,20 @@ pub(super) fn view(
         state.update(cx, |state, cx| state.clear_range_highlights(cx));
     }
     TextView::new(&state)
+}
+
+/// The drawn text of the find result painted last, for the off-screen
+/// checks.
+#[cfg(feature = "snapshots")]
+struct Painted(Option<String>);
+
+#[cfg(feature = "snapshots")]
+impl Global for Painted {}
+
+#[cfg(feature = "snapshots")]
+pub(crate) fn snapshot_painted(cx: &App) -> Option<String> {
+    cx.try_global::<Painted>()
+        .and_then(|painted| painted.0.clone())
 }
 
 #[cfg(feature = "snapshots")]

@@ -12,6 +12,9 @@ use crate::question_notice::QuestionProblem;
 use super::protocol::{self, RequestId, identity};
 use super::question::{ELICITATION, USER_INPUT};
 
+pub(super) mod contract;
+pub(super) mod mcp;
+
 const COMMAND: &str = "item/commandExecution/requestApproval";
 const FILE_CHANGE: &str = "item/fileChange/requestApproval";
 const PERMISSIONS: &str = "item/permissions/requestApproval";
@@ -19,14 +22,13 @@ const PERMISSIONS: &str = "item/permissions/requestApproval";
 pub(super) enum Kind {
     Command(CommandChoices),
     FileChange,
-    AdditionalPermissions,
+    AdditionalPermissions(Result<Value, avcode_events::PermissionIssue>),
     McpElicitation,
     McpQuestion(String),
 }
 
 pub(super) struct CommandChoices {
     accept: bool,
-    decline: bool,
     cancel: bool,
 }
 
@@ -41,18 +43,15 @@ impl CommandChoices {
         };
         Self {
             accept: offered("accept"),
-            decline: offered("decline"),
             cancel: offered("cancel"),
         }
     }
 
-    fn negative(&self, stop: bool) -> Option<&'static str> {
+    fn negative(&self, stop: bool) -> &'static str {
         if self.cancel && stop {
-            Some("cancel")
-        } else if self.decline {
-            Some("decline")
+            "cancel"
         } else {
-            self.cancel.then_some("cancel")
+            "decline"
         }
     }
 }
@@ -63,18 +62,15 @@ pub(super) struct Approval {
     pub(super) tool: ToolCallId,
     pub(super) details: PermissionDetails,
     pub(super) kind: Kind,
+    pub(super) waiting_mcp: Option<Box<mcp::Waiting>>,
 }
 
 impl Kind {
     pub(super) fn for_request(method: &str, params: &Value) -> Option<Self> {
         match method {
-            COMMAND => {
-                let choices = CommandChoices::from_request(params);
-                (choices.negative(false).is_some() || choices.accept)
-                    .then_some(Self::Command(choices))
-            }
+            COMMAND => Some(Self::Command(CommandChoices::from_request(params))),
             FILE_CHANGE => Some(Self::FileChange),
-            PERMISSIONS => Some(Self::AdditionalPermissions),
+            PERMISSIONS => Some(Self::AdditionalPermissions(contract::additional(params))),
             ELICITATION
                 if params["mode"] == "form"
                     && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
@@ -89,6 +85,10 @@ impl Kind {
         }
     }
 
+    pub(super) fn is_mcp(&self) -> bool {
+        matches!(self, Self::McpElicitation | Self::McpQuestion(_))
+    }
+
     pub(super) fn answer(&self, id: &RequestId, outcome: &PermissionOutcome) -> Value {
         if let Self::Command(choices) = self {
             let decision = match outcome {
@@ -96,17 +96,12 @@ impl Kind {
                     if matches!(option.0.as_str(), "accept" | "acceptForThread")
                         && choices.accept =>
                 {
-                    Some("accept")
-                }
-                PermissionOutcome::Selected { option }
-                    if option.0 == "cancel" && choices.cancel =>
-                {
-                    Some("cancel")
+                    "accept"
                 }
                 PermissionOutcome::Selected { .. } => choices.negative(false),
                 _ => choices.negative(true),
             };
-            return command_reply(id, decision);
+            return approval_decision(id, decision);
         }
         let decision = match outcome {
             PermissionOutcome::Selected { option }
@@ -122,7 +117,7 @@ impl Kind {
 
     pub(super) fn decline(&self, id: &RequestId) -> Value {
         if let Self::Command(choices) = self {
-            return command_reply(id, choices.negative(false));
+            return approval_decision(id, choices.negative(false));
         }
         self.decision(id, "decline")
     }
@@ -130,7 +125,12 @@ impl Kind {
     fn decision(&self, id: &RequestId, decision: &str) -> Value {
         match self {
             Self::FileChange => approval_decision(id, decision),
-            Self::AdditionalPermissions => empty_permissions(id),
+            Self::AdditionalPermissions(profile) => match profile {
+                Ok(profile) if decision == "accept" => {
+                    protocol::response(id, json!({ "permissions": profile, "scope": "turn" }))
+                }
+                _ => empty_permissions(id),
+            },
             Self::McpElicitation => elicitation(id, decision),
             Self::McpQuestion(question) => {
                 let label = if decision == "accept" {
@@ -167,20 +167,11 @@ impl Kind {
                 ));
             }
         }
-        if command.is_none_or(|choices| choices.decline) {
-            options.push(option(
-                "decline",
-                "Reject",
-                PermissionOptionKind::RejectOnce,
-            ));
-        }
-        if command.is_some_and(|choices| choices.cancel) {
-            options.push(option(
-                "cancel",
-                "Reject and stop turn",
-                PermissionOptionKind::RejectOnce,
-            ));
-        }
+        options.push(option(
+            "decline",
+            "Reject",
+            PermissionOptionKind::RejectOnce,
+        ));
         options
     }
 }
@@ -192,8 +183,12 @@ pub(super) fn avcode_tool<'a>(
     params: &'a Value,
 ) -> Option<(&'a str, Value)> {
     let tool = params["_meta"]["tool_name"].as_str()?;
-    if Some(params["serverName"].as_str()?) != server
+    if crate::permission_contract::conflict(params)
+        || Some(params["serverName"].as_str()?) != server
         || !crate::tool_server::is_tool(tool)
+        || contract::request_extras(&Kind::McpElicitation, params, false)
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
         || !matches!(
             Kind::for_request(method, params),
             Some(Kind::McpElicitation)
@@ -212,12 +207,25 @@ pub(super) fn avcode_tool<'a>(
     ))
 }
 
+pub(super) fn looks_like_mcp_approval(method: &str, params: &Value) -> bool {
+    (method == ELICITATION && params["_meta"]["codex_approval_kind"] == "mcp_tool_call")
+        || (method == USER_INPUT
+            && params["questions"].as_array().is_some_and(|questions| {
+                questions.iter().any(|question| {
+                    question["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("mcp_tool_call_approval_"))
+                })
+            }))
+}
+
 fn mcp_question(params: &Value) -> Option<&str> {
     let [question] = params["questions"].as_array()?.as_slice() else {
         return None;
     };
     let id = identity(question, "id")?;
     (id.starts_with("mcp_tool_call_approval_")
+        && (params["isBlocking"].is_null() || params["isBlocking"] == true)
         && question["isSecret"] == false
         && question["isOther"] == false
         && question["options"].as_array().is_some_and(|options| {
@@ -241,7 +249,7 @@ pub(super) fn discard(id: &RequestId, method: &str, params: &Value) -> Value {
         return super::question::decline(id, method);
     }
     match method {
-        COMMAND => command_reply(id, CommandChoices::from_request(params).negative(false)),
+        COMMAND => approval_decision(id, "decline"),
         FILE_CHANGE => approval_decision(id, "decline"),
         PERMISSIONS => empty_permissions(id),
         ELICITATION => elicitation(id, "decline"),
@@ -254,13 +262,6 @@ pub(super) fn discard(id: &RequestId, method: &str, params: &Value) -> Value {
         }
         _ => protocol::unsupported(id),
     }
-}
-
-fn command_reply(id: &RequestId, decision: Option<&str>) -> Value {
-    decision.map_or_else(
-        || protocol::unsupported(id),
-        |decision| approval_decision(id, decision),
-    )
 }
 
 pub(super) fn is_approval(method: &str) -> bool {
@@ -308,4 +309,21 @@ fn empty_permissions(id: &RequestId) -> Value {
 fn elicitation(id: &RequestId, action: &str) -> Value {
     let content = (action == "accept").then(|| json!({}));
     protocol::response(id, json!({ "action": action, "content": content }))
+}
+
+#[cfg(test)]
+#[test]
+fn an_accept_only_command_can_be_refused_by_request_id() {
+    let params = json!({"availableDecisions":["accept"]});
+    let kind = Kind::for_request(COMMAND, &params).unwrap();
+    let id = protocol::request_id(&json!(42)).unwrap();
+    assert_eq!(
+        kind.answer(
+            &id,
+            &PermissionOutcome::Selected {
+                option: PermissionOptionId::new("decline")
+            }
+        )["result"]["decision"],
+        "decline"
+    );
 }

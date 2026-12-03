@@ -7,6 +7,11 @@ use avcode_events::{Command, RequestId, StopOrigin, ThreadId, TurnId};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+#[cfg(test)]
+mod recorder_gate;
+#[cfg(test)]
+pub(crate) use recorder_gate::RecorderBoundary;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum StopTarget {
     Thread(ThreadId),
@@ -53,6 +58,7 @@ type Targets = HashMap<StopTarget, Vec<Weak<Signal>>>;
 pub(crate) struct TurnStops(
     Arc<Mutex<Targets>>,
     #[cfg(test)] Arc<Mutex<Option<EndGate>>>,
+    #[cfg(test)] Arc<recorder_gate::RecorderGateSlot>,
 );
 
 #[derive(Debug)]
@@ -102,6 +108,9 @@ pub(crate) struct Incoming {
     pub(crate) command: Command,
     pub(crate) turn: Option<TurnStop>,
     pub(crate) stop_answer: StopAnswer,
+    pub(crate) start_id: Option<ThreadId>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fixture_permission: bool,
 }
 
 impl TurnStops {
@@ -137,7 +146,8 @@ impl TurnStops {
         &self,
         sender: &mpsc::UnboundedSender<Incoming>,
         command: Command,
-    ) -> Result<(), crate::EngineStopped> {
+        start_id: Option<ThreadId>,
+    ) -> Result<(), crate::EngineSendError> {
         let mut targets = lock(&self.0);
         let (turn, stop_answer) = match &command {
             Command::SendPrompt { thread, .. } => {
@@ -176,6 +186,9 @@ impl TurnStops {
             command,
             turn,
             stop_answer,
+            start_id,
+            #[cfg(any(test, feature = "test-support"))]
+            fixture_permission: false,
         });
         drop(targets);
         sent.map_err(|_| crate::EngineStopped)
@@ -264,8 +277,11 @@ impl Signal {
             Phase::Pending | Phase::Running => {
                 state.phase = Phase::Stopping;
                 state.origin = Some(origin);
-                self.requested.send_replace(Some(Instant::now()));
+                let requested = Instant::now();
+                // The recorder can settle pending decisions as soon as it sees
+                // the request. Its cancellation check must already see it.
                 self.cancelled.send_replace(true);
+                self.requested.send_replace(Some(requested));
             }
             Phase::Stopping => {}
             Phase::Finishing => return StopAnswer::Finishing,

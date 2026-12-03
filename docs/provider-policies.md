@@ -23,6 +23,10 @@ T3 Code states in its FAQ that it stays within the terms of each harness and del
 
 Consequence: running the person's own `claude` binary directly is the closest fit to the wording. This is one reason avcode does not go through an SDK or an ACP adapter for Claude Code.
 
+Before Claude Code is connected, decide whether to preserve an inherited
+`AWS_PROFILE` for Bedrock. Without it, the harness can choose a different AWS
+profile from the terminal, with charges going to a different account.
+
 Sources: [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance), [Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), [Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview).
 
 ## Google: Antigravity
@@ -38,13 +42,13 @@ Sources: [FAQ](https://antigravity.google/docs/faq), [terms](https://antigravity
 
 ## OpenAI: Codex
 
+Checked on 2026-12-02.
+
 - `codex app-server` is the documented interface for building clients.
-- The documentation asks clients to identify themselves through `clientInfo.name`, and asks integrations meant for enterprise use to contact OpenAI to be added to a known clients list.
-- No rule about blocking accounts for third-party clients was found.
+- The documentation asks clients to identify themselves through `clientInfo.name`. Integrations meant for enterprise use are asked to contact OpenAI about inclusion on the known clients list.
+- OpenAI says local or open-source applications using app-server authentication may continue and recommends migrating to Sign in with ChatGPT. The app-server authentication route has never been permitted for commercial or hosted services. OpenAI documents Sign in with ChatGPT for those uses.
 
-Consequence: lowest risk of the three. Contacting OpenAI about the known clients list is worth doing before a public release.
-
-Source: [Codex app-server](https://developers.openai.com/codex/app-server). The page was read only in part; the two points above are paraphrased, not quoted.
+Sources: [Codex app-server](https://learn.chatgpt.com/docs/app-server), [app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints), [Sign in with ChatGPT](https://developers.openai.com/siwc).
 
 ## Local delegation tools (2026-11-30)
 
@@ -53,3 +57,13 @@ Source: [Codex app-server](https://developers.openai.com/codex/app-server). The 
 - Antigravity receives one stdio server declaration in ACP session setup and reopening. Recheck the ACP session setup contract, Antigravity ACP documentation, FAQ and terms before release. [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup), [Antigravity ACP](https://antigravity.google/docs/cli/acp/), [FAQ](https://antigravity.google/docs/faq), [Terms](https://antigravity.google/terms)
 
 avcode leaves the person's configuration and servers alone, identifies itself as avcode and leaves provider credentials and login with the official CLI. The bridge gets a path to a private file containing a one-use capability. The engine also checks that the bridge belongs to that driver session's harness process tree. [ADR 0010](adr/0010-local-delegation-tool-server.md)
+
+## Model and reasoning level (2026-11-30)
+
+avcode passes a chosen model and reasoning level per process or per session, through each harness's own protocol, and never edits the person's configuration files. The launch command line is unchanged.
+
+- Claude Code: the `set_model` and `apply_flag_settings` control requests on the running stream-json process, as the Agent SDK's `setModel` and flag settings use them. The models come from the `initialize` reply. Recheck the Agent SDK documentation and the CLI reference before release. [Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview), [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
+- Codex: `model` and `effort` on `turn/start`; the models come from `model/list`. [Codex app-server](https://developers.openai.com/codex/app-server)
+- Antigravity: `session/set_config_option` for the session's `model` and `thought_level` options. [ACP session config options](https://agentclientprotocol.com/protocol/v1/session-config-options), [Antigravity ACP](https://antigravity.google/docs/cli/acp/)
+
+avcode records a refused choice. Codex can reject a request or report a failed or rerouted turn. Which models an account may use stays with the harness and the provider. Codex behavior rechecked on 2026-12-02. [Codex app-server API](https://learn.chatgpt.com/docs/app-server#api-overview)

@@ -2,4 +2,4 @@
 {"id":3,"result":{"turn":{"id":"turn-1","rootTurnId":"{{root-3}}","status":"inProgress"}}}
 {"id":"exec-review","method":"item/commandExecution/requestApproval","params":{"threadId":"codex-thread","turnId":"turn-1","itemId":"cmd","command":"pwd","cwd":"{{cwd}}","availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["pwd"]}},"cancel"]}}
 {"method":"item/completed","params":{"threadId":"codex-thread","turnId":"turn-1","item":{"id":"cmd","type":"commandExecution","status":"declined"}}}
-{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"interrupted"}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-1","status":"completed"}}}

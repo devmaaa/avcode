@@ -120,6 +120,7 @@ impl Delivery {
 }
 
 pub(super) struct Form {
+    pub(super) source: Option<(avcode_events::Seq, bool)>,
     pub(super) fields: Vec<Field>,
     pub(super) actions: [FocusHandle; 2],
     pub(super) page: usize,
@@ -141,6 +142,7 @@ impl Form {
             actions: [cx.focus_handle(), cx.focus_handle()],
             page: 0,
             delivery: Delivery::Idle,
+            source: None,
         }
     }
 

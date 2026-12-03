@@ -1,14 +1,34 @@
 //! Permission requests and mode changes in the thread reducer.
 
 use avcode_events::{
-    PermissionId, PermissionMode, PermissionOption, PermissionOutcome, PermissionResolver,
-    PermissionTarget, Seq, ToolCall, ToolCallId,
+    PermissionId, PermissionMode, PermissionOption, PermissionOptionKind, PermissionOutcome,
+    PermissionResolver, PermissionTarget, Seq, ThreadEvent, ToolCall, ToolCallId,
 };
 
 use super::{Applied, AutomaticPermission, Item, ModeChange, Thread};
 
 impl Thread {
-    pub(super) fn request_permission(
+    /// A permission request, its answer, or a request declined at the
+    /// waiting limit; `None` for any other event.
+    pub(super) fn apply_permission(&mut self, event: &ThreadEvent) -> Option<Applied> {
+        Some(match event {
+            ThreadEvent::PermissionRequest {
+                id,
+                tool_call,
+                options,
+                grant,
+                target,
+                ..
+            } => self.request_permission(id, tool_call, options, grant.as_deref(), target.as_ref()),
+            ThreadEvent::PermissionResolved { id, outcome, by } => {
+                self.resolve_permission(id, outcome, *by)
+            }
+            ThreadEvent::PermissionDeclinedAtLimit { .. } => self.decline_at_limit(),
+            _ => return None,
+        })
+    }
+
+    fn request_permission(
         &mut self,
         id: &PermissionId,
         tool_call: &ToolCallId,
@@ -25,6 +45,7 @@ impl Thread {
             .or_default()
             .push(self.items.len());
         self.pending.insert(self.items.len());
+        self.decisions.take();
         self.push(Item::Permission {
             id: id.clone(),
             tool_call: self.tool_calls.get(tool_call).copied(),
@@ -43,6 +64,10 @@ impl Thread {
     }
 
     pub(crate) fn permission_tool(&self, id: &PermissionId) -> Option<&ToolCall> {
+        self.permission_tool_version(id).map(|(_, call)| call)
+    }
+
+    pub(crate) fn permission_tool_version(&self, id: &PermissionId) -> Option<(usize, &ToolCall)> {
         let Item::Permission {
             subagent,
             tool_call,
@@ -58,35 +83,45 @@ impl Thread {
             (self.items(), (*tool_call)?)
         };
         match items.get(index)? {
-            Item::Tool(call) => Some(call),
+            Item::Tool(call) => Some((index, call)),
             _ => None,
         }
     }
 
-    pub(crate) fn permission_input_precedes_history(&self, id: &PermissionId) -> bool {
-        if !self.turn_start.is_some_and(|start| {
-            matches!(
-                self.items.get(start),
-                Some(Item::HistoryNotice(super::replay::HistoryNotice::Continued))
-            )
-        }) {
-            return false;
-        }
-        let Some(Item::Permission { target, .. }) = self.pending_permission(id) else {
-            return false;
-        };
-        let exact = matches!(
-            target,
-            Some(
-                PermissionTarget::CommandLine { .. }
-                    | PermissionTarget::Path { .. }
-                    | PermissionTarget::NetworkHost { .. }
-            )
+    pub(crate) fn other_requests_for_grant(&self, id: &PermissionId, key: &str) -> usize {
+        let matching = self.decisions().grants.get(key).copied().unwrap_or(0);
+        let this_matches = matches!(self.pending_permission(id),
+            Some(Item::Permission { grant: Some(grant), options, .. }) if grant == key
+                && options.iter().any(|option| option.kind == PermissionOptionKind::AllowOnce)
         );
-        !exact && self.permission_tool(id).is_none()
+        matching.saturating_sub(usize::from(this_matches))
     }
 
-    pub(super) fn resolve_permission(
+    /// A missing entry from this turn could contain an early input update.
+    /// Gaps before its opening do not affect this request.
+    pub(crate) fn permission_call_gap(&self, id: &PermissionId) -> bool {
+        let Some(Item::Permission {
+            subagent,
+            tool_call,
+            ..
+        }) = self.pending_permission(id)
+        else {
+            return true;
+        };
+        let from = self
+            .turn_start
+            .into_iter()
+            .chain(*tool_call)
+            .min()
+            .and_then(|start| self.item_seq(start));
+        self.permission_gap.is_some_and(|gap| Some(gap) >= from)
+            || subagent
+                .as_deref()
+                .and_then(|owner| self.native.get(owner))
+                .is_some_and(|agent| agent.permission_gap())
+    }
+
+    fn resolve_permission(
         &mut self,
         id: &PermissionId,
         outcome: &PermissionOutcome,
@@ -108,17 +143,33 @@ impl Thread {
             return Applied::Skipped;
         }
         self.pending.remove(&index);
+        self.decisions.take();
         *answer = Some(outcome.clone());
         *automatic = AutomaticPermission::new(by, outcome, options, self.mode.effective);
         Applied::Changed(index)
     }
 
     pub(super) fn settle_permissions(&mut self) {
+        if !self.pending.is_empty() {
+            self.decisions.take();
+        }
         for index in std::mem::take(&mut self.pending) {
             if let Some(Item::Permission { outcome, .. }) = self.items.get_mut(index) {
                 *outcome = Some(PermissionOutcome::Cancelled);
             }
         }
+    }
+
+    /// One line per turn counts the requests refused at the waiting limit.
+    fn decline_at_limit(&mut self) -> Applied {
+        if let Some(index) = self.declined
+            && let Some(Item::PermissionsDeclined(count)) = self.items.get_mut(index)
+        {
+            *count += 1;
+            return Applied::Changed(index);
+        }
+        self.declined = Some(self.items.len());
+        self.push(Item::PermissionsDeclined(1))
     }
 
     pub(super) fn wait_for_mode(&mut self, requested: PermissionMode) -> Applied {

@@ -2,9 +2,11 @@ use avcode_events::{QuestionOutcome, QuestionRequest};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
+use crate::composer::reviewed_value;
 use crate::conversation::{disclosure, note};
-use crate::permission::visible_controls;
+use crate::permission::{value::ValueLine, visible_controls};
 use crate::theme::{scale::column, tokens::StateKind};
+use crate::thread::questions::{answer_values, outcome_label};
 
 use super::Row;
 
@@ -25,14 +27,15 @@ impl Row<'_> {
             .map_or("Question", |first| &first.text);
         let word = outcome_label(outcome);
         if request.questions.len() == 1 {
-            let detail = answer_text(
-                outcome,
+            let detail = answers(
+                (self.index, outcome),
                 request.questions.first().map(|first| first.key.as_str()),
+                cx,
             );
-            return note::titled(
+            return note::titled_with(
                 note::Kind::new("icons/circle-check.svg", StateKind::Neutral),
                 format!("{word} · {}", visible_controls(question)),
-                detail.map(SharedString::from),
+                detail,
                 cx,
             )
             .into_any_element();
@@ -49,15 +52,15 @@ impl Row<'_> {
             cx,
         );
         v_flex()
-            .child(heading)
+            .child(disclosure::pressed(("disclose", self.index), heading, cx))
             .children(expanded.then(|| {
                 v_flex()
                     .pl(column::NOTE_INDENT)
                     .children(request.questions.iter().map(|question| {
-                        note::titled(
+                        note::titled_with(
                             note::Kind::new("icons/circle-check.svg", StateKind::Neutral),
                             visible_controls(&question.text).into_owned(),
-                            answer_text(outcome, Some(&question.key)).map(SharedString::from),
+                            answers((self.index, outcome), Some(&question.key), cx),
                             cx,
                         )
                     }))
@@ -66,29 +69,23 @@ impl Row<'_> {
     }
 }
 
-fn outcome_label(outcome: &QuestionOutcome) -> &'static str {
-    match outcome {
-        QuestionOutcome::Answered { .. } => "Answered",
-        QuestionOutcome::Declined => "Declined",
-        QuestionOutcome::Withdrawn => "Withdrawn by the harness",
-        QuestionOutcome::TurnEnded => "Closed when the turn ended",
-        QuestionOutcome::Interrupted => "Interrupted by restart",
-        QuestionOutcome::Unknown => "Question closed",
-    }
-}
-
-fn answer_text(outcome: &QuestionOutcome, key: Option<&str>) -> Option<String> {
-    let QuestionOutcome::Answered { answers } = outcome else {
-        return None;
-    };
-    let answer = answers.iter().find(|answer| key == Some(&answer.key))?;
+/// The answer's values, each its own exact value: a selected label is the
+/// answer verbatim, in the same spelling as the options.
+fn answers(
+    (row, outcome): (usize, &QuestionOutcome),
+    key: Option<&str>,
+    cx: &App,
+) -> Option<AnyElement> {
+    // Every marked code point is spelled out on this row: it has no note.
+    let values = answer_values(outcome, key)?;
+    let values = ValueLine::answers(values);
     Some(
-        answer
-            .selected
-            .iter()
-            .chain(answer.text.iter())
-            .map(|text| visible_controls(text))
-            .collect::<Vec<_>>()
-            .join(" · "),
+        note::detail(cx)
+            .child(reviewed_value::list(
+                &format!("answer-{row}-{}", key.unwrap_or_default()),
+                &values,
+                cx,
+            ))
+            .into_any_element(),
     )
 }

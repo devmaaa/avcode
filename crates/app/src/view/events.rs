@@ -1,6 +1,8 @@
 //! Applies engine events and schedules one redraw per frame.
 
-use avcode_events::{EngineEvent, RejectionKind, RequestId, ThreadActivity, ThreadId, ThreadInfo};
+use avcode_events::{
+    EngineEvent, RejectionKind, RequestId, ThreadActivity, ThreadId, ThreadInfo, ThreadSummary,
+};
 use gpui_kit::*;
 
 use super::WorkspaceView;
@@ -21,11 +23,14 @@ impl WorkspaceView {
         let was_connected = !self.conversation.disconnected;
         let mut changed = false;
         let mut rebuild = false;
+        let mut patched = false;
         let mut check_folders = false;
+        let mut turn_ended = false;
         let mut restore = false;
         let mut deleted_cursor = None;
         let mut lost_focus = false;
-        for event in batch {
+        for mut event in batch {
+            changed |= self.receive_command_event(&mut event);
             changed |= match event {
                 EngineEvent::ThreadStarted { request, thread } => {
                     self.thread_started(request, thread, window, cx);
@@ -34,7 +39,11 @@ impl WorkspaceView {
                 EngineEvent::ThreadList { request, threads }
                     if Some(request) == self.pending_list =>
                 {
-                    restore |= self.replace_thread_list(threads);
+                    let (position, removed_active) = self.remove_unlisted_threads(&threads);
+                    deleted_cursor = deleted_cursor.or(position);
+                    lost_focus |= removed_active;
+                    restore |= self.replace_thread_list(threads, window, cx);
+                    self.deletion_list_arrived(request);
                     rebuild = true;
                     check_folders = true;
                     true
@@ -42,37 +51,33 @@ impl WorkspaceView {
                 EngineEvent::ThreadSummaryChanged { summary }
                     if !self.shell.deleted.contains(&summary.info.id) =>
                 {
-                    self.permissions_in_summary(&summary);
-                    let resumed = summary.activity != ThreadActivity::Failed
-                        && self
-                            .tab_index(&summary.info.id)
-                            .is_some_and(|index| self.tabs[index].clear_save_failure());
-                    self.delegation_summary_changed(&summary);
+                    turn_ended |= self.ends_turn(&summary);
+                    let resumed = self.observe_thread_summary(&summary, window, cx);
                     check_folders |= self
                         .summary(&summary.info.id)
                         .and_then(|row| row.working_directory.as_ref())
                         != summary.working_directory.as_ref();
-                    self.summary_for_actions(&summary, window, cx);
-                    let updated = self.shell.apply_summary(summary);
-                    rebuild |= updated;
-                    updated || resumed
+                    let applied = self.shell.apply_summary(summary);
+                    rebuild |= applied == super::shell::Applied::Changed;
+                    patched |= applied == super::shell::Applied::Patched;
+                    applied != super::shell::Applied::Same || resumed
                 }
                 EngineEvent::ThreadDeleted { thread } => {
-                    self.forget_questions(&thread);
-                    self.forget_rebind(&thread);
                     check_folders |= self
                         .summary(&thread)
                         .is_some_and(|row| row.working_directory.is_some());
                     deleted_cursor =
                         deleted_cursor.or_else(|| self.deleted_cursor_position(&thread));
-                    lost_focus |= self.remove_thread(&thread);
+                    lost_focus |= self.forget_deleted_thread(&thread);
                     rebuild = true;
                     true
                 }
                 EngineEvent::DiscoveryFinished { result } => {
-                    self.discovery.apply(result);
+                    self.discovery_finished(result, window, cx);
                     true
                 }
+                event @ (EngineEvent::HarnessCatalogues { .. }
+                | EngineEvent::HarnessCatalogueChanged { .. }) => self.apply_catalogues(event),
                 EngineEvent::ThreadSaveFailed { thread, reason } => {
                     let updated = self.thread_save_failed(&thread, reason);
                     rebuild |= updated;
@@ -95,13 +100,9 @@ impl WorkspaceView {
         if let Some(position) = deleted_cursor {
             self.recover_deleted_cursor(position);
         }
-        if rebuild {
-            self.shell.rebuild();
-            self.refresh_switcher(cx);
-            self.load_attention_reviews();
-        }
-        if check_folders {
-            self.check_working_folders(false, cx);
+        self.refresh_sidebar(rebuild, patched, cx);
+        if check_folders || turn_ended {
+            self.check_working_folders(turn_ended, cx);
         }
         if deleted_cursor.is_some() || lost_focus {
             self.recover_sidebar_focus(deleted_cursor.is_some(), lost_focus, window, cx);
@@ -109,21 +110,110 @@ impl WorkspaceView {
         if restore {
             self.restore_thread(window, cx);
         }
+        if let Some(index) = self.visible_thread_index() {
+            self.load_waiting_decisions(index);
+        }
         self.mark_active_read(window);
+        self.flush_commands();
         if changed || (was_connected && self.conversation.disconnected) {
             self.queue_paint(window, cx);
         }
     }
 
-    fn replace_thread_list(&mut self, threads: Vec<avcode_events::ThreadSummary>) -> bool {
+    /// The sidebar after a batch: rebuilt when its tree may have changed;
+    /// what reads the summaries is refreshed after a patched row too.
+    fn refresh_sidebar(&mut self, rebuild: bool, patched: bool, cx: &mut Context<Self>) {
+        if rebuild {
+            self.shell.rebuild();
+        }
+        if rebuild || patched {
+            self.refresh_switcher(cx);
+            self.load_attention_reviews(cx);
+        }
+    }
+
+    /// The engine's catalogues: the answer to the list sent at start, then
+    /// each change it announces.
+    fn apply_catalogues(&mut self, event: EngineEvent) -> bool {
+        match event {
+            EngineEvent::HarnessCatalogues { catalogues, .. } => {
+                self.catalogues.replace(catalogues);
+                true
+            }
+            EngineEvent::HarnessCatalogueChanged { catalogue } => {
+                self.catalogues.changed(catalogue)
+            }
+            _ => false,
+        }
+    }
+
+    fn remove_unlisted_threads(&mut self, threads: &[ThreadSummary]) -> (Option<usize>, bool) {
+        let listed: std::collections::HashSet<_> = threads.iter().map(|row| &row.info.id).collect();
+        let missing: std::collections::HashSet<_> = self
+            .shell
+            .summaries
+            .values()
+            .map(|summary| &summary.info.id)
+            .chain(self.tabs.iter().map(|tab| &tab.info.id))
+            .filter(|id| !listed.contains(id))
+            .cloned()
+            .collect();
+        let mut position = None;
+        let mut lost_focus = false;
+        for id in missing {
+            position = position.or_else(|| self.deleted_cursor_position(&id));
+            lost_focus |= self.forget_deleted_thread(&id);
+        }
+        (position, lost_focus)
+    }
+
+    fn forget_deleted_thread(&mut self, thread: &ThreadId) -> bool {
+        self.dock.model_picks.remove(thread);
+        self.forget_questions(thread);
+        self.forget_rebind(thread);
+        self.remove_thread(thread)
+    }
+
+    fn observe_thread_summary(
+        &mut self,
+        summary: &ThreadSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.waiting_decisions_changed(summary);
+        self.delegation_summary_changed(summary);
+        self.summary_for_actions(summary, window, cx);
+        summary.activity != ThreadActivity::Failed
+            && self
+                .tab_index(&summary.info.id)
+                .is_some_and(|index| self.tabs[index].clear_save_failure())
+    }
+
+    fn replace_thread_list(
+        &mut self,
+        threads: Vec<ThreadSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let first = !self.shell.loaded;
         self.pending_list = None;
         self.list_failed = false;
         self.shell.loaded = true;
+        for summary in &threads {
+            self.observe_thread_summary(summary, window, cx);
+            if summary.activity == ThreadActivity::Failed
+                && let Some(index) = self.tab_index(&summary.info.id)
+            {
+                self.tabs[index].end_unsaved_turn();
+            }
+        }
         self.shell.summaries.clear();
+        self.shell.families.clear();
+        self.shell.working.clear();
         for summary in threads {
             self.shell.apply_summary(summary);
         }
+        self.refresh_first_drafts(false, window, cx);
         first
     }
 
@@ -148,11 +238,8 @@ impl WorkspaceView {
         let Some(mut summary) = self.summary(thread).cloned() else {
             return open;
         };
-        summary.activity = ThreadActivity::Failed;
-        summary.pending_permissions.clear();
-        summary.pending_questions.clear();
-        summary.turn_started_at_ms = None;
-        self.permissions_in_summary(&summary);
+        summary.mark_save_failed();
+        self.waiting_decisions_changed(&summary);
         self.shell.apply_summary(summary);
         true
     }
@@ -168,6 +255,7 @@ impl WorkspaceView {
         if self.tab_index(&info.id).is_some() {
             return;
         }
+        let place = self.first_place();
         let Some((prompt, stop)) = self.new_thread.take_start(request) else {
             return;
         };
@@ -175,7 +263,10 @@ impl WorkspaceView {
         let mut tab = ThreadTab::new(info, prompt.is_none());
         if let Some(prompt) = prompt {
             tab.opening = true;
-            tab.draft = prompt.clone().into();
+            if stop.active() {
+                tab.draft = prompt.clone().into();
+                self.conversation.drafts.set(&id, tab.draft.clone());
+            }
             tab.submission.start(prompt, Some(request));
             if stop.active() {
                 tab.submission.keep_draft();
@@ -184,9 +275,15 @@ impl WorkspaceView {
         }
         let command = tab.prepare_seed();
         let index = self.insert_tab(tab);
-        self.save_draft(index);
-        self.remember_new_thread();
+        self.remember_new_thread(cx);
+        if let Some(place) = place.filter(|_| self.tabs[index].opening) {
+            self.conversation.drafts.finish_start(&place, &id);
+            self.watch_draft_save(cx);
+        }
         self.leave_new_thread();
+        self.draft_input
+            .entity
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.select_thread(&id, window, cx);
         if let Some(command) = command {
             self.send_command(command);
@@ -259,14 +356,39 @@ impl WorkspaceView {
                 .is_some_and(|index| self.tabs[index].command_rejected(kind));
             return changed;
         };
-        if self.finish_delegation_command(thread, request, Some(kind)) {
+        if self.deletion_refused(request) {
+            // A deletion refused: a list asked for now decides whether the
+            // thread stays.
+            return true;
+        }
+        if let Some(thread) = thread
+            && self.finish_model_pick(thread, request)
+        {
+            if let Some(index) = self.tab_index(thread) {
+                self.tabs[index].notice =
+                    Some("Couldn’t save the model choice. Choose it again to retry.".into());
+            }
+            return true;
+        }
+        if let Some(owner) = self.decision_read_owner(request)
+            && thread.is_none_or(|thread| thread == &owner)
+            && self.finish_decision_read(&owner, request)
+        {
+            self.reject_permission_read(&owner, request);
+            self.reject_question_preview(Some(&owner), request);
+            self.continue_decision_reads(cx);
+            return true;
+        }
+        if thread.is_some_and(|thread| self.finish_tool_content(thread, request, None, None))
+            || self.finish_delegation_command(thread, request, Some(kind))
+        {
             return true;
         }
         if self.reject_rebind(thread, request, kind)
             || self.question_rejected(thread, request, kind)
-            || self.permission_rejected(thread, request)
-            || self.reject_attention_review(thread, request)
+            || self.permission_rejected(thread, request, kind)
             || self.reject_question_preview(thread, request)
+            || self.reject_copy_page(request, cx)
         {
             return true;
         }
@@ -274,6 +396,10 @@ impl WorkspaceView {
             return true;
         }
         if Some(request) == self.new_thread.pending() {
+            if let Some(place) = self.first_place() {
+                self.conversation.drafts.reject_start(&place);
+                self.watch_draft_save(cx);
+            }
             let scope = if self
                 .new_thread
                 .draft
@@ -297,6 +423,12 @@ impl WorkspaceView {
                     |driver| self.discovery.update_needed(driver),
                 );
             self.new_thread.apply(Edit::Rejected(notice));
+            if matches!(
+                kind,
+                RejectionKind::HarnessNotReady | RejectionKind::HarnessUpdateNeeded
+            ) {
+                self.refresh_discovery_automatically(cx);
+            }
             self.focus_draft(window, cx);
             return true;
         } else if Some(request) == self.pending_list {

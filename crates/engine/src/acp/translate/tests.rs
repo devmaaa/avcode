@@ -1,6 +1,10 @@
 use avcode_events::{PlanEntryPriority, PlanEntryStatus, ToolCallContent, ToolKind, ToolStatus};
 
+use serde_json::json;
+
 use super::*;
+
+mod retained_output;
 
 #[test]
 fn native_timelines_require_an_announcement_and_preserve_child_state() {
@@ -65,8 +69,10 @@ fn translated(recording: &str) -> (Vec<ThreadEvent>, usize) {
         {
             let (update, unexpected) = translator.translate(&params["update"]);
             drift += usize::from(unexpected);
-            if let Some(Update::Event(event)) = update {
-                events.push(event);
+            match update {
+                Some(Update::Event(event)) => events.push(event),
+                Some(Update::Addressed { item, chunk }) => events.extend([item, chunk]),
+                _ => {}
             }
         }
     }
@@ -240,10 +246,15 @@ fn native_command_output_keeps_a_utf8_tail_when_the_exit_arrives_separately() {
     else {
         panic!("expected a command and its completion");
     };
-    let [ToolCallContent::Terminal { output, .. }] = command.content.as_slice() else {
-        panic!("expected one terminal output");
+    let [
+        ToolCallContent::TerminalOmitted { omitted_bytes },
+        ToolCallContent::Terminal { output, .. },
+    ] = command.content.as_slice()
+    else {
+        panic!("expected a typed omission and a terminal output");
     };
-    assert!(output.starts_with("[Earlier output truncated]\n"));
+    let omitted = ("🦀".repeat(20_000) + "\nFinal line.\n").len() - output.len();
+    assert_eq!(*omitted_bytes, omitted as u64);
     assert!(output.ends_with("\nFinal line.\n"));
     assert!(output.len() < 9_000);
 
@@ -251,6 +262,9 @@ fn native_command_output_keeps_a_utf8_tail_when_the_exit_arrives_separately() {
     assert_eq!(
         update.content.as_deref().unwrap(),
         &[
+            ToolCallContent::TerminalOmitted {
+                omitted_bytes: omitted as u64
+            },
             ToolCallContent::Terminal {
                 exit_code: Some(3),
                 output: output.clone()
@@ -306,7 +320,7 @@ fn terminal_references_get_a_visible_fallback_and_inline_output_stays_readable()
             "delete",
             serde_json::json!({"type":"diff","path":"old","oldText":"before","newText":""}),
             ToolCallContent::Diff(avcode_events::Diff {
-                operation: Some(avcode_events::DiffOperation::Modified),
+                operation: Some(avcode_events::DiffOperation::Replacement),
                 unified_patch: None,
                 path: "old".into(),
                 old_text: Some("before".into()),
@@ -323,4 +337,180 @@ fn terminal_references_get_a_visible_fallback_and_inline_output_stays_readable()
         };
         assert_eq!(call.content, [expected], "{name}");
     }
+}
+
+#[test]
+fn an_unreadable_acp_diff_is_visible_as_unknown_on_the_permission_tool() {
+    // Schema-built ToolCallUpdate with one readable part and one malformed diff.
+    let call = serde_json::json!({
+        "toolCallId":"edit",
+        "kind":"edit",
+        "locations":[{"path":"/project/edit"}],
+        "content":[
+            {"type":"diff","path":"/project/edit","oldText":"old","newText":"new"},
+            {"type":"diff","path":"/project/other","oldText":"old","newText":17}
+        ]
+    });
+    let mut translator = Translator::default();
+    let mut shape = Shape::default();
+    let (event, _, _) = translator.permission_tool(&mut shape, &call).unwrap();
+    let ThreadEvent::ToolCall(tool) = event else {
+        panic!("expected the permission's named tool");
+    };
+    assert!(shape.drift);
+    assert!(
+        matches!(tool.content.as_slice(),
+            [ToolCallContent::Diff(diff), ToolCallContent::Unknown]
+            if diff.path == "/project/edit"
+        ),
+        "permission review must retain the unreadable part's presence"
+    );
+}
+
+#[test]
+fn permission_for_a_reannounced_acp_call_keeps_the_new_diff() {
+    let mut translator = Translator::default();
+    let mut shape = Shape::default();
+    let call = |status, new_text| {
+        serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "reused", "kind": "edit",
+            "status": status, "content": [{
+                "type": "diff", "path": "notes.txt", "oldText": "", "newText": new_text
+            }]
+        })
+    };
+    translator.tool_update(&mut shape, &call("completed", "old"));
+    let (event, _, _) = translator
+        .permission_tool(&mut shape, &call("pending", "replacement"))
+        .unwrap();
+    assert!(matches!(event, ThreadEvent::ToolCall(call)
+        if matches!(&call.content[..], [ToolCallContent::Diff(diff)] if diff.new_text == "replacement")));
+}
+
+#[test]
+fn a_second_announcement_replaces_even_an_unfinished_acp_call() {
+    let mut translator = Translator::default();
+    let mut shape = Shape::default();
+    let first = serde_json::json!({
+        "sessionUpdate": "tool_call", "toolCallId": "reused", "kind": "edit",
+        "status": "in_progress", "locations": [{"path": "old.txt"}]
+    });
+    let second = serde_json::json!({
+        "sessionUpdate": "tool_call", "toolCallId": "reused", "status": "pending",
+        "title": "Read the replacement"
+    });
+    assert!(matches!(
+        translator.tool_update(&mut shape, &first),
+        Some(Update::Event(ThreadEvent::ToolCall(_)))
+    ));
+    let (event, _, details) = translator.permission_tool(&mut shape, &second).unwrap();
+    assert!(matches!(event, ThreadEvent::ToolCall(call)
+        if call.title == "Read the replacement" && call.locations.is_empty()));
+    assert!(details.paths.is_empty());
+}
+
+#[test]
+fn gap_distinct_acp_message_ids_open_distinct_items() {
+    let (events, _) = translated(
+        r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"first","content":{"type":"text","text":"One"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"second","content":{"type":"text","text":"Two"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","messageId":"reason","content":{"type":"text","text":"Think"}}}}
+"#,
+    );
+    assert_eq!(
+        events,
+        [
+            ThreadEvent::MessageItem { id: "first".into() },
+            ThreadEvent::MessageChunk { text: "One".into() },
+            ThreadEvent::MessageItem {
+                id: "second".into()
+            },
+            ThreadEvent::MessageChunk { text: "Two".into() },
+            ThreadEvent::ThoughtItem {
+                id: "reason".into()
+            },
+            ThreadEvent::ThoughtChunk {
+                text: "Think".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn gap_compaction_has_a_persistent_row_and_summary() {
+    let (events, _) = translated(
+        r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"compaction_update","compactionId":"c","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"compaction_summary_chunk","compactionId":"c","content":{"type":"text","text":"Retained context"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"compaction_update","compactionId":"c","status":"completed"}}}
+"#,
+    );
+    assert!(matches!(&events[..], [
+        ThreadEvent::ToolCall(start),
+        ThreadEvent::ToolCallUpdate(chunk),
+        ThreadEvent::ToolCallUpdate(done),
+    ] if start.id == chunk.id && start.id == done.id
+        && done.status == Some(ToolStatus::Completed)
+        && chunk.content.as_deref() == Some(&[ToolCallContent::Text { text: "Retained context".into() }])));
+}
+
+#[test]
+fn gap_unanchored_replacement_is_distinct_from_a_file_diff() {
+    let (events, _) = translated(
+        r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"replace","title":"Replace","kind":"edit","status":"completed","locations":[{"path":"/repo/file","line":200}],"content":[{"type":"diff","path":"/repo/file","oldText":"old","newText":"new"}]}}}
+"#,
+    );
+    let [ThreadEvent::ToolCall(call)] = &events[..] else {
+        panic!("expected one tool call")
+    };
+    let content = serde_json::to_value(&call.content[0]).unwrap();
+    assert_eq!(content["operation"]["type"], "replacement");
+}
+
+#[test]
+fn cumulative_command_updates_save_only_the_new_suffix() {
+    let changes = [
+        json!({"sessionUpdate":"tool_call","toolCallId":"cmd","kind":"execute","status":"in_progress"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"in_progress","rawOutput":{"combinedOutput":"first"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"in_progress","rawOutput":{"combinedOutput":"first second"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"in_progress","rawOutput":{"combinedOutput":"first second"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed","rawOutput":{"exitCode":0}}),
+    ];
+    let mut translator = Translator::default();
+    let events: Vec<_> = changes
+        .iter()
+        .filter_map(|change| match translator.translate(change).0 {
+            Some(Update::Event(event)) => Some(event),
+            _ => None,
+        })
+        .collect();
+    let [
+        ThreadEvent::ToolCall(call),
+        ThreadEvent::ToolCallUpdate(first),
+        ThreadEvent::ToolCallUpdate(second),
+        ThreadEvent::ToolCallUpdate(done),
+    ] = events.as_slice()
+    else {
+        panic!("expected one call, two increments and completion");
+    };
+    assert_eq!(first.terminal_patch.as_ref().unwrap().text, "first");
+    assert_eq!(second.terminal_patch.as_ref().unwrap().text, " second");
+    assert!(second.raw_output.is_none());
+    let mut call = call.clone();
+    call.apply(first);
+    call.apply(second);
+    assert_eq!(
+        call.content,
+        [ToolCallContent::Terminal {
+            output: "first second".into(),
+            exit_code: None
+        }]
+    );
+    call.apply(done);
+    assert!(call.content.contains(&ToolCallContent::Terminal {
+        output: "first second".into(),
+        exit_code: Some(0)
+    }));
 }

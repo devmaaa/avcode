@@ -1,10 +1,17 @@
-//! Presentation choices and the local defaults for a new thread.
+//! Presentation choices, the local defaults for a new thread and the
+//! person's pinned models.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
-use avcode_events::{DriverSpec, ThreadId};
+use avcode_events::{DriverSpec, Harness, ThreadId};
 
+use crate::composer::dock::models::Pins;
+
+mod critical;
 mod format;
+
+pub(crate) use critical::{Critical, names as critical_names};
 
 pub(crate) const MIN_WIDTH: u16 = 230;
 pub(crate) const MAX_WIDTH: u16 = 480;
@@ -44,6 +51,9 @@ pub(crate) struct Preferences {
     pub(crate) recent_folders: Vec<String>,
     pub(crate) last_driver: BTreeMap<String, DriverSpec>,
     pub(crate) last_thread: Option<ThreadId>,
+    /// Models pinned on the harness shelf: a tab's key and a model id.
+    pub(crate) pinned_models: Pins,
+    pub(crate) harness_pins: [Option<PathBuf>; 3],
 }
 
 #[derive(Clone)]
@@ -58,6 +68,9 @@ pub(crate) enum Change {
     Appearance(Appearance),
     Started(String, DriverSpec),
     Selected(Option<ThreadId>),
+    /// Pin or unpin a model: a tab's key and the model's id.
+    TogglePin(String, String),
+    HarnessPin(Harness, Option<PathBuf>),
 }
 
 impl Default for Preferences {
@@ -73,6 +86,8 @@ impl Default for Preferences {
             recent_folders: Vec::new(),
             last_driver: BTreeMap::new(),
             last_thread: None,
+            pinned_models: Pins::new(),
+            harness_pins: Default::default(),
         }
     }
 }
@@ -106,6 +121,17 @@ impl Preferences {
             Change::Appearance(value) => replace(&mut self.appearance, value),
             Change::Selected(value) => replace(&mut self.last_thread, value),
             Change::Started(folder, driver) => self.remember(folder, driver),
+            Change::HarnessPin(harness, path) => harness.index().is_some_and(|index| {
+                path.as_ref().is_none_or(|path| path.is_absolute())
+                    && replace(&mut self.harness_pins[index], path)
+            }),
+            Change::TogglePin(tab, model) => {
+                let pin = (tab, model);
+                if !self.pinned_models.remove(&pin) {
+                    self.pinned_models.insert(pin);
+                }
+                true
+            }
         }
     }
 
@@ -174,6 +200,20 @@ mod tests {
         assert!(prefs.apply(Change::Selected(Some(thread.clone()))));
         assert_eq!(prefs.last_thread, Some(thread));
         assert!(prefs.apply(Change::Selected(None)));
+    }
+
+    #[test]
+    fn a_pin_toggles() {
+        let mut prefs = Preferences::default();
+        let pin = Change::TogglePin("codex".into(), "gpt".into());
+        assert!(prefs.apply(pin.clone()));
+        assert!(
+            prefs
+                .pinned_models
+                .contains(&("codex".into(), "gpt".into()))
+        );
+        assert!(prefs.apply(pin));
+        assert!(prefs.pinned_models.is_empty());
     }
 
     #[test]

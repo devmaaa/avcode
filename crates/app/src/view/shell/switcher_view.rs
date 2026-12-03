@@ -1,6 +1,8 @@
 //! Keyboard-first switcher and its focus lifecycle.
 
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -8,15 +10,16 @@ pub(super) use super::switcher_card::overlay;
 use super::switcher_card::{result_row, switcher_footer, switcher_height};
 use super::{Direction, Page, WorkspaceView, switcher};
 use crate::sidebar_status::Status;
-use crate::surface::{EmptyState, TextureCard, etched_separator};
+use crate::surface::{EmptyState, TextureCard, etched_separator, texture_button};
 use crate::theme::scale::{border, radius, space};
 use crate::theme::tokens::{Palette, SurfaceRole};
 use crate::thread_index::move_cursor;
 use crate::{preferences, theme};
-use switcher::{Command, ResultRow, Target};
+use switcher::{Command, ResultRow, Scope, Target};
 
 pub(super) struct Switcher {
     input: Entity<InputState>,
+    scope: Scope,
     results: Vec<ResultRow>,
     selection: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -67,6 +70,12 @@ impl WorkspaceView {
         });
         self.shell.switcher = Some(Switcher {
             input: input.clone(),
+            scope: if self.shell.page == Page::Archived {
+                Scope::Archive
+            } else {
+                Scope::Threads
+            },
+
             results: Vec::new(),
             selection: None,
             scroll: UniformListScrollHandle::new(),
@@ -84,6 +93,7 @@ impl WorkspaceView {
                 &self.shell.summaries,
                 &self.shell.history,
                 query,
+                switcher.scope,
             ));
             cx.notify();
         }
@@ -96,7 +106,12 @@ impl WorkspaceView {
                 .selection
                 .and_then(|index| switcher.results.get(index))
                 .map(|row| row.target.clone());
-            let results = switcher::search(&self.shell.summaries, &self.shell.history, &query);
+            let results = switcher::search(
+                &self.shell.summaries,
+                &self.shell.history,
+                &query,
+                switcher.scope,
+            );
             switcher.selection = previous
                 .and_then(|target| results.iter().position(|row| row.target == target))
                 .or_else(|| move_cursor(None, results.len(), 1));
@@ -119,6 +134,16 @@ impl WorkspaceView {
         }
     }
 
+    fn toggle_switcher_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(switcher) = &mut self.shell.switcher {
+            switcher.scope = switcher.scope.other();
+            let input = switcher.input.clone();
+            let query = input.read(cx).value();
+            self.filter_switcher(&query, cx);
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
     pub(super) fn switcher_key(
         &mut self,
         key: &Keystroke,
@@ -129,6 +154,9 @@ impl WorkspaceView {
             return false;
         };
         match key.key.as_str() {
+            "a" if key.modifiers.platform && key.modifiers.shift => {
+                self.toggle_switcher_scope(window, cx);
+            }
             "escape" => self.close_switcher(window, cx),
             "tab" => {
                 if switcher.selection.is_some() && !switcher.result_focus.is_focused(window) {
@@ -201,18 +229,15 @@ impl WorkspaceView {
         let card = TextureCard::new(SurfaceRole::Overlay)
             .rounded(radius::XL)
             .when(count > 0, TextureCard::fill)
-            .child(
-                div()
-                    .flex_none()
-                    .p(space::SM)
-                    .child(Input::new(&switcher.input).aria_label("Search threads and commands")),
-            )
+            .child(switcher_filter(switcher, cx))
             .child(div().flex_none().h(hairline).bg(palette.surface.divider))
             .when(count == 0, |card| {
                 card.child(
                     div().px(space::LG).py(space::LG).child(
                         EmptyState::new("No matching threads or commands")
-                            .detail("Search matches thread titles, harnesses, folders and commands. Archived threads are left out.")
+                            .detail(
+                                "Search matches titles, working folders, harnesses and commands.",
+                            )
                             .hint("Esc", "Close")
                             .compact(),
                     ),
@@ -253,7 +278,7 @@ impl WorkspaceView {
                     .py(space::XS)
                     .px(space::SM),
                 )
-                .child(etched_separator(window, cx))
+                .child(etched_separator(cx))
                 .child(switcher_footer(count, palette))
             });
         Some(
@@ -279,4 +304,30 @@ impl WorkspaceView {
             .into_any_element(),
         )
     }
+}
+
+fn switcher_filter(switcher: &Switcher, cx: &Context<WorkspaceView>) -> Div {
+    h_flex()
+        .flex_none()
+        .gap(space::SM)
+        .p(space::SM)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&switcher.input).aria_label("Search threads and commands")),
+        )
+        .child(texture_button::adopt(
+            "switcher-scope",
+            Button::new("switcher-scope")
+                .small()
+                .label(format!("Search {}", switcher.scope.other().label()))
+                .tooltip("Switch search scope · ⌘⇧A")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_switcher_scope(window, cx);
+                })),
+            texture_button::Tone::Ghost,
+            radius::SM,
+            cx,
+        ))
 }

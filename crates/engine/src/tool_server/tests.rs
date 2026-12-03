@@ -8,6 +8,14 @@ mod transport;
 /// name inside a Unix socket address.
 const LONGEST_BASE: usize = 66;
 
+fn payload(result: &serde_json::Value) -> serde_json::Value {
+    assert!(result.get("structuredContent").is_none());
+    let parts = result["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["type"], "text");
+    serde_json::from_str(parts[0]["text"].as_str().unwrap()).unwrap()
+}
+
 fn scratch() -> tempfile::TempDir {
     // Cargo provides CARGO_TARGET_TMPDIR only to integration tests. Locate
     // this unit test's profile from either Cargo's deps or build layout.
@@ -39,3 +47,5 @@ fn private_directory(build_tree: &std::path::Path) -> tempfile::TempDir {
         .tempdir_in(parent)
         .unwrap()
 }
+
+mod budget;

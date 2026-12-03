@@ -194,7 +194,9 @@ async fn prompt_errors_after_successful_reopen_keep_the_saved_session() {
             .collect::<Vec<_>>()
     };
     let broken = steps(recording("unreadable-prompt-history"));
-    let signed_out = steps(rpc_error(4, -32000));
+    let signed_out = steps(stdout(&json!({"jsonrpc":"2.0","id":4,"error":{
+        "code":-32000,"message":"Authentication required"
+    }})));
     let damaged =
         "Antigravity could not read the saved harness session. Start a new thread to continue.";
     restart(&mut replay, |_| broken.clone());
@@ -298,4 +300,135 @@ async fn a_resumed_session_materializes_an_update_without_waiting_for_a_tool_sta
     assert_eq!(command.status, avcode_events::ToolStatus::Completed);
     assert_eq!(commands.next(), None);
     assert_eq!(end(&events, StopReason::Completed), None);
+}
+
+#[tokio::test]
+async fn a_missing_resume_uses_nested_load_and_root_configuration() {
+    // ACP v1 configuration with Antigravity compatibility evidence for the
+    // nested capability and the reused implementation-defined error code.
+    let mut replay = stopped().await;
+    restart(&mut replay, |dir| {
+        let mode = json!([{"id":"mode","type":"select","category":"mode","currentValue":"default",
+            "options":[{"value":"default"},{"value":"auto"}]}]);
+        vec![
+            initialize(),
+            response(
+                1,
+                &json!({"protocolVersion":1,"agentCapabilities":{
+                    "sessionCapabilities":{"resume":{},"load":{}}
+                }}),
+            ),
+            reopen(2, "session/resume", dir),
+            stdout(&json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,
+                "message":"Failed to read session saved-sess; retry, or load it with session/load"}})),
+            reopen(3, "session/load", dir),
+            update(&json!({"sessionUpdate":"config_option_update","configOptions":mode})),
+            response(3, &json!({})),
+            expect(
+                4,
+                "session/set_config_option",
+                &json!({
+                    "sessionId":SESSION,"configId":"mode","value":"default"
+                }),
+            ),
+            response(4, &json!({"configOptions":mode})),
+            prompt(5, "Continue."),
+            message("New answer."),
+            completed(5),
+        ]
+    });
+    assert_continued(&mut replay).await;
+}
+
+#[tokio::test]
+async fn an_unclassified_acp_error_with_the_auth_code_uses_a_generic_diagnostic() {
+    let mut replay = Replay::start(|dir| {
+        turn(
+            dir,
+            &[stdout(&json!({"jsonrpc":"2.0","id":4,"error":{
+                "code":-32000,"message":"private implementation detail"
+            }}))],
+        )
+    })
+    .await;
+    replay.prompt(PROMPT);
+    assert_eq!(
+        end(&replay.until_end().await, StopReason::Failed),
+        Some("Antigravity rejected ACP session/prompt (error -32000)")
+    );
+}
+
+#[tokio::test]
+async fn gap_sparse_load_reply_allows_ordered_mode_confirmation() {
+    let mut replay = stopped().await;
+    restart(&mut replay, |dir| {
+        load(dir)
+            .into_iter()
+            .chain([
+                response(2, &json!({})),
+                update(&json!({"sessionUpdate":"current_mode_update","currentModeId":"default"})),
+            ])
+            .chain(continued(3))
+            .collect()
+    });
+    assert_continued(&mut replay).await;
+}
+
+#[tokio::test]
+async fn gap_resume_services_an_announced_child_before_its_reply() {
+    let mut replay = stopped().await;
+    restart(&mut replay, |dir| {
+        [
+            initialize(), recording("resume-offered"),
+            reopen(2, "session/resume", dir),
+            update(&json!({"sessionUpdate":"subagent_update","sessionId":"child",
+                "state":{"state":"requires_action"}})),
+            stdout(&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Live child reply."}}}})),
+            stdout(&json!({"jsonrpc":"2.0","id":"resume-permission","method":"session/request_permission",
+                "params":{"sessionId":"child","toolCall":{"toolCallId":"child-tool","kind":"edit",
+                    "title":"Edit child note","rawInput":{"content":"live"}},
+                    "options":[{"optionId":"no","name":"Refuse","kind":"reject_once"}]}})),
+            json!({"expect":{"jsonrpc":"2.0","id":"resume-permission",
+                "result":{"outcome":{"outcome":"selected","optionId":"no"}}}}),
+            recording("resume"),
+        ].into_iter().chain(continued(3)).collect()
+    });
+    replay.prompt("Continue.");
+    let mut seen_child_reply = false;
+    loop {
+        match replay.event().await {
+            ThreadEvent::NativeSubagentEntry {
+                id,
+                item: avcode_events::NativeSubagentItem::MessageChunk { text },
+                ..
+            } if id == "child" && text == "Live child reply." => seen_child_reply = true,
+            ThreadEvent::PermissionRequest {
+                id,
+                subagent: Some(child),
+                ..
+            } => {
+                assert_eq!(child, "child");
+                replay
+                    .engine
+                    .answer_fixture_permission(Command::AnswerPermission {
+                        thread: replay.thread.clone(),
+                        request: None,
+                        id,
+                        reviewed_through: None,
+                        outcome: avcode_events::PermissionOutcome::Selected {
+                            option: avcode_events::PermissionOptionId::new("no"),
+                        },
+                    })
+                    .unwrap();
+                break;
+            }
+            ThreadEvent::TurnEnd { detail, .. } => {
+                panic!("resume ended before its callback: {detail:?}")
+            }
+            _ => {}
+        }
+    }
+    assert!(seen_child_reply);
+    assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
 }

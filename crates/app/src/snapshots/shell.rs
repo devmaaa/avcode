@@ -17,8 +17,15 @@ use crate::{preferences, theme};
 
 mod lifecycle;
 mod loaded;
+pub(super) mod outcomes;
+pub(super) mod recovery_checks;
 mod regressions;
 mod scroll;
+pub(super) mod setting_checks;
+mod sidebar_controls;
+pub(super) mod writer_waits;
+
+pub(super) use sidebar_controls::check as sidebar_controls;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scene {
@@ -399,6 +406,17 @@ pub(super) fn keyboard() -> Result<()> {
                 .map(|row| row.summary.info.id.clone())
         })
         .ok_or("missing manually renamed thread")?;
+    // The field takes a title up to the limit, counted in characters, and
+    // no character past it.
+    let longest = "é".repeat(avcode_events::MAX_THREAD_TITLE_CHARS);
+    press(&mut fixture, &["f2"])?;
+    fixture.window(|window, cx| window.input(&longest, cx))?;
+    fixture.window(|window, cx| window.input("x", cx))?;
+    press(&mut fixture, &["enter"])?;
+    fixture.wait("rename at the title limit", |view| {
+        view.delegation_summary(&renamed)
+            .is_some_and(|summary| summary.title == longest)
+    })?;
     press(&mut fixture, &["f2", "backspace", "enter"])?;
     fixture.wait("blank rename restoring the original title", |view| {
         view.delegation_summary(&renamed).is_some_and(|summary| {

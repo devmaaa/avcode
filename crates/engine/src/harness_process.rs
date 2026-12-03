@@ -3,15 +3,21 @@
 
 #[cfg(any(target_os = "linux", test))]
 mod detached;
+mod exchange_io;
 #[cfg(target_os = "linux")]
 pub(crate) use detached::process_parent_and_start;
 mod groups;
+mod identity;
 mod input;
+mod journal;
 mod launch;
-mod leader;
+pub(crate) mod leader;
 mod lines;
+#[cfg(target_os = "macos")]
+mod macos;
 mod stderr;
 mod utf8;
+mod writes;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -20,19 +26,23 @@ use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use avcode_discovery::{LaunchFailure, inherited_variables};
+use avcode_discovery::{LaunchFailure, inherited_variables_for};
+use avcode_events::Harness;
 
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
+pub(crate) use self::exchange_io::with_writer;
 use self::groups::Group;
 pub(crate) use self::groups::ProcessGroups;
 pub(crate) use self::input::{Input, WriteError};
+pub(crate) use self::journal::{ProcessJournal, RestartRecovery};
 pub(crate) use self::launch::{LaunchGuard, LaunchPlan};
-use self::lines::{Lines, Stdout};
+pub(crate) use self::lines::Lines;
+use self::lines::Stdout;
 use self::stderr::{ErrorTail, Stderr};
+pub(crate) use self::writes::Writes;
 
-pub(crate) const MAX_TURN_BYTES: usize = 32 * 1024 * 1024;
 const EXIT_DRAIN: Duration = Duration::from_millis(150);
 
 #[derive(Debug)]
@@ -50,7 +60,10 @@ pub(crate) struct Reader {
     stdout: Lines<Stdout>,
     stderr: Stderr,
     drain: ExitDrain,
+    first_line: bool,
     utf8_notices: Utf8Notices,
+    #[cfg(target_os = "macos")]
+    observe_at: Instant,
 }
 
 #[derive(Debug)]
@@ -68,6 +81,7 @@ pub(crate) enum ProcessError {
     Read(io::Error),
     Wait(io::Error),
     LineLimit,
+    SetupBudget,
     Exit {
         status: Option<ExitStatus>,
         stderr: ErrorTail,
@@ -77,9 +91,24 @@ pub(crate) enum ProcessError {
     WriteTimeout,
 }
 
+impl ProcessError {
+    pub(crate) fn launch_failure(&self) -> Option<avcode_events::TurnFailure> {
+        use avcode_events::TurnFailure;
+        match self {
+            Self::Launch(LaunchFailure::DiscoveryRequired | LaunchFailure::ExecutableChanged) => {
+                Some(TurnFailure::DiscoveryStale)
+            }
+            Self::Launch(LaunchFailure::SelectionChanged) => Some(TurnFailure::SelectionChanged),
+            Self::Launch(LaunchFailure::UpdateNeeded) => Some(TurnFailure::UpdateNeeded),
+            _ => None,
+        }
+    }
+}
+
 impl Process {
     pub(crate) fn launch(
         groups: &ProcessGroups,
+        harness: Harness,
         guard: Option<&LaunchGuard>,
         selected: &std::path::Path,
         command_for: impl FnOnce(Option<&LaunchPlan>) -> Command,
@@ -92,7 +121,7 @@ impl Process {
                 .map_err(ProcessError::Launch)?,
             None => {
                 let mut command = command_for(None);
-                inherit_launch_settings(&mut command);
+                inherit_launch_settings(&mut command, harness);
                 Self::spawn(groups, &mut command)
             }
         }
@@ -127,7 +156,10 @@ impl Process {
             stdout: Lines::new(Stdout::new(stdout)),
             stderr: Stderr::new(stderr),
             drain: ExitDrain::Running,
+            first_line: true,
             utf8_notices: Utf8Notices::default(),
+            #[cfg(target_os = "macos")]
+            observe_at: Instant::now() + groups::OBSERVATION_INTERVAL,
         };
         Ok((
             Self {
@@ -155,14 +187,55 @@ impl Drop for Process {
     }
 }
 
+async fn observe_at_deadline(at: Option<Instant>) {
+    if let Some(at) = at {
+        tokio::time::sleep_until(at).await;
+    }
+}
+
 impl Reader {
+    /// Keep observing the leader while a bounded output queue has no room.
+    /// Report exit through the normal path after its complete frames drain.
+    pub(crate) async fn while_routing<T>(&mut self, route: impl Future<Output = T>) -> T {
+        if !matches!(self.drain, ExitDrain::Running) {
+            return route.await;
+        }
+        tokio::pin!(route);
+        tokio::select! {
+            biased;
+            result = leader::wait_for_exit(self.group.pid()) => {
+                if result.is_ok() {
+                    self.drain = ExitDrain::Draining;
+                    self.group.leader_exited();
+                }
+                route.await
+            }
+            result = &mut route => result,
+        }
+    }
+
     pub(crate) async fn receive(&mut self) -> Result<Vec<u8>, ProcessError> {
+        let line = self.receive_line().await?;
+        if std::mem::take(&mut self.first_line) {
+            self.group.refresh_executable();
+        }
+        Ok(line)
+    }
+
+    async fn receive_line(&mut self) -> Result<Vec<u8>, ProcessError> {
         loop {
             if !matches!(self.drain, ExitDrain::Running) {
                 return self.drain_stdout().await;
             }
+            #[cfg(target_os = "macos")]
+            let observe_at = Some(self.observe_at);
+            #[cfg(not(target_os = "macos"))]
+            let observe_at = None;
             tokio::select! {
                 biased;
+                () = observe_at_deadline(observe_at), if observe_at.is_some() => {
+                    self.observe_descendants();
+                }
                 // Check the leader even if a descendant continuously writes.
                 result = leader::wait_for_exit(self.group.pid()) => {
                     result.map_err(ProcessError::Wait)?;
@@ -177,6 +250,14 @@ impl Reader {
                     Err(error) => Err(error),
                 },
             }
+        }
+    }
+
+    fn observe_descendants(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.observe_at = Instant::now() + groups::OBSERVATION_INTERVAL;
+            self.group.observe_descendants();
         }
     }
 
@@ -295,13 +376,13 @@ impl Utf8Notices {
     }
 }
 
-fn inherit_launch_settings(command: &mut Command) {
+fn inherit_launch_settings(command: &mut Command, harness: Harness) {
     let overrides = command
         .as_std()
         .get_envs()
         .map(|(name, value)| (name.to_owned(), value.map(std::ffi::OsStr::to_owned)))
         .collect::<Vec<_>>();
-    command.env_clear().envs(inherited_variables());
+    command.env_clear().envs(inherited_variables_for(harness));
     for (name, value) in overrides {
         if let Some(value) = value {
             command.env(name, value);

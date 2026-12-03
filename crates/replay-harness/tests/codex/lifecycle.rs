@@ -288,3 +288,63 @@ async fn a_silent_harness_times_out_before_the_first_turn_starts() {
             .contains("did not respond to turn/start")
     );
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn stop_and_shutdown_release_the_detached_descendants_lock_only() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    for stop in [true, false] {
+        let (before, _) = split("interrupted.ndjson", "turn/completed", false);
+        let mut replay = Replay::start(&[
+            turn(3, PROMPT),
+            json!({"spawn_descendant":{"path":"detached.lock","ignore_term":true,"detached":true}}),
+            before,
+            interrupt(4),
+            json!("hang"),
+        ])
+        .await;
+        let mut unrelated = tokio::process::Command::new("/bin/sleep");
+        unrelated.as_std_mut().process_group(0);
+        let mut unrelated = unrelated
+            .arg("30")
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        replay.prompt(PROMPT);
+        wait_for_message(&mut replay).await;
+        let lock = std::fs::File::open(replay.directory.path().join("detached.lock")).unwrap();
+        assert!(lock.try_lock().is_err());
+        if stop {
+            replay.cancel();
+            assert_eq!(end(&replay.until_end().await, StopReason::Cancelled), None);
+        }
+        let mut engine = Some(replay.engine);
+        if !stop {
+            drop(engine.take());
+        }
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            while lock.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().await.unwrap();
+        if released.is_err() {
+            let pid = std::fs::read_to_string(replay.directory.path().join("detached.lock"))
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap();
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(pid).unwrap(),
+                rustix::process::Signal::KILL,
+            );
+        }
+        assert!(released.is_ok(), "the owned detached process kept the lock");
+    }
+}

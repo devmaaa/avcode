@@ -1,5 +1,4 @@
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{Disableable as _, h_flex};
+use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
 use crate::conversation::{child_card, child_header};
@@ -28,7 +27,6 @@ impl WorkspaceView {
         let parent = self.summary(parent_id);
         let title = parent.map_or_else(|| "Parent thread".into(), thread_index::title);
         let title = crate::permission::visible_controls(&title).into_owned();
-        let destination = parent_id.clone();
         let origin = match copy.items().last() {
             Some(crate::thread::Item::TurnEnd {
                 stop_origin: Some(origin),
@@ -45,17 +43,9 @@ impl WorkspaceView {
             self.delegated_stop_from_parent(&tab.info.id, parent_id)
                 .then_some("Stopped by parent")
         });
+        // The way back is the title row's Parent crumb; this strip only
+        // says where the thread comes from and how it ended.
         let first = child_header::line()
-            .child(child_header::back(
-                Button::new("back-to-delegation-parent")
-                    .label("Back")
-                    .accessibility_label(format!("Back to parent thread, {title}"))
-                    .tooltip(format!("Back to {title}"))
-                    .disabled(parent.is_none())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_thread(&destination, window, cx);
-                    })),
-            ))
             .child(
                 h_flex()
                     .flex_1()

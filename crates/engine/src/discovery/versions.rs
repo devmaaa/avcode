@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use avcode_discovery::{ExecutableIdentity, InspectedHarness};
 use avcode_events::{Harness, VersionState};
 
-use crate::harness_version::{MIN_CLAUDE_VERSION, MIN_CODEX_VERSION, supported, supported_codex};
+use crate::harness_version::{
+    MIN_ANTIGRAVITY_VERSION, MIN_CLAUDE_VERSION, MIN_CODEX_VERSION, supported, supported_codex,
+};
 
 #[derive(Debug, Default)]
 pub(super) struct Versions([BTreeMap<PathBuf, (ExecutableIdentity, String)>; 3]);
@@ -44,20 +46,21 @@ impl Versions {
     }
 }
 
-pub(super) fn check_floors(inspected: &mut [InspectedHarness; 3]) {
+pub(super) fn check_floors(inspected: &mut [InspectedHarness]) {
     for entry in inspected {
+        let (minimum, check): (&str, fn(&str) -> Option<bool>) = match entry.report.harness {
+            Harness::ClaudeCode => (MIN_CLAUDE_VERSION, |version| {
+                supported(version, MIN_CLAUDE_VERSION)
+            }),
+            Harness::Codex => (MIN_CODEX_VERSION, supported_codex),
+            Harness::Antigravity => (MIN_ANTIGRAVITY_VERSION, |version| {
+                supported(version, MIN_ANTIGRAVITY_VERSION)
+            }),
+            _ => continue,
+        };
+        entry.report.minimum_release = Some(minimum.to_owned());
         for installation in &mut entry.report.installations {
-            let (minimum, check): (&str, fn(&str) -> Option<bool>) = match entry.report.harness {
-                Harness::ClaudeCode => (MIN_CLAUDE_VERSION, |version| {
-                    supported(version, MIN_CLAUDE_VERSION)
-                }),
-                Harness::Codex => (MIN_CODEX_VERSION, supported_codex),
-                _ => continue,
-            };
             let VersionState::Known { version } = &installation.version else {
-                if entry.report.harness == Harness::ClaudeCode {
-                    log::debug!("Claude Code: discovery could not parse the installed version");
-                }
                 continue;
             };
             match check(version) {
@@ -65,7 +68,7 @@ pub(super) fn check_floors(inspected: &mut [InspectedHarness; 3]) {
                     installation.version = VersionState::UpdateNeeded {
                         version: version.clone(),
                         minimum: minimum.to_owned(),
-                    }
+                    };
                 }
                 None => log::debug!("discovery could not compare the installed harness version"),
                 Some(true) => {}

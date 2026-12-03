@@ -4,11 +4,11 @@ use avcode_events::{
     DelegationError, DelegationErrorCode as Code, DelegationResult, DelegationState, StopReason,
     ThreadEvent, ThreadId, TurnId, WakeDeferral, WakeState,
 };
-use avcode_storage::{DelegationLedger, SavedDelegationLedger};
+use avcode_storage::{AssignmentResult, DelegationLedger, SavedDelegationLedger};
 
 use crate::delegation::channel::Origin;
 use crate::delegation::policy::{assignments, error, is_running};
-use crate::delegation::result::AnswerExcerpt;
+use crate::delegation::result::{AnswerExcerpt, ReplayExcerpt};
 
 use super::control::settle_assignment;
 use super::launch::reject_receipt;
@@ -28,9 +28,15 @@ impl EngineTask {
             }
         };
         self.delegation.ledger_available = true;
+        let mut parents = Vec::new();
         for (parent, ledger) in ledgers {
             match ledger {
                 SavedDelegationLedger::Available(ledger) => {
+                    parents.push((parent.clone(), false));
+                    self.delegation.roots.insert(parent, ledger);
+                }
+                SavedDelegationLedger::Legacy(ledger) => {
+                    parents.push((parent.clone(), true));
                     self.delegation.roots.insert(parent, ledger);
                 }
                 SavedDelegationLedger::NewerVersion(version) => {
@@ -45,15 +51,14 @@ impl EngineTask {
                 }
             }
         }
-        let parents: Vec<_> = self.delegation.roots.keys().cloned().collect();
-        for parent in parents {
-            self.recover_parent(&parent).await;
+        for (parent, legacy) in parents {
+            self.recover_parent(&parent, legacy).await;
         }
     }
 
-    async fn recover_parent(&mut self, parent: &ThreadId) {
+    async fn recover_parent(&mut self, parent: &ThreadId, legacy: bool) {
         let mut ledger = self.ledger(parent);
-        let mut changed = false;
+        let mut changed = legacy;
         let mut events = Vec::new();
         for cohort in &mut ledger.cohorts {
             changed |= !cohort.manual_delivery || cohort.manual_reason.is_none();
@@ -62,8 +67,16 @@ impl EngineTask {
         }
         for wake in &mut ledger.wakes {
             if wake.state.in_flight() {
-                wake.state = WakeState::Deferred;
+                wake.state = if wake.state == WakeState::Dispatched {
+                    WakeState::Unconfirmed
+                } else {
+                    WakeState::Deferred
+                };
                 wake.deferral = Some(WakeDeferral::Restart);
+                events.push(ThreadEvent::DelegationWakeChanged(wake.clone()));
+            } else if legacy && wake.turn.is_some() && wake.state.held() {
+                // Version 1 dropped the dispatch fact when deferring or failing an attempt.
+                wake.state = WakeState::Unconfirmed;
                 events.push(ThreadEvent::DelegationWakeChanged(wake.clone()));
             }
         }
@@ -161,27 +174,64 @@ impl EngineTask {
         if record.projection.turn_started_seq == Some(turn.0) {
             return Ok(None);
         }
-        let entries = self
+        if let Some(result) = self
             .store
-            .read_after(child, Some(turn.0))
+            .assignment_result(child, turn.0)
             .await
-            .map_err(|_| error(Code::StorageUnavailable))?;
-        let mut answer = AnswerExcerpt::default();
-        for entry in entries {
-            match entry.event {
-                ThreadEvent::TurnEnd { reason, detail, .. } => {
-                    let reason = if reason.is_interrupted(detail.as_deref()) {
-                        StopReason::Interrupted
-                    } else {
-                        reason
-                    };
-                    return Ok(Some(answer.finish(reason, Some(entry.seq))));
+            .map_err(|_| error(Code::StorageUnavailable))?
+        {
+            return Ok(Some(result));
+        }
+        self.replay_assignment(child, turn).await
+    }
+
+    async fn replay_assignment(
+        &self,
+        child: &ThreadId,
+        turn: TurnId,
+    ) -> Result<Option<DelegationResult>, DelegationError> {
+        let mut after = turn.0;
+        let mut answer = ReplayExcerpt::open().map_err(|_| error(Code::StorageUnavailable))?;
+        loop {
+            let page = self
+                .store
+                .control_page(child, after)
+                .await
+                .map_err(|_| error(Code::StorageUnavailable))?;
+            if page.entries.is_empty() {
+                return Ok(None);
+            }
+            for entry in page.entries {
+                after = entry.seq;
+                match entry.event {
+                    ThreadEvent::TurnEnd { reason, detail, .. } => {
+                        let reason = if reason.is_interrupted(detail.as_deref()) {
+                            StopReason::Interrupted
+                        } else {
+                            reason
+                        };
+                        let result = answer
+                            .finish(reason, entry.seq)
+                            .map_err(|_| error(Code::StorageUnavailable))?;
+                        self.store
+                            .remember_assignment_result(
+                                child,
+                                AssignmentResult {
+                                    opening: turn.0,
+                                    result: result.clone(),
+                                },
+                            )
+                            .await
+                            .map_err(|_| error(Code::StorageUnavailable))?;
+                        return Ok(Some(result));
+                    }
+                    event if event.opens_turn() => return Ok(None),
+                    event => answer
+                        .observe(&event)
+                        .map_err(|_| error(Code::StorageUnavailable))?,
                 }
-                event if event.opens_turn() => break,
-                event => answer.observe(&event),
             }
         }
-        Ok(None)
     }
 
     pub(super) async fn delegation_ended(&mut self, origin: Origin, result: DelegationResult) {

@@ -10,11 +10,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::press::{self, Face, Forced, Look, Press, looks};
+use crate::theme::motion;
 use crate::theme::scale::{border, control, icon, radius};
 use crate::theme::tokens::Palette;
-
-/// Group name that lets the glyph follow the button's hover.
-const GROUP: &str = "icon-button";
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -29,15 +28,16 @@ pub(crate) enum IconButtonState {
     Disabled,
 }
 
-/// A quiet square icon button: no fill at rest, a soft fill on hover and press,
-/// the selected fill when it is a toggle that is on. Use it for the title row,
+/// A quiet square icon button: no fill at rest, a soft fill fading in under
+/// the pointer, the selected fill when it is a toggle that is on, and the
+/// prototype's press (the face sinks, the inset shadow) from
+/// [`press::Press`]. Use it for the title row,
 /// card headers and row actions; use the component library's `Button` for
 /// labelled actions such as Send or Allow.
 ///
 /// The hit area is 28 points (24 with [`IconButton::compact`]), the label is
 /// both the accessible name and the tooltip, and a press never starts a window
-/// drag. It is not yet a keyboard tab stop; [`IconButtonState::Focused`] shows
-/// the ring a screen should draw when it makes one focusable.
+/// drag. A tab stop is opt-in for controls that are part of a keyboard flow.
 #[derive(IntoElement)]
 pub(crate) struct IconButton {
     id: ElementId,
@@ -49,7 +49,7 @@ pub(crate) struct IconButton {
     disabled: bool,
     aria_expanded: Option<bool>,
     preview_state: Option<IconButtonState>,
-    focus: Option<FocusHandle>,
+    keyboard_focus: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -83,7 +83,7 @@ impl IconButton {
             disabled: false,
             aria_expanded: None,
             preview_state: None,
-            focus: None,
+            keyboard_focus: false,
             on_click: None,
         }
     }
@@ -93,6 +93,12 @@ impl IconButton {
     pub(crate) fn compact(mut self) -> Self {
         self.size = control::MIN_HIT_AREA;
         self.icon_size = icon::XS;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn keyboard_focus(mut self) -> Self {
+        self.keyboard_focus = true;
         self
     }
 
@@ -118,14 +124,6 @@ impl IconButton {
         self
     }
 
-    /// Lets a screen move keyboard focus to this button, for example to
-    /// return focus to the control that opened a form.
-    #[must_use]
-    pub(crate) fn track_focus(mut self, focus: &FocusHandle) -> Self {
-        self.focus = Some(focus.clone());
-        self
-    }
-
     /// Force a static visual state for gallery snapshots without mutating behavior.
     #[must_use]
     pub(crate) fn preview_state(mut self, state: IconButtonState) -> Self {
@@ -147,98 +145,53 @@ impl IconButton {
     }
 }
 
-struct ButtonColors {
-    fg: Rgba,
-    bg: Option<Rgba>,
-    border: Option<(Pixels, Rgba)>,
-}
-
-fn resolve_colors(
-    palette: &Palette,
-    hairline: Pixels,
-    selected: bool,
-    disabled: bool,
-    preview: Option<IconButtonState>,
-) -> ButtonColors {
-    let state = preview.unwrap_or(if disabled {
-        IconButtonState::Disabled
-    } else if selected {
-        IconButtonState::Selected
-    } else {
-        IconButtonState::Default
-    });
-    match state {
-        IconButtonState::Default => ButtonColors {
-            fg: palette.text.secondary,
-            bg: None,
-            border: None,
-        },
-        IconButtonState::Hover => ButtonColors {
-            fg: palette.text.primary,
-            bg: Some(palette.control.hover),
-            border: None,
-        },
-        IconButtonState::Pressed => ButtonColors {
-            fg: palette.text.primary,
-            bg: Some(palette.control.active),
-            border: None,
-        },
-        IconButtonState::Selected => ButtonColors {
-            fg: palette.text.primary,
-            bg: Some(palette.control.selected),
-            border: Some((hairline, palette.control.selected_border)),
-        },
-        IconButtonState::Focused => ButtonColors {
-            fg: palette.text.primary,
-            bg: Some(palette.control.hover),
-            border: Some((border::EMPHASIS, palette.accent.focus_ring)),
-        },
-        IconButtonState::Disabled => ButtonColors {
-            fg: palette.text.disabled,
-            bg: None,
-            border: None,
-        },
-    }
-}
-
 impl RenderOnce for IconButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let hairline = border::hairline(window.scale_factor());
-        // A button that holds keyboard focus draws the focus ring.
-        let focused = !self.disabled
-            && self
-                .focus
-                .as_ref()
-                .is_some_and(|focus| focus.is_focused(window));
-        let resolved = resolve_colors(
-            palette,
-            hairline,
-            self.selected,
-            self.disabled,
-            self.preview_state
-                .or(focused.then_some(IconButtonState::Focused)),
-        );
-        let interactive = !self.disabled && self.preview_state.is_none();
-        let primary = palette.text.primary;
-        let hover = palette.control.hover;
-        let active = palette.control.active;
+        let preview = self.preview_state;
+        let disabled = self.disabled || preview == Some(IconButtonState::Disabled);
+        let selected = self.selected || preview == Some(IconButtonState::Selected);
+        let focus = (self.keyboard_focus && !disabled).then(|| {
+            window
+                .use_keyed_state((self.id.clone(), "icon-focus"), cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                })
+                .read(cx)
+                .clone()
+        });
+        // A button that holds keyboard focus draws the focus ring; a
+        // pointer click never leaves one behind.
+        let focused = !disabled
+            && (preview == Some(IconButtonState::Focused)
+                || (window.last_input_was_keyboard()
+                    && focus.as_ref().is_some_and(|focus| focus.is_focused(window))));
+        let look = if disabled {
+            Look::held(Face::clear().ink(palette.text.disabled), 1.)
+        } else if selected {
+            looks::chosen(palette)
+        } else {
+            looks::quiet(palette, palette.text.secondary)
+        };
+        let forced = match preview {
+            Some(IconButtonState::Hover) => Some(Forced::Hover),
+            Some(IconButtonState::Pressed) => Some(Forced::Pressed),
+            _ => None,
+        };
+        let interactive = !disabled && preview.is_none();
         let tip = self.label.clone();
-        // The glyph takes the hover colour through the group, since an svg
+        // The glyph takes the face's ink as the hover fades in, since an svg
         // keeps its own colour rather than inheriting it.
-        let glyph = svg()
-            .path(self.icon_path)
-            .size(self.icon_size)
-            .flex_none()
-            .text_color(resolved.fg)
-            .when(interactive, |glyph| {
-                glyph.group_hover(GROUP, move |style| style.text_color(primary))
-            });
+        let glyph = press::inked(
+            svg()
+                .path(self.icon_path)
+                .size(self.icon_size)
+                .flex_none()
+                .text_color(palette.text.secondary),
+        );
         // Desktop convention: controls keep the arrow cursor.
-        div()
-            .id(self.id)
+        let control = div()
+            .id(self.id.clone())
             .test_support()
-            .group(GROUP)
             .role(Role::Button)
             .aria_label(self.label)
             .flex()
@@ -247,24 +200,24 @@ impl RenderOnce for IconButton {
             .justify_center()
             .size(self.size.max(control::MIN_HIT_AREA))
             .rounded(radius::SM)
-            .when_some(self.focus, |el, focus| el.track_focus(&focus))
+            .when_some(focus, |el, focus| el.track_focus(&focus))
             .when_some(self.aria_expanded, |el, expanded| {
                 el.aria_expanded(expanded)
             })
-            .when_some(resolved.bg, |el, bg| el.bg(bg))
-            .when_some(resolved.border, |el, (width, color)| {
-                el.border(width).border_color(color)
+            .when(focused, |el| {
+                el.border(border::EMPHASIS)
+                    .border_color(palette.accent.focus_ring)
             })
             // A press on the button never starts a window drag in the title row.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .when(interactive, |el| {
-                el.hover(move |style| style.bg(hover))
-                    .active(move |style| style.bg(active))
-            })
             .when_some(self.on_click.filter(|_| interactive), |el, handler| {
                 el.on_click(move |event, window, cx| handler(event, window, cx))
             })
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(glyph)
+            .child(glyph);
+        Press::new(self.id, control, look, motion::CONTROL)
+            .rounded(radius::SM)
+            .disabled(disabled)
+            .forced(forced)
     }
 }

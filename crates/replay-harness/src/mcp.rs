@@ -112,16 +112,12 @@ impl Replay {
         let bridge = self.bridge.as_mut().ok_or_else(invalid)?;
         let mut line = String::new();
         bridge.output.read_line(&mut line)?;
-        let actual: Value = serde_json::from_str(&line)?;
-        if actual["result"].get("structuredContent").is_some() {
-            let text = actual["result"]["content"][0]["text"]
-                .as_str()
-                .ok_or_else(invalid)?;
-            if text.contains('\n') || !text.ends_with('.') || text.starts_with('{') {
-                return Err(io::Error::other(
-                    "MCP tool result should include a human-readable sentence",
-                ));
-            }
+        let mut actual: Value = serde_json::from_str(&line)?;
+        if let Some(result) = actual
+            .get_mut("result")
+            .filter(|result| result.get("isError").is_some())
+        {
+            decode_tool_result(result)?;
         }
         if captures.matches_subset(expected, &actual) {
             Ok(())
@@ -140,6 +136,31 @@ impl Replay {
     pub(crate) fn proxy(&mut self, path: &Path) -> io::Result<()> {
         proxy::start(path, self.bridge.take().ok_or_else(invalid)?)
     }
+}
+
+fn decode_tool_result(result: &mut Value) -> io::Result<()> {
+    if result.get("structuredContent").is_some() {
+        return Err(invalid());
+    }
+    let [part] = result["content"]
+        .as_array_mut()
+        .ok_or_else(invalid)?
+        .as_mut_slice()
+    else {
+        return Err(invalid());
+    };
+    if part["type"] != "text" {
+        return Err(invalid());
+    }
+    let text = part["text"].as_str().ok_or_else(invalid)?;
+    let payload: Value = serde_json::from_str(text)?;
+    let compact = payload.to_string();
+    if !payload.is_object() || compact != text {
+        return Err(invalid());
+    }
+    // Match values inside the text block so replay plans can capture IDs.
+    part["text"] = payload;
+    Ok(())
 }
 
 impl Bridge {

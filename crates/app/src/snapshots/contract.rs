@@ -13,6 +13,9 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Pixels, Size, px, size};
 
 use super::{Fixture, Result, diffs, thread_setup::timeline};
+
+mod saved_text;
+mod terminal;
 use crate::thread::Item;
 
 pub(super) const GALLERY: &str = "contract";
@@ -59,7 +62,12 @@ pub(super) fn captures(
         .map(|(scene, _)| *scene)
         .chain(STOPS.iter().map(|(scene, _)| *scene))
         .chain(WAKES.iter().map(|(scene, _)| *scene))
-        .chain(["diff-renamed", "diff-binary", "wake-failed"]);
+        .chain([
+            "diff-renamed",
+            "diff-binary",
+            "wake-failed",
+            "permissions-declined",
+        ]);
     let mut matched = false;
     for scene in scenes.filter(|scene| requested == GALLERY || requested == *scene) {
         matched = true;
@@ -102,6 +110,9 @@ fn prepare(scene: &str, fixture: &mut Fixture) -> Result<()> {
     if scene == "wake-failed" {
         return wake(fixture, None);
     }
+    if scene == "permissions-declined" {
+        return declined(fixture);
+    }
     structured_diff(fixture, scene == "diff-binary")
 }
 
@@ -124,6 +135,27 @@ fn refusal(fixture: &mut Fixture, cause: DelegationRefusal) -> Result<()> {
     )
 }
 
+/// Three requests of one turn refused because 64 were waiting: one line.
+fn declined(fixture: &mut Fixture) -> Result<()> {
+    let declined = |id: &str| ThreadEvent::PermissionDeclinedAtLimit {
+        tool_call: ToolCallId::new(id),
+        subagent: None,
+    };
+    timeline::apply(
+        fixture,
+        vec![
+            opening(),
+            declined("a"),
+            ThreadEvent::MessageChunk {
+                text: "Several edits are waiting for your answer.".into(),
+            },
+            declined("b"),
+            declined("c"),
+            stop(None),
+        ],
+    )
+}
+
 fn opening() -> ThreadEvent {
     ThreadEvent::UserMessage {
         text: "Review the replay project.".into(),
@@ -132,6 +164,7 @@ fn opening() -> ThreadEvent {
 
 fn stop(origin: Option<StopOrigin>) -> ThreadEvent {
     ThreadEvent::TurnEnd {
+        failure: None,
         reason: origin.map_or(StopReason::Completed, |_| StopReason::Cancelled),
         detail: None,
         stop_origin: origin,
@@ -168,6 +201,7 @@ fn wake(fixture: &mut Fixture, deferral: Option<WakeDeferral>) -> Result<()> {
     summary.delegations = Some(DelegationOverview {
         unfinished: 0,
         results_waiting: 1,
+        resend_may_repeat: false,
     });
     fixture.update(|view, window, cx| {
         view.apply_batch(
@@ -287,6 +321,9 @@ pub(super) fn check() -> Result<()> {
         return Err("the binary row hid the file name or its exact size".into());
     }
     check_rebind(new()?)?;
+    terminal::copy_output_names_the_omission()?;
+    saved_text::opens_in_parts()?;
+    diffs::check_handover()?;
     log::info!(
         "Contract checks passed for {} refusal causes, supplied diff, binary row and working folder rebind.",
         REFUSALS.len()

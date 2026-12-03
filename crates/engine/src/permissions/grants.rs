@@ -29,7 +29,7 @@ impl ThreadGrants {
                         && *by == PermissionResolver::Person
                         && allowed_always(outcome, options)
                     {
-                        grants.insert(grant.clone());
+                        grants.0.insert(grant.clone());
                     }
                 }
                 ThreadEvent::TurnEnd { .. } => pending.clear(),
@@ -39,11 +39,7 @@ impl ThreadGrants {
         grants
     }
 
-    pub(super) fn insert(&mut self, grant: String) {
-        self.0.insert(grant);
-    }
-
-    pub(super) fn contains(&self, grant: Option<&str>) -> bool {
+    pub(crate) fn contains(&self, grant: Option<&str>) -> bool {
         grant.is_some_and(|grant| self.0.contains(grant))
     }
 }

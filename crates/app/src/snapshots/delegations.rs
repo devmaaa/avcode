@@ -7,6 +7,7 @@ use gpui_kit::{Pixels, Size};
 
 use super::{Fixture, Result};
 
+mod agents;
 mod checks;
 mod mixed;
 mod restart;
@@ -36,6 +37,7 @@ const SCENES: &[&str] = &[
     "delegation-child-attention",
     "delegation-child-permission",
     "delegation-child-header",
+    "delegation-agents-shelf",
     "delegation-thread-tree",
     "mixed-turn",
 ];
@@ -64,7 +66,7 @@ pub(super) fn captures(
     Ok(true)
 }
 
-fn prepare(scene: &str, dimensions: Size<Pixels>, mode: ThemeMode) -> Result<Fixture> {
+pub(super) fn prepare(scene: &str, dimensions: Size<Pixels>, mode: ThemeMode) -> Result<Fixture> {
     if scene == "delegation-recovered-results" {
         return restart::fixture(dimensions, mode);
     }
@@ -113,7 +115,7 @@ fn after_permission(fixture: &mut Fixture, scene: &str) -> Result<()> {
             setup::open_child(fixture, "storage")?;
             fixture.permission_ready()?;
             fixture.click("permission-allow")?;
-            fixture.click("back-to-delegation-parent")?;
+            fixture.click("title-parent")?;
             setup::wait_for_wake(fixture)?;
             fixture.wait("the results turn to finish", |view| {
                 view.active_tab().is_some_and(|tab| !tab.running())
@@ -181,6 +183,7 @@ fn after_permission(fixture: &mut Fixture, scene: &str) -> Result<()> {
                 .is_some_and(|overview| overview.unfinished == 2)
         })?,
         "delegation-thread-tree" => setup::verify_tree(fixture)?,
+        "delegation-agents-shelf" => fixture.click("thread-agents")?,
         _ => {}
     }
     Ok(())

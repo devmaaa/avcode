@@ -11,9 +11,10 @@ use super::{Mode, translate::Permission};
 
 pub(super) const INITIALIZE_ID: &str = "avcode-initialize";
 const ALLOW: &str = "allow_once";
-const REJECT: &str = "reject_once";
+pub(super) const REJECT: &str = "reject_once";
 const ALWAYS: &str = "allow_always";
 pub(super) const MODE_ID_PREFIX: &str = "avcode-set-mode-";
+pub(super) const CHOICE_ID_PREFIX: &str = "avcode-set-choice-";
 
 pub(super) fn prompt(text: &str, id: &str) -> Value {
     json!({
@@ -49,6 +50,25 @@ pub(super) fn set_permission_mode(id: &str, mode: Mode) -> Value {
         "type": "control_request",
         "request_id": id,
         "request": { "subtype": "set_permission_mode", "mode": mode.argument() },
+    })
+}
+
+/// Switches the live process to a model; `None` returns to Claude Code's default.
+pub(super) fn set_model(id: &str, model: Option<&str>) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": { "subtype": "set_model", "model": model },
+    })
+}
+
+/// Sets the reasoning effort as a flag-layer setting for this process only;
+/// `None` clears it. The person's settings files are left alone.
+pub(super) fn set_effort(id: &str, level: Option<&str>) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": { "subtype": "apply_flag_settings", "settings": { "effortLevel": level } },
     })
 }
 

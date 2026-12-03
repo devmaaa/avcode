@@ -34,7 +34,7 @@ fn terminal_http_failure_and_empty_success_are_distinct() {
             assert!(detail.is_none());
         } else {
             assert_eq!(reason, StopReason::Failed);
-            assert!(detail.unwrap().contains("Try again in a moment"));
+            assert!(detail.unwrap().message().contains("Try again in a moment"));
         }
     }
 }
@@ -166,14 +166,21 @@ fn usage_limit_reset_only_explains_a_terminal_limit_failure() {
         assert_eq!(
             reason,
             if error || !http.is_null() {
-                StopReason::Failed
+                StopReason::UsageLimit
             } else {
                 StopReason::Completed
             }
         );
+        assert!(detail.is_none());
+        let limits = result
+            .events
+            .iter()
+            .find(|event| matches!(event, ThreadEvent::UsageLimits(_)));
         assert_eq!(
-            detail.is_some_and(|detail| detail.contains("1792800000")),
-            shows_reset
+            limits.map(|limits| serde_json::to_value(limits).unwrap()),
+            shows_reset.then(
+                || json!({"type":"usage_limits","primary":{"reset_at_ms":1792800000000_u64}})
+            )
         );
     }
 }
@@ -228,7 +235,7 @@ fn an_unavailable_provider_settles_the_retry_card_with_safe_guidance() {
             "is_error":true,"terminal_reason":"api_error"}));
         assert!(matches!(failed.action, Some(Action::End {
             reason: StopReason::Failed, detail: Some(detail)
-        }) if detail.contains("Try again in a moment")));
+        }) if detail.message().contains("Try again in a moment")));
         assert!(
             matches!(failed.events.as_slice(), [ThreadEvent::ToolCallUpdate(update)]
             if update.status == Some(ToolStatus::Failed))
@@ -372,4 +379,170 @@ fn synthetic_stream_text_does_not_enter_the_answer() {
         "type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Private diagnostic"}
     }}));
     assert!(out.events.is_empty());
+}
+
+#[test]
+fn a_refusal_retry_stops_only_the_unfinished_retracted_tools() {
+    // Stream-json form from the Claude Agent SDK's fallback event schema.
+    let mut translator = Translator::default();
+    translator.translate(
+        &json!({"type":"assistant","uuid":"old","message":{"id":"msg-old","content":[
+            {"type":"text","text":"Prior answer"},
+            {"type":"tool_use","id":"unfinished","name":"Read","input":{"file_path":"old"}},
+            {"type":"tool_use","id":"finished","name":"Read","input":{"file_path":"other"}}
+        ]}}),
+    );
+    translator.translate(&json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"finished","content":"kept"}
+    ]}}));
+    let retry = json!({"type":"system","subtype":"model_refusal_fallback","retracted_message_uuids":["old"]});
+    let events = serde_json::to_value(translator.translate(&retry).events).unwrap();
+    assert!(events.as_array().unwrap().iter().any(|event| {
+        event["type"] == "model_refusal_retried" && event["retracted"] == json!(["7:msg-old:0"])
+    }));
+    assert!(events.as_array().unwrap().iter().any(|event| {
+        event["type"] == "tool_call_update"
+            && event["id"] == "unfinished"
+            && event["status"] == "stopped"
+    }));
+    assert!(
+        !events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["id"] == "finished")
+    );
+    assert!(translator.translate(&retry).events.is_empty());
+    let retry_answer = translator.translate(&json!({
+        "type":"assistant","uuid":"replacement","message":{"id":"msg-new","content":[
+            {"type":"text","text":"Retry answer"}
+        ]}
+    }));
+    assert!(retry_answer.events.contains(&ThreadEvent::MessageChunk {
+        text: "Retry answer".into()
+    }));
+    let done =
+        translator.translate(&json!({"type":"result","subtype":"success","result":"Retry answer"}));
+    assert!(matches!(
+        done.action,
+        Some(Action::End {
+            reason: StopReason::Completed,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn authoritative_snapshots_replace_the_same_answer_and_reasoning_blocks() {
+    for (kind, field, item_tag, correction_tag) in [
+        ("text", "text", "message_item", "message_corrected"),
+        ("thinking", "thinking", "thought_item", "thought_corrected"),
+    ] {
+        for final_text in ["Keep bar", "Keep", ""] {
+            let mut translator = Translator::default();
+            translator.translate(&json!({"type":"stream_event","event":{
+                "type":"message_start","message":{"id":"original"}
+            }}));
+            let streamed = translator.translate(&json!({"type":"stream_event","event":{
+                "type":"content_block_start","index":5,"content_block":{"type":kind,(field):"Keep foo"}
+            }}));
+            let tool = translator.translate(&json!({"type":"stream_event","event":{
+                "type":"content_block_start","index":6,"content_block":{
+                    "type":"tool_use","id":"read","name":"Read","input":{"file_path":"test"}
+                }
+            }}));
+            assert!(
+                tool.events
+                    .iter()
+                    .any(|event| matches!(event, ThreadEvent::ToolCall(_)))
+            );
+            let snapshot = translator.translate(&json!({"type":"assistant","message":{
+                "id":"original","content":[{"type":kind,(field):final_text}]
+            }}));
+            let streamed = serde_json::to_value(streamed.events).unwrap();
+            let snapshot = serde_json::to_value(snapshot.events).unwrap();
+            let identity = streamed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["type"] == item_tag)
+                .unwrap();
+            let correction = snapshot
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["type"] == correction_tag)
+                .unwrap();
+            assert_eq!(correction["id"], identity["id"]);
+            assert_eq!(correction["text"], final_text);
+        }
+    }
+}
+
+#[test]
+fn successful_result_can_extend_the_corrected_answer() {
+    let mut translator = Translator::default();
+    for frame in [
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"answer"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Old answer"}}}),
+        json!({"type":"assistant","message":{"id":"answer","content":[{"type":"text","text":"New answer"}]}}),
+    ] {
+        translator.translate(&frame);
+    }
+    let output = translator
+        .translate(&json!({"type":"result","subtype":"success","result":"New answer. And more."}));
+    assert!(output.events.contains(&ThreadEvent::MessageChunk {
+        text: ". And more.".into()
+    }));
+}
+
+#[test]
+fn an_authoritative_envelope_corrects_compatible_positions_before_cross_matching() {
+    // Schema-built partial and final assistant frames for the same message.
+    let mut translator = Translator::default();
+    let mut ids = Vec::new();
+    let tool = json!({"type":"tool_use","id":"read","name":"Read","input":{"file_path":"test"}});
+    for event in [
+        json!({"type":"message_start","message":{"id":"positioned"}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"alpha"}}),
+        json!({"type":"content_block_start","index":1,"content_block":tool}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"beta"}}),
+    ] {
+        for event in translator
+            .translate(&json!({"type":"stream_event","event":event}))
+            .events
+        {
+            if let ThreadEvent::MessageItem { id } = event {
+                ids.push(id);
+            }
+        }
+    }
+    let snapshot = translator.translate(&json!({"type":"assistant","message":{
+        "id":"positioned","content":[{"type":"text","text":"beta"},tool,{"type":"text","text":"gamma"}]
+    }}));
+    let answers: Vec<_> = snapshot
+        .events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ThreadEvent::MessageItem { .. } | ThreadEvent::MessageCorrected { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            ThreadEvent::MessageCorrected {
+                id: ids[0].clone(),
+                text: "beta".into(),
+                continued: false
+            },
+            ThreadEvent::MessageCorrected {
+                id: ids[1].clone(),
+                text: "gamma".into(),
+                continued: false
+            },
+        ]
+    );
 }

@@ -1,11 +1,14 @@
 //! A bounded reader for unchanged lines outside the inline preview.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::diff::{Diff, DiffHunkSeparator};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::surface::press::Press;
+use crate::surface::texture_button::{Dress, Scale, Tone, adopt_dressed};
 use crate::theme;
+use crate::theme::scale::radius;
 
 use super::presentation::{Card, ContextPage, Ready};
 
@@ -22,6 +25,8 @@ pub(crate) fn render(index: usize, card: &Entity<Card>, ready: &Ready, cx: &App)
             "Browse unchanged lines",
             Some((0, 0)),
             &card,
+            false,
+            cx,
         )),
         Some(page) => panel.child(toolbar(index, &card, ready, page, cx)).child(
             Diff::new(&page.state)
@@ -64,48 +69,51 @@ fn toolbar(
                             page.range + 1
                         )),
                 )
-                .child(control(("diff-context-close", index), "Close", None, card)),
+                .child(control(
+                    ("diff-context-close", index),
+                    "Close",
+                    None,
+                    card,
+                    false,
+                    cx,
+                )),
         )
         .child(
             h_flex()
                 .gap(theme::INSET)
                 .flex_wrap()
-                .child(
-                    control(
-                        ("diff-context-previous-range", index),
-                        "Previous range",
-                        previous_range,
-                        card,
-                    )
-                    .disabled(previous_range.is_none()),
-                )
-                .child(
-                    control(
-                        ("diff-context-next-range", index),
-                        "Next range",
-                        next_range,
-                        card,
-                    )
-                    .disabled(next_range.is_none()),
-                )
-                .child(
-                    control(
-                        ("diff-context-previous-page", index),
-                        "Previous lines",
-                        previous_page,
-                        card,
-                    )
-                    .disabled(previous_page.is_none()),
-                )
-                .child(
-                    control(
-                        ("diff-context-next-page", index),
-                        "Next lines",
-                        next_page,
-                        card,
-                    )
-                    .disabled(next_page.is_none()),
-                ),
+                .child(control(
+                    ("diff-context-previous-range", index),
+                    "Previous range",
+                    previous_range,
+                    card,
+                    previous_range.is_none(),
+                    cx,
+                ))
+                .child(control(
+                    ("diff-context-next-range", index),
+                    "Next range",
+                    next_range,
+                    card,
+                    next_range.is_none(),
+                    cx,
+                ))
+                .child(control(
+                    ("diff-context-previous-page", index),
+                    "Previous lines",
+                    previous_page,
+                    card,
+                    previous_page.is_none(),
+                    cx,
+                ))
+                .child(control(
+                    ("diff-context-next-page", index),
+                    "Next lines",
+                    next_page,
+                    card,
+                    next_page.is_none(),
+                    cx,
+                )),
         )
 }
 
@@ -114,11 +122,13 @@ fn control(
     label: &'static str,
     target: Option<(usize, usize)>,
     card: &WeakEntity<Card>,
-) -> Button {
+    disabled: bool,
+    cx: &App,
+) -> Press<Button> {
     let card = card.clone();
-    Button::new(id)
-        .ghost()
+    let button = Button::new(id)
         .small()
+        .disabled(disabled)
         .self_start()
         .label(label)
         .on_click(move |_, _, cx| {
@@ -128,5 +138,7 @@ fn control(
                     cx.notify();
                 }
             });
-        })
+        });
+    let dress = Dress::new(Tone::Ghost, Scale::Small).unavailable(disabled);
+    adopt_dressed(id, button, dress, radius::SM, cx)
 }

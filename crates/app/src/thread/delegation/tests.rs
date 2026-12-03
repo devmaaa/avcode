@@ -124,6 +124,7 @@ fn delivery_requires_a_ready_cohort_and_no_claimed_wake() {
     owner.delegations = Some(DelegationOverview {
         unfinished: 0,
         results_waiting: 1,
+        resend_may_repeat: false,
     });
     apply(
         &mut parent,
@@ -192,6 +193,15 @@ fn refusals_describe_each_known_launch_problem() {
         };
         assert_eq!(refusal(&error, PermissionMode::ReadOnly), expected);
     }
+    let at_limit = DelegationError {
+        refusal: Some(avcode_events::DelegationRefusal::WaitingLimit),
+        code: Code::LimitReached,
+        message: String::new(),
+    };
+    assert_eq!(
+        refusal(&at_limit, PermissionMode::Ask),
+        "64 requests were already waiting for you, so this launch was not asked."
+    );
     assert_eq!(
         Delegations::waiting_line(2).as_deref(),
         Some("Waiting for 2 delegated threads")
@@ -221,6 +231,7 @@ fn an_engine_message_opens_a_turn_without_becoming_a_person_prompt() {
     apply(
         &mut thread,
         ThreadEvent::TurnEnd {
+            failure: None,
             stop_origin: None,
             reason: avcode_events::StopReason::Completed,
             detail: None,
@@ -229,4 +240,97 @@ fn an_engine_message_opens_a_turn_without_becoming_a_person_prompt() {
     );
     assert_eq!(thread.timeline.elapsed, Some(17));
     assert!(!thread.turn_running());
+}
+
+#[test]
+fn a_cohort_reads_its_own_delegations_in_request_order() {
+    let mut thread = Thread::new(ThreadId::new("parent"));
+    let later = TurnId(Seq(9));
+    let mut other = request("other");
+    other.cohort = later;
+    for (index, request) in [request("b"), other, request("a"), request("b")]
+        .into_iter()
+        .enumerate()
+    {
+        apply(
+            &mut thread,
+            ThreadEvent::DelegationRequested(request),
+            index as u64,
+        );
+    }
+    let ids = |cohort| {
+        thread
+            .delegations
+            .well((cohort, TurnId(Seq::FIRST)))
+            .map(|well| {
+                well.members
+                    .iter()
+                    .map(|id| id.0.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    // A repeated request is one member; another cohort is not one.
+    assert_eq!(ids(TurnId(Seq::FIRST)), ["b", "a"]);
+    assert_eq!(ids(later), ["other"]);
+    assert!(ids(TurnId(Seq(4))).is_empty());
+}
+
+/// The child's summary says a stop was requested: the sidebar and the
+/// Agents shelf (the summary alone, parent not loaded) and the Recessed Well
+/// (parent loaded, whatever its record says) read the same "Stopping".
+#[test]
+fn one_stop_fact_reads_stopping_in_the_sidebar_the_shelf_and_the_well() {
+    let mut child = summary("child");
+    child.info.parent = Some(ThreadId::new("parent"));
+    child.delegated_harness = Some(Harness::Codex);
+    let link = DelegationLink {
+        delegation: DelegationId("review".into()),
+        child: child.info.id.clone(),
+        turn: TurnId(Seq::FIRST),
+        effective_mode: PermissionMode::Ask,
+    };
+    let record = |state| Delegation {
+        state: Some(state),
+        link: Some(link.clone()),
+        ..Delegation::default()
+    };
+    for activity in [ThreadActivity::Running, ThreadActivity::Stalled] {
+        child.activity = activity;
+        child.stop_requested = true;
+        assert_eq!(CardState::of_summary(&child), CardState::Stopping);
+        assert_eq!(
+            crate::sidebar_status::Status::of(&child).label(),
+            "Stopping"
+        );
+        for recorded in [DelegationState::Running, DelegationState::Stopping] {
+            let well = record(recorded);
+            assert_eq!(well.card_state(Some(&child)), CardState::Stopping);
+            assert!(!well.cancellable(Some(&child)), "no Cancel beside Stopping");
+        }
+        // A decision the stop made unanswerable does not hold the three on
+        // "Waiting for you".
+        child
+            .pending_questions
+            .push(avcode_events::PendingQuestionSummary {
+                id: avcode_events::QuestionId::default(),
+                title: "Which file?".into(),
+                seq: Seq(2),
+                subagent: None,
+            });
+        assert_eq!(CardState::of_summary(&child), CardState::Stopping);
+        assert_eq!(
+            record(DelegationState::Running).card_state(Some(&child)),
+            CardState::Stopping
+        );
+        child.pending_questions.clear();
+        // Without the fact the three agree it works, whatever the parent's
+        // record says.
+        child.stop_requested = false;
+        assert_eq!(CardState::of_summary(&child), CardState::Working);
+        assert_eq!(
+            record(DelegationState::Stopping).card_state(Some(&child)),
+            CardState::Working
+        );
+    }
 }
