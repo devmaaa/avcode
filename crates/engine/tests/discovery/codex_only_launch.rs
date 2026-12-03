@@ -226,8 +226,8 @@ async fn codex_only_launch_uses_the_shell_profile_and_executes_only_codex() {
 
     let inputs = DiscoveryEnvironment::new(probes(&root))
         .checking(HarnessSet::CODEX_ONLY)
-        .with_login_shell(shell, Duration::from_secs(2))
-        .with_launchctl(launchctl, Duration::from_secs(2))
+        .with_login_shell(shell, PATIENCE)
+        .with_launchctl(launchctl, PATIENCE)
         .with_pin(Harness::ClaudeCode, base.join("pinned/claude"))
         .with_pin(Harness::Antigravity, base.join("pinned/agy"));
     let (engine, mut events) = start(

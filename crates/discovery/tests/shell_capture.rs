@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use avcode_discovery::{Environment, ShellEnvironmentUnavailable as Failure, merge_login_shell};
 
-const CAPTURE_DEADLINE: Duration = Duration::from_secs(2);
-// Allow for a second of cleanup and scheduler time on a busy machine.
-const CAPTURE_LIMIT: Duration = Duration::from_secs(4);
+// The stand-ins start several extra shell processes to exercise the capture protocol.
+const CAPTURE_DEADLINE: Duration = Duration::from_secs(8);
+const CAPTURE_LIMIT: Duration = Duration::from_secs(12);
 
 fn shell(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
@@ -138,16 +138,14 @@ async fn interactive_login_capture_preserves_the_foreground_group() {
         let before = foreground();
         let mut env = environment(&profile);
         env.variables = vec![("ZDOTDIR".into(), profile.into_os_string())];
-        let capture =
-            merge_login_shell(&mut env, Path::new("/bin/zsh"), Duration::from_secs(2), 9).await;
+        let capture = merge_login_shell(&mut env, Path::new("/bin/zsh"), CAPTURE_DEADLINE, 9).await;
         assert_eq!(foreground(), before);
         assert_eq!(capture, Ok(()));
         assert_eq!(env.path.first().unwrap(), Path::new("/avcode-probe-bin"));
 
         let launchctl = env.home.join("test-launchctl");
         let restored =
-            avcode_discovery::merge_launchctl_path(&mut env, &launchctl, Duration::from_secs(2))
-                .await;
+            avcode_discovery::merge_launchctl_path(&mut env, &launchctl, CAPTURE_DEADLINE).await;
         assert_eq!(foreground(), before);
         assert_eq!(restored, Ok(()));
         assert_eq!(
@@ -205,7 +203,7 @@ exec /bin/sh -c "$4"
         ("CODEX_HOME".into(), "/inherited/Codex Profile".into()),
         ("CLAUDE_CONFIG_DIR".into(), "relative/claude".into()),
     ];
-    merge_login_shell(&mut env, &capture, Duration::from_secs(2), 7)
+    merge_login_shell(&mut env, &capture, CAPTURE_DEADLINE, 7)
         .await
         .unwrap();
     assert_eq!(env.skipped_shell_profiles(), &["GEMINI_CLI_HOME"]);
@@ -352,10 +350,12 @@ async fn the_profile_deadline_survives_the_caller_exiting() {
         let root = PathBuf::from(root);
         let mut env = environment(&root);
         env.variables = vec![("ZDOTDIR".into(), root.into_os_string())];
+        let started = Instant::now();
         assert_eq!(
             merge_login_shell(&mut env, Path::new("/bin/zsh"), CAPTURE_DEADLINE, 9).await,
             Ok(())
         );
+        assert!(started.elapsed() < CAPTURE_DEADLINE);
         std::process::exit(0);
     }
 
@@ -369,7 +369,6 @@ echo $! > "$ZDOTDIR/pid"
 "#,
     )
     .unwrap();
-    let started = Instant::now();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -383,19 +382,27 @@ echo $! > "$ZDOTDIR/pid"
         "{}",
         String::from_utf8_lossy(&child.stdout)
     );
-    assert!(started.elapsed() < CAPTURE_DEADLINE);
     let pid = fs::read_to_string(root.path().join("pid")).unwrap();
-    let grace = started + CAPTURE_DEADLINE + Duration::from_millis(300);
-    tokio::time::sleep_until(tokio::time::Instant::from_std(grace)).await;
-    let status = std::process::Command::new("/bin/ps")
-        .args(["-o", "state=", "-p", pid.trim()])
-        .output()
-        .unwrap();
-    assert!(
-        !status.status.success()
+    // Capture starts inside the child test process. Time spent launching that
+    // executable is outside the watchdog's deadline.
+    let until = Instant::now() + CAPTURE_LIMIT;
+    loop {
+        let status = std::process::Command::new("/bin/ps")
+            .args(["-o", "state=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        if !status.status.success()
             || String::from_utf8_lossy(&status.stdout)
                 .trim_start()
                 .starts_with('Z')
-    );
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the profile job survived the calling process and its watchdog"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(root.path().join("short").exists());
 }
