@@ -147,7 +147,8 @@ pub(super) fn interrupt_copy(step: &str) -> Result<(), StorageError> {
         return Ok(());
     }
     if std::env::var_os("AVCODE_TEST_UPGRADE_KILL").is_some() {
-        std::io::Write::write_all(&mut std::io::stdout(), b"ready for kill\n").unwrap();
+        // Serial libtest output leaves the test name on the current line.
+        std::io::Write::write_all(&mut std::io::stdout(), b"\nready for kill\n").unwrap();
         std::io::Write::flush(&mut std::io::stdout()).unwrap();
         loop {
             std::thread::park();
