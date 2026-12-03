@@ -33,8 +33,10 @@ installation pin, the harness chosen for a folder) is unsaved, or when the
 person chose to quit without saving. Past a bound, on a failed save, or on
 a second quit request, the person chooses to keep avcode open, retry, or
 quit without saving; the choice names an unsaved preference. Text accepted
-while it waits is saved before the app ends. Quitting without saving never
-waits on the writer. The menu, ⌘Q and closing the last window all take
+while it waits is saved before the app ends. Quitting without saving stops
+waiting: it never waits on a writer, what has not started is not written,
+and a write the disk is already doing may still land, which the choice
+says rather than promising a discard. The menu, ⌘Q and closing the last window all take
 this path. The platform's own termination (the Dock's Quit, logout or
 restart) cannot be refused by avcode in this GPUI build. There the unsaved
 drafts are written at once, before and alongside the store's own save, to
@@ -45,8 +47,13 @@ time the files are removed. Every successful open of the store (startup,
 Retry, a reopen after a lock) imports every recovery file present, each in
 one transaction that also records the file's name, so a file is read
 exactly once even if its removal fails. The rows become recovery rows
-naming their source and are never matched to a live thread, so a file from
-another store is still offered as the person's text. A file that cannot be
+naming their source and are never written over a live thread, so a file
+from another store is still offered as the person's text. A row whose
+thread already holds the same text, as when the store's save landed after
+the shutdown's deadline, is consumed without an offer, whichever store
+wrote the file: that text is already in the thread's composer, so nothing
+is lost. Other text, or a thread with no live draft, is offered as before.
+The draft store has no name or identifier of its own. A file that cannot be
 read or is over the 64 MiB limit both sides use is kept untouched as
 `….damaged`, and the window says where it is. A file whose write was cut
 short before it was linked (still `….writing`) is read the same way:
@@ -59,23 +66,31 @@ writer reopens a failed store meanwhile, it does not import them, so a
 draft is not both saved live and offered; they stay for the next start.
 
 Pending changes that decide what runs have one owner, the preferences
-writer, which tracks each field (the installation pinned for a harness,
-the harness chosen for a working folder) until a write covers it, and
-tells the window when one clears, so a "Not saved" line follows the file
-even while the app is idle. Settings' line, the quit choice and the
-shutdown all read this owner and name every field that remains. At a
-termination avcode cannot refuse, those fields get the drafts' bounded
-wait, in parallel, and each is recorded at once with its intended value in
-its own recovery file, removed if every field is written in time. At the
-next start, the first time Settings opens, each field whose persisted
-value differs from the intended one is told; unrelated preferences never
-are. The words stay until the person closes Settings, then they are gone.
-No separate marker file exists. The quit choice names what is actually
-unsaved: the drafts, the named settings, or both. "Quit without saving"
-cancels the draft writer's queued edits and the preferences writer's
-pending work alike, and each checks again before it writes, so nothing is
-written after the choice and the shutdown that follows does not wait on
-it; a value already committed stays.
+writer. It tracks each field (the installation pinned for a harness, the
+harness chosen for a working folder) by value: a field is pending only
+while its intended value differs from the value known to be on disk,
+counting a write already running. Putting a field back to its saved value
+before its write starts, or using a folder again with the harness already
+saved for it, leaves nothing pending. The writer tells the window when a
+write clears a field, so a "Not saved" line follows the file even while
+the app is idle. Settings' line and the quit choice read this owner and
+name every field that remains. No separate marker file exists. The quit
+choice names what is actually unsaved: the drafts, the named settings, or
+both. "Quit without saving" cancels the draft writer's queued edits and
+the preferences writer's work that has not started, and each checks again
+before it touches the disk; the shutdown that follows does not wait on
+either, and a value already committed stays.
+
+At a termination avcode cannot refuse, only the drafts are waited for. A
+setting changed within moments of such a termination may not be kept:
+the next start uses whatever the preferences file holds, and Settings and
+New Thread show that value as always. avcode does not announce it. The
+case is narrow (the system ending avcode within a fraction of a second of
+a deliberate click), and every earlier attempt to report it found new
+orderings that made the report false or missing. An earlier build
+recorded such settings as rows beside the drafts, and one wrote a name for
+the store; a store that opens removes those rows unread, and a recovery
+file's import drops them.
 
 Deleting a thread saves the drafts first within the same bound. From
 confirmation until the thread list shows the outcome, the composers of the
