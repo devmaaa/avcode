@@ -50,7 +50,7 @@ fn allowing_requires_a_positive_description_from_the_driver() {
         );
         assert_eq!(review.blocked_as(Shown::Whole), expected);
         if expected.is_none() {
-            assert_eq!(review.details.identity.unwrap().text, "Tool · Bash");
+            assert_eq!(review.details.identity.unwrap().text(), "Tool · Bash");
         }
     }
 }

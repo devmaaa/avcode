@@ -39,7 +39,6 @@ fn the_note_says_what_a_symbol_resembles() {
     assert_eq!(
         notes.kinds().collect::<Vec<_>>(),
         [
-            "Cyrillic",
             "“\u{430}” (U+0430) looks like “a”",
             "“\u{1d7da}” (U+1D7DA) looks like “2”",
             "“\u{2212}” (U+2212) looks like “-”",

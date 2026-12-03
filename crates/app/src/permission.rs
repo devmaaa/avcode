@@ -238,11 +238,11 @@ mod tests {
         let review = review_details(Some(&call), Some(&grant.to_string()), None);
         assert_eq!(review.target, "printf test\nexit");
         assert_eq!(
-            review.folder.as_ref().map(|folder| folder.text.as_str()),
+            review.folder.as_ref().map(|folder| folder.text()),
             Some("/workspace with spaces")
         );
         assert_eq!(
-            review.scope.as_ref().map(|scope| scope.text.as_str()),
+            review.scope.as_ref().map(|scope| scope.text()),
             Some(
                 "Allow exact command “printf test⟨LF⟩exit” in this thread in folder “/workspace with spaces”"
             )

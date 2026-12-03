@@ -165,9 +165,16 @@ pub(super) fn not_composed(cluster: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct Notes {
     pub(crate) right_to_left: bool,
+    /// Every marked look-alike and every letter marked for its script.
     pub(crate) marked_count: usize,
+    /// Of those, the letters marked only for their script: they resemble
+    /// no ASCII character (Han beside Latin). The rest resemble one.
+    pub(crate) script_marks: usize,
     marked: Vec<Range<usize>>,
-    /// The scripts of the marked letters, in order of first appearance.
+    /// Starts of letters marked only for their script.
+    script_only: Vec<usize>,
+    /// The scripts of the letters marked only for their script, in order
+    /// of first appearance.
     scripts: Vec<Script>,
     /// Each marked code point and what a reader takes it for (its
     /// look-alike target), in order of first appearance.
@@ -176,6 +183,8 @@ pub(crate) struct Notes {
     /// in order of first appearance; and how many there are.
     forms: Vec<(String, String)>,
     pub(crate) uncomposed: usize,
+    /// Where each cluster not in form C stands.
+    uncomposed_at: Vec<Range<usize>>,
     /// Distinct composed (precomposed) letters with how they read, to tell
     /// when a decomposed one stands beside one that reads the same.
     composed: Vec<(String, String)>,
@@ -242,6 +251,11 @@ impl Notes {
             .sort_unstable_by_key(|range| (range.start, range.end));
         notes.marked.dedup();
         notes.marked_count = notes.marked.len();
+        notes.script_marks = notes
+            .marked
+            .iter()
+            .filter(|range| notes.script_only.contains(&range.start))
+            .count();
         // A cluster not in form C is drawn as its composed letter and
         // underlined; its own note line says so (`uncomposed`).
         for (at, cluster) in text.grapheme_indices(true) {
@@ -250,6 +264,7 @@ impl Notes {
             }
             if not_composed(cluster) {
                 notes.uncomposed += 1;
+                notes.uncomposed_at.push(at..at + cluster.len());
                 notes.marked.push(at..at + cluster.len());
                 if notes.forms.iter().all(|(seen, _)| seen != cluster) {
                     notes.forms.push((cluster.to_owned(), reading(cluster)));
@@ -332,14 +347,16 @@ impl Notes {
                     .or_insert_with(|| look_alike(character))
             {
                 self.add(base + at..base + at + character.len_utf8());
-                let script = scripts.get(character);
-                if !self.scripts.contains(&script) {
-                    self.scripts.push(script);
-                }
                 // A letter marked only for its script (Han in an ASCII word)
                 // looks like nothing else: the note names its script.
                 if let Some(target) = target(character) {
                     self.looks_like(character, target);
+                } else {
+                    self.script_only.push(base + at);
+                    let script = scripts.get(character);
+                    if !self.scripts.contains(&script) {
+                        self.scripts.push(script);
+                    }
                 }
             }
         }
@@ -363,28 +380,31 @@ impl Notes {
             .map(|(character, target)| (*character, target.as_str()))
     }
 
-    /// What the note under the review names: the script of each marked
-    /// letter ("symbols" and "other Latin forms" for look-alikes that are
-    /// not letters of another script), then every marked code point and
-    /// what it looks like, so two values that differ only in which look-alike
-    /// they use never have the same note.
+    /// Both kinds of mark the notes name, scripts first.
+    #[cfg(test)]
     pub(crate) fn kinds(&self) -> impl Iterator<Item = String> + '_ {
-        let scripts = self.scripts.iter().map(|&script| {
-            match script {
-                Script::Common | Script::Inherited => "symbols",
-                Script::Latin => "other Latin forms",
-                script => PropertyNamesLong::<Script>::new()
-                    .get(script)
-                    .unwrap_or("another script"),
-            }
-            .to_owned()
-        });
-        scripts.chain(self.looks.iter().map(|(character, target)| {
-            format!(
-                "“{character}” (U+{:04X}) looks like “{target}”",
-                u32::from(*character)
-            )
-        }))
+        self.script_kinds()
+            .map(str::to_owned)
+            .chain(self.look_alikes().map(|(character, target)| {
+                format!(
+                    "“{character}” (U+{:04X}) looks like “{target}”",
+                    u32::from(character)
+                )
+            }))
+    }
+
+    /// The scripts of the letters marked only for their script.
+    pub(crate) fn script_kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.scripts.iter().map(|&script| {
+            PropertyNamesLong::<Script>::new()
+                .get(script)
+                .unwrap_or("another script")
+        })
+    }
+
+    /// Where each cluster not in form C stands, in source bytes.
+    pub(crate) fn uncomposed_at(&self) -> &[Range<usize>] {
+        &self.uncomposed_at
     }
 
     /// Whether a one-line preview must send the reader to the full review.

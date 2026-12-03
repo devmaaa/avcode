@@ -32,7 +32,7 @@ pub(super) fn line(markdown: &mut String, lead: &str, value: &str) {
 /// one over lines as a fenced block below, indented to stay inside a list
 /// item, and `note` after the block.
 fn value_at(markdown: &mut String, value: &str, indent: &str, note: Option<&str>) {
-    let shown = ValueLine::of(value).text;
+    let shown = ValueLine::of(value).text().to_owned();
     let note = note.map(visible_controls);
     if let Some(span) = span(&shown) {
         match note {

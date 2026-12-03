@@ -349,7 +349,9 @@ const TRICKY: [&str; 6] = [
 /// The value as the review spells it: markers for invisible characters
 /// and line breaks, and the marker characters themselves escaped.
 fn as_shown(value: &str) -> String {
-    crate::permission::value::ValueLine::of(value).text
+    crate::permission::value::ValueLine::of(value)
+        .text()
+        .to_owned()
 }
 
 #[test]

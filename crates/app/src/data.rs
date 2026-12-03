@@ -209,6 +209,18 @@ impl PreferenceFile {
         }
     }
 
+    /// The critical fields already right on disk that a write still
+    /// running may replace with an earlier choice.
+    pub(crate) fn replaceable_critical(&self) -> Vec<Critical> {
+        self.writer.as_ref().map_or_else(Vec::new, |writer| {
+            writer
+                .replaceable_critical()
+                .iter()
+                .filter_map(|key| Critical::from_key(key))
+                .collect()
+        })
+    }
+
     /// The last write failed, or nothing is being saved.
     pub(crate) fn failing(&self) -> bool {
         self.not_saving.is_some()

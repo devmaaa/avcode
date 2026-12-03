@@ -30,8 +30,11 @@ use super::draft_saves::{Saved, WRITER_BOUND, Within};
 struct Reason {
     /// The drafts: not saved, or not yet; none when they are saved.
     drafts: Option<Saved>,
-    /// A change that decides what runs, not saved, named.
+    /// A change that decides what runs, not on disk, named.
     setting: Option<String>,
+    /// A change already on disk that a write still running may replace
+    /// with an earlier choice, named.
+    replaceable: Option<String>,
 }
 
 impl WorkspaceView {
@@ -171,12 +174,20 @@ impl WorkspaceView {
     /// Asks the person, naming what is unsaved: `drafts` as the drafts'
     /// phase found them, and any setting not yet on disk.
     fn quit_choice(&mut self, drafts: Option<Saved>, window: &mut Window, cx: &mut Context<Self>) {
+        let preferences = &self.shell.preferences;
+        let replaceable = preferences.replaceable_critical();
+        let missing: Vec<_> = preferences
+            .unsaved_critical()
+            .into_iter()
+            .filter(|field| !replaceable.contains(field))
+            .collect();
+        let named = |fields: &[_]| {
+            Some(crate::preferences::critical_names(fields)).filter(|names| !names.is_empty())
+        };
         let reason = Reason {
             drafts,
-            setting: Some(crate::preferences::critical_names(
-                &self.shell.preferences.unsaved_critical(),
-            ))
-            .filter(|names| !names.is_empty()),
+            setting: named(&missing),
+            replaceable: named(&replaceable),
         };
         // A waiting quit ends here: the person decides what happens next,
         // and every callback of the waits it had finds it gone.
@@ -222,13 +233,34 @@ impl WorkspaceView {
 const QUIT_DRAFT_WARNING: &str = "If you quit without saving, you’ll lose any unsaved draft edits. Keep avcode open to copy them or check that the data folder is writable and has free space.";
 const QUIT_DRAFT_WAITING: &str = "The disk hasn’t answered yet. Your text is kept in avcode while it stays open. If you quit without saving, you’ll lose any unsaved draft edits.";
 
-fn quit_words(reason: &Reason) -> (String, String) {
-    let setting = |what: &str| {
+/// What the quit says about settings: those not on disk, and those on
+/// disk that a running write may still replace.
+fn setting_words(reason: &Reason) -> Option<String> {
+    let missing = reason.setting.as_deref().map(|what| {
         format!(
             "Your change to {what} isn’t on disk yet. If you quit without saving, avcode stops waiting for it: a change the disk is already writing may or may not be kept, so avcode may start with the earlier choice."
         )
+    });
+    let replaceable = reason.replaceable.as_deref().map(|what| {
+        format!(
+            "Your change to {what} is on disk, but a write the disk is still doing may replace it with an earlier choice; avcode writes it again once that write ends. If you quit without saving, either choice may be kept."
+        )
+    });
+    match (missing, replaceable) {
+        (None, None) => None,
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (Some(missing), Some(replaceable)) => Some(format!("{missing} {replaceable}")),
+    }
+}
+
+fn quit_words(reason: &Reason) -> (String, String) {
+    let words = setting_words(reason);
+    let title = if reason.setting.is_some() {
+        "A setting isn’t saved yet"
+    } else {
+        "A setting may still change"
     };
-    match (reason.drafts, reason.setting.as_deref()) {
+    match (reason.drafts, words.as_deref()) {
         (Some(Saved::NotYet), None) => (
             "Your drafts aren’t saved yet".into(),
             QUIT_DRAFT_WAITING.into(),
@@ -237,18 +269,18 @@ fn quit_words(reason: &Reason) -> (String, String) {
             "Couldn’t save your drafts".into(),
             QUIT_DRAFT_WARNING.into(),
         ),
-        (None, Some(what)) => (
-            "A setting isn’t saved yet".into(),
-            format!("{} Keep avcode open, or retry.", setting(what)),
+        (None, Some(words)) => (
+            title.into(),
+            format!("{words} Keep avcode open, or retry."),
         ),
-        (Some(drafts), Some(what)) => {
+        (Some(drafts), Some(words)) => {
             let first = match drafts {
                 Saved::NotYet => QUIT_DRAFT_WAITING,
                 Saved::Yes | Saved::Failed => QUIT_DRAFT_WARNING,
             };
             (
                 "Your drafts and a setting aren’t saved".into(),
-                format!("{first} {}", setting(what)),
+                format!("{first} {words}"),
             )
         }
         (None, None) => (
@@ -348,6 +380,7 @@ mod tests {
         let (title, detail) = quit_words(&Reason {
             drafts: None,
             setting: setting.clone(),
+            replaceable: None,
         });
         assert!(title.contains("setting") && detail.contains("an installation pin"));
         // A write already handed to the disk may land: no promise of a
@@ -361,13 +394,27 @@ mod tests {
         let (title, detail) = quit_words(&Reason {
             drafts: Some(Saved::NotYet),
             setting,
+            replaceable: None,
         });
         assert!(title.contains("drafts and a setting"));
         assert!(detail.contains("draft edits") && detail.contains("an installation pin"));
         let (_, detail) = quit_words(&Reason {
             drafts: Some(Saved::NotYet),
             setting: None,
+            replaceable: None,
         });
         assert!(!detail.contains("change to"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_setting_a_running_write_may_replace_is_told_apart() {
+        let (title, detail) = quit_words(&Reason {
+            drafts: None,
+            setting: None,
+            replaceable: Some("the installation chosen for Codex".into()),
+        });
+        assert_eq!(title, "A setting may still change");
+        assert!(detail.contains("is on disk, but a write the disk is still doing may replace it"));
+        assert!(!detail.contains("isn’t on disk"));
     }
 }

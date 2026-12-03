@@ -9,8 +9,10 @@ use gpui_kit::*;
 use super::{Entry, WorkspaceView};
 use crate::composer::deck::fit::{self, Fit};
 use crate::composer::permission_card::target;
+use crate::composer::reviewed_value::Exact;
 use crate::permission::allow_rule::{Blocked, Presentation, Presented};
 use crate::permission::subject::Review;
+use crate::permission::value::ValueLine;
 use crate::sidebar_status::Status;
 use crate::surface::press::Press;
 use crate::surface::texture_button::{self, Dress, Scale, Tone};
@@ -67,12 +69,7 @@ pub(super) fn request_card(
                         facts
                             .as_ref()
                             .is_none_or(|review| review.details.title.is_none()),
-                        |card| {
-                            card.child(div().pl(icon::XS + space::SM).child(target::harness_title(
-                                &permission::visible_label(&request.title),
-                                cx,
-                            )))
-                        },
+                        |card| card.child(request_title(&request.title, &card_id, cx)),
                     )
                     .child(review)
                     .children(
@@ -130,6 +127,18 @@ pub(super) fn request_card(
         )
 }
 
+/// The harness's title for a request whose details are not shown: a
+/// reviewed value with its own Exact control.
+fn request_title(title: &str, card_id: &str, cx: &App) -> Div {
+    let title = ValueLine::new().words("Harness title · ").value(title);
+    div()
+        .pl(icon::XS + space::SM)
+        .text_size(typography::STAMP.size)
+        .line_height(typography::STAMP.line_height)
+        .text_color(Palette::of(cx).text.muted)
+        .child(Exact::new(format!("attention-title-{card_id}"), title))
+}
+
 fn card_header(
     entry: &Entry,
     availability: Availability,
@@ -140,16 +149,12 @@ fn card_header(
     let thread = &entry.thread;
     let request = &entry.request;
     let open = thread.info.id.clone();
-    let context = thread.working_directory.as_ref().map_or_else(
-        || discovery::label(&thread.info.driver).into(),
-        |path| {
-            format!(
-                "{} · {}",
-                discovery::label(&thread.info.driver),
-                permission::visible_controls(path)
-            )
-        },
-    );
+    // The thread's title and working folder are reviewed values.
+    let harness = ValueLine::new().words(discovery::label(&thread.info.driver));
+    let context = match &thread.working_directory {
+        Some(path) => harness.words(" · ").value(path),
+        None => harness,
+    };
     let request_id = request.id.clone();
 
     h_flex()
@@ -168,7 +173,10 @@ fn card_header(
                 .line_height(typography::LABEL.line_height)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text.primary)
-                .child(permission::visible_label(&title(thread)).into_owned()),
+                .child(Exact::new(
+                    format!("attention-thread-{card_id}"),
+                    ValueLine::of(&title(thread)),
+                )),
         )
         .child(
             div()
@@ -179,9 +187,10 @@ fn card_header(
                 .line_height(typography::SMALL.line_height)
                 .text_color(palette.text.muted)
                 .child(match availability {
-                    Availability::Sending => "Sending…".to_owned(),
-                    Availability::Resolved => "Already answered".to_owned(),
-                    _ => context,
+                    Availability::Sending => "Sending…".into_any_element(),
+                    Availability::Resolved => "Already answered".into_any_element(),
+                    _ => Exact::new(format!("attention-folder-{card_id}"), context)
+                        .into_any_element(),
                 }),
         )
         .child(texture_button::adopt(

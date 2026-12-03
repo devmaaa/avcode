@@ -79,6 +79,28 @@ impl Text {
         Self::spelling(source, &Spell::new())
     }
 
+    /// Whether any part of the source in `range` is spelled out as code
+    /// points (escaped) rather than drawn.
+    pub(crate) fn spells_within(&self, range: Range<usize>) -> bool {
+        let Some(units) = &self.0 else {
+            return false;
+        };
+        let first = units.partition_point(|unit| (unit.end as usize) <= range.start);
+        let mut start = first
+            .checked_sub(1)
+            .map_or(0, |previous| units[previous].end as usize);
+        for unit in &units[first..] {
+            if start >= range.end {
+                break;
+            }
+            if unit.kind == Kind::Escape {
+                return true;
+            }
+            start = unit.end as usize;
+        }
+        false
+    }
+
     /// The exact spelling as rows (`permission::exact`): printable ASCII
     /// as itself, a line break as its marker that ends the row, every
     /// other code point and a space at either end as its marker.
@@ -392,6 +414,9 @@ pub(crate) struct Spelled {
     /// Ranges of `text` that are markers (`⟨U+…⟩`, `⟨TAB⟩`, `⟨LF⟩`, `◌`),
     /// drawn in a style plain text never has.
     pub(crate) markers: Vec<Range<usize>>,
+    /// How many clusters not in form C are spelled out as code points
+    /// rather than drawn.
+    pub(crate) uncomposed_spelled: usize,
 }
 
 /// The review's spelling of a whole value on one line (line breaks become
@@ -402,9 +427,15 @@ pub(crate) fn spelled(source: &str, notes: &Notes, spell: &Spell) -> Spelled {
             text: EMPTY.to_owned(),
             marks: Vec::new(),
             markers: std::iter::once(0..EMPTY.len()).collect(),
+            uncomposed_spelled: 0,
         };
     }
     let text = Text::spelling(source, spell);
+    let uncomposed_spelled = notes
+        .uncomposed_at()
+        .iter()
+        .filter(|cluster| text.spells_within((*cluster).clone()))
+        .count();
     let Some(units) = &text.0 else {
         let mut markers = Vec::new();
         let mut spelling = String::with_capacity(source.len());
@@ -420,6 +451,7 @@ pub(crate) fn spelled(source: &str, notes: &Notes, spell: &Spell) -> Spelled {
             text: spelling,
             marks: Vec::new(),
             markers,
+            uncomposed_spelled,
         };
     };
     let mut spelling = String::with_capacity(source.len());
@@ -454,6 +486,7 @@ pub(crate) fn spelled(source: &str, notes: &Notes, spell: &Spell) -> Spelled {
         text: spelling,
         marks: drawn,
         markers,
+        uncomposed_spelled,
     }
 }
 

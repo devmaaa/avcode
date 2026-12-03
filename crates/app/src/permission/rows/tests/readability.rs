@@ -7,18 +7,19 @@ use crate::permission::value::ValueLine;
 
 /// Underlined source characters: look-alikes and decomposed letters.
 fn marks(line: &ValueLine) -> usize {
-    line.marked_count + decomposed(line)
+    let marked = line.marked();
+    marked.resembling + marked.script + decomposed(line)
 }
 
 fn decomposed(line: &ValueLine) -> usize {
-    line.uncomposed
+    line.marked().uncomposed
 }
 
 /// Code points spelled inline (`⟨U+…⟩`), as the checker counted them.
 fn spellings(line: &ValueLine) -> usize {
-    line.markers
+    line.markers()
         .iter()
-        .filter(|range| line.text[(*range).clone()].starts_with("⟨U+"))
+        .filter(|range| line.text()[(*range).clone()].starts_with("⟨U+"))
         .count()
 }
 

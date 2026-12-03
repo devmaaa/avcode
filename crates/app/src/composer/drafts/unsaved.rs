@@ -251,13 +251,9 @@ pub(super) fn import(
 }
 
 /// Leaves only the rows to offer: a row whose thread already holds the
-/// same text is consumed, and rows an earlier avcode wrote that are not
-/// drafts are dropped.
+/// same text is consumed.
 fn consume_saved(drafts: &Drafts, rows: &mut BTreeMap<String, String>) {
-    rows.retain(|key, text| {
-        let shown = drafts.get(key).is_some_and(|live| live.as_ref() == text);
-        !database::old_row(key) && !shown
-    });
+    rows.retain(|key, text| drafts.get(key).is_none_or(|live| live.as_ref() != text));
 }
 
 fn read(file: &Path) -> io::Result<BTreeMap<String, String>> {

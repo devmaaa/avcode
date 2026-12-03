@@ -30,7 +30,7 @@ pub(crate) struct Review {
 impl Review {
     pub(crate) fn unavailable(title: &str, loading: bool) -> Self {
         let mut details = review_details(None, None, None);
-        details.title = Some(super::visible_label(title).into_owned());
+        details.title = Some(super::value::ValueLine::of(title));
         Self {
             details,
             kind: None,
@@ -155,7 +155,7 @@ pub(crate) fn review_evidence(
             .get(id)
             .map_or(id, |agent| agent.title.as_str())
     });
-    details.requester = requester.map(|title| super::visible_label(title).into_owned());
+    details.requester = requester.map(super::value::ValueLine::requested_by);
     let assignment = delegation.and_then(|card| card.request.as_ref());
     // The source digest includes immutable saved-entry references. Formatting
     // can make distinct inputs look the same, such as equivalent JSON strings.

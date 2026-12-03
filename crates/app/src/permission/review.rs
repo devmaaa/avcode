@@ -18,9 +18,11 @@ pub(crate) struct ReviewDetails {
     pub(crate) target: String,
     pub(crate) input: Vec<String>,
     pub(crate) launch: Option<LaunchContext>,
-    pub(crate) title: Option<String>,
+    /// The harness's title for the call, an exact value.
+    pub(crate) title: Option<ValueLine>,
     pub(crate) identity: Option<ValueLine>,
-    pub(crate) requester: Option<String>,
+    /// The subagent that asks, by its harness title.
+    pub(crate) requester: Option<ValueLine>,
     /// A grant's folder: an exact value.
     pub(crate) folder: Option<ValueLine>,
     /// The grant's words, with its subject and folder as exact values.
@@ -35,7 +37,7 @@ pub(crate) struct ReviewDetails {
 pub(crate) struct LaunchContext {
     /// Harness, model (an exact value) and permission mode.
     pub(crate) summary: ValueLine,
-    pub(crate) narrowing: Option<String>,
+    pub(crate) narrowing: Option<ValueLine>,
     /// The child's working folder, an exact value.
     pub(crate) folder: Option<ValueLine>,
 }
@@ -97,8 +99,8 @@ pub(crate) fn review_details(
         target: target.unwrap_or_else(|| MISSING_TARGET.to_owned()),
         input,
         launch: None,
-        title: call.map(|call| visible_label(&call.title).into_owned()),
-        identity: identity.map(|tool| ValueLine::default().words("Tool · ").value(tool)),
+        title: call.map(|call| ValueLine::of(&call.title)),
+        identity: identity.map(|tool| ValueLine::new().words("Tool · ").value(tool)),
         requester: None,
         folder: folder.map(ValueLine::of),
         scope,
@@ -179,12 +181,20 @@ pub(super) fn delegation_details(
     let requested = crate::permission_mode::label(request.requested_mode);
     let parent = crate::permission_mode::label(card.parent_mode);
     let narrowing = match request.mode_narrowing {
-        Some(avcode_events::PermissionModeCause::Parent) => Some(format!(
-            "Narrowed from {requested} because the parent runs in {parent}."
-        )),
-        Some(avcode_events::PermissionModeCause::Harness) => {
-            Some(format!("Narrowed from {requested} for this harness."))
-        }
+        Some(avcode_events::PermissionModeCause::Parent) => Some(
+            ValueLine::new()
+                .words("Narrowed from ")
+                .words(requested)
+                .words(" because the parent runs in ")
+                .words(parent)
+                .words("."),
+        ),
+        Some(avcode_events::PermissionModeCause::Harness) => Some(
+            ValueLine::new()
+                .words("Narrowed from ")
+                .words(requested)
+                .words(" for this harness."),
+        ),
         _ => None,
     };
     let launch = LaunchContext {
@@ -193,7 +203,7 @@ pub(super) fn delegation_details(
         folder: request
             .working_directory
             .as_ref()
-            .map(|folder| ValueLine::default().words("Folder: ").value(folder)),
+            .map(|folder| ValueLine::new().words("Folder: ").value(folder)),
     };
     Some(ReviewDetails {
         target: request
@@ -203,7 +213,7 @@ pub(super) fn delegation_details(
             .to_owned(),
         input: Vec::new(),
         launch: Some(launch),
-        title: Some(visible_label(&request.title).into_owned()),
+        title: Some(ValueLine::of(&request.title)),
         identity: None,
         requester: None,
         folder: None,
@@ -213,11 +223,13 @@ pub(super) fn delegation_details(
 }
 
 /// Harness, model (an exact value) and permission mode, on one line.
-pub(super) fn launch_summary(harness: &str, model: &str, mode: &str) -> ValueLine {
-    ValueLine::default()
-        .words(&format!("{harness} · "))
+pub(super) fn launch_summary(harness: &'static str, model: &str, mode: &'static str) -> ValueLine {
+    ValueLine::new()
+        .words(harness)
+        .words(" · ")
         .value(model)
-        .words(&format!(" · {mode}"))
+        .words(" · ")
+        .words(mode)
 }
 
 fn typed_target(
@@ -481,7 +493,10 @@ mod tests {
         );
         let review = review_details(Some(&call), None, None);
         assert_eq!(review.target, MISSING_TARGET);
-        assert_eq!(review.title.as_deref(), Some("Read README"));
+        assert_eq!(
+            review.title.as_ref().map(|title| title.text()),
+            Some("Read README")
+        );
     }
 }
 

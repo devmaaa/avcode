@@ -316,38 +316,3 @@ fn a_draft_already_in_its_thread_is_not_offered_again() -> io::Result<()> {
     assert!(unsaved::files(&path).is_empty());
     Ok(())
 }
-
-#[test]
-fn rows_an_earlier_avcode_wrote_are_removed_unread() -> io::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("drafts");
-    drop(open(&path)?);
-    // Rows an earlier build wrote (a setting, a name for the store), and a
-    // file it wrote with both.
-    let sqlite =
-        rusqlite::Connection::open(path.with_extension("sqlite3")).map_err(io::Error::other)?;
-    for (key, value) in [("\0setting:pin:codex", "/old/codex"), ("\0store", "1a-2b")] {
-        sqlite
-            .execute("INSERT INTO drafts VALUES (?1, ?2)", [key, value])
-            .map_err(io::Error::other)?;
-    }
-    write_recovery(
-        &path,
-        &[("\0setting:folder:/work", "Codex"), ("\0store", "1a-2b")],
-    );
-    let mut drafts = open(&path)?;
-    drafts.reconcile_threads(|_| false);
-    assert!(offered(&drafts).is_empty(), "never offered as a draft");
-    assert!(unsaved::files(&path).is_empty());
-    let keys: Vec<String> = sqlite
-        .prepare("SELECT key FROM drafts")
-        .and_then(|mut keys| keys.query_map([], |row| row.get(0))?.collect())
-        .map_err(io::Error::other)?;
-    assert!(
-        !keys
-            .iter()
-            .any(|key| key.starts_with("\0setting:") || key == "\0store"),
-        "removed from the store: {keys:?}"
-    );
-    Ok(())
-}

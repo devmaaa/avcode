@@ -6,7 +6,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::{Card, Field, WorkspaceView};
-use crate::permission::value::{self, ValueLine};
+use crate::permission::value::{Marked, ValueLine};
 use crate::permission::visible_label;
 use crate::theme::scale::{border, column, control, icon, radius, space, typography};
 use crate::theme::tokens::Palette;
@@ -38,14 +38,7 @@ pub(super) fn render(
 ) -> impl IntoElement {
     let palette = Palette::of(cx);
     let text = visible_label(&question.text).into_owned();
-    let no_glyph = crate::composer::glyph_coverage::undrawable(
-        question.options.iter().map(|option| option.label.as_str()),
-        cx,
-    );
-    let labels = ValueLine::choices(
-        question.options.iter().map(|option| option.label.as_str()),
-        &no_glyph,
-    );
+    let labels = ValueLine::choices(question.options.iter().map(|option| option.label.as_str()));
     v_flex()
         .id(("question-field", index))
         .role(Role::Group)
@@ -133,43 +126,27 @@ pub(super) fn render(
         }))
 }
 
-/// What the underlines in the option labels mean.
+/// What the underlines in the option labels mean: one line for each kind of
+/// mark, counted over the labels as they reach the screen.
 fn option_note(labels: &[ValueLine], cx: &App) -> Option<impl IntoElement + use<>> {
-    let mut marked = 0;
-    let uncomposed: usize = labels.iter().map(|line| line.uncomposed).sum();
-    let mut kinds: Vec<String> = Vec::new();
+    let mut marked = Marked::default();
     for line in labels {
-        marked += line.marked_count;
-        for kind in line.kinds.iter().cloned() {
-            if !kinds.contains(&kind) {
-                kinds.push(kind);
-            }
-        }
+        marked.add(crate::composer::reviewed_value::on_screen(line, cx).marked());
     }
-    let line = |id: &'static str, text: String| {
-        div()
-            .id(id)
-            .test_support()
-            .role(Role::Note)
-            .aria_label(text.clone())
-            .min_w_0()
-            .text_size(typography::SMALL.size)
-            .line_height(typography::SMALL.line_height)
-            .text_color(Palette::of(cx).text.muted)
-            .child(text)
-    };
-    (marked > 0 || uncomposed > 0).then(|| {
-        v_flex()
-            .children(
-                (marked > 0)
-                    .then(|| line("question-option-confusables", value::note(marked, &kinds))),
-            )
-            .children((uncomposed > 0).then(|| {
-                line(
-                    "question-option-uncomposed",
-                    value::uncomposed_note(uncomposed),
-                )
-            }))
+    let notes = marked.notes();
+    (!notes.is_empty()).then(|| {
+        v_flex().children(notes.into_iter().map(|(kind, line)| {
+            div()
+                .id(SharedString::from(format!("question-option-{kind}")))
+                .test_support()
+                .role(Role::Note)
+                .aria_label(SharedString::from(line.text().to_owned()))
+                .min_w_0()
+                .text_size(typography::SMALL.size)
+                .line_height(typography::SMALL.line_height)
+                .text_color(Palette::of(cx).text.muted)
+                .child(crate::composer::reviewed_value::line(&line, false, cx))
+        }))
     })
 }
 
@@ -195,7 +172,7 @@ fn option_row(
     let element = SharedString::from(format!("question-option-{field}-{option}"));
     // The label is returned verbatim as the answer: an exact value, spelled
     // among its sibling choices (`ValueLine::choices`).
-    let label = label_line.text.clone();
+    let label = label_line.text().to_owned();
     let description = choice
         .description
         .as_deref()

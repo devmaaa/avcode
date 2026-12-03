@@ -146,6 +146,15 @@ pub(crate) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
     Ok(())
 }
 
+type TextSystem = Arc<dyn gpui_kit::PlatformTextSystem>;
+type WrapText = fn(TextSystem) -> TextSystem;
+
+thread_local! {
+    /// Wraps the text system of the next fixtures' windows.
+    static WRAP_TEXT: std::cell::Cell<Option<WrapText>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The off-screen checks run as `snapshot NAME`.
 fn scene_check(scene: &str) -> Option<fn() -> Result<()>> {
     Some(match scene {
@@ -257,8 +266,13 @@ impl Fixture {
         preferences: crate::data::PreferenceFile,
     ) -> Result<Self> {
         let text_system = gpui_kit::platform::current_platform(true).text_system();
+        // A check can wrap the window's text system to see every line it
+        // shapes; the review's glyph probes keep the platform's own.
+        let window_text = WRAP_TEXT
+            .with(std::cell::Cell::get)
+            .map_or_else(|| text_system.clone(), |wrap| wrap(text_system.clone()));
         let mut cx = HeadlessAppContext::with_platform(
-            text_system.clone(),
+            window_text,
             Arc::new(crate::assets::AppAssets),
             gpui_kit::platform::current_headless_renderer,
         );

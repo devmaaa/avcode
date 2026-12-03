@@ -11,16 +11,22 @@ pub(super) struct Scope {
 impl Scope {
     /// The grant's subject and folder are exact values: marked and escaped.
     pub(super) fn words(&self, waiting: usize) -> ValueLine {
-        let mut line = ValueLine::default()
-            .words(&format!("Allow {} “", self.description))
+        let mut line = ValueLine::new()
+            .words("Allow ")
+            .words(self.description)
+            .words(" “")
             .value(&self.subject)
             .words("” in this thread");
         if let Some(folder) = &self.folder {
             line = line.words(" in folder “").value(folder).words("”");
         }
         if waiting > 0 {
-            let noun = if waiting == 1 { "request" } else { "requests" };
-            line = line.words(&format!(" · also answers {waiting} other waiting {noun}"));
+            let noun = if waiting == 1 {
+                " other waiting request"
+            } else {
+                " other waiting requests"
+            };
+            line = line.words(" · also answers ").number(waiting).words(noun);
         }
         line
     }
@@ -81,7 +87,7 @@ mod tests {
             ),
         ];
         for (key, waiting, words) in cases {
-            assert_eq!(scope(key).words(waiting).text, words);
+            assert_eq!(scope(key).words(waiting).text(), words);
         }
     }
 }

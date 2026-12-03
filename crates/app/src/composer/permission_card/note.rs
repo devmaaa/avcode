@@ -1,11 +1,11 @@
 //! The caption directly above the Deck's permission choices.
 
 use gpui_kit::*;
-use std::borrow::Cow;
 
 use crate::composer::deck::fit::Fit;
 use crate::permission::allow_rule::{Blocked, Presented, Shown};
 use crate::permission::subject::Review;
+use crate::permission::value::ValueLine;
 use crate::theme::scale::{request_card, space};
 
 use super::target;
@@ -34,14 +34,14 @@ pub(super) fn render(
             },
             wording(why, changed, scroll_pending),
         ),
-        None => ("permission-grant-summary", Cow::Borrowed(summary.as_ref())),
+        None => ("permission-grant-summary", summary.clone()),
     };
     // The alternatives occupy the same grid cell. They determine its height
     // at the current width, without painting or exposing duplicate text.
     let reserve = wording(waiting, changed, true);
     let settling = wording(Blocked::Settling, changed, false);
-    let line = |words: &str| {
-        target::caption_line(words.to_owned(), cx)
+    let line = |words: &ValueLine| {
+        target::caption_value(words, cx)
             .col_start(1)
             .row_start(1)
             .self_end()
@@ -56,9 +56,9 @@ pub(super) fn render(
         .grid_cols(1)
         .grid_rows_max_content(1)
         .children(
-            [reserve.as_ref(), settling.as_ref(), summary.as_ref()]
+            [&reserve, &settling, &summary]
                 .into_iter()
-                .filter(|words| *words != text)
+                .filter(|words| words.text() != text.text())
                 .map(|words| line(words).invisible()),
         )
         .child(
@@ -66,30 +66,33 @@ pub(super) fn render(
                 .id(id)
                 .test_support()
                 .role(Role::Note)
-                .aria_label(text.into_owned()),
+                .aria_label(SharedString::from(text.text().to_owned())),
         )
 }
 
-fn summary(review: &Review) -> Cow<'static, str> {
+fn summary(review: &Review) -> ValueLine {
     const GRANT: &str = "Allow in thread covers the rule shown above";
     if review.details.scope.is_none() {
-        return Cow::Borrowed("Full input shown.");
+        return ValueLine::new().words("Full input shown.");
     }
-    let count = review.other_waiting;
-    match count {
-        0 => Cow::Borrowed(GRANT),
-        1 => Cow::Owned(format!("{GRANT} · also answers 1 other waiting request")),
-        _ => Cow::Owned(format!(
-            "{GRANT} · also answers {count} other waiting requests"
-        )),
+    let line = ValueLine::new().words(GRANT);
+    match review.other_waiting {
+        0 => line,
+        1 => line.words(" · also answers 1 other waiting request"),
+        count => line
+            .words(" · also answers ")
+            .number(count)
+            .words(" other waiting requests"),
     }
 }
 
-fn wording(why: Blocked, changed: bool, scroll_pending: bool) -> Cow<'static, str> {
+fn wording(why: Blocked, changed: bool, scroll_pending: bool) -> ValueLine {
     let reason = target::reason(why, scroll_pending);
     if changed && why != Blocked::Changed {
-        Cow::Owned(format!("This request changed. {reason}"))
+        ValueLine::new()
+            .words("This request changed. ")
+            .words(reason)
     } else {
-        Cow::Borrowed(reason)
+        ValueLine::new().words(reason)
     }
 }

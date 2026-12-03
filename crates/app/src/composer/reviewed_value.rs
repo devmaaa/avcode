@@ -1,9 +1,12 @@
-//! The one way an exact value the person approves or answers with is drawn
-//! outside the row review: its review spelling with look-alikes underlined
-//! and markers in a style plain text never has (`permission::value::ValueLine`
-//! decides all three).
+//! The one way a reviewed value (`permission::value::ValueLine`) reaches a
+//! card outside the row review: its review spelling with look-alikes
+//! underlined, markers in a style plain text never has, every cluster the
+//! font cannot draw spelled as code points (`glyph_coverage`), and its exact
+//! spelling on request. `text` stays private: a card draws a line through
+//! `line` (a card with one Exact control for all of it) or `Exact` (a row
+//! with its own).
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::*;
@@ -16,11 +19,32 @@ use crate::surface::texture_button::{self, Tone};
 use crate::theme::scale::{radius, space};
 use crate::theme::tokens::Palette;
 
-pub(crate) fn text(line: &ValueLine, cx: &App) -> impl IntoElement {
+/// The line as it reaches this window: every cluster without a glyph
+/// spelled as code points.
+pub(crate) fn on_screen<'a>(line: &'a ValueLine, cx: &App) -> Cow<'a, ValueLine> {
+    line.on_screen(|cluster| crate::composer::glyph_coverage::drawable(cluster, cx))
+}
+
+/// A line on a card whose single Exact control (`exact`) shows the exact
+/// spelling of everything on it.
+pub(crate) fn line(line: &ValueLine, exact: bool, cx: &App) -> AnyElement {
+    match line.exact_line().filter(|_| exact) {
+        Some(exact) => text(&exact, cx).into_any_element(),
+        None => text(&on_screen(line, cx), cx).into_any_element(),
+    }
+}
+
+/// Draws `line` as it is: callers have applied `on_screen` or chosen the
+/// exact spelling.
+fn text(line: &ValueLine, cx: &App) -> impl IntoElement + use<> {
     #[cfg(feature = "snapshots")]
     DRAWN.with_borrow_mut(|drawn| {
         if let Some(drawn) = drawn {
-            drawn.push((line.text.clone(), line.marks.len(), line.markers.len()));
+            drawn.push((
+                line.text().to_owned(),
+                line.marks().len(),
+                line.markers().len(),
+            ));
         }
     });
     let palette = Palette::of(cx);
@@ -40,9 +64,10 @@ pub(crate) fn text(line: &ValueLine, cx: &App) -> impl IntoElement {
         }
         (range, style)
     });
-    StyledText::new(line.text.clone())
+    let shown = SharedString::from(line.text().to_owned());
+    StyledText::new(shown.clone())
         .with_highlights(styles.collect::<Vec<_>>())
-        .test_text(line.text.clone())
+        .test_text(shown)
 }
 
 /// Several exact values, each its own bordered element, so that no
@@ -88,7 +113,7 @@ impl Exact {
 impl RenderOnce for Exact {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Some(exact) = self.line.exact_line() else {
-            return text(&self.line, cx).into_any_element();
+            return text(&on_screen(&self.line, cx), cx).into_any_element();
         };
         let open = window.use_keyed_state(
             SharedString::from(format!("{}-exact-state", self.key)),
@@ -103,7 +128,11 @@ impl RenderOnce for Exact {
                 "Showing the exact spelling. Show the value as drawn",
             )
         } else {
-            (self.line, "Exact", "Show the exact spelling")
+            (
+                on_screen(&self.line, cx).into_owned(),
+                "Exact",
+                "Show the exact spelling",
+            )
         };
         let id = SharedString::from(format!("{}-exact", self.key));
         let button = Button::new(id.clone())
@@ -131,9 +160,9 @@ impl RenderOnce for Exact {
 /// it is a marker.
 fn spans(line: &ValueLine) -> Vec<(Range<usize>, bool, bool)> {
     let mut cuts: Vec<usize> = line
-        .marks
+        .marks()
         .iter()
-        .chain(&line.markers)
+        .chain(line.markers())
         .flat_map(|range| [range.start, range.end])
         .collect();
     cuts.sort_unstable();
@@ -146,8 +175,8 @@ fn spans(line: &ValueLine) -> Vec<(Range<usize>, bool, bool)> {
     let mut spans: Vec<(Range<usize>, bool, bool)> = Vec::new();
     for pair in cuts.windows(2) {
         let (start, end) = (pair[0], pair[1]);
-        let marked = within(&line.marks, start);
-        let marker = within(&line.markers, start);
+        let marked = within(line.marks(), start);
+        let marker = within(line.markers(), start);
         if !(marked || marker) {
             continue;
         }
@@ -189,7 +218,7 @@ mod tests {
     #[test]
     fn marks_and_markers_become_separate_ordered_spans() {
         let line = ValueLine::of("\u{430}\u{200b}x");
-        assert_eq!(line.text, "\u{430}⟨U+200B⟩x");
+        assert_eq!(line.text(), "\u{430}⟨U+200B⟩x");
         assert_eq!(spans(&line), [(0..2, true, false), (2..14, false, true)]);
     }
 }

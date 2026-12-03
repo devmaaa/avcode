@@ -10,17 +10,6 @@ use rusqlite::Connection;
 use super::{Drafts, legacy, writer::Changes};
 
 const VERSION: u32 = 3;
-/// Rows an earlier avcode wrote that are not drafts: a setting left unsaved
-/// at shutdown, and a name for the store. Nothing reads them: they are
-/// removed when the store opens, and dropped from a recovery file.
-pub(super) const OLD_SETTING: &str = "\0setting:";
-pub(super) const OLD_STORE: &str = "\0store";
-
-/// A row an earlier avcode wrote that is not a draft.
-pub(super) fn old_row(key: &str) -> bool {
-    key.starts_with(OLD_SETTING) || key == OLD_STORE
-}
-
 pub(super) fn open(path: &Path) -> io::Result<(Connection, Drafts)> {
     let database = path.with_extension("sqlite3");
     match fs::OpenOptions::new()
@@ -54,8 +43,7 @@ pub(super) fn open(path: &Path) -> io::Result<(Connection, Drafts)> {
             ));
         }
     }
-    let mut drafts = read(&connection).map_err(io::Error::other)?;
-    tidy(&mut connection, &mut drafts);
+    let drafts = read(&connection).map_err(io::Error::other)?;
     if matches!(version, 1 | 2) {
         // Existing values are valid as-is. Version 3 adds recovery keys.
         connection
@@ -97,24 +85,6 @@ fn migrate(path: &Path, connection: &mut Connection) -> io::Result<()> {
         .pragma_update(None, "user_version", VERSION)
         .map_err(io::Error::other)?;
     transaction.commit().map_err(io::Error::other)
-}
-
-/// Drops the rows an earlier avcode wrote that are not drafts. Best
-/// effort: a store that cannot be written still opens, and its old rows
-/// are never shown.
-fn tidy(connection: &mut Connection, drafts: &mut Drafts) {
-    let old: Changes = drafts
-        .keys()
-        .filter(|key| old_row(key))
-        .map(|key| (key.clone(), "".into()))
-        .collect();
-    if old.is_empty() {
-        return;
-    }
-    if let Err(error) = write(connection, &old) {
-        log::warn!("Could not remove old rows from the draft store: {error}");
-    }
-    drafts.retain(|key, _| !old.contains_key(key));
 }
 
 fn read(connection: &Connection) -> rusqlite::Result<Drafts> {

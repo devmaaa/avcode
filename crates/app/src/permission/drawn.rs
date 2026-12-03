@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use icu_properties::{CodePointMapData, props::GeneralCategory};
 
 use super::rows::{self, Kind, Notes, Text};
-use super::value::{self, ValueLine};
+use super::value::{Marked, ValueLine};
 
 /// One drawn piece: literal text by what a reader takes it for, a marker by
 /// its spelling, and whether it is underlined.
@@ -55,23 +55,23 @@ pub(crate) fn review(value: &str) -> (Seen, String) {
             seen.push((spelling, piece.kind != Kind::Text, marked));
         }
     }
-    let kinds: Vec<String> = notes.kinds().collect();
-    let note = if notes.marked_count > 0 {
-        value::note(notes.marked_count, &kinds)
-    } else {
-        String::new()
-    };
+    let note = Marked::of(&notes, &text)
+        .notes()
+        .iter()
+        .map(|(_, line)| line.text().to_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     (seen, note)
 }
 
 /// A value line as drawn: literal segments read, markers spelled, marks.
 pub(crate) fn line(line: &ValueLine) -> Seen {
-    let mut cuts: Vec<usize> = [0, line.text.len()]
+    let mut cuts: Vec<usize> = [0, line.text().len()]
         .into_iter()
         .chain(
-            line.marks
+            line.marks()
                 .iter()
-                .chain(&line.markers)
+                .chain(line.markers())
                 .flat_map(|range| [range.start, range.end]),
         )
         .collect();
@@ -84,10 +84,10 @@ pub(crate) fn line(line: &ValueLine) -> Seen {
     };
     cuts.windows(2)
         .map(|pair| {
-            let text = &line.text[pair[0]..pair[1]];
-            let marker = within(&line.markers, pair[0]);
+            let text = &line.text()[pair[0]..pair[1]];
+            let marker = within(line.markers(), pair[0]);
             let spelling = if marker { text.to_owned() } else { read(text) };
-            (spelling, marker, within(&line.marks, pair[0]))
+            (spelling, marker, within(line.marks(), pair[0]))
         })
         .collect()
 }

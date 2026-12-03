@@ -349,11 +349,7 @@ fn a_thread_grant_names_its_key_and_counts_only_other_matching_waiting_requests(
     }
     let report = facts(&thread, None);
     assert_eq!(
-        report
-            .details
-            .scope
-            .as_ref()
-            .map(|scope| scope.text.as_str()),
+        report.details.scope.as_ref().map(|scope| scope.text()),
         Some(
             "Allow tool “mcp__files__lookup” in this thread · also answers 1 other waiting request"
         )

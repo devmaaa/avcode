@@ -80,7 +80,11 @@ fn value(
     Vec<std::ops::Range<usize>>,
     Vec<std::ops::Range<usize>>,
 ) {
-    (line.text.clone(), line.marks.clone(), line.markers.clone())
+    (
+        line.text().to_owned(),
+        line.marks().to_vec(),
+        line.markers().to_vec(),
+    )
 }
 
 #[test]
@@ -89,9 +93,9 @@ fn a_real_control_and_its_spelled_out_escape_draw_differently() {
     let literal = ValueLine::of("local⟨U+200B⟩folder");
     assert_ne!(value(&real), value(&literal));
     // The literal brackets are escaped, the real control is a marker.
-    assert_eq!(literal.text, "local⟨U+27E8⟩U+200B⟨U+27E9⟩folder");
-    assert_eq!(real.markers.len(), 1);
-    assert_eq!(literal.markers.len(), 2);
+    assert_eq!(literal.text(), "local⟨U+27E8⟩U+200B⟨U+27E9⟩folder");
+    assert_eq!(real.markers().len(), 1);
+    assert_eq!(literal.markers().len(), 2);
     // A literal dotted circle cannot pass for an orphan mark's marker.
     assert_ne!(
         value(&ValueLine::of("\u{25cc}\u{301}")),

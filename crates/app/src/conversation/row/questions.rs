@@ -78,8 +78,7 @@ fn answers(
 ) -> Option<AnyElement> {
     // Every marked code point is spelled out on this row: it has no note.
     let values = answer_values(outcome, key)?;
-    let no_glyph = crate::composer::glyph_coverage::undrawable(values.iter().copied(), cx);
-    let values = ValueLine::answers(values, &no_glyph);
+    let values = ValueLine::answers(values);
     Some(
         note::detail(cx)
             .child(reviewed_value::list(

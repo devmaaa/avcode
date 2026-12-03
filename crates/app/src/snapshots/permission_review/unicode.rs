@@ -237,7 +237,7 @@ fn check_edit() -> Result<()> {
         if drawn.underlined != 1
             || !drawn.painted.contains(COMMAND)
             || !drawn.warning.as_deref().is_some_and(|warning| {
-                warning.starts_with("1 marked character (Cyrillic and “\u{430}” (U+0430)")
+                warning.starts_with("1 character resembles another: “\u{430}” (U+0430)")
             })
         {
             return Err(format!(
@@ -282,7 +282,8 @@ pub(super) fn check() -> Result<()> {
         }
         if warning.is_some() != (marked > 0)
             || warning.as_ref().is_some_and(|warning| {
-                !warning.starts_with(&marked.to_string()) || !warning.contains("(Cyrillic")
+                // Each is a resemblance: the note names what it looks like.
+                !warning.starts_with(&marked.to_string()) || !warning.contains("looks like")
             })
         {
             failures.push(format!("{name} had the wrong look-alike count"));

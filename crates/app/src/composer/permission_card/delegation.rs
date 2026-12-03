@@ -1,7 +1,6 @@
 //! Draws the common review of a delegated launch in its deck card.
 
 use avcode_events::ThreadId;
-use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::*;
@@ -55,6 +54,8 @@ pub(super) fn review(
             cx,
         )),
     };
+    // The card's one Exact control shows every value on it exactly.
+    let exact = scroll.exact();
     let content = v_flex()
         .w_full()
         .px(space::XS)
@@ -64,24 +65,24 @@ pub(super) fn review(
                 .id("permission-review-title")
                 .test_support()
                 .role(Role::Group)
-                .aria_label(title.clone())
+                .aria_label(SharedString::from(title.text().to_owned()))
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors.text.primary)
-                .child(title.clone().test_text(title.clone()))
+                .child(crate::composer::reviewed_value::line(title, exact, cx))
         }))
         .children(
             details
                 .launch
                 .as_ref()
-                .map(|context| super::target::launch_context(context, cx)),
+                .map(|context| super::target::launch_context(context, exact, cx)),
         )
         .children(
             details
                 .scope
                 .as_ref()
-                .map(|scope| super::target::grant_scope(scope, cx)),
+                .map(|scope| super::target::grant_scope(scope, exact, cx)),
         )
         .children(super::review_tools::notes(
             &source, details, form, scroll, cx,

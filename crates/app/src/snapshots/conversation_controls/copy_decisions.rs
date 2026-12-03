@@ -32,7 +32,9 @@ const TRICKY_COMMAND: &str = "rm -rf `prepared` · # build\u{200b}";
 fn whole(text: &str, state: &str, values: &[&str]) -> Result<()> {
     let found = code_values(text);
     for value in values {
-        let shown = crate::permission::value::ValueLine::of(value).text;
+        let shown = crate::permission::value::ValueLine::of(value)
+            .text()
+            .to_owned();
         if !found.contains(&shown) {
             return Err(format!("Copy at {state} split or changed {value:?}:\n{text}").into());
         }

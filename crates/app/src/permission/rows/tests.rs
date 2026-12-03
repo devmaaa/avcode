@@ -147,9 +147,10 @@ fn what_shaping_hides_is_spelled_out() {
     assert_eq!(notes.kinds().count(), 0);
     assert_eq!(notes.marks(0).count(), 2);
     assert!(notes.needs_full_review());
+    let line = crate::permission::value::ValueLine::of("re\u{301}sume\u{301}");
     assert_eq!(
-        crate::permission::value::uncomposed_note(2),
-        "2 letters are stored in decomposed form (not Unicode NFC); they are drawn composed and underlined."
+        line.marked().notes()[0].1.text(),
+        "2 letters are not stored in composed form (Unicode NFC); they are underlined."
     );
     assert_eq!(Notes::new("r\u{e9}sum\u{e9}").marked_count, 0);
 }
@@ -225,16 +226,13 @@ fn a_word_made_only_of_look_alikes_is_marked() {
         let (marks, count) = marked(source);
         assert_eq!(marks, expected, "{source}");
         assert_eq!(count, expected.chars().count(), "{source}");
+        // Each marks a resemblance, not a script: the note names every
+        // marked code point and what it looks like, and no script.
         let notes = Notes::new(source);
-        assert_eq!(
-            notes.kinds().next().as_deref(),
-            Some("Cyrillic"),
-            "{source}"
-        );
-        // Then every marked code point, named.
+        assert_eq!(notes.script_marks, 0, "{source}");
         assert_eq!(
             notes.kinds().count(),
-            1 + notes.look_alikes().count(),
+            notes.look_alikes().count(),
             "{source}"
         );
     }
@@ -256,13 +254,16 @@ fn ordinary_text_in_other_scripts_stays_unmarked() {
 
 #[test]
 fn the_note_names_each_marked_script() {
+    // A letter marked only for its script is named by its script, apart
+    // from the look-alikes (S1).
+    let han = Notes::new("x\u{65b0}");
+    assert_eq!((han.marked_count, han.script_marks), (1, 1));
+    assert_eq!(han.kinds().collect::<Vec<_>>(), ["Han"]);
     let notes = Notes::new("p\u{430}ypal.com 1\u{2113} \u{3bd}\u{3b1}");
+    assert_eq!(notes.script_marks, 0);
     assert_eq!(
         notes.kinds().collect::<Vec<_>>(),
         [
-            "Cyrillic",
-            "symbols",
-            "Greek",
             "“а” (U+0430) looks like “a”",
             "“ℓ” (U+2113) looks like “l”",
             "“ν” (U+03BD) looks like “v”",

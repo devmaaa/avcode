@@ -97,12 +97,12 @@ fn row_review(source: &str) -> Seen {
 
 fn value(source: &str) -> Seen {
     let line = ValueLine::of(source);
-    let mut cuts: Vec<usize> = [0, line.text.len()]
+    let mut cuts: Vec<usize> = [0, line.text().len()]
         .into_iter()
         .chain(
-            line.marks
+            line.marks()
                 .iter()
-                .chain(&line.markers)
+                .chain(line.markers())
                 .flat_map(|r| [r.start, r.end]),
         )
         .collect();
@@ -115,14 +115,14 @@ fn value(source: &str) -> Seen {
     };
     cuts.windows(2)
         .map(|pair| {
-            let text = &line.text[pair[0]..pair[1]];
-            let marker = within(&line.markers, pair[0]);
+            let text = &line.text()[pair[0]..pair[1]];
+            let marker = within(line.markers(), pair[0]);
             let spelling = if marker {
                 text.to_owned()
             } else {
                 skeleton(text)
             };
-            (spelling, marker, within(&line.marks, pair[0]))
+            (spelling, marker, within(line.marks(), pair[0]))
         })
         .collect()
 }
@@ -166,12 +166,10 @@ fn different_values_never_look_the_same() {
     distinct(&generated(), |source| {
         let line = ValueLine::of(source);
         let mut seen = value(source);
-        // The note under the value: its count, kinds and decomposed letters.
-        seen.push((
-            format!("{} {:?} {}", line.marked_count, line.kinds, line.uncomposed),
-            false,
-            false,
-        ));
+        // The notes under the value.
+        for (_, note) in line.marked().notes() {
+            seen.push((note.text().to_owned(), false, false));
+        }
         seen
     });
 }

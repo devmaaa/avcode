@@ -274,20 +274,30 @@ fn questions(batch: &[(String, String)], tally: &mut Tally) -> Result<()> {
             let bounds = fixture.window(|window, _| window.find(("thread-row", seq)).bounds())?;
             rows.push(crop(&mut fixture, bounds, (12., 2., 12., 3.))?);
         }
-        // The same answer to "which characters have no glyph" as the rows.
-        let no_glyph = fixture.window(|_, cx| {
-            crate::composer::glyph_coverage::undrawable([a.as_str(), b.as_str()], cx)
-        })?;
-        let together = ValueLine::choices([a.as_str(), b.as_str()], &no_glyph);
-        let model = drawn::line(&together[0]) != drawn::line(&together[1]);
+        // The lines as they reach the screen: the same answer to "which
+        // characters have no glyph" as the rows.
+        let (together, answers) = models(&mut fixture, a, b)?;
+        let model = together[0] != together[1];
         if let Some((first, second)) = &options {
             tally.record("choices", (a, b), model, (first, second), false);
         }
-        let answer = |value: &str| drawn::line(&ValueLine::answers([value], &no_glyph)[0]);
-        let model = answer(a) != answer(b);
+        let model = answers[0] != answers[1];
         tally.record("answer", (a, b), model, (&rows[0], &rows[1]), false);
     }
     Ok(())
+}
+
+/// The model of the two values as choices shown together and as answers,
+/// as they reach the screen: the same answer to "which characters have no
+/// glyph" as the rows.
+fn models(fixture: &mut Fixture, a: &str, b: &str) -> Result<(Vec<drawn::Seen>, [drawn::Seen; 2])> {
+    fixture.window(|_, cx| {
+        let shown =
+            |line: &ValueLine| drawn::line(&crate::composer::reviewed_value::on_screen(line, cx));
+        let together: Vec<_> = ValueLine::choices([a, b]).iter().map(shown).collect();
+        let answers = [a, b].map(|value| shown(&ValueLine::answers([value])[0]));
+        (together, answers)
+    })
 }
 
 pub(super) fn crop(

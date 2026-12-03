@@ -294,7 +294,8 @@ pub(super) fn launch_contents(fixture: &mut Fixture) -> Result<()> {
     let title = review
         .details
         .title
-        .as_deref()
+        .as_ref()
+        .map(|title| title.text())
         .ok_or("missing launch title")?;
     let context = review
         .details
@@ -310,29 +311,25 @@ pub(super) fn launch_contents(fixture: &mut Fixture) -> Result<()> {
         ),
         (
             "permission-review-context",
-            Some(context.summary.text.as_str()),
+            Some(context.summary.text()),
             typography::SMALL,
             FontWeight::NORMAL,
         ),
         (
             "permission-review-narrowing",
-            context.narrowing.as_deref(),
+            context.narrowing.as_ref().map(|line| line.text()),
             typography::SMALL,
             FontWeight::NORMAL,
         ),
         (
             "permission-review-folder",
-            context.folder.as_ref().map(|folder| folder.text.as_str()),
+            context.folder.as_ref().map(|folder| folder.text()),
             typography::SMALL,
             FontWeight::NORMAL,
         ),
         (
             "permission-grant-scope",
-            review
-                .details
-                .scope
-                .as_ref()
-                .map(|scope| scope.text.as_str()),
+            review.details.scope.as_ref().map(|scope| scope.text()),
             typography::CAPTION,
             FontWeight::NORMAL,
         ),

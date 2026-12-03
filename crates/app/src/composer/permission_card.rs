@@ -28,7 +28,9 @@ mod review_tools;
 mod rows;
 pub(crate) use rows::ReviewFontSystem;
 #[cfg(feature = "snapshots")]
-pub(crate) use rows::{record_permission_text, take_permission_text, take_visited_rows};
+pub(crate) use rows::{
+    record_permission_text, take_permission_input_text, take_permission_text, take_visited_rows,
+};
 pub(crate) mod target;
 
 pub(crate) fn render(

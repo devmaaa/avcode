@@ -31,9 +31,10 @@ impl Section {
         Self::spelled(text, start, notes, &spell)
     }
 
-    /// The exact spelling of `text` (`permission::exact`), with its notes.
+    /// The exact spelling of `text` (`permission::exact`). Nothing in it
+    /// is marked: every character outside printable ASCII is its code point.
     fn exact(text: SharedString, start: usize) -> Self {
-        let notes = Rc::new(rows::Notes::new(&text));
+        let notes = Rc::new(rows::Notes::default());
         let plan = Rc::new(rows::Text::exact(&text));
         let label = super::exact::spelling(&text).into();
         Self {
@@ -112,6 +113,10 @@ impl Source {
     pub(crate) fn escaped(&self) -> bool {
         let escaped = |section: &Section| section.label.len() != section.text.len();
         escaped(&self.target) || self.input.as_ref().is_some_and(escaped)
+    }
+
+    pub(crate) fn sections(&self) -> impl Iterator<Item = &Section> {
+        std::iter::once(&self.target).chain(self.input.as_ref())
     }
 
     pub(crate) fn note_sections(&self) -> impl Iterator<Item = &rows::Notes> {

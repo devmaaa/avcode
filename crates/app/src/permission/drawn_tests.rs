@@ -48,19 +48,18 @@ fn alike(a: &str, b: &str) -> Option<&'static str> {
     if review(a) == review(b) {
         return Some("review");
     }
-    let together = ValueLine::choices([a, b], &crate::permission::rows::Spell::new());
+    let together = ValueLine::choices([a, b]);
     if line(&together[0]) == line(&together[1]) {
         return Some("choices");
     }
     let alone = |value: &str| {
-        let lines = ValueLine::choices([value], &crate::permission::rows::Spell::new());
+        let lines = ValueLine::choices([value]);
         (line(&lines[0]), choices_note(&lines))
     };
     if alone(a) == alone(b) {
         return Some("choice");
     }
-    let answer =
-        |value: &str| line(&ValueLine::answers([value], &crate::permission::rows::Spell::new())[0]);
+    let answer = |value: &str| line(&ValueLine::answers([value])[0]);
     (answer(a) == answer(b)).then_some("answer")
 }
 
@@ -76,11 +75,11 @@ fn the_checkers_pairs_draw_differently() {
         ),
     ] {
         assert_ne!(review(a), review(b), "{a:?}");
-        let together = ValueLine::choices([a, b], &crate::permission::rows::Spell::new());
+        let together = ValueLine::choices([a, b]);
         assert_ne!(line(&together[0]), line(&together[1]), "{a:?}");
         assert_ne!(
-            line(&ValueLine::answers([a], &crate::permission::rows::Spell::new())[0]),
-            line(&ValueLine::answers([b], &crate::permission::rows::Spell::new())[0]),
+            line(&ValueLine::answers([a])[0]),
+            line(&ValueLine::answers([b])[0]),
             "{a:?}"
         );
     }
@@ -100,18 +99,16 @@ fn a_deeper_search_finds_no_pair_that_draws_alike() {
     }
 }
 
-/// The note under a question's choices.
+/// The notes under a question's choices.
 fn choices_note(lines: &[ValueLine]) -> String {
-    let marked: usize = lines.iter().map(|line| line.marked_count).sum();
-    let mut kinds: Vec<String> = Vec::new();
-    for kind in lines.iter().flat_map(|line| line.kinds.iter()) {
-        if !kinds.contains(kind) {
-            kinds.push(kind.clone());
-        }
+    let mut marked = value::Marked::default();
+    for line in lines {
+        marked.add(line.marked());
     }
-    if marked > 0 {
-        value::note(marked, &kinds)
-    } else {
-        String::new()
-    }
+    marked
+        .notes()
+        .iter()
+        .map(|(_, line)| line.text().to_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }

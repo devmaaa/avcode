@@ -67,6 +67,9 @@ struct State {
     cancelled: bool,
     /// Each critical field this session changed, by key.
     fields: BTreeMap<String, Field>,
+    /// The file this writer last put on disk: a queued file equal to it
+    /// changes nothing and is dropped.
+    disk: Option<String>,
     /// Why the last write failed, while it has not succeeded since.
     error: Option<String>,
 }
@@ -96,31 +99,44 @@ impl State {
     }
 
     /// The next write: the file, and the last change it covers. Each
-    /// pending field's value is now being written.
+    /// pending field's value is now being written. A file equal to the one
+    /// on disk is not written: it ends at once as a success.
     fn begin(&mut self) -> Option<(String, u64)> {
-        let text = self.latest.take()?;
-        for field in self.fields.values_mut() {
-            field.writing = field.pending.as_ref().map(|(value, _)| value.clone());
-        }
-        Some((text, self.asked))
-    }
-
-    /// A write ended. On success what it carried is on disk, and every
-    /// field it covers is no longer pending; a failed write changed nothing.
-    fn finish(&mut self, written: u64, saved: bool) {
-        self.written = written;
-        for field in self.fields.values_mut() {
-            let writing = field.writing.take();
-            if !saved {
+        loop {
+            let text = self.latest.take()?;
+            let written = self.asked;
+            if self.disk.as_ref() == Some(&text) {
+                // Nothing left to write: the flushes it covers are answered.
+                self.finish(written, Some(text));
+                settle(self, &Ok(()));
                 continue;
             }
-            if let Some(value) = writing {
+            for field in self.fields.values_mut() {
+                field.writing = field.pending.as_ref().map(|(value, _)| value.clone());
+            }
+            return Some((text, written));
+        }
+    }
+
+    /// A write ended, with the file it put on disk or `None` when it
+    /// failed (a failed write changed nothing). Every field is then
+    /// compared again: it is pending only while its intended value is not
+    /// the one on disk and no write covering it has landed.
+    fn finish(&mut self, written: u64, saved: Option<String>) {
+        self.written = written;
+        let landed = saved.is_some();
+        if saved.is_some() {
+            self.disk = saved;
+        }
+        for field in self.fields.values_mut() {
+            let writing = field.writing.take();
+            if let (true, Some(value)) = (landed, writing) {
                 field.disk = value;
             }
             if field
                 .pending
                 .as_ref()
-                .is_some_and(|(_, asked)| *asked <= written)
+                .is_some_and(|(value, asked)| *value == field.disk || (landed && *asked <= written))
             {
                 field.pending = None;
                 self.settled = true;
@@ -137,6 +153,21 @@ impl State {
         self.fields
             .iter()
             .filter(|(_, field)| field.pending.is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Fields already right on disk that a write still running may
+    /// replace with an earlier choice: pending until a later write lands.
+    fn replaceable(&self) -> Vec<String> {
+        self.fields
+            .iter()
+            .filter(|(_, field)| {
+                field
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(value, _)| *value == field.disk)
+            })
             .map(|(key, _)| key.clone())
             .collect()
     }
@@ -180,9 +211,15 @@ impl PreferenceWriter {
         self.0.wake.notify_all();
     }
 
-    /// The keys of the critical fields not yet on disk.
+    /// The keys of the critical fields not yet settled on disk.
     pub(crate) fn unsaved_critical(&self) -> Vec<String> {
         self.0.lock().pending()
+    }
+
+    /// The keys of the fields already right on disk that a running write
+    /// may still replace.
+    pub(crate) fn replaceable_critical(&self) -> Vec<String> {
+        self.0.lock().replaceable()
     }
 
     /// Quit without waiting: what has not started is dropped, and the
@@ -279,7 +316,7 @@ fn run(path: &std::path::Path, shared: &Shared) {
             }
             let result = super::write_atomically(path, &text);
             state = shared.lock();
-            state.finish(written, result.is_ok());
+            state.finish(written, result.is_ok().then_some(text));
             settle(&mut state, &result);
             continue;
         }
@@ -323,168 +360,4 @@ fn settle(state: &mut State, result: &io::Result<()>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn intended(key: &str, value: &str, opened: &str) -> Vec<Intended> {
-        vec![Intended {
-            key: key.into(),
-            value: value.into(),
-            opened: opened.into(),
-        }]
-    }
-
-    #[test]
-    fn the_newest_value_is_written_and_a_flush_waits_for_it() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("preferences");
-        let writer = PreferenceWriter::start(path.clone())?;
-        for value in 0..200 {
-            writer.save(format!("value {value}"));
-        }
-        writer.ask_flush().wait().unwrap()?;
-        assert_eq!(std::fs::read_to_string(&path)?, "value 199");
-        writer.save("after the flush".into());
-        writer.ask_flush().wait().unwrap()?;
-        assert_eq!(std::fs::read_to_string(&path)?, "after the flush");
-        Ok(())
-    }
-
-    #[test]
-    fn a_failure_is_reported_once_until_a_write_succeeds() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let folder = directory.path().join("missing");
-        let writer = PreferenceWriter::start(folder.join("preferences"))?;
-        let mut failures = writer.events();
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        for value in 0..3 {
-            writer.save(format!("value {value}"));
-            assert!(writer.ask_flush().wait().unwrap().is_err());
-        }
-        assert!(matches!(
-            Pin::new(&mut failures).poll(&mut cx),
-            Poll::Ready(Some(_))
-        ));
-        assert!(
-            Pin::new(&mut failures).poll(&mut cx).is_pending(),
-            "told once"
-        );
-        std::fs::create_dir(&folder)?;
-        writer.save("written".into());
-        writer.ask_flush().wait().unwrap()?;
-        std::fs::remove_dir_all(&folder)?;
-        writer.save("fails again".into());
-        assert!(writer.ask_flush().wait().unwrap().is_err());
-        assert!(
-            matches!(Pin::new(&mut failures).poll(&mut cx), Poll::Ready(Some(_))),
-            "a new failure after a success is told again"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn each_critical_field_is_pending_until_a_write_covers_it() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let folder = directory.path().join("gone");
-        let writer = PreferenceWriter::start(folder.join("preferences"))?;
-        let mut events = writer.events();
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        writer.save_critical("a pin".into(), intended("pin:codex", "/new", ""));
-        writer.save_critical("and a folder".into(), intended("folder:/work", "Codex", ""));
-        assert!(writer.ask_flush().wait().unwrap().is_err());
-        assert_eq!(
-            writer.unsaved_critical(),
-            ["folder:/work", "pin:codex"],
-            "both remain"
-        );
-        assert!(writer.error().is_some(), "the reason is kept");
-        let _ = Pin::new(&mut events).poll(&mut cx);
-        // A later ordinary write covers both and tells the window.
-        std::fs::create_dir(&folder)?;
-        writer.save("ordinary".into());
-        writer.ask_flush().wait().unwrap()?;
-        assert!(writer.unsaved_critical().is_empty());
-        assert_eq!(
-            Pin::new(&mut events).poll(&mut cx),
-            Poll::Ready(Some(Event::Settled))
-        );
-        assert!(
-            !folder
-                .join("preferences")
-                .with_extension("pending")
-                .exists(),
-            "no marker file"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_field_is_pending_only_while_its_value_is_not_on_disk() {
-        let mut state = State::default();
-        // Back to the saved value before the write starts: nothing pending.
-        state.hand_over("new".into(), intended("pin:codex", "/new", "/old"));
-        state.hand_over("old".into(), intended("pin:codex", "/old", "/old"));
-        assert!(state.pending().is_empty(), "the file already holds it");
-        let (_, written) = state.begin().unwrap();
-        state.finish(written, true);
-        // A folder used again with the harness already saved for it.
-        state.hand_over("recency".into(), intended("folder:/work", "Codex", "Codex"));
-        assert!(state.pending().is_empty(), "recency alone is not pending");
-        // Back to the saved value while the new one is being written: the
-        // running write may land, so the field is pending until a later
-        // write covers it.
-        state.hand_over("new".into(), intended("pin:codex", "/new", "/old"));
-        let (_, running) = state.begin().unwrap();
-        state.hand_over("old".into(), intended("pin:codex", "/old", "/old"));
-        assert_eq!(state.pending(), ["pin:codex"]);
-        state.finish(running, true);
-        assert_eq!(state.pending(), ["pin:codex"], "the newer write is due");
-        let (_, written) = state.begin().unwrap();
-        state.finish(written, false);
-        assert_eq!(
-            state.pending(),
-            ["pin:codex"],
-            "a failed write changes nothing"
-        );
-        let (text, written) = {
-            state.hand_over("old".into(), intended("pin:codex", "/old", "/old"));
-            state.begin().unwrap()
-        };
-        assert_eq!(text, "old");
-        state.finish(written, true);
-        assert!(state.pending().is_empty());
-        assert!(std::mem::take(&mut state.settled), "the window is told");
-    }
-
-    #[test]
-    fn cancelling_drops_what_is_not_yet_written() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("preferences");
-        let writer = PreferenceWriter::start(path.clone())?;
-        writer.save("committed".into());
-        writer.ask_flush().wait().unwrap()?;
-        writer.cancel();
-        writer.save_critical("dropped".into(), intended("pin:codex", "/new", ""));
-        assert!(writer.unsaved_critical().is_empty());
-        thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!(
-            std::fs::read_to_string(&path)?,
-            "committed",
-            "a committed value stays"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dropping_the_writer_does_not_wait_for_it() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let writer = PreferenceWriter::start(directory.path().join("preferences"))?;
-        let started = std::time::Instant::now();
-        writer.save("x".repeat(1024));
-        drop(writer);
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
-        Ok(())
-    }
-}
+mod tests;

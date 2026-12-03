@@ -276,6 +276,11 @@ impl Element for Rows {
                     *underlines = 0;
                 }
             });
+            PAINTED_INPUT.with_borrow_mut(|report| {
+                if let Some(text) = report {
+                    text.clear();
+                }
+            });
         }
         if let Some(hitbox) = &prepared.hitbox {
             pointer::bind(&self.review, hitbox, window, cx);
@@ -343,6 +348,19 @@ impl Rows {
                     if let Some((text, underlines)) = report {
                         text.push_str(&piece.display());
                         *underlines += usize::from(marked);
+                    }
+                });
+            }
+            #[cfg(feature = "snapshots")]
+            if drawn
+                && matches!(
+                    self.review.id,
+                    "permission-full-input" | "permission-assignment"
+                )
+            {
+                PAINTED_INPUT.with_borrow_mut(|report| {
+                    if let Some(text) = report {
+                        text.push_str(&piece.display());
                     }
                 });
             }
@@ -427,11 +445,20 @@ fn face(window: &Window, line: Pixels) -> Face {
 thread_local! {
     static VISITED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PAINTED_TEXT: RefCell<Option<(String, usize)>> = const { RefCell::new(None) };
+    static PAINTED_INPUT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 #[cfg(feature = "snapshots")]
 pub(crate) fn record_permission_text() {
     PAINTED_TEXT.set(Some((String::new(), 0)));
+    PAINTED_INPUT.set(Some(String::new()));
+}
+
+/// The full input's (or a launch's assignment's) rows painted since the
+/// last frame began, as displayed.
+#[cfg(feature = "snapshots")]
+pub(crate) fn take_permission_input_text() -> String {
+    PAINTED_INPUT.take().unwrap_or_default()
 }
 
 #[cfg(feature = "snapshots")]

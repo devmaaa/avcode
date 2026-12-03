@@ -24,9 +24,11 @@ const FOLDER: &str = "/tmp/reviewed/\u{430}";
 pub(super) fn check() -> Result<()> {
     launch()?;
     question_option()?;
+    notes_are_true()?;
     log::info!(
         "Reviewed values passed: a launch's model and folder, Copy's scope, question options \
-         with a real and a spelled-out invisible, and the answered row."
+         with a real and a spelled-out invisible, the answered row, and the checker's three \
+         notes, each true for its row."
     );
     Ok(())
 }
@@ -109,7 +111,7 @@ fn launch() -> Result<()> {
         || folder.is_none_or(|(_, marks, _)| *marks != 1)
         || !warning.as_deref().is_some_and(|warning| {
             warning.starts_with(
-                "2 marked characters (“\u{2212}” (U+2212) looks like “-”, Cyrillic and “\u{430}” (U+0430) looks like “a”)",
+                "2 characters resemble others: “\u{2212}” (U+2212) looks like “-”, “\u{430}” (U+0430) looks like “a”.",
             )
         })
     {
@@ -181,7 +183,7 @@ fn question_option() -> Result<()> {
         || real.is_none_or(|(_, _, markers)| *markers != 1)
         || spelled.is_none_or(|(_, _, markers)| *markers != 2)
         || !warning.as_deref().is_some_and(|warning| {
-            warning.starts_with("1 marked character (Cyrillic and “\u{430}” (U+0430)")
+            warning.starts_with("1 character resembles another: “\u{430}” (U+0430)")
         })
     {
         return Err(format!(
@@ -221,3 +223,100 @@ fn question_option() -> Result<()> {
 
 const REAL: &str = "local\u{200b}folder";
 const SPELLED: &str = "local⟨U+200B⟩folder";
+
+fn question(labels: &[&str]) -> Result<Fixture> {
+    let request = QuestionRequest {
+        title: Some("Prepared question".into()),
+        questions: vec![Question {
+            key: "value".into(),
+            text: "Which value should be used?".into(),
+            options: labels
+                .iter()
+                .map(|&label| QuestionOption {
+                    label: label.into(),
+                    description: None,
+                })
+                .collect(),
+            required: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let config = EngineConfig::default()
+        .script_delay_factor(0.)
+        .script(SCRIPT, Script::new().ask_question(Duration::ZERO, request));
+    let mut fixture = Fixture::with_config(config, size(px(1080.), px(760.)), ThemeMode::Light)?;
+    fixture.start(SCRIPT, None)?;
+    fixture.prompt("Ask the prepared question.")?;
+    fixture.wait("the prepared question", |view| {
+        view.active_tab().is_some_and(|tab| {
+            tab.decisions.order().iter().any(|decision| {
+                matches!(decision, DecisionId::Question(id) if view.waiting_question_for_snapshot(&tab.info.id, id))
+            })
+        })
+    })?;
+    fixture.permission_ready()?;
+    Ok(fixture)
+}
+
+/// Two labels, the second as drawn, the id of its note, and what the note
+/// must say.
+type NoteCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&str) -> bool,
+);
+
+/// The checker's three cases (S1): a decomposed letter spelled out beside
+/// its composed form, a single code point that composition replaces, and a
+/// letter marked only for its script. Each note says what was done to the
+/// row above it, and only that.
+fn notes_are_true() -> Result<()> {
+    const NFC: &str = "not stored in composed form (Unicode NFC)";
+    let cases: [NoteCase; 3] = [
+        (
+            "Caf\u{e9}",
+            "Cafe\u{301}",
+            "Caf⟨U+0065⟩⟨U+0301⟩",
+            "question-option-uncomposed",
+            |note| {
+                note.contains(NFC)
+                    && note.contains("shown as code points")
+                    && !note.contains("drawn composed")
+            },
+        ),
+        (
+            "\u{c5}lesund",
+            "\u{212b}lesund",
+            "⟨U+212B⟩lesund",
+            "question-option-uncomposed",
+            |note| note.contains(NFC) && !note.contains("decomposed"),
+        ),
+        (
+            "archive",
+            "x\u{65b0}",
+            "x\u{65b0}",
+            "question-option-scripts",
+            |note| note.contains("underlined for its script (Han)") && !note.contains("resemble"),
+        ),
+    ];
+    for (a, b, shown, id, true_note) in cases {
+        let mut fixture = question(&[a, b])?;
+        let lines = drawn(&mut fixture)?;
+        let text = note(&mut fixture, id)?;
+        let resemblance = note(&mut fixture, "question-option-confusables")?;
+        if !lines.iter().any(|(text, ..)| text == shown)
+            || !text.as_deref().is_some_and(true_note)
+            || resemblance.is_some()
+        {
+            return Err(format!(
+                "{a:?} and {b:?} were drawn as {lines:?} with the note {text:?} and the \
+                 resemblance note {resemblance:?}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}

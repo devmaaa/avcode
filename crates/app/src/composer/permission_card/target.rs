@@ -143,33 +143,52 @@ pub(crate) fn review_in(
             .child(body),
     );
     let palette = Palette::of(cx);
+    // The card's one Exact control shows every value on it exactly.
+    let exact = scroll.exact();
     let review = v_flex()
         .w_full()
         .gap(space::XS)
+        .children(details.requester.as_ref().map(|requester| {
+            value_line(requester, typography::CAPTION, exact, cx)
+                .px(request_card::WELL_FOOT_LEFT)
+                .id("permission-requester")
+                .test_support()
+                .role(Role::Note)
+                .aria_label(SharedString::from(requester.text().to_owned()))
+        }))
         .children(
             details
-                .requester
+                .title
                 .as_ref()
-                .map(|requester| detail_line(format!("Requested by {requester}"), cx)),
+                .map(|title| harness_title(title, exact, cx)),
         )
-        .children(details.title.as_ref().map(|title| harness_title(title, cx)))
         .children(details.identity.as_ref().map(|line| {
-            value_line(line, typography::CAPTION, cx)
+            value_line(line, typography::CAPTION, exact, cx)
                 .id("permission-tool-identity")
                 .test_support()
                 .role(Role::Group)
-                .aria_label(line.text.clone())
+                .aria_label(SharedString::from(line.text().to_owned()))
         }))
         .children(
             details
                 .launch
                 .as_ref()
-                .map(|context| launch_context(context, cx)),
+                .map(|context| launch_context(context, exact, cx)),
         )
         .children(details.folder.as_ref().map(|folder| {
-            value_line(folder, typography::CAPTION, cx).px(request_card::WELL_FOOT_LEFT)
+            value_line(folder, typography::CAPTION, exact, cx)
+                .px(request_card::WELL_FOOT_LEFT)
+                .id("permission-grant-folder")
+                .test_support()
+                .role(Role::Note)
+                .aria_label(SharedString::from(folder.text().to_owned()))
         }))
-        .children(details.scope.as_ref().map(|scope| grant_scope(scope, cx)))
+        .children(
+            details
+                .scope
+                .as_ref()
+                .map(|scope| grant_scope(scope, exact, cx)),
+        )
         .children(super::review_tools::notes(
             &source, details, form, &scroll, cx,
         ))
@@ -257,7 +276,11 @@ pub(super) fn one_line(
             "{text}\n(Some characters hidden here; open the full input to see them)"
         ))
     };
-    let first = if section.notes.needs_full_review() {
+    // A cluster without a glyph would draw as a box here: the full review
+    // spells it.
+    let first = if section.notes.needs_full_review()
+        || crate::composer::glyph_coverage::undrawable([first.as_str()], cx) != Default::default()
+    {
         "Open the full input to review this text.".to_owned()
     } else {
         first
@@ -468,8 +491,10 @@ fn toggle(
     .into_any_element()
 }
 
-pub(crate) fn harness_title(title: &str, cx: &App) -> impl IntoElement {
-    let label = SharedString::from(format!("Harness title · {title}"));
+/// The harness's own title for the call: a reviewed value.
+pub(crate) fn harness_title(title: &ValueLine, exact: bool, cx: &App) -> impl IntoElement {
+    let line = ValueLine::new().words("Harness title · ").then(title);
+    let label = SharedString::from(line.text().to_owned());
     let palette = Palette::of(cx);
     div()
         .min_w_0()
@@ -477,63 +502,72 @@ pub(crate) fn harness_title(title: &str, cx: &App) -> impl IntoElement {
         .text_size(typography::STAMP.size)
         .line_height(typography::STAMP.line_height)
         .text_color(palette.text.muted)
-        .child(label.clone().test_text(label.clone()))
+        .child(crate::composer::reviewed_value::line(&line, exact, cx))
         .id("permission-harness-title")
         .test_support()
         .role(Role::Group)
         .aria_label(label)
 }
 
-pub(super) fn detail_line(text: impl Into<SharedString>, cx: &App) -> Div {
+/// A muted line of avcode's own words. It takes only static text, so no
+/// value from a harness can reach the card through it: such a value is a
+/// `ValueLine`, drawn by `value_line` or `caption_value`.
+pub(super) fn detail_line(text: &'static str, cx: &App) -> Div {
     caption_line(text, cx).px(request_card::WELL_FOOT_LEFT)
 }
 
-pub(super) fn caption_line(text: impl Into<SharedString>, cx: &App) -> Div {
-    let text = text.into();
+pub(super) fn caption_line(text: &'static str, cx: &App) -> Div {
     div()
         .min_w_0()
         .text_size(typography::CAPTION.size)
         .line_height(typography::CAPTION.line_height)
         .text_color(Palette::of(cx).text.muted)
-        .child(text.clone().test_text(text))
+        .child(text.test_text(text))
 }
 
-/// A muted line naming exact values, drawn by `reviewed_value::text`.
-fn value_line(line: &ValueLine, size: crate::theme::scale::TextStyle, cx: &App) -> Div {
+/// A caption made of avcode's words and counts (`ValueLine`).
+pub(super) fn caption_value(line: &ValueLine, cx: &App) -> Div {
+    value_line(line, typography::CAPTION, false, cx)
+}
+
+/// A muted line with exact values, drawn by `reviewed_value::line`; with
+/// `exact` set, in its exact spelling.
+pub(super) fn value_line(
+    line: &ValueLine,
+    size: crate::theme::scale::TextStyle,
+    exact: bool,
+    cx: &App,
+) -> Div {
     div()
         .min_w_0()
         .text_size(size.size)
         .line_height(size.line_height)
         .text_color(Palette::of(cx).text.muted)
-        .child(crate::composer::reviewed_value::text(line, cx))
+        .child(crate::composer::reviewed_value::line(line, exact, cx))
 }
 
-pub(super) fn grant_scope(scope: &ValueLine, cx: &App) -> impl IntoElement {
-    value_line(scope, typography::CAPTION, cx)
+pub(super) fn grant_scope(scope: &ValueLine, exact: bool, cx: &App) -> impl IntoElement {
+    value_line(scope, typography::CAPTION, exact, cx)
         .id("permission-grant-scope")
         .test_support()
         .role(Role::Note)
-        .aria_label(scope.text.clone())
+        .aria_label(SharedString::from(scope.text().to_owned()))
 }
 
-pub(super) fn launch_context(context: &LaunchContext, cx: &App) -> Div {
-    let narrowing = context
-        .narrowing
-        .as_ref()
-        .map(|text| ValueLine::default().words(text));
+pub(super) fn launch_context(context: &LaunchContext, exact: bool, cx: &App) -> Div {
     let lines = [
         ("permission-review-context", Some(&context.summary)),
-        ("permission-review-narrowing", narrowing.as_ref()),
+        ("permission-review-narrowing", context.narrowing.as_ref()),
         ("permission-review-folder", context.folder.as_ref()),
     ];
     v_flex().children(lines.into_iter().filter_map(|(id, line)| {
         let line = line?;
         Some(
-            value_line(line, typography::SMALL, cx)
+            value_line(line, typography::SMALL, exact, cx)
                 .id(id)
                 .test_support()
                 .role(Role::Group)
-                .aria_label(line.text.clone()),
+                .aria_label(SharedString::from(line.text().to_owned())),
         )
     }))
 }
