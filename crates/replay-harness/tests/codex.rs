@@ -12,6 +12,8 @@ mod discovery;
 mod edge_cases;
 #[path = "codex/lifecycle.rs"]
 mod lifecycle;
+#[path = "codex/mcp_approvals.rs"]
+mod mcp_approvals;
 #[path = "codex/native.rs"]
 mod native;
 #[path = "codex/questions.rs"]

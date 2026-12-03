@@ -543,3 +543,62 @@ async fn an_unnamed_command_uses_the_session_folder_and_reviews_extra_input() {
     }
     assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
 }
+
+#[tokio::test]
+async fn an_unknown_folder_key_keeps_the_input_and_qualifies_the_session_folder() {
+    use avcode_events::{PermissionDescription, PermissionTarget};
+
+    for folder_key in ["workdir", "dir_path"] {
+        let input =
+            json!({"command":"make clean","description":"clean",(folder_key):"/other/project"});
+        let mut replay = Replay::start(|dir| turn(dir, &[
+            stdout(&json!({"jsonrpc":"2.0","id":"folder","method":"session/request_permission","params":{
+                "sessionId":SESSION,
+                "toolCall":{"toolCallId":"exec","kind":"execute","title":"Clean","rawInput":input},
+                "options":[{"optionId":"allow","kind":"allow_once","name":"Allow"},
+                           {"optionId":"reject","kind":"reject_once","name":"Reject"}]
+            }})),
+            json!({"expect":{"jsonrpc":"2.0","id":"folder","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}}),
+            completed(4),
+        ])).await;
+        replay.prompt(PROMPT);
+        let mut raw = None;
+        loop {
+            match replay.event().await {
+                ThreadEvent::ToolCall(call) if call.id.0 == "exec" => raw = call.raw_input,
+                ThreadEvent::PermissionRequest { id, target, .. } => {
+                    let Some(PermissionTarget::Review {
+                        description: PermissionDescription::Described { .. },
+                        scope: Some(scope),
+                        ..
+                    }) = target
+                    else {
+                        panic!("expected a reviewable command");
+                    };
+                    assert!(!scope.contains("inherited"));
+                    assert!(scope.contains(
+                        "The agent did not state a working folder in a form avcode knows."
+                    ));
+                    assert!(scope.contains(&json!(replay.directory.path()).to_string()));
+                    assert_eq!(serde_json::from_str::<Value>(&raw.unwrap()).unwrap(), input);
+                    replay
+                        .engine
+                        .answer_fixture_permission(Command::AnswerPermission {
+                            reviewed_through: None,
+                            thread: replay.thread.clone(),
+                            request: None,
+                            id,
+                            outcome: PermissionOutcome::Selected {
+                                option: avcode_events::PermissionOptionId::new("allow"),
+                            },
+                        })
+                        .unwrap();
+                    break;
+                }
+                ThreadEvent::TurnEnd { .. } => panic!("expected a request for the command"),
+                _ => {}
+            }
+        }
+        assert_eq!(end(&replay.until_end().await, StopReason::Completed), None);
+    }
+}
