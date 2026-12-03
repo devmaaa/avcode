@@ -269,7 +269,8 @@ fn run(path: &Path, connection: Option<Connection>, messages: &Receiver<Message>
     };
     let mut pending = Edits::default();
     while let Ok(message) = messages.recv() {
-        let flush = match wait_until_due(message, messages) {
+        let flush = match wait_until_due(message, Instant::now, |wait| messages.recv_timeout(wait))
+        {
             Message::Stop => break,
             Message::Flush(reply) => Some(reply),
             Message::Save(_) => None,
@@ -367,11 +368,20 @@ fn save_rows(connection: &mut Connection, writes: &Changes) -> io::Result<()> {
     if writes.is_empty() {
         return Ok(());
     }
-    retry_busy(|| database::write(connection, writes)).map_err(io::Error::other)
+    retry_busy(
+        || database::write(connection, writes),
+        Instant::now,
+        thread::sleep,
+    )
+    .map_err(io::Error::other)
 }
 
-fn retry_busy(mut operation: impl FnMut() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
-    let deadline = Instant::now() + BUSY_BUDGET;
+fn retry_busy(
+    mut operation: impl FnMut() -> rusqlite::Result<()>,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+) -> rusqlite::Result<()> {
+    let deadline = now() + BUSY_BUDGET;
     loop {
         let result = operation();
         let busy = result.as_ref().is_err_and(|error| {
@@ -380,21 +390,25 @@ fn retry_busy(mut operation: impl FnMut() -> rusqlite::Result<()>) -> rusqlite::
                 Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
             )
         });
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if !busy || remaining.is_zero() {
             return result;
         }
-        thread::sleep(remaining.min(BUSY_RETRY));
+        sleep(remaining.min(BUSY_RETRY));
     }
 }
 
-fn wait_until_due(message: Message, messages: &Receiver<Message>) -> Message {
+fn wait_until_due(
+    message: Message,
+    now: impl Fn() -> Instant,
+    mut receive: impl FnMut(Duration) -> Result<Message, mpsc::RecvTimeoutError>,
+) -> Message {
     let Message::Save(queued) = message else {
         return message;
     };
     let deadline = queued + SAVE_INTERVAL;
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        match messages.recv_timeout(remaining) {
+    while let Some(remaining) = deadline.checked_duration_since(now()) {
+        match receive(remaining) {
             Ok(Message::Save(_)) => {}
             Ok(other) => return other,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Message::Stop,
@@ -403,6 +417,9 @@ fn wait_until_due(message: Message, messages: &Receiver<Message>) -> Message {
     }
     message
 }
+
+#[cfg(test)]
+mod cadence_tests;
 
 #[cfg(test)]
 mod tests {
@@ -486,8 +503,8 @@ mod tests {
         database::open(&path).unwrap();
         let reader = Connection::open(path.with_extension("sqlite3")).unwrap();
         let (writer, _) = Writer::start(path, None).unwrap();
-        let started = Instant::now();
-        for edit in 0..40 {
+        let timeout = Instant::now() + Duration::from_secs(10);
+        for edit in 0.. {
             writer.save(
                 Changes::from([("thread".into(), edit.to_string().into())]),
                 1,
@@ -500,27 +517,30 @@ mod tests {
                 )
                 .unwrap();
             if saved {
-                assert!(started.elapsed() <= SAVE_INTERVAL + Duration::from_millis(100));
                 return;
             }
+            assert!(
+                Instant::now() < timeout,
+                "no draft was saved during continuous editing"
+            );
             thread::sleep(Duration::from_millis(40));
         }
-        panic!("the writer did not save during continuous editing");
     }
 
     #[test]
-    fn sustained_typing_cannot_extend_the_busy_deadline() {
+    fn sustained_typing_reports_a_busy_store_and_the_latest_edit_can_be_retried() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("drafts");
         let (writer, _) = Writer::start(path.clone(), None).unwrap();
         let blocker = Connection::open(path.with_extension("sqlite3")).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let deadline = super::super::SAVE_DEADLINE;
-        assert_eq!(deadline, Duration::from_millis(350));
-        let started = Instant::now();
-        let tolerance = Duration::from_millis(100);
+        let timeout = Instant::now() + Duration::from_secs(10);
         let mut revision = 0;
-        while !writer.failed() && started.elapsed() <= deadline + tolerance {
+        while !writer.failed() {
+            assert!(
+                Instant::now() < timeout,
+                "the writer never reported the busy store"
+            );
             revision += 1;
             writer.save(
                 Changes::from([("thread".into(), revision.to_string().into())]),
@@ -528,10 +548,6 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            writer.failed(),
-            "continuous typing extended the 350 ms busy deadline"
-        );
         assert!(!writer.saved(revision));
         drop(blocker);
         writer.flush().unwrap();
