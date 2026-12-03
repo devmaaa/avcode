@@ -148,6 +148,13 @@ impl EngineTask {
             ThreadChange::Archive(archived) => Some(*archived),
             _ => None,
         };
+        if archive == Some(true) && self.preparation.has_pending() {
+            self.cancel_subtree_preparations(
+                thread,
+                "the command was cancelled by an archive request",
+            )
+            .await?;
+        }
         let changed = self.store.change(thread, change, now_ms()).await?;
         match archive {
             Some(true) => self.archived.extend(changed),
@@ -502,12 +509,13 @@ impl EngineTask {
     }
 
     async fn delete(&mut self, thread: &ThreadId) -> Result<(), Rejection> {
+        let subtree = self
+            .cancel_subtree_preparations(thread, "the command was cancelled by a deletion request")
+            .await?;
         // Flush prompts already routed to this subtree. The writer then checks
         // for live turns in the same transaction as the deletion.
-        let subtree = self.store.subtree(thread).await?;
         self.fence(&subtree).await;
         for deleted in self.store.delete(thread).await? {
-            self.discard_preparation(&deleted).await;
             self.threads.remove(&deleted);
             self.archived.remove(&deleted);
             self.modes.remove(&deleted);

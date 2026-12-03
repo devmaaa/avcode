@@ -17,11 +17,12 @@ impl EngineTask {
     pub(crate) async fn run(mut self) {
         self.prepare().await;
         let mut prefer_prepared = false;
+        let mut incoming_ahead = 0;
         loop {
             tokio::select! {
                 biased;
                 Some(news) = news(&mut self.discovery, &mut self.catalogue_reports.1) => self.harness_news(news).await,
-                input = next_input(&mut self.commands, &mut self.preparation, prefer_prepared) => {
+                input = next_input(&mut self.commands, &mut self.preparation, prefer_prepared, &mut incoming_ahead) => {
                     let Some(input) = input else { break };
                     self.handle_input(input, &mut prefer_prepared).await;
                 }
@@ -101,17 +102,25 @@ async fn next_input(
     commands: &mut mpsc::UnboundedReceiver<Incoming>,
     preparation: &mut Preparations,
     prefer_prepared: bool,
+    incoming_ahead: &mut usize,
 ) -> Option<Input> {
-    let ready = !preparation.ready.is_empty();
+    let ready = !preparation.ready.is_empty() && *incoming_ahead == 0;
     let notice = preparation.deadline();
     tokio::select! {
         biased;
-        (task, (thread, result)) = next_preparation(preparation) =>
-            Some(Input::PreparationDone(task, thread, result)),
+        (task, (thread, result)) = next_preparation(preparation) => {
+            // Honor commands that arrived during the last slice, including
+            // a delete behind earlier commands already in the inbox.
+            *incoming_ahead = commands.len();
+            Some(Input::PreparationDone(task, thread, result))
+        }
         () = show_preparation_at(notice), if notice.is_some() => Some(Input::Notice),
         // Alternate deferred work with new commands when both are ready.
         () = std::future::ready(()), if ready && prefer_prepared => Some(Input::Prepared),
-        command = commands.recv() => command.map(Input::Incoming),
+        command = commands.recv() => {
+            *incoming_ahead = incoming_ahead.saturating_sub(1);
+            command.map(Input::Incoming)
+        }
         () = std::future::ready(()), if ready => Some(Input::Prepared),
     }
 }
@@ -132,3 +141,6 @@ async fn show_preparation_at(deadline: Option<tokio::time::Instant>) {
         tokio::time::sleep_until(deadline).await;
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use avcode_events::{Command, EngineEvent, RejectionKind, StopOrigin, ThreadId};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
@@ -22,6 +23,7 @@ pub(super) struct Preparations {
     pub(super) ready: VecDeque<ThreadId>,
     pub(super) tasks: JoinSet<(ThreadId, Result<(), LogError>)>,
     writer: Arc<Semaphore>,
+    slices_paused: watch::Sender<bool>,
     pub(super) reader: Option<ReplayReader>,
 }
 
@@ -34,6 +36,7 @@ struct Pending {
 enum State {
     Scanning {
         task: AbortHandle,
+        cancelled: Arc<AtomicBool>,
         deadline: Option<Instant>,
     },
     Ready(Result<(), LogError>),
@@ -56,7 +59,11 @@ impl State {
     }
 
     fn abort(&self) {
-        if let Self::Scanning { task, .. } = self {
+        if let Self::Scanning {
+            task, cancelled, ..
+        } = self
+        {
+            cancelled.store(true, Ordering::Release);
             task.abort();
         }
     }
@@ -69,12 +76,17 @@ impl Default for Preparations {
             ready: VecDeque::new(),
             tasks: JoinSet::new(),
             writer: Arc::new(Semaphore::new(1)),
+            slices_paused: watch::channel(false).0,
             reader: None,
         }
     }
 }
 
 impl Preparations {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(super) fn active(&self) -> bool {
         self.pending.values().any(|job| job.state.is_scanning())
     }
@@ -97,6 +109,10 @@ impl EngineTask {
             return Some(incoming);
         };
         let thread = thread.clone();
+        if self.archived.contains(&thread) && matches!(incoming.command, Command::SendPrompt { .. })
+        {
+            return Some(incoming);
+        }
         if needs_facts
             && !self.preparation.pending.contains_key(&thread)
             && let Err(failure) = self.ensure_preparation(&thread).await
@@ -134,8 +150,11 @@ impl EngineTask {
             self.store.clone(),
             self.preparation.writer.clone(),
         );
+        let mut paused = self.preparation.slices_paused.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let job_cancelled = cancelled.clone();
         let task = self.preparation.tasks.spawn(async move {
-            let result = prepare(&store, &writer, &id).await;
+            let result = prepare(&store, &writer, &mut paused, &job_cancelled, &id).await;
             (id, result)
         });
         self.preparation.pending.insert(
@@ -145,6 +164,7 @@ impl EngineTask {
                 automatic_wake: false,
                 state: State::Scanning {
                     task,
+                    cancelled,
                     deadline: Some(Instant::now() + NOTICE_DELAY),
                 },
             },
@@ -284,24 +304,49 @@ impl EngineTask {
         }
     }
 
-    pub(super) async fn discard_preparation(&mut self, thread: &ThreadId) {
-        if let Some(pending) = self.preparation.pending.remove(thread) {
+    pub(super) async fn cancel_subtree_preparations(
+        &mut self,
+        root: &ThreadId,
+        reason: &str,
+    ) -> Result<Vec<ThreadId>, LogError> {
+        if !self.preparation.has_pending() {
+            return self.store.subtree(root).await;
+        }
+        // Keep an in-flight slice intact. Pause new slices while the writer
+        // identifies the subtree, including when only a descendant is preparing.
+        self.preparation.slices_paused.send_replace(true);
+        let subtree = self.store.subtree(root).await;
+        let affected = subtree.as_deref().unwrap_or(std::slice::from_ref(root));
+        self.cancel_preparations(affected, reason).await;
+        self.preparation.slices_paused.send_replace(false);
+        subtree
+    }
+
+    async fn cancel_preparations(&mut self, threads: &[ThreadId], reason: &str) {
+        let mut had_notice = false;
+        for thread in threads {
+            let Some(pending) = self.preparation.pending.remove(thread) else {
+                continue;
+            };
             pending.state.abort();
-            self.preparation.ready.retain(|id| id != thread);
+            had_notice |= pending.state.has_notice();
             for command in pending.commands {
-                self.reject_deferred(
-                    thread,
-                    command,
-                    Rejection(
-                        RejectionKind::ThreadNotFound,
-                        "the thread was deleted".into(),
-                    ),
-                )
-                .await;
+                let failure = match command.command {
+                    Command::SendPrompt { .. }
+                    | Command::StartThread {
+                        initial_prompt: Some(_),
+                        ..
+                    } => stopped(),
+                    _ => Rejection(RejectionKind::Other, reason.into()),
+                };
+                self.reject_deferred(thread, command, failure).await;
             }
-            if pending.state.has_notice() {
-                self.publish_preparations().await;
-            }
+        }
+        self.preparation
+            .ready
+            .retain(|id| self.preparation.pending.contains_key(id));
+        if had_notice {
+            self.publish_preparations().await;
         }
     }
 
@@ -327,10 +372,13 @@ fn preparation_target(command: &Command) -> Option<(&ThreadId, bool)> {
         Command::DeliverDelegationResults { parent, .. } => Some((parent, true)),
         Command::RenameThread { thread, .. }
         | Command::SetThreadPinned { thread, .. }
-        | Command::SetThreadArchived { thread, .. }
+        | Command::SetThreadArchived {
+            thread,
+            archived: false,
+            ..
+        }
         | Command::MarkThreadRead { thread, .. }
         | Command::MarkThreadUnread { thread, .. }
-        | Command::DeleteThread { thread, .. }
         | Command::ReplayThread { thread, .. }
         | Command::ReadToolContent { thread, .. } => Some((thread, false)),
         Command::StartThread {
@@ -358,6 +406,8 @@ fn stopped() -> Rejection {
 async fn prepare(
     store: &ThreadStore,
     writer: &Semaphore,
+    paused: &mut watch::Receiver<bool>,
+    cancelled: &AtomicBool,
     thread: &ThreadId,
 ) -> Result<(), LogError> {
     let mut locked_since = None;
@@ -366,6 +416,18 @@ async fn prepare(
             .acquire()
             .await
             .map_err(|_| LogError::new("the store closed"))?;
+        if *paused.borrow() {
+            drop(permit);
+            paused
+                .wait_for(|paused| !*paused)
+                .await
+                .map_err(|_| LogError::new("the engine stopped"))?;
+            continue;
+        }
+        // Aborting a task can race a poll that already holds the permit.
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let progress = store.prepare_slice(thread).await?;
         drop(permit);
         match progress {
