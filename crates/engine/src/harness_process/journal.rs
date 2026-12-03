@@ -287,11 +287,12 @@ fn restart_gives_the_verified_leader_a_chance_to_handle_term() {
     let mut child = Command::new("/bin/sh")
         .args([
             "-c",
-            r#"trap 'echo stopped > "$1"; exit 0' TERM; echo ready; while :; do sleep 0.01; done"#,
+            r#"trap 'echo stopped > "$1"; exit 0' TERM; echo ready; IFS= read -r line"#,
             "replay",
         ])
         .arg(&marker)
         .process_group(0)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -306,8 +307,11 @@ fn restart_gives_the_verified_leader_a_chance_to_handle_term() {
         pid,
         identity: ProcessIdentity::read(pid).unwrap(),
     };
+    // Keep the shell in its interruptible read while the reaper waits.
+    let input = child.stdin.take().unwrap();
     let reap = std::thread::spawn(move || child.wait().unwrap());
     assert_eq!(record.stop_if_verified(), RestartRecovery::Stopped);
+    drop(input);
     let success = reap.join().unwrap().success();
     assert!(
         marker.exists(),

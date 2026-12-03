@@ -58,7 +58,8 @@ fn a_dead_owner_releases_the_database() {
     if let Some(path) = std::env::var_os(CHILD) {
         let (_owner, _events) = start(config(Path::new(&path))).unwrap();
         let mut stdout = std::io::stdout();
-        stdout.write_all(b"owner ready\n").unwrap();
+        // In serial mode libtest prints the test name without a trailing newline.
+        stdout.write_all(b"\nowner ready\n").unwrap();
         stdout.flush().unwrap();
         let mut signal = String::new();
         std::io::stdin().read_line(&mut signal).unwrap();
