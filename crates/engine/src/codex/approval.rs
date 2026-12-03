@@ -13,6 +13,7 @@ use super::protocol::{self, RequestId, identity};
 use super::question::{ELICITATION, USER_INPUT};
 
 pub(super) mod contract;
+pub(super) mod mcp;
 
 const COMMAND: &str = "item/commandExecution/requestApproval";
 const FILE_CHANGE: &str = "item/fileChange/requestApproval";
@@ -61,6 +62,7 @@ pub(super) struct Approval {
     pub(super) tool: ToolCallId,
     pub(super) details: PermissionDetails,
     pub(super) kind: Kind,
+    pub(super) waiting_mcp: Option<Box<mcp::Waiting>>,
 }
 
 impl Kind {

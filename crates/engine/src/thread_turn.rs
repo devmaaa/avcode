@@ -425,8 +425,8 @@ impl RunningTurn<'_> {
                 });
             }
             TurnOutput::Permission(request) => self.ask_permission(request).await?,
-            TurnOutput::PermissionWithdrawn(key) => {
-                self.permissions.withdraw(self.log, &key).await?;
+            TurnOutput::PermissionChanged(change) => {
+                self.permissions.change(self.log, change, stopping).await?;
             }
             TurnOutput::Question(request) => {
                 self.questions.ask(self.log, request, stopping).await?;

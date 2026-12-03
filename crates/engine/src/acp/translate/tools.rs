@@ -204,11 +204,16 @@ impl Translator {
         if state.evidence.name().is_empty() {
             details = details.review_note("The agent gave no tool name.");
         }
-        if let Some(folder) = state.evidence.inherited_folder(folder) {
+        if let Some((folder, inherited)) = state.evidence.session_folder(folder) {
             let folder = Value::String(folder.to_owned());
-            details = details.review_note(&format!(
-                "Working folder inherited from this session:\n{folder}"
-            ));
+            let note = if inherited {
+                format!("Working folder inherited from this session:\n{folder}")
+            } else {
+                format!(
+                    "The agent did not state a working folder in a form avcode knows. The session’s folder is:\n{folder}"
+                )
+            };
+            details = details.review_note(&note);
         }
         details = details
             .review_extras(&state.evidence.extras())

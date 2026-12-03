@@ -395,10 +395,12 @@ impl Exchange<'_> {
         }
         let mut update = self.translate_message(message);
         let interrupted = std::mem::take(&mut update.interrupted_children);
+        let mcp_starts = std::mem::take(&mut update.mcp_starts);
         let action = self.publish(update);
         for child in interrupted {
             self.close_child_requests(&child)?;
         }
+        self.describe_waiting_mcp(mcp_starts);
         match action {
             Some(Action::Approve(approval)) => self.approve(approval)?,
             Some(Action::Question(ask)) => self.ask_question(ask)?,

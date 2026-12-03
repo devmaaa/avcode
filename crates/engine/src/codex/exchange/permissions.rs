@@ -8,8 +8,11 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::driver::Turn;
 
-use super::super::approval::{Approval, Kind};
+use super::Exchange;
+
+use super::super::approval::{Approval, Kind, mcp};
 use super::super::protocol::RequestId;
+use super::super::translate::McpStart;
 
 const MAX_PERMISSIONS: usize = 32;
 
@@ -23,6 +26,7 @@ struct Pending {
     task: AbortHandle,
     thread: String,
     kind: Kind,
+    waiting_mcp: Option<Box<mcp::Waiting>>,
 }
 
 impl Permissions {
@@ -60,6 +64,7 @@ impl Permissions {
                 task: handle,
                 thread: approval.thread,
                 kind: approval.kind,
+                waiting_mcp: approval.waiting_mcp,
             },
         );
     }
@@ -126,5 +131,27 @@ impl Permissions {
             }
         }
         declined
+    }
+}
+
+impl Exchange<'_> {
+    pub(super) fn describe_waiting_mcp(&mut self, starts: Vec<McpStart>) {
+        if self.cancel_deadline.is_some() {
+            return;
+        }
+        for start in starts {
+            let waiting = self
+                .permissions
+                .pending
+                .iter_mut()
+                .filter_map(|(id, pending)| {
+                    let waiting = pending.waiting_mcp.as_ref()?;
+                    (pending.thread == start.thread && waiting.turn == start.turn)
+                        .then_some((id, &mut pending.waiting_mcp))
+                });
+            if let Some((id, details)) = self.translator.bind_started_mcp(&start, waiting) {
+                self.turn.describe_permission(id.key(), start.tool, details);
+            }
+        }
     }
 }

@@ -16,6 +16,7 @@ use super::{Translation, field, presentation};
 
 mod approvals;
 mod commands;
+mod mcp;
 mod plan_output;
 mod settlement;
 
@@ -34,39 +35,8 @@ pub(super) struct Tools {
     edit_progress: HashMap<ToolCallId, EditProgress>,
     plans: HashMap<ToolCallId, PlanOutput>,
     denied: HashMap<ToolCallId, String>,
-    mcp: HashMap<ToolCallId, McpCall>,
-}
-
-struct McpCall {
-    server: Option<String>,
-    tool: Option<String>,
-    has_arguments: bool,
-    environment: Value,
-}
-
-impl McpCall {
-    fn from_item(item: &Value) -> Self {
-        let name = |key| {
-            identity(item, key)
-                .filter(|_| crate::permission_contract::path(&item[key]))
-                .map(str::to_owned)
-        };
-        Self {
-            server: name("server"),
-            tool: name("tool"),
-            has_arguments: !item["arguments"].is_null()
-                && !crate::permission_contract::conflict(item)
-                && crate::permission_contract::optional(
-                    &item["environmentId"],
-                    crate::permission_contract::path,
-                ),
-            environment: item["environmentId"].clone(),
-        }
-    }
-
-    fn name(&self) -> Option<String> {
-        Some(json!([self.server.as_deref()?, self.tool.as_deref()?]).to_string())
-    }
+    mcp: HashMap<ToolCallId, mcp::Call>,
+    approved_mcp: HashSet<ToolCallId>,
 }
 
 impl Tools {
@@ -102,7 +72,10 @@ impl Tools {
         if finished || call.status.is_finished() {
             self.mcp.remove(&id);
         } else if field(item, "type") == "mcpToolCall" {
-            self.mcp.insert(id.clone(), McpCall::from_item(item));
+            self.mcp.insert(
+                id.clone(),
+                mcp::Call::from_item(item, call.raw_input.as_deref()),
+            );
         }
         if call.status.is_finished() {
             self.active.remove(&id);

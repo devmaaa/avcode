@@ -32,6 +32,7 @@
 
 mod output;
 pub(crate) mod output_budget;
+pub(crate) mod permission_review;
 pub(crate) mod progress;
 mod prompt_receipt;
 pub(crate) mod reply_wait;
@@ -266,7 +267,7 @@ pub(crate) enum TurnOutput {
         saved: oneshot::Sender<()>,
     },
     Permission(PermissionRequest),
-    PermissionWithdrawn(String),
+    PermissionChanged(permission_review::Change),
     Question(AskedQuestion),
     AsyncQuestion(AskedQuestion),
     AsyncQuestionsClosed,
@@ -492,7 +493,9 @@ impl Turn {
     }
 
     pub fn withdraw_permission(&self, key: String) {
-        let _ = self.output.send(TurnOutput::PermissionWithdrawn(key));
+        let _ = self.output.send(TurnOutput::PermissionChanged(
+            permission_review::Change::Withdraw(key),
+        ));
     }
 
     /// Asks the person a question while the driver keeps reading the harness.

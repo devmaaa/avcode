@@ -1,14 +1,91 @@
 //! Identifies permission requests, including those made by native subagents.
 
-use avcode_events::{ThreadEvent, ToolCall, ToolCallContent, ToolKind, ToolStatus};
+use avcode_events::{
+    PermissionIssue, ThreadEvent, ToolCall, ToolCallContent, ToolCallId, ToolKind, ToolStatus,
+};
 use serde_json::Value;
 
-use super::super::approval::{self, Approval, Kind};
+use super::super::approval::{self, Approval, Kind, mcp};
 use super::super::protocol::{self, RequestId};
 use super::super::question;
-use super::{Action, Activity, Translation, Translator, identity, presentation, tool_id};
+use super::{Action, Activity, McpStart, Translation, Translator, identity, presentation, tool_id};
+
+enum Binding {
+    Ready(ToolCallId),
+    Waiting(Box<mcp::Waiting>),
+    Blocked(PermissionIssue),
+}
 
 impl Activity {
+    fn bind_mcp(&mut self, params: &Value, kind: &Kind, addressed: &ToolCallId) -> Binding {
+        let request = match mcp::Request::from_callback(params, kind, addressed) {
+            Ok(request) => request,
+            Err(issue) => return Binding::Blocked(issue),
+        };
+        match self.tools.matching_mcp(&request) {
+            Ok(Some(id)) if self.tools.claim_mcp(&id) => Binding::Ready(id),
+            Ok(None) => Binding::Waiting(Box::new(mcp::Waiting {
+                turn: self.turn.clone(),
+                request,
+            })),
+            Ok(Some(_)) => Binding::Blocked(PermissionIssue::MissingToolCall),
+            Err(issue) => Binding::Blocked(issue),
+        }
+    }
+
+    fn approval(
+        &mut self,
+        id: RequestId,
+        params: &Value,
+        kind: Kind,
+        (placeholder, child): (ToolCallId, bool),
+        (inherited, is_scoped_to_turn): (bool, bool),
+    ) -> Translation {
+        let binding = if kind.is_mcp() && is_scoped_to_turn {
+            self.bind_mcp(params, &kind, &placeholder)
+        } else {
+            Binding::Blocked(PermissionIssue::MissingToolCall)
+        };
+        let (tool, issue, waiting_mcp) = match binding {
+            Binding::Ready(tool) => (tool, None, None),
+            Binding::Waiting(waiting) => (
+                placeholder,
+                Some(PermissionIssue::MissingToolCall),
+                Some(waiting),
+            ),
+            Binding::Blocked(issue) => (placeholder, Some(issue), None),
+        };
+        let (mut result, mut details) = self.tools.approval(&tool, params, &kind, inherited, issue);
+        if waiting_mcp.is_some() {
+            details = details.review_note("Waiting for the harness to report this tool call.");
+        }
+        if child {
+            details.subagent = Some(self.thread.clone());
+            result.tag(&self.thread);
+        }
+        if let Some(avcode_events::PermissionTarget::Review {
+            description: avcode_events::PermissionDescription::Undescribed { .. },
+            ..
+        }) = &details.target
+        {
+            result.notice = Some("undescribed app-server permission request");
+        } else if approval::contract::request_extras(&kind, params, true)
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
+        {
+            result.notice = Some("extra app-server permission fields");
+        }
+        result.action = Some(Action::Approve(Approval {
+            id,
+            thread: self.thread.clone(),
+            tool,
+            details,
+            kind,
+            waiting_mcp,
+        }));
+        result
+    }
+
     pub(super) fn completed_message(&mut self, id: &str, item: &Value) -> Translation {
         if item["delivery"] == "async" {
             use super::super::async_questions::{Offer, Update};
@@ -58,75 +135,94 @@ impl Translator {
         {
             return self.question(id, method, params);
         }
-        if let Some((thread, turn)) = self.permission_turn(method, params)
-            && let Some(kind) = kind
+        let (Some((thread, turn)), Some(kind)) = (self.permission_turn(method, params), kind)
+        else {
+            return self.decline(&id, method, params);
+        };
+        let synthetic_id = format!("permission:{}", id.key());
+        let item = identity(params, "itemId")
+            .or_else(|| matches!(kind, Kind::McpElicitation).then_some(synthetic_id.as_str()));
+        let Some(item) = item else {
+            return self.decline(&id, method, params);
+        };
+        let item = if matches!(kind, Kind::McpElicitation)
+            || (matches!(kind, Kind::Command(_)) && presentation::command_has_scope(params))
         {
-            let synthetic_id = format!("permission:{}", id.key());
-            let item = identity(params, "itemId")
-                .or_else(|| matches!(kind, Kind::McpElicitation).then_some(synthetic_id.as_str()));
-            if let Some(item) = item {
-                let is_scoped_to_turn = turn.is_some();
-                let turn = turn
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.root.turn.clone());
-                let scoped =
-                    matches!(kind, Kind::Command(_)) && presentation::command_has_scope(params);
-                let tool = if scoped {
-                    tool_id(thread, &turn, &synthetic_id)
-                } else {
-                    tool_id(thread, &turn, item)
-                };
-                let mut result = Translation::default();
-                let child = thread != self.root.thread;
-                let activity = if child {
-                    self.native.activity(thread, &turn)
-                } else {
-                    Some(&mut self.root)
-                };
-                if let Some(activity) = activity {
-                    let bound = (kind.is_mcp() && is_scoped_to_turn)
-                        .then(|| activity.tools.mcp_approval_tool(params, &kind, &tool))
-                        .flatten();
-                    let mcp_bound = bound.is_some();
-                    let tool = bound.unwrap_or_else(|| {
-                        if matches!(kind, Kind::McpElicitation) {
-                            tool_id(thread, &turn, &synthetic_id)
-                        } else {
-                            tool
-                        }
-                    });
-                    let (mut update, mut details) = activity
-                        .tools
-                        .approval(&tool, params, &kind, inherited, mcp_bound);
-                    if child {
-                        details.subagent = Some(thread.to_owned());
-                        update.tag(thread);
-                    }
-                    result.append(update);
-                    if let Some(avcode_events::PermissionTarget::Review {
-                        description: avcode_events::PermissionDescription::Undescribed { .. },
-                        ..
-                    }) = &details.target
-                    {
-                        result.notice = Some("undescribed app-server permission request");
-                    } else if approval::contract::request_extras(&kind, params, true)
-                        .as_object()
-                        .is_some_and(|fields| !fields.is_empty())
-                    {
-                        result.notice = Some("extra app-server permission fields");
-                    }
-                    result.action = Some(Action::Approve(Approval {
-                        id,
-                        thread: thread.to_owned(),
-                        tool,
-                        details,
-                        kind,
-                    }));
-                    return result;
-                }
-            }
+            &synthetic_id
+        } else {
+            item
+        };
+        let is_scoped_to_turn = turn.is_some();
+        let turn = turn
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.root.turn.clone());
+        let tool = tool_id(thread, &turn, item);
+        let child = thread != self.root.thread;
+        let activity = if child {
+            self.native.activity(thread, &turn)
+        } else {
+            Some(&mut self.root)
+        };
+        if let Some(activity) = activity {
+            return activity.approval(
+                id,
+                params,
+                kind,
+                (tool, child),
+                (inherited, is_scoped_to_turn),
+            );
         }
         self.decline(&id, method, params)
+    }
+
+    pub(in crate::codex) fn bind_started_mcp<'a>(
+        &mut self,
+        start: &McpStart,
+        waiting: impl Iterator<Item = (&'a RequestId, &'a mut Option<Box<mcp::Waiting>>)>,
+    ) -> Option<(RequestId, crate::driver::PermissionDetails)> {
+        let child = start.thread != self.root.thread;
+        let activity = if child {
+            if !self.native.owns_turn(&start.thread, &start.turn) {
+                return None;
+            }
+            self.native.activity(&start.thread, &start.turn)?
+        } else {
+            if self.root.turn != start.turn {
+                return None;
+            }
+            &mut self.root
+        };
+        let tools = &mut activity.tools;
+        let mut matching = waiting.filter(|(_, candidate)| {
+            candidate.as_ref().is_some_and(|candidate| {
+                tools
+                    .matching_mcp(&candidate.request)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(&start.tool)
+            })
+        });
+        let (id, candidate) = matching.next()?;
+        if let Some((_, other)) = matching.next() {
+            // Neither callback can identify this start. A later call of the
+            // same server cannot resolve the ambiguity between them.
+            *candidate = None;
+            *other = None;
+            for (_, remaining) in matching {
+                *remaining = None;
+            }
+            return None;
+        }
+        let waiting = candidate.take()?;
+        let mut details = tools
+            .mcp_details(&start.tool)?
+            .review_extras(&waiting.request.extras);
+        if !tools.claim_mcp(&start.tool) {
+            return None;
+        }
+        details.subagent = child.then(|| start.thread.clone());
+        Some((id.clone(), details))
     }
 
     fn inherited_working_folder(&self, method: &str, params: &Value) -> Option<&str> {

@@ -10,6 +10,7 @@ use avcode_events::{
 };
 use tokio::sync::oneshot;
 
+use crate::driver::permission_review::{Change, Described};
 use crate::driver::{PermissionDetails, PermissionRequest};
 use crate::permission_policy::{Decision, decide};
 use crate::thread_log::LogError;
@@ -93,6 +94,59 @@ impl PendingPermissions {
             log.record(request).await?;
             self.0.push(pending);
         }
+        Ok(())
+    }
+
+    pub(crate) async fn change(
+        &mut self,
+        log: &mut ThreadLogRecorder,
+        change: Change,
+        stopping: bool,
+    ) -> Result<(), LogError> {
+        match change {
+            Change::Withdraw(key) => self.withdraw(log, &key).await,
+            Change::Describe(review) => self.describe_waiting(log, *review, stopping).await,
+        }
+    }
+
+    /// Save a new review and retire the stale controls in one batch. The
+    /// original reply stays with this callback. A decision that won the
+    /// race removes the pending request before this output can describe it.
+    async fn describe_waiting(
+        &mut self,
+        log: &mut ThreadLogRecorder,
+        review: Described,
+        stopping: bool,
+    ) -> Result<(), LogError> {
+        if stopping {
+            return Ok(());
+        }
+        let Some(pending) = self.0.iter_mut().find(|pending| {
+            pending.key.as_deref() == Some(&review.key) && !description_allows(&pending.details)
+        }) else {
+            return Ok(());
+        };
+        let details = PermissionDetails {
+            grant: None,
+            engine_decides: false,
+            ..review.details
+        };
+        if !description_allows(&details) || details.subagent != pending.details.subagent {
+            return Ok(());
+        }
+        let id = PermissionId::new(format!("p{}", log.next_seq().next()));
+        let retired = pending.resolution(&PermissionOutcome::Cancelled, PermissionResolver::Person);
+        let request = ThreadEvent::PermissionRequest {
+            target: details.target.clone(),
+            id: id.clone(),
+            tool_call: review.tool_call,
+            options: pending.options.clone(),
+            grant: None,
+            subagent: details.subagent.clone(),
+        };
+        log.record_batch(vec![retired, request]).await?;
+        pending.id = id;
+        pending.details = details;
         Ok(())
     }
 

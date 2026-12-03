@@ -13,59 +13,18 @@ use crate::driver::tool_output::EditProgress;
 use crate::permission_target as target;
 
 use super::super::super::approval::{Kind, contract};
-use super::{Tools, Translation, identity, presentation, update};
+use super::{Tools, Translation, presentation, update};
 
 const MAX_GRANT_COMMAND_BYTES: usize = 4096;
 
 impl Tools {
-    pub(in crate::codex::translate) fn mcp_approval_tool(
-        &self,
-        params: &Value,
-        kind: &Kind,
-        addressed: &ToolCallId,
-    ) -> Option<ToolCallId> {
-        if crate::permission_contract::conflict(params) {
-            return None;
-        }
-        match kind {
-            Kind::McpQuestion(_) => self
-                .mcp
-                .get(addressed)
-                .filter(|call| call.has_arguments && call.server.is_some() && call.tool.is_some())
-                .map(|_| addressed.clone()),
-            Kind::McpElicitation => {
-                let server = identity(params, "serverName")?;
-                let environment = params.get("environmentId");
-                let metadata = &params["_meta"];
-                let tool = identity(metadata, "tool_name");
-                if metadata.get("tool_name").is_some() && tool.is_none() {
-                    return None;
-                }
-                let mut matches = self.mcp.iter().filter(|(_, call)| {
-                    call.server.as_deref().is_none_or(|known| known == server)
-                        && tool.is_none_or(|tool| {
-                            call.tool.as_deref().is_none_or(|known| known == tool)
-                        })
-                });
-                let (id, call) = matches.next()?;
-                (matches.next().is_none()
-                    && call.has_arguments
-                    && call.server.is_some()
-                    && call.tool.is_some()
-                    && environment.is_none_or(|environment| environment == &call.environment))
-                .then(|| id.clone())
-            }
-            _ => None,
-        }
-    }
-
     pub(in crate::codex::translate) fn approval(
         &mut self,
         id: &ToolCallId,
         params: &Value,
         kind: &Kind,
         inherited: bool,
-        mcp_bound: bool,
+        mcp_issue: Option<PermissionIssue>,
     ) -> (Translation, PermissionDetails) {
         let mut result = Translation::default();
         let details = match kind {
@@ -103,20 +62,14 @@ impl Tools {
                 )
             }
             Kind::McpElicitation | Kind::McpQuestion(_) => {
-                if let Some(call) = self.mcp.get(id).filter(|_| mcp_bound)
-                    && let Some(name) = call.name()
-                {
-                    let mut details = PermissionDetails::default().describe(&name, Ok(()));
-                    if !call.environment.is_null() {
-                        details = details.review_note(&format!(
-                            "Tool registration environment:\n{}",
-                            call.environment
-                        ));
-                    }
-                    details
-                } else {
+                if let Some(issue) = mcp_issue {
                     self.ensure(id, "Tool server request", ToolKind::Other, &mut result);
-                    PermissionDetails::default().describe("", Err(PermissionIssue::MissingToolCall))
+                    PermissionDetails::default().describe("", Err(issue))
+                } else {
+                    self.mcp_details(id).unwrap_or_else(|| {
+                        PermissionDetails::default()
+                            .describe("", Err(PermissionIssue::MissingToolCall))
+                    })
                 }
             }
         };

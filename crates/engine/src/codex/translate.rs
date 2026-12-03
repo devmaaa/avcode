@@ -35,6 +35,13 @@ pub(super) struct Translation {
     pub(super) tool_progress: bool,
     pub(super) interrupted_children: Vec<String>,
     pub(super) async_questions: Vec<super::async_questions::Update>,
+    pub(super) mcp_starts: Vec<McpStart>,
+}
+
+pub(super) struct McpStart {
+    pub(super) thread: String,
+    pub(super) turn: String,
+    pub(super) tool: ToolCallId,
 }
 
 pub(super) enum Action {
@@ -230,7 +237,7 @@ impl Activity {
             }
             self.background.track(id, value, finished);
         }
-        let result = match kind {
+        let mut result = match kind {
             "contextCompaction" => {
                 self.compaction
                     .item(tool_id(&self.thread, &self.turn, id), value, finished)
@@ -248,6 +255,13 @@ impl Activity {
                 .tools
                 .item(tool_id(&self.thread, &self.turn, id), value, finished),
         };
+        if !finished && kind == "mcpToolCall" {
+            result.mcp_starts.push(McpStart {
+                thread: self.thread.clone(),
+                turn: self.turn.clone(),
+                tool: tool_id(&self.thread, &self.turn, id),
+            });
+        }
         result.fields(value, ITEM_FIELDS)
     }
 
@@ -396,6 +410,7 @@ impl Translation {
         self.tool_progress |= other.tool_progress;
         self.interrupted_children.extend(other.interrupted_children);
         self.async_questions.extend(other.async_questions);
+        self.mcp_starts.extend(other.mcp_starts);
         self.notice = self.notice.or(other.notice);
     }
 

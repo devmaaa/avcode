@@ -104,18 +104,21 @@ impl Evidence {
         Value::Object(self.extra.clone())
     }
 
-    pub(super) fn inherited_folder<'a>(&self, folder: Option<&'a str>) -> Option<&'a str> {
-        if self.kind == Some(ToolKind::Execute) {
-            let input = self.input.as_ref()?;
-            if COMMAND.iter().any(|key| !input[*key].is_null()) {
-                return FOLDER
-                    .iter()
-                    .all(|key| input.get(*key).is_none())
-                    .then_some(folder)
-                    .flatten();
-            }
+    pub(super) fn session_folder<'a>(&self, folder: Option<&'a str>) -> Option<(&'a str, bool)> {
+        let input = self.input.as_ref()?.as_object()?;
+        let is_command = COMMAND
+            .iter()
+            .any(|key| input.get(*key).is_some_and(|value| !value.is_null()));
+        if self.kind != Some(ToolKind::Execute)
+            || !is_command
+            || FOLDER.iter().any(|key| input.contains_key(*key))
+        {
+            return None;
         }
-        None
+        let inherited = input
+            .keys()
+            .all(|key| COMMAND.contains(&key.as_str()) || EXECUTE_OPTIONS.contains(&key.as_str()));
+        Some((folder?, inherited))
     }
 
     pub(super) fn describe(&self, folder: Option<&str>) -> Result<(), Issue> {
@@ -301,6 +304,14 @@ fn diffs(value: &Value) -> Result<DiffEvidence, Issue> {
 const FILE: &[&str] = &["path", "file_path", "AbsolutePath", "TargetFile"];
 const COMMAND: &[&str] = &["CommandLine", "commandLine", "command_line", "command"];
 const FOLDER: &[&str] = &["cwd", "Cwd"];
+const EXECUTE_OPTIONS: &[&str] = &[
+    "WaitMsBeforeAsync",
+    "SafeToAutoRun",
+    "description",
+    "timeout",
+    "run_in_background",
+    "dangerouslyDisableSandbox",
+];
 
 fn one_path(input: &Value, keys: &[&str]) -> Result<Option<String>, Issue> {
     let mut paths = keys.iter().filter_map(|key| input.get(*key));
