@@ -69,9 +69,13 @@ Pending changes that decide what runs have one owner, the preferences
 writer. It tracks each field (the installation pinned for a harness, the
 harness chosen for a working folder) by value: a field is pending only
 while its intended value differs from the value known to be on disk,
-counting a write already running. Putting a field back to its saved value
-before its write starts, or using a folder again with the harness already
-saved for it, leaves nothing pending. The writer tells the window when a
+counting a write already running, and it is compared again after every
+write outcome. Putting a field back to its saved value before its write
+starts, or using a folder again with the harness already saved for it,
+leaves nothing pending, and a queued write equal to the file avcode last
+wrote is dropped. A field already right on disk that a running write may
+still replace is named apart in the quit choice, which says the running
+write may replace it. The writer tells the window when a
 write clears a field, so a "Not saved" line follows the file even while
 the app is idle. Settings' line and the quit choice read this owner and
 name every field that remains. No separate marker file exists. The quit
@@ -87,10 +91,7 @@ the next start uses whatever the preferences file holds, and Settings and
 New Thread show that value as always. avcode does not announce it. The
 case is narrow (the system ending avcode within a fraction of a second of
 a deliberate click), and every earlier attempt to report it found new
-orderings that made the report false or missing. An earlier build
-recorded such settings as rows beside the drafts, and one wrote a name for
-the store; a store that opens removes those rows unread, and a recovery
-file's import drops them.
+orderings that made the report false or missing.
 
 Deleting a thread saves the drafts first within the same bound. From
 confirmation until the thread list shows the outcome, the composers of the
