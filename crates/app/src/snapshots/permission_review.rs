@@ -15,6 +15,7 @@ use gpui_kit::{ClipboardItem, InputEvent as _, KeyDownEvent, Keystroke, Pixels, 
 use super::{Fixture, Result};
 
 mod assignment;
+mod exact_view;
 mod history;
 mod input;
 mod pictures;
@@ -43,6 +44,7 @@ pub(super) const SCENES: &[&str] = &[
 ];
 
 pub(super) fn check() -> Result<()> {
+    exact_view::check()?;
     pictures::check()?;
     sample::check()?;
     unicode::check()?;

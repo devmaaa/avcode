@@ -1,5 +1,6 @@
 use super::*;
 
+mod readability;
 mod symbols;
 mod words;
 
@@ -120,28 +121,35 @@ fn what_shaping_hides_is_spelled_out() {
     for (source, drawn) in [
         // Precomposed against decomposed: only form C draws as letters.
         ("r\u{e9}sum\u{e9}", "r\u{e9}sum\u{e9}"),
-        (
-            "re\u{301}sume\u{301}",
-            "r⟨U+0065⟩⟨U+0301⟩sum⟨U+0065⟩⟨U+0301⟩",
-        ),
-        ("\u{212b}", "⟨U+212B⟩"),
+        // A decomposed letter alone draws composed, marked, with its own
+        // note line; spelled only beside its composed form.
+        ("re\u{301}sume\u{301}", "re\u{301}sume\u{301}"),
+        ("r\u{e9}sume\u{301}", "r\u{e9}sum⟨U+0065⟩⟨U+0301⟩"),
+        // A singleton (Angstrom sign) alone: drawn, marked, its own note.
+        ("\u{212b}", "\u{212b}"),
         // Ignorables are markers, even a variation selector after a letter.
         ("one\u{fe0e} place", "one⟨U+FE0E⟩ place"),
         // Leading and trailing white space is named; inner spaces stay.
         (" one place\u{3000}", "⟨U+0020⟩one place⟨U+3000⟩"),
         ("\t \n", "⟨TAB⟩⟨U+0020⟩⟨LF⟩"),
     ] {
+        let spell = ambiguous([&Notes::new(source)]);
         assert_eq!(
-            Text::new(source).display(source),
+            Text::spelling(source, &spell).display(source),
             drawn.replace("⟨LF⟩", "⟨LF⟩\n"),
             "{source:?}"
         );
     }
+    // Decomposed letters are counted for their own note line, not as
+    // look-alikes, and are underlined.
     let notes = Notes::new("re\u{301}sume\u{301}");
-    assert_eq!(notes.marked_count, 4);
+    assert_eq!((notes.marked_count, notes.uncomposed), (0, 2));
+    assert_eq!(notes.kinds().count(), 0);
+    assert_eq!(notes.marks(0).count(), 2);
+    assert!(notes.needs_full_review());
     assert_eq!(
-        notes.kinds().collect::<Vec<_>>(),
-        ["letters not in composed form, shown as code points"]
+        crate::permission::value::uncomposed_note(2),
+        "2 letters are stored in decomposed form (not Unicode NFC); they are drawn composed and underlined."
     );
     assert_eq!(Notes::new("r\u{e9}sum\u{e9}").marked_count, 0);
 }

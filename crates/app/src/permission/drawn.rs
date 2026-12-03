@@ -18,9 +18,21 @@ pub(crate) type Seen = Vec<(String, bool, bool)>;
 /// What a reader takes a literal character for: its look-alike target, or
 /// the character itself.
 fn read(text: &str) -> String {
-    text.chars()
-        .map(|character| rows::target(character).unwrap_or_else(|| character.to_string()))
-        .collect()
+    // A decomposed letter draws as its composed form, and so does a
+    // look-alike base under an accent once read as its target.
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    let mapped: String = nfc
+        .normalize(text)
+        .chars()
+        .map(|character| {
+            // The table's punctuation looks different from one another.
+            if rows::DISTINCT_BY_EYE.contains(&character) {
+                return character.to_string();
+            }
+            rows::target(character).unwrap_or_else(|| character.to_string())
+        })
+        .collect();
+    nfc.normalize(&mapped).into_owned()
 }
 
 /// The permission review: its rows and the note that belongs to its card.

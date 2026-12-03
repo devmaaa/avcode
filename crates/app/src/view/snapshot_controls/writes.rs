@@ -101,25 +101,10 @@ impl WorkspaceView {
         self.critical_state()
     }
 
-    /// The fields the critical-save line names.
-    pub(crate) fn snapshot_critical_names(&self) -> String {
-        self.critical_names()
-    }
-
     /// The change that decides what runs not yet saved, named.
     pub(crate) fn snapshot_unsaved_setting(&self) -> Option<String> {
         let fields = self.shell.preferences.unsaved_critical();
         (!fields.is_empty()).then(|| crate::preferences::critical_names(&fields))
-    }
-
-    pub(crate) fn snapshot_close_settings(&mut self, cx: &mut Context<Self>) {
-        self.close_settings_modal(cx);
-    }
-
-    /// Clears the critical save's line, as a new session would start.
-    pub(crate) fn snapshot_clear_critical(&mut self, cx: &mut Context<Self>) {
-        self.shell.critical = None;
-        cx.notify();
     }
 
     pub(crate) fn snapshot_open_settings(&mut self, cx: &mut Context<Self>) {

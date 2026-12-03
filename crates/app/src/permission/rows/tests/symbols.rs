@@ -86,8 +86,9 @@ pub(super) const TYPOGRAPHY: &[(char, bool)] = &[
 fn typographic_punctuation_is_marked_exactly_where_the_tables_map_it() {
     for &(character, ascii) in TYPOGRAPHY {
         let source = format!("слово{character}слово");
+        // Marked: a look-alike, or (U+0387) not in composed form.
         assert_eq!(
-            Notes::new(&source).marked_count > 0,
+            Notes::new(&source).marks(0).next().is_some(),
             ascii,
             "U+{:04X}",
             u32::from(character)

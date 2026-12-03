@@ -18,9 +18,6 @@ pub(crate) enum State {
     Saving,
     Saved,
     NotSaved(String),
-    /// Still not written when the platform ended avcode last time; the
-    /// value now in use is the earlier one. Told once, in Settings.
-    LostAtExit,
 }
 
 /// What the window remembers itself; everything else is read from the
@@ -30,9 +27,6 @@ pub(in crate::view) struct CriticalSave {
     /// A critical change was made this session: once nothing is pending,
     /// Settings says it is saved.
     changed: bool,
-    /// Fields a previous run did not write before the platform ended it,
-    /// named; told in Settings until the person closes it.
-    lost: Vec<String>,
 }
 
 impl WorkspaceView {
@@ -54,40 +48,11 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Settings opens: each field a previous run left unsaved at its end is
-    /// told, unless the file holds its intended value after all. The rows
-    /// are then removed; the words stay until Settings closes.
-    pub(in crate::view) fn tell_settings_left_at_exit(&mut self) {
-        for (key, field, intended) in self.conversation.drafts.settings_left_at_exit() {
-            self.conversation.drafts.forget_row(&key);
-            let Some(field) = crate::preferences::Critical::from_key(&field) else {
-                continue;
-            };
-            if field.value_in(&self.shell.preferences.value) != intended {
-                self.shell
-                    .critical
-                    .get_or_insert_default()
-                    .lost
-                    .push(field.name());
-            }
-        }
-    }
-
-    /// Settings closed: what it told about a previous run is gone.
-    pub(in crate::view) fn settings_closed(&mut self) {
-        if let Some(save) = &mut self.shell.critical {
-            save.lost.clear();
-        }
-    }
-
     /// Where the saves stand, read from the writer's pending fields: saving,
     /// not saved (the writer failed, or nothing is being saved), or saved
     /// once a write has covered every field.
     pub(in crate::view) fn critical_state(&self) -> Option<State> {
         let save = self.shell.critical.as_ref()?;
-        if !save.lost.is_empty() {
-            return Some(State::LostAtExit);
-        }
         let preferences = &self.shell.preferences;
         if !preferences.unsaved_critical().is_empty() {
             return Some(if preferences.failing() {
@@ -100,11 +65,8 @@ impl WorkspaceView {
     }
 
     /// The fields the line names.
-    pub(in crate::view) fn critical_names(&self) -> String {
-        match &self.shell.critical {
-            Some(save) if !save.lost.is_empty() => save.lost.join(" and "),
-            _ => crate::preferences::critical_names(&self.shell.preferences.unsaved_critical()),
-        }
+    fn critical_names(&self) -> String {
+        crate::preferences::critical_names(&self.shell.preferences.unsaved_critical())
     }
 
     /// The save's line: in Settings always, elsewhere while it is saving
@@ -120,14 +82,6 @@ impl WorkspaceView {
             State::Saving => (format!("Saving {names}…"), StateKind::Attention, false),
             State::Saved if in_settings => ("Saved.".to_owned(), StateKind::Success, false),
             State::Saved => return None,
-            State::LostAtExit if in_settings => (
-                format!(
-                    "Your last change to {names} wasn’t saved before avcode closed. The setting below is the one in use; choose it again if it isn’t what you want."
-                ),
-                StateKind::Attention,
-                false,
-            ),
-            State::LostAtExit => return None,
             State::NotSaved(reason) => (
                 format!("Not saved: {names}. {reason}."),
                 StateKind::Failure,

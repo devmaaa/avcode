@@ -48,18 +48,19 @@ fn alike(a: &str, b: &str) -> Option<&'static str> {
     if review(a) == review(b) {
         return Some("review");
     }
-    let together = ValueLine::choices([a, b]);
+    let together = ValueLine::choices([a, b], &crate::permission::rows::Spell::new());
     if line(&together[0]) == line(&together[1]) {
         return Some("choices");
     }
     let alone = |value: &str| {
-        let lines = ValueLine::choices([value]);
+        let lines = ValueLine::choices([value], &crate::permission::rows::Spell::new());
         (line(&lines[0]), choices_note(&lines))
     };
     if alone(a) == alone(b) {
         return Some("choice");
     }
-    let answer = |value: &str| line(&ValueLine::answers([value])[0]);
+    let answer =
+        |value: &str| line(&ValueLine::answers([value], &crate::permission::rows::Spell::new())[0]);
     (answer(a) == answer(b)).then_some("answer")
 }
 
@@ -75,11 +76,11 @@ fn the_checkers_pairs_draw_differently() {
         ),
     ] {
         assert_ne!(review(a), review(b), "{a:?}");
-        let together = ValueLine::choices([a, b]);
+        let together = ValueLine::choices([a, b], &crate::permission::rows::Spell::new());
         assert_ne!(line(&together[0]), line(&together[1]), "{a:?}");
         assert_ne!(
-            line(&ValueLine::answers([a])[0]),
-            line(&ValueLine::answers([b])[0]),
+            line(&ValueLine::answers([a], &crate::permission::rows::Spell::new())[0]),
+            line(&ValueLine::answers([b], &crate::permission::rows::Spell::new())[0]),
             "{a:?}"
         );
     }

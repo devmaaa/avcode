@@ -4,11 +4,13 @@
 //! A failed write is reported once until a write succeeds again. Dropping
 //! the writer never waits for it: a stuck disk cannot hold the window.
 //!
-//! A critical change (one that decides what runs: an installation pin, the
-//! harness chosen for a folder) is pending, field by field, until a write
-//! covers it; the window is told when one clears, so what it shows follows
-//! the file. The writer's file operations never run under the lock the
-//! window takes.
+//! A critical field (one that decides what runs: an installation pin, the
+//! harness chosen for a folder) is pending while its intended value differs
+//! from the value known to be on disk, counting a write already running:
+//! returning a field to its saved value before its write starts leaves
+//! nothing pending. The window is told when a write clears a field, so what
+//! it shows follows the file. The writer's file operations never run under
+//! the lock the window takes.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -26,6 +28,26 @@ use crate::answer::{self, Answer, Reply};
 #[cfg(feature = "snapshots")]
 pub(crate) static STALL: Mutex<()> = Mutex::new(());
 
+/// A critical field as a change leaves it: its key, its value now, and
+/// its value in the file as avcode opened it (on disk unless this session
+/// has written it since).
+pub(crate) struct Intended {
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) opened: String,
+}
+
+/// A critical field this session changed.
+#[derive(Debug)]
+struct Field {
+    /// Its value known to be on disk.
+    disk: String,
+    /// Its value in the write now running.
+    writing: Option<String>,
+    /// The value still to reach the disk, and the change that set it.
+    pending: Option<(String, u64)>,
+}
+
 #[derive(Default)]
 struct State {
     /// The newest encoded file not yet written.
@@ -41,14 +63,83 @@ struct State {
     settled: bool,
     reporter: Option<Waker>,
     stop: bool,
-    /// Quit without saving: nothing not yet written is written.
+    /// Quit without waiting: nothing not yet started is written.
     cancelled: bool,
-    /// Each pending critical field, by key, and the change that set it.
-    pending: BTreeMap<String, u64>,
-    /// The highest change number written successfully.
-    committed: u64,
+    /// Each critical field this session changed, by key.
+    fields: BTreeMap<String, Field>,
     /// Why the last write failed, while it has not succeeded since.
     error: Option<String>,
+}
+
+impl State {
+    /// Takes the newest file; each field given is pending unless its value
+    /// is the one on disk and no running write changes it.
+    fn hand_over(&mut self, text: String, fields: Vec<Intended>) {
+        if self.cancelled {
+            return;
+        }
+        self.latest = Some(text);
+        self.asked += 1;
+        for intended in fields {
+            let field = self.fields.entry(intended.key).or_insert(Field {
+                disk: intended.opened,
+                writing: None,
+                pending: None,
+            });
+            let differs = field.disk != intended.value
+                || field
+                    .writing
+                    .as_ref()
+                    .is_some_and(|writing| *writing != intended.value);
+            field.pending = differs.then_some((intended.value, self.asked));
+        }
+    }
+
+    /// The next write: the file, and the last change it covers. Each
+    /// pending field's value is now being written.
+    fn begin(&mut self) -> Option<(String, u64)> {
+        let text = self.latest.take()?;
+        for field in self.fields.values_mut() {
+            field.writing = field.pending.as_ref().map(|(value, _)| value.clone());
+        }
+        Some((text, self.asked))
+    }
+
+    /// A write ended. On success what it carried is on disk, and every
+    /// field it covers is no longer pending; a failed write changed nothing.
+    fn finish(&mut self, written: u64, saved: bool) {
+        self.written = written;
+        for field in self.fields.values_mut() {
+            let writing = field.writing.take();
+            if !saved {
+                continue;
+            }
+            if let Some(value) = writing {
+                field.disk = value;
+            }
+            if field
+                .pending
+                .as_ref()
+                .is_some_and(|(_, asked)| *asked <= written)
+            {
+                field.pending = None;
+                self.settled = true;
+            }
+        }
+        if self.settled
+            && let Some(reporter) = self.reporter.take()
+        {
+            reporter.wake();
+        }
+    }
+
+    fn pending(&self) -> Vec<String> {
+        self.fields
+            .iter()
+            .filter(|(_, field)| field.pending.is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
 }
 
 struct Shared {
@@ -79,41 +170,31 @@ impl PreferenceWriter {
     }
 
     pub(crate) fn save(&self, text: String) {
-        self.hand_over(text, &[]);
+        self.save_critical(text, Vec::new());
     }
 
-    /// Hands over a file whose `fields` decide what runs: each stays
-    /// pending until a write covers it.
-    pub(crate) fn save_critical(&self, text: String, fields: &[String]) {
-        self.hand_over(text, fields);
-    }
-
-    fn hand_over(&self, text: String, fields: &[String]) {
-        let mut state = self.0.lock();
-        if state.cancelled {
-            return;
-        }
-        state.latest = Some(text);
-        state.asked += 1;
-        let asked = state.asked;
-        for field in fields {
-            state.pending.insert(field.clone(), asked);
-        }
+    /// Hands over a file with critical `fields`: each is pending until a
+    /// write puts its value on disk.
+    pub(crate) fn save_critical(&self, text: String, fields: Vec<Intended>) {
+        self.0.lock().hand_over(text, fields);
         self.0.wake.notify_all();
     }
 
-    /// The keys of the critical fields not yet written.
+    /// The keys of the critical fields not yet on disk.
     pub(crate) fn unsaved_critical(&self) -> Vec<String> {
-        self.0.lock().pending.keys().cloned().collect()
+        self.0.lock().pending()
     }
 
-    /// Quit without saving: what is not yet written is dropped, and the
-    /// writer checks again before it writes. A value already on disk stays.
+    /// Quit without waiting: what has not started is dropped, and the
+    /// writer checks again before it touches the file. A write already
+    /// running may still land; a value already on disk stays.
     pub(crate) fn cancel(&self) {
         let mut state = self.0.lock();
         state.cancelled = true;
         state.latest = None;
-        state.pending.clear();
+        for field in state.fields.values_mut() {
+            field.pending = None;
+        }
         self.0.wake.notify_all();
     }
 
@@ -187,8 +268,7 @@ impl Future for Events {
 fn run(path: &std::path::Path, shared: &Shared) {
     let mut state = shared.lock();
     loop {
-        if let Some(text) = state.latest.take() {
-            let written = state.asked;
+        if let Some((text, written)) = state.begin() {
             drop(state);
             #[cfg(feature = "snapshots")]
             drop(STALL.lock().unwrap_or_else(PoisonError::into_inner));
@@ -199,18 +279,7 @@ fn run(path: &std::path::Path, shared: &Shared) {
             }
             let result = super::write_atomically(path, &text);
             state = shared.lock();
-            state.written = written;
-            if result.is_ok() {
-                state.committed = written;
-                let before = state.pending.len();
-                state.pending.retain(|_, asked| *asked > written);
-                if state.pending.len() != before {
-                    state.settled = true;
-                    if let Some(reporter) = state.reporter.take() {
-                        reporter.wake();
-                    }
-                }
-            }
+            state.finish(written, result.is_ok());
             settle(&mut state, &result);
             continue;
         }
@@ -256,6 +325,14 @@ fn settle(state: &mut State, result: &io::Result<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn intended(key: &str, value: &str, opened: &str) -> Vec<Intended> {
+        vec![Intended {
+            key: key.into(),
+            value: value.into(),
+            opened: opened.into(),
+        }]
+    }
 
     #[test]
     fn the_newest_value_is_written_and_a_flush_waits_for_it() -> io::Result<()> {
@@ -314,8 +391,8 @@ mod tests {
         let mut events = writer.events();
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        writer.save_critical("a pin".into(), &["pin:codex".into()]);
-        writer.save_critical("and a folder".into(), &["folder:/work".into()]);
+        writer.save_critical("a pin".into(), intended("pin:codex", "/new", ""));
+        writer.save_critical("and a folder".into(), intended("folder:/work", "Codex", ""));
         assert!(writer.ask_flush().wait().unwrap().is_err());
         assert_eq!(
             writer.unsaved_critical(),
@@ -344,6 +421,44 @@ mod tests {
     }
 
     #[test]
+    fn a_field_is_pending_only_while_its_value_is_not_on_disk() {
+        let mut state = State::default();
+        // Back to the saved value before the write starts: nothing pending.
+        state.hand_over("new".into(), intended("pin:codex", "/new", "/old"));
+        state.hand_over("old".into(), intended("pin:codex", "/old", "/old"));
+        assert!(state.pending().is_empty(), "the file already holds it");
+        let (_, written) = state.begin().unwrap();
+        state.finish(written, true);
+        // A folder used again with the harness already saved for it.
+        state.hand_over("recency".into(), intended("folder:/work", "Codex", "Codex"));
+        assert!(state.pending().is_empty(), "recency alone is not pending");
+        // Back to the saved value while the new one is being written: the
+        // running write may land, so the field is pending until a later
+        // write covers it.
+        state.hand_over("new".into(), intended("pin:codex", "/new", "/old"));
+        let (_, running) = state.begin().unwrap();
+        state.hand_over("old".into(), intended("pin:codex", "/old", "/old"));
+        assert_eq!(state.pending(), ["pin:codex"]);
+        state.finish(running, true);
+        assert_eq!(state.pending(), ["pin:codex"], "the newer write is due");
+        let (_, written) = state.begin().unwrap();
+        state.finish(written, false);
+        assert_eq!(
+            state.pending(),
+            ["pin:codex"],
+            "a failed write changes nothing"
+        );
+        let (text, written) = {
+            state.hand_over("old".into(), intended("pin:codex", "/old", "/old"));
+            state.begin().unwrap()
+        };
+        assert_eq!(text, "old");
+        state.finish(written, true);
+        assert!(state.pending().is_empty());
+        assert!(std::mem::take(&mut state.settled), "the window is told");
+    }
+
+    #[test]
     fn cancelling_drops_what_is_not_yet_written() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("preferences");
@@ -351,7 +466,7 @@ mod tests {
         writer.save("committed".into());
         writer.ask_flush().wait().unwrap()?;
         writer.cancel();
-        writer.save_critical("dropped".into(), &["pin:codex".into()]);
+        writer.save_critical("dropped".into(), intended("pin:codex", "/new", ""));
         assert!(writer.unsaved_critical().is_empty());
         thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(

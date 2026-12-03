@@ -20,11 +20,44 @@ pub(crate) struct ValueLine {
     pub(crate) marked_count: usize,
     /// What the note names for the marks: scripts and resemblances.
     pub(crate) kinds: Vec<String>,
+    /// Letters stored in decomposed (or another non-NFC) form: drawn
+    /// composed and underlined, with their own note line.
+    pub(crate) uncomposed: usize,
+    /// The exact spelling (`permission::exact`) of a value whose drawn form
+    /// can hide something: anything outside printable ASCII, a space at
+    /// either end, or nothing at all. Shown in place on request.
+    pub(crate) exact: Option<String>,
 }
 
 impl ValueLine {
     pub(crate) fn of(value: &str) -> Self {
-        Self::default().value(value)
+        Self::default().value(value).with_exact(value)
+    }
+
+    fn with_exact(mut self, value: &str) -> Self {
+        let spelling = super::exact::spelling(value);
+        self.exact = (spelling != value).then_some(spelling);
+        self
+    }
+
+    /// The exact spelling as a drawn line: its markers in their own style.
+    pub(crate) fn exact_line(&self) -> Option<Self> {
+        let exact = self.exact.as_ref()?;
+        let mut markers = Vec::new();
+        let mut at = 0;
+        while let Some(start) = exact[at..].find('⟨') {
+            let start = at + start;
+            let end = exact[start..]
+                .find('⟩')
+                .map_or(exact.len(), |end| start + end + '⟩'.len_utf8());
+            markers.push(start..end);
+            at = end;
+        }
+        Some(Self {
+            text: exact.clone(),
+            markers,
+            ..Self::default()
+        })
     }
 
     /// avcode's own words, drawn as they are.
@@ -43,30 +76,44 @@ impl ValueLine {
 
     /// The choices of one question, shown together: look-alikes of the
     /// same thing anywhere among them are spelled out at every occurrence,
-    /// so no two choices draw alike.
-    pub(crate) fn choices<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<Self> {
+    /// and so is each code point in `no_glyph` (`glyph_coverage`).
+    pub(crate) fn choices<'a>(
+        values: impl IntoIterator<Item = &'a str>,
+        no_glyph: &rows::Spell,
+    ) -> Vec<Self> {
         let values: Vec<_> = values
             .into_iter()
             .map(|value| (value, rows::Notes::new(value)))
             .collect();
-        let spell = rows::ambiguous(values.iter().map(|(_, notes)| notes));
+        let spell = rows::ambiguous(values.iter().map(|(_, notes)| notes)).union(no_glyph);
         values
             .iter()
-            .map(|(value, notes)| Self::default().spelled(value, notes, &spell))
+            .map(|(value, notes)| {
+                Self::default()
+                    .spelled(value, notes, &spell)
+                    .with_exact(value)
+            })
             .collect()
     }
 
     /// The values of a resolved answer. Its row has no note of its own, so
     /// every marked code point is spelled out where it stands.
-    pub(crate) fn answers<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<Self> {
+    pub(crate) fn answers<'a>(
+        values: impl IntoIterator<Item = &'a str>,
+        no_glyph: &rows::Spell,
+    ) -> Vec<Self> {
         let values: Vec<_> = values
             .into_iter()
             .map(|value| (value, rows::Notes::new(value)))
             .collect();
-        let spell = rows::every_marked(values.iter().map(|(_, notes)| notes));
+        let spell = rows::every_marked(values.iter().map(|(_, notes)| notes)).union(no_glyph);
         values
             .iter()
-            .map(|(value, notes)| Self::default().spelled(value, notes, &spell))
+            .map(|(value, notes)| {
+                Self::default()
+                    .spelled(value, notes, &spell)
+                    .with_exact(value)
+            })
             .collect()
     }
 
@@ -78,6 +125,7 @@ impl ValueLine {
         self.marks.extend(spelled.marks.into_iter().map(shift));
         self.markers.extend(spelled.markers.into_iter().map(shift));
         self.marked_count += notes.marked_count;
+        self.uncomposed += notes.uncomposed;
         for kind in notes.kinds() {
             if !self.kinds.contains(&kind) {
                 self.kinds.push(kind);
@@ -103,6 +151,19 @@ pub(crate) fn note(marked: usize, kinds: &[String]) -> String {
     format!(
         "{} marked {noun}{kinds}. Underlined characters differ from the ASCII characters they resemble.",
         crate::thread_index::count(marked)
+    )
+}
+
+/// The note line for letters stored in decomposed form.
+pub(crate) fn uncomposed_note(count: usize) -> String {
+    let (letters, are) = if count == 1 {
+        ("letter is", "it is")
+    } else {
+        ("letters are", "they are")
+    };
+    format!(
+        "{} {letters} stored in decomposed form (not Unicode NFC); {are} drawn composed and underlined.",
+        crate::thread_index::count(count)
     )
 }
 
@@ -155,11 +216,17 @@ mod tests {
         let two = ValueLine::of("a\u{2010}b\u{2011}c\u{2010}");
         assert_eq!(two.text, "a⟨U+2010⟩b⟨U+2011⟩c⟨U+2010⟩");
         // Among the choices of one question: each occurrence in every row.
-        let choices = ValueLine::choices(["Pre\u{2010}flight", "Pre\u{2011}flight", "plain"]);
+        let choices = ValueLine::choices(
+            ["Pre\u{2010}flight", "Pre\u{2011}flight", "plain"],
+            &crate::permission::rows::Spell::new(),
+        );
         let texts: Vec<_> = choices.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(texts, ["Pre⟨U+2010⟩flight", "Pre⟨U+2011⟩flight", "plain"]);
         // A resolved answer row has no note: every marked code point inline.
-        let answer = ValueLine::answers(["Pre\u{2010}flight"]);
+        let answer = ValueLine::answers(
+            ["Pre\u{2010}flight"],
+            &crate::permission::rows::Spell::new(),
+        );
         assert_eq!(answer[0].text, "Pre⟨U+2010⟩flight");
         assert_eq!(answer[0].marks.len(), 1);
     }

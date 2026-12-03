@@ -52,38 +52,112 @@ pub(super) fn literal_prefix(cluster: &str, spell: &Spell) -> usize {
         .map_or(cluster.len(), |(at, _)| at)
 }
 
-/// Marked code points spelled out at every occurrence.
-pub(crate) type Spell = std::collections::BTreeSet<char>;
+/// What is spelled out inline, at every occurrence: code points, and whole
+/// clusters (a decomposed letter beside its composed form).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Spell {
+    chars: std::collections::BTreeSet<char>,
+    clusters: std::collections::BTreeSet<String>,
+}
 
-/// The marked code points a reader cannot tell apart where they are shown
-/// together (one value, or the choices of one question): two or more
-/// different ones that look like the same thing. A code point that is the
-/// only one of its look-alike keeps its glyph, its underline and its note.
+impl Spell {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn contains(&self, character: &char) -> bool {
+        self.chars.contains(character)
+    }
+
+    pub(crate) fn spells_cluster(&self, cluster: &str) -> bool {
+        self.clusters.contains(cluster)
+    }
+
+    pub(crate) fn union(mut self, other: &Self) -> Self {
+        self.chars.extend(other.chars.iter().copied());
+        self.clusters.extend(other.clusters.iter().cloned());
+        self
+    }
+}
+
+impl Extend<char> for Spell {
+    fn extend<I: IntoIterator<Item = char>>(&mut self, characters: I) {
+        self.chars.extend(characters);
+    }
+}
+
+/// Common typographic punctuation whose members look different from one
+/// another although they share a look-alike target: the paired curly
+/// quotes, guillemets, the en dash and the ellipsis. They keep glyph,
+/// underline and note; they never force each other to be spelled.
+pub(crate) const DISTINCT_BY_EYE: [char; 10] = [
+    '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}', '\u{ab}', '\u{bb}', '\u{2039}', '\u{203a}',
+    '\u{2013}', '\u{2026}',
+];
+
+/// What a reader cannot tell apart where it is shown together (one review,
+/// one value, or the choices of one question): two or more different marked
+/// code points that look like the same thing (those of `DISTINCT_BY_EYE`
+/// excepted), and a decomposed letter beside its composed form or another
+/// spelling of it. Anything alone of its kind keeps its glyph, its underline
+/// and its note.
 pub(crate) fn ambiguous<'a>(notes: impl IntoIterator<Item = &'a Notes>) -> Spell {
-    let mut by_target: std::collections::HashMap<&str, Spell> = std::collections::HashMap::new();
+    use std::collections::{BTreeSet, HashMap};
+    let mut by_target: HashMap<&str, BTreeSet<char>> = HashMap::new();
+    let mut by_letter: HashMap<&str, BTreeSet<&str>> = HashMap::new();
     for notes in notes {
         for (character, target) in notes.look_alikes() {
             by_target.entry(target).or_default().insert(character);
         }
+        for (cluster, reading) in &notes.forms {
+            by_letter.entry(reading).or_default().insert(cluster);
+        }
+        for (composed, reading) in &notes.composed {
+            by_letter.entry(reading).or_default().insert(composed);
+        }
+        for (cluster, reading) in &notes.likes {
+            by_letter.entry(reading).or_default().insert(cluster);
+        }
     }
-    by_target
-        .into_values()
-        .filter(|group| group.len() > 1)
-        .flatten()
-        .collect()
+    let mut spell = Spell::new();
+    for group in by_target.into_values().filter(|group| group.len() > 1) {
+        spell.extend(group.into_iter().filter(|c| !DISTINCT_BY_EYE.contains(c)));
+    }
+    // Clusters that read alike (a decomposed letter and its composed form,
+    // two decomposed letters, a look-alike under an accent beside the letter
+    // it resembles): all but a plain composed letter are spelled.
+    for forms in by_letter.into_values().filter(|forms| forms.len() > 1) {
+        spell.clusters.extend(
+            forms
+                .into_iter()
+                .filter(|form| not_composed(form) || form.chars().any(look_alike))
+                .map(str::to_owned),
+        );
+    }
+    spell
 }
 
-/// Every marked code point among `notes`: what a resolved answer spells
-/// out, since its row has no note of its own.
+/// What a resolved answer spells out, since its row has no note of its
+/// own: every marked code point (those of `DISTINCT_BY_EYE` keep their
+/// glyph and underline) and every decomposed letter.
 pub(crate) fn every_marked<'a>(notes: impl IntoIterator<Item = &'a Notes>) -> Spell {
-    notes
-        .into_iter()
-        .flat_map(|notes| notes.look_alikes().map(|(character, _)| character))
-        .collect()
+    let mut spell = Spell::new();
+    for notes in notes {
+        spell.extend(
+            notes
+                .look_alikes()
+                .map(|(character, _)| character)
+                .filter(|c| !DISTINCT_BY_EYE.contains(c)),
+        );
+        spell
+            .clusters
+            .extend(notes.forms.iter().map(|(cluster, _)| cluster.clone()));
+    }
+    spell
 }
 
-/// Whether a cluster is not in normalisation form C: it would draw like a
-/// different composition of the same letters, so it is spelled out.
+/// Whether a cluster is not in normalisation form C: a decomposed letter
+/// (or another equivalent spelling) that draws like its composed form.
 pub(super) fn not_composed(cluster: &str) -> bool {
     !cluster.is_ascii() && !ComposingNormalizerBorrowed::new_nfc().is_normalized(cluster)
 }
@@ -98,8 +172,15 @@ pub(crate) struct Notes {
     /// Each marked code point and what a reader takes it for (its
     /// look-alike target), in order of first appearance.
     looks: Vec<(char, String)>,
-    /// Some cluster is not in normalisation form C and is spelled out.
-    uncomposed: bool,
+    /// Clusters not in normalisation form C, with how they read (`reading`),
+    /// in order of first appearance; and how many there are.
+    forms: Vec<(String, String)>,
+    pub(crate) uncomposed: usize,
+    /// Distinct composed (precomposed) letters with how they read, to tell
+    /// when a decomposed one stands beside one that reads the same.
+    composed: Vec<(String, String)>,
+    /// Distinct clusters that carry a marked look-alike, with how they read.
+    likes: Vec<(String, String)>,
 }
 
 impl Notes {
@@ -155,27 +236,53 @@ impl Notes {
                 notes.looks_like(character, ascii);
             }
         }
-        // A cluster that is not in form C is spelled out as code points
-        // (`rows::Text`); every character of it is marked and the note
-        // names it.
-        for (at, cluster) in text.grapheme_indices(true) {
-            if not_composed(cluster) {
-                notes.uncomposed = true;
-                for (offset, character) in cluster.char_indices() {
-                    notes.add(at + offset..at + offset + character.len_utf8());
-                }
-            }
-        }
-        // One count per marked character, however many rules mark it.
+        // One count per marked look-alike, however many rules mark it.
         notes
             .marked
             .sort_unstable_by_key(|range| (range.start, range.end));
         notes.marked.dedup();
         notes.marked_count = notes.marked.len();
+        // A cluster not in form C is drawn as its composed letter and
+        // underlined; its own note line says so (`uncomposed`).
+        for (at, cluster) in text.grapheme_indices(true) {
+            if cluster.is_ascii() {
+                continue;
+            }
+            if not_composed(cluster) {
+                notes.uncomposed += 1;
+                notes.marked.push(at..at + cluster.len());
+                if notes.forms.iter().all(|(seen, _)| seen != cluster) {
+                    notes.forms.push((cluster.to_owned(), reading(cluster)));
+                }
+            } else if DecomposingNormalizerBorrowed::new_nfd().normalize(cluster) != cluster
+                && notes.composed.iter().all(|(seen, _)| seen != cluster)
+            {
+                notes.composed.push((cluster.to_owned(), reading(cluster)));
+            }
+        }
+        for (at, cluster) in text.grapheme_indices(true) {
+            let single = |c: char| cluster.chars().eq(std::iter::once(c));
+            if !cluster.is_ascii()
+                && !DISTINCT_BY_EYE.iter().any(|&c| single(c))
+                && notes.looks.iter().any(|(c, _)| cluster.contains(*c))
+                && notes
+                    .marked
+                    .iter()
+                    .any(|range| range.start < at + cluster.len() && at < range.end)
+                && notes.likes.iter().all(|(seen, _)| seen != cluster)
+            {
+                notes.likes.push((cluster.to_owned(), reading(cluster)));
+            }
+        }
+        notes
+            .marked
+            .sort_unstable_by_key(|range| (range.start, range.end));
+        // Join touching and overlapping ranges: a marked look-alike can sit
+        // inside a decomposed cluster.
         notes.marked.dedup_by(|next, previous| {
-            let joined = previous.end == next.start;
+            let joined = next.start <= previous.end;
             if joined {
-                previous.end = next.end;
+                previous.end = previous.end.max(next.end);
             }
             joined
         });
@@ -229,8 +336,11 @@ impl Notes {
                 if !self.scripts.contains(&script) {
                     self.scripts.push(script);
                 }
-                let target = target(character).unwrap_or_else(|| character.to_string());
-                self.looks_like(character, target);
+                // A letter marked only for its script (Han in an ASCII word)
+                // looks like nothing else: the note names its script.
+                if let Some(target) = target(character) {
+                    self.looks_like(character, target);
+                }
             }
         }
     }
@@ -269,22 +379,17 @@ impl Notes {
             }
             .to_owned()
         });
-        scripts
-            .chain(self.looks.iter().map(|(character, target)| {
-                format!(
-                    "“{character}” (U+{:04X}) looks like “{target}”",
-                    u32::from(*character)
-                )
-            }))
-            .chain(
-                self.uncomposed
-                    .then(|| "letters not in composed form, shown as code points".to_owned()),
+        scripts.chain(self.looks.iter().map(|(character, target)| {
+            format!(
+                "“{character}” (U+{:04X}) looks like “{target}”",
+                u32::from(*character)
             )
+        }))
     }
 
     /// Whether a one-line preview must send the reader to the full review.
     pub(crate) fn needs_full_review(&self) -> bool {
-        self.right_to_left || self.marked_count > 0
+        self.right_to_left || self.marked_count > 0 || self.uncomposed > 0
     }
 
     pub(crate) fn marks(&self, start: usize) -> impl Iterator<Item = &Range<usize>> {
@@ -314,6 +419,27 @@ fn reads_as_ascii(word: &str, confusable: &mut std::collections::HashMap<char, b
     let mut letters = word.chars().filter(|c| c.is_alphabetic()).peekable();
     letters.peek().is_some()
         && letters.all(|c| *confusable.entry(c).or_insert_with(|| look_alike(c)))
+}
+
+/// How a composed cluster reads: each character as what a reader takes it
+/// for (`target`), so `ḯ` and Greek `ΐ` read the same.
+fn reading(cluster: &str) -> String {
+    // A character drawn as its own marker (an invisible one) is not part of
+    // how the letter itself reads; composition is applied before and after
+    // reading look-alikes, as the font draws them.
+    let nfc = ComposingNormalizerBorrowed::new_nfc();
+    let read: String = nfc
+        .normalize(cluster)
+        .chars()
+        .filter(|&character| !escaped(character))
+        .map(|character| {
+            if DISTINCT_BY_EYE.contains(&character) {
+                return character.to_string();
+            }
+            target(character).unwrap_or_else(|| character.to_string())
+        })
+        .collect();
+    nfc.normalize(&read).into_owned()
 }
 
 /// A look-alike letter marked wherever it stands: a styled letter

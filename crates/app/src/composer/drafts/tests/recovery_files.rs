@@ -16,7 +16,7 @@ fn write_recovery(path: &Path, rows: &[(&str, &str)]) -> Vec<std::path::PathBuf>
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
-    unsaved::start_write(path, &unsaved::session(path, "t"), rows)
+    unsaved::start_write(path, &unsaved::session(path), rows)
         .unwrap()
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap()
@@ -112,12 +112,12 @@ fn a_file_from_another_store_is_offered_never_matched_to_a_thread() -> io::Resul
     drafts.set(&thread, "this store's draft");
     drafts.flush()?;
     drop(drafts);
-    write_recovery(&path, &[("same-id", "this store's draft")]);
+    write_recovery(&path, &[("same-id", "another store's text")]);
     let drafts = open(&path)?;
     assert_eq!(drafts.get(&thread), "this store's draft");
     assert_eq!(
         offered(&drafts),
-        ["this store's draft"],
+        ["another store's text"],
         "offered, not merged"
     );
     Ok(())
@@ -158,7 +158,13 @@ fn quitting_without_saving_writes_nothing_queued() -> io::Result<()> {
     drop(blocker);
     std::thread::sleep(std::time::Duration::from_millis(600));
     let saved: i64 = rusqlite::Connection::open(path.with_extension("sqlite3"))
-        .and_then(|sqlite| sqlite.query_row("SELECT count(*) FROM drafts", [], |row| row.get(0)))
+        .and_then(|sqlite| {
+            sqlite.query_row(
+                "SELECT count(*) FROM drafts WHERE key = 'thread'",
+                [],
+                |row| row.get(0),
+            )
+        })
         .map_err(io::Error::other)?;
     assert_eq!(saved, 0);
     Ok(())
@@ -268,9 +274,80 @@ fn a_shutdown_does_not_offer_what_it_saves_live() -> io::Result<()> {
         .map_err(io::Error::other)?;
     // The platform ends avcode: the writer reopens the store and saves live.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    drafts.save_at_shutdown(deadline, std::collections::BTreeMap::new());
+    drafts.save_at_shutdown(deadline);
     let drafts = open(&path)?;
     assert_eq!(drafts.get(&thread), "typed while the store failed");
     assert!(offered(&drafts).is_empty(), "not both live and offered");
+    Ok(())
+}
+
+#[test]
+fn a_draft_already_in_its_thread_is_not_offered_again() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    let thread = ThreadId::new("thread");
+    let mut drafts = open(&path)?;
+    // The store's own save landed after the shutdown wrote its file.
+    drafts.set(&thread, "saved late");
+    drafts.flush()?;
+    drop(drafts);
+    write_recovery(
+        &path,
+        &[
+            ("thread", "saved late"),
+            ("other", "typed in another thread"),
+        ],
+    );
+    // A file from another store with the same thread and text: consumed
+    // too, since the text is already in that thread's composer.
+    let elsewhere = directory.path().join("elsewhere").join("drafts");
+    fs::create_dir_all(directory.path().join("elsewhere"))?;
+    let foreign = write_recovery(&elsewhere, &[("thread", "saved late")]);
+    fs::rename(&foreign[0], directory.path().join("drafts.unsaved-9-1-0"))?;
+    // The same thread with other text is still offered.
+    write_recovery(&path, &[("thread", "newer text")]);
+    let drafts = open(&path)?;
+    assert_eq!(
+        drafts.get(&thread),
+        "saved late",
+        "the live draft untouched"
+    );
+    assert_eq!(offered(&drafts), ["newer text", "typed in another thread"]);
+    assert!(unsaved::files(&path).is_empty());
+    Ok(())
+}
+
+#[test]
+fn rows_an_earlier_avcode_wrote_are_removed_unread() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafts");
+    drop(open(&path)?);
+    // Rows an earlier build wrote (a setting, a name for the store), and a
+    // file it wrote with both.
+    let sqlite =
+        rusqlite::Connection::open(path.with_extension("sqlite3")).map_err(io::Error::other)?;
+    for (key, value) in [("\0setting:pin:codex", "/old/codex"), ("\0store", "1a-2b")] {
+        sqlite
+            .execute("INSERT INTO drafts VALUES (?1, ?2)", [key, value])
+            .map_err(io::Error::other)?;
+    }
+    write_recovery(
+        &path,
+        &[("\0setting:folder:/work", "Codex"), ("\0store", "1a-2b")],
+    );
+    let mut drafts = open(&path)?;
+    drafts.reconcile_threads(|_| false);
+    assert!(offered(&drafts).is_empty(), "never offered as a draft");
+    assert!(unsaved::files(&path).is_empty());
+    let keys: Vec<String> = sqlite
+        .prepare("SELECT key FROM drafts")
+        .and_then(|mut keys| keys.query_map([], |row| row.get(0))?.collect())
+        .map_err(io::Error::other)?;
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key.starts_with("\0setting:") || key == "\0store"),
+        "removed from the store: {keys:?}"
+    );
     Ok(())
 }

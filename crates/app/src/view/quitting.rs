@@ -4,13 +4,16 @@
 //! change that decides what runs is unsaved, or when the person chose to
 //! quit without saving. Past a bound, on a failed save, on text accepted
 //! meanwhile, or on a second quit request, it comes back to one choice:
-//! keep avcode open, retry, or quit without saving; the text stays in
-//! memory throughout. No callback of an earlier phase can end the app: each
+//! keep avcode open, retry, or quit without saving, which stops waiting:
+//! what has not started is not written, and a write the disk is already
+//! doing may still land. The text stays in memory throughout. No callback of an earlier phase can end the app: each
 //! checks it still owns the quit ([`WorkspaceView::finish_quit`]).
 //!
 //! Every cooperative way to end the app comes here: the menu, ⌘Q, and
 //! closing the last window ([`crate::startup`]). The termination avcode
-//! cannot refuse goes through [`crate::composer::drafts::DraftFile::save_at_shutdown`].
+//! cannot refuse goes through [`crate::composer::drafts::DraftFile::save_at_shutdown`],
+//! for the drafts only: a setting changed moments before is whatever the
+//! preferences file holds at the next start.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -156,39 +159,17 @@ impl WorkspaceView {
         cx.quit();
     }
 
-    /// Asks the person, naming what is unsaved: `drafts` as the drafts'
-    /// phase found them, and any setting still not written.
     /// The platform's own termination, which avcode cannot refuse: the
-    /// drafts and a critical setting still saving get the same bounded
-    /// wait, in parallel. The setting's intent is recorded at once in a
-    /// recovery file beside the drafts, removed if the setting is written
-    /// in time; otherwise the next start says so once in Settings.
+    /// drafts get a bounded wait. A setting still saving is not waited
+    /// for: the writer goes on while the process lives, and the next start
+    /// uses whatever the file holds.
     pub(super) fn save_at_shutdown(&mut self) {
         let deadline = std::time::Instant::now() + WRITER_BOUND;
-        let preferences = &self.shell.preferences;
-        let pending = preferences.unsaved_critical();
-        // Each pending field with the value it was to be written with.
-        let intent: std::collections::BTreeMap<String, String> = pending
-            .iter()
-            .map(|field| {
-                let key = format!("{}{}", crate::composer::drafts::SETTING_ROW, field.key());
-                (key, field.value_in(&preferences.value))
-            })
-            .collect();
-        let answer = (!pending.is_empty())
-            .then(|| preferences.ask_flush())
-            .flatten();
-        let files = self.conversation.drafts.save_at_shutdown(deadline, intent);
-        if let Some(answer) = answer {
-            let _ = answer.wait_until(deadline);
-            if self.shell.preferences.unsaved_critical().is_empty() {
-                crate::composer::drafts::DraftFile::remove_recovery_files(&files);
-            } else {
-                log::warn!("A setting was not written before shutdown; the next start says so");
-            }
-        }
+        self.conversation.drafts.save_at_shutdown(deadline);
     }
 
+    /// Asks the person, naming what is unsaved: `drafts` as the drafts'
+    /// phase found them, and any setting not yet on disk.
     fn quit_choice(&mut self, drafts: Option<Saved>, window: &mut Window, cx: &mut Context<Self>) {
         let reason = Reason {
             drafts,
@@ -225,7 +206,7 @@ impl WorkspaceView {
                             }
                         }
                         Some(QuitDraftChoice::Discard) => {
-                            // Never waits on a writer stuck on the disk.
+                            // Stops waiting: never held by a stuck disk.
                             view.conversation.drafts.quit_without_saving();
                             view.shell.preferences.discard();
                             cx.quit();
@@ -244,7 +225,7 @@ const QUIT_DRAFT_WAITING: &str = "The disk hasn’t answered yet. Your text is k
 fn quit_words(reason: &Reason) -> (String, String) {
     let setting = |what: &str| {
         format!(
-            "Your change to {what} hasn’t been saved. If you quit without saving, avcode may start with the earlier choice."
+            "Your change to {what} isn’t on disk yet. If you quit without saving, avcode stops waiting for it: a change the disk is already writing may or may not be kept, so avcode may start with the earlier choice."
         )
     };
     match (reason.drafts, reason.setting.as_deref()) {
@@ -359,12 +340,20 @@ mod tests {
         );
         assert!(QUIT_DRAFT_WARNING.contains("lose any unsaved draft edits"));
         assert!(QUIT_DRAFT_WAITING.contains("kept in avcode"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_quit_choice_names_the_setting_and_promises_no_discard() {
         let setting = Some("an installation pin".to_owned());
         let (title, detail) = quit_words(&Reason {
             drafts: None,
             setting: setting.clone(),
         });
         assert!(title.contains("setting") && detail.contains("an installation pin"));
+        // A write already handed to the disk may land: no promise of a
+        // discard, only that avcode stops waiting.
+        assert!(detail.contains("may or may not be kept"));
+        assert!(!detail.contains("discard") && !detail.contains("hasn’t been saved"));
         assert!(
             !detail.contains("draft"),
             "a setting alone does not mention drafts"

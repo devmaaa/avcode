@@ -68,13 +68,11 @@ impl WorkspaceView {
     pub(in crate::view) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.shell.dir_picker = None;
         self.shell.settings_modal = Some(SettingsTab::Harnesses);
-        self.tell_settings_left_at_exit();
         cx.notify();
     }
 
     pub(in crate::view) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
         if self.shell.settings_modal.take().is_some() {
-            self.settings_closed();
             cx.notify();
         }
     }

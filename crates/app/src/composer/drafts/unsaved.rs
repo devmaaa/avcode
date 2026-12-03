@@ -10,8 +10,12 @@
 //! after a lock) imports every recovery file present, each in one
 //! transaction that also records the file's name, so a file whose removal
 //! failed is never imported twice. Rows become recovery rows naming their
-//! source and are never matched to a live thread, so a file from another
-//! store is still offered as the person's text. A file that cannot be read
+//! source and are never written over a live thread, so a file from another
+//! store is still offered as the person's text. The one exception: a row
+//! whose thread already holds the same text, as when the store's own save
+//! landed after the shutdown's deadline, is consumed without an offer,
+//! whichever store wrote the file: the text is already in that thread's
+//! composer. A file that cannot be read
 //! or is over the size limit is kept untouched under a name ending in
 //! `.damaged`, and the window says where it is. A file whose write was cut
 //! short before it was put in place (still named `….writing`) is read the
@@ -37,10 +41,6 @@ const DAMAGED: &str = ".damaged";
 const STAGING: &str = ".writing";
 /// The draft row recording that a recovery file was imported.
 pub(super) const IMPORTED: &str = "\0imported:";
-/// A recovery row recording a change that decides what runs, still not
-/// written when the platform ended avcode: the setting's name after the
-/// prefix, the intended preferences file as its text.
-pub(crate) const SETTING: &str = "\0setting:";
 
 /// Starts writing `rows` to new recovery files beside `store` on their own
 /// thread. The answer lists the files written, once each is synced and in
@@ -104,11 +104,11 @@ fn encode(rows: &BTreeMap<String, String>) -> Option<String> {
 /// A new file, synced, put in place without replacing anything.
 /// A name no earlier file has: every file one shutdown writes starts with
 /// it, so that shutdown's own writer can leave them for the next start.
-pub(super) fn session(store: &Path, tag: &str) -> String {
+pub(super) fn session(store: &Path) -> String {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
-    format!("{}-{nonce}-{}{tag}", prefix(store), std::process::id())
+    format!("{}-{nonce}-{}", prefix(store), std::process::id())
 }
 
 fn write_new(store: &Path, session: &str, index: usize, text: &str) -> io::Result<PathBuf> {
@@ -214,7 +214,7 @@ pub(super) fn import(
             let _ = fs::remove_file(&file);
             continue;
         }
-        let rows = match read(&file) {
+        let mut rows = match read(&file) {
             Ok(rows) => rows,
             Err(error) => {
                 log::warn!("A recovery file could not be read and is kept: {error}");
@@ -226,6 +226,7 @@ pub(super) fn import(
                 continue;
             }
         };
+        consume_saved(drafts, &mut rows);
         let mut changes = match recovery::keep_unsaved(drafts, &rows) {
             Ok(changes) => changes,
             Err(error) => {
@@ -239,14 +240,24 @@ pub(super) fn import(
             imported.waiting.push((file, error.to_string()));
             continue;
         }
+        imported.any |= changes.len() > 1;
         apply_changes(drafts, &changes);
-        imported.any = true;
         if let Err(error) = fs::remove_file(&file) {
             log::warn!("Could not remove an imported recovery file: {error}");
         }
     }
     imported.damaged = damaged;
     imported
+}
+
+/// Leaves only the rows to offer: a row whose thread already holds the
+/// same text is consumed, and rows an earlier avcode wrote that are not
+/// drafts are dropped.
+fn consume_saved(drafts: &Drafts, rows: &mut BTreeMap<String, String>) {
+    rows.retain(|key, text| {
+        let shown = drafts.get(key).is_some_and(|live| live.as_ref() == text);
+        !database::old_row(key) && !shown
+    });
 }
 
 fn read(file: &Path) -> io::Result<BTreeMap<String, String>> {

@@ -23,7 +23,7 @@ use crate::view::WorkspaceView;
 
 /// The hidden command a check starts as a separate process.
 pub(crate) const CHILD: &str = "recovery-check-child";
-pub(super) const CHILD_EXIT: i32 = 42;
+const CHILD_EXIT: i32 = 42;
 
 pub(crate) fn check() -> Result<()> {
     let unique = std::time::SystemTime::now()
@@ -83,9 +83,6 @@ fn exit_after_shutdown(folder: &Path) -> Result<()> {
 /// store's writer held, runs the shutdown callback, and ends at once.
 pub(crate) fn child(mut args: impl Iterator<Item = String>) -> Result<()> {
     let folder = PathBuf::from(args.next().ok_or("missing scratch folder")?);
-    if let Some(case) = args.next() {
-        return super::setting_checks::child(&folder, &case);
-    }
     let (mut fixture, _) = workspace(&folder, false)?;
     let _held = crate::composer::drafts::STALL
         .lock()

@@ -27,6 +27,7 @@ pub(crate) mod delegation_controls;
 pub(crate) mod dock;
 pub(crate) mod drafts;
 pub(crate) mod editors;
+pub(crate) mod glyph_coverage;
 pub(crate) mod paste;
 pub(crate) mod permission_card;
 pub(crate) mod question_card;

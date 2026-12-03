@@ -29,7 +29,7 @@ const BATCH: usize = 50;
 /// A difference counts when one device-pixel row differs over this run.
 const VISIBLE_RUN: usize = 4;
 
-struct Picture {
+pub(super) struct Picture {
     width: usize,
     height: usize,
     pixels: Vec<[u8; 4]>,
@@ -95,7 +95,7 @@ impl Tally {
     }
 }
 
-fn fixture(script: Script) -> Result<Fixture> {
+pub(super) fn fixture(script: Script) -> Result<Fixture> {
     let mut fixture = Fixture::with_config(
         EngineConfig::default()
             .script_delay_factor(0.)
@@ -274,19 +274,23 @@ fn questions(batch: &[(String, String)], tally: &mut Tally) -> Result<()> {
             let bounds = fixture.window(|window, _| window.find(("thread-row", seq)).bounds())?;
             rows.push(crop(&mut fixture, bounds, (12., 2., 12., 3.))?);
         }
-        let together = ValueLine::choices([a.as_str(), b.as_str()]);
+        // The same answer to "which characters have no glyph" as the rows.
+        let no_glyph = fixture.window(|_, cx| {
+            crate::composer::glyph_coverage::undrawable([a.as_str(), b.as_str()], cx)
+        })?;
+        let together = ValueLine::choices([a.as_str(), b.as_str()], &no_glyph);
         let model = drawn::line(&together[0]) != drawn::line(&together[1]);
         if let Some((first, second)) = &options {
             tally.record("choices", (a, b), model, (first, second), false);
         }
-        let answer = |value: &str| drawn::line(&ValueLine::answers([value])[0]);
+        let answer = |value: &str| drawn::line(&ValueLine::answers([value], &no_glyph)[0]);
         let model = answer(a) != answer(b);
         tally.record("answer", (a, b), model, (&rows[0], &rows[1]), false);
     }
     Ok(())
 }
 
-fn crop(
+pub(super) fn crop(
     fixture: &mut Fixture,
     bounds: Bounds<Pixels>,
     (left, top, right, bottom): (f32, f32, f32, f32),
@@ -315,7 +319,7 @@ fn crop(
 
 /// Differing pixels and the longest differing run in one pixel row; a
 /// different size differs everywhere.
-fn compare(a: &Picture, b: &Picture) -> (usize, usize) {
+pub(super) fn compare(a: &Picture, b: &Picture) -> (usize, usize) {
     if (a.width, a.height) != (b.width, b.height) {
         return (usize::MAX, usize::MAX);
     }

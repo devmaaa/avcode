@@ -38,7 +38,14 @@ pub(super) fn render(
 ) -> impl IntoElement {
     let palette = Palette::of(cx);
     let text = visible_label(&question.text).into_owned();
-    let labels = ValueLine::choices(question.options.iter().map(|option| option.label.as_str()));
+    let no_glyph = crate::composer::glyph_coverage::undrawable(
+        question.options.iter().map(|option| option.label.as_str()),
+        cx,
+    );
+    let labels = ValueLine::choices(
+        question.options.iter().map(|option| option.label.as_str()),
+        &no_glyph,
+    );
     v_flex()
         .id(("question-field", index))
         .role(Role::Group)
@@ -129,6 +136,7 @@ pub(super) fn render(
 /// What the underlines in the option labels mean.
 fn option_note(labels: &[ValueLine], cx: &App) -> Option<impl IntoElement + use<>> {
     let mut marked = 0;
+    let uncomposed: usize = labels.iter().map(|line| line.uncomposed).sum();
     let mut kinds: Vec<String> = Vec::new();
     for line in labels {
         marked += line.marked_count;
@@ -138,10 +146,9 @@ fn option_note(labels: &[ValueLine], cx: &App) -> Option<impl IntoElement + use<
             }
         }
     }
-    (marked > 0).then(|| {
-        let text = value::note(marked, &kinds);
+    let line = |id: &'static str, text: String| {
         div()
-            .id("question-option-confusables")
+            .id(id)
             .test_support()
             .role(Role::Note)
             .aria_label(text.clone())
@@ -150,6 +157,19 @@ fn option_note(labels: &[ValueLine], cx: &App) -> Option<impl IntoElement + use<
             .line_height(typography::SMALL.line_height)
             .text_color(Palette::of(cx).text.muted)
             .child(text)
+    };
+    (marked > 0 || uncomposed > 0).then(|| {
+        v_flex()
+            .children(
+                (marked > 0)
+                    .then(|| line("question-option-confusables", value::note(marked, &kinds))),
+            )
+            .children((uncomposed > 0).then(|| {
+                line(
+                    "question-option-uncomposed",
+                    value::uncomposed_note(uncomposed),
+                )
+            }))
     })
 }
 
@@ -199,7 +219,10 @@ fn option_row(
                 .text_size(typography::LABEL.size)
                 .line_height(typography::LABEL.line_height)
                 .text_color(palette.text.primary)
-                .child(crate::composer::reviewed_value::text(label_line, cx))
+                .child(crate::composer::reviewed_value::Exact::new(
+                    format!("question-option-{field}-{option}"),
+                    label_line.clone(),
+                ))
                 .children(description.map(|detail| {
                     div()
                         .text_size(typography::SMALL.size)

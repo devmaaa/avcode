@@ -2,7 +2,7 @@
 
 mod unicode;
 #[cfg(any(test, feature = "snapshots"))]
-pub(crate) use unicode::target;
+pub(crate) use unicode::{DISTINCT_BY_EYE, target};
 pub(crate) use unicode::{Notes, Spell, ambiguous, every_marked};
 
 /// Whether a drawable cluster carries marks over or under its base, whose
@@ -77,6 +77,36 @@ impl Text {
     #[cfg(test)]
     pub(crate) fn new(source: &str) -> Self {
         Self::spelling(source, &Spell::new())
+    }
+
+    /// The exact spelling as rows (`permission::exact`): printable ASCII
+    /// as itself, a line break as its marker that ends the row, every
+    /// other code point and a space at either end as its marker.
+    pub(crate) fn exact(source: &str) -> Self {
+        let (lead, trail) = super::exact::edges(source);
+        let mut units = Vec::with_capacity(source.len());
+        for (at, character) in source.char_indices() {
+            let end = (at + character.len_utf8()) as u32;
+            match (
+                character,
+                super::exact::spell(character, at < lead || at >= trail),
+            ) {
+                ('\n', _) => units.push(Unit {
+                    end,
+                    cells: LINE_BREAK_CELLS as u8,
+                    kind: Kind::LineBreak,
+                }),
+                (_, super::exact::Spelled::Itself(_)) => units.push(Unit {
+                    end,
+                    cells: 1,
+                    kind: Kind::Text,
+                }),
+                (_, super::exact::Spelled::Marker(_)) => {
+                    push_escapes(&mut units, at, &source[at..end as usize]);
+                }
+            }
+        }
+        Self(Some(units))
     }
 
     /// The plan with each code point in `spell` drawn as its marker at
@@ -226,9 +256,9 @@ fn at(source: &str, start: usize, unit: Unit) -> Piece<'_> {
 }
 
 fn push_cluster(units: &mut Vec<Unit>, mut start: usize, mut cluster: &str, spell: &Spell) {
-    // A cluster not in form C would draw like another composition of the
-    // same letters: spell it out (`Notes` marks and names it).
-    if cluster.len() > MAX_CLUSTER_BYTES || unicode::not_composed(cluster) {
+    // A decomposed letter beside its composed form, and anything else the
+    // review spells out whole (`Spell`), is drawn as code points.
+    if cluster.len() > MAX_CLUSTER_BYTES || spell.spells_cluster(cluster) {
         push_escapes(units, start, cluster);
         return;
     }

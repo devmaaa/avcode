@@ -40,7 +40,7 @@ impl Change {
 }
 
 impl Critical {
-    /// A stable key for the field, for the writer and a recovery row.
+    /// A stable key for the field, for the preferences writer.
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Pin(harness) => format!("pin:{}", harness.key()),

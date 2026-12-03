@@ -24,7 +24,7 @@ pub(super) fn controls(
     if form == Fit::Line || details.withheld.is_some() {
         return toggle;
     }
-    let scroll = scroll.clone();
+    let copy = scroll.clone();
     // Copy takes the reviewed text's original bytes. Values drawn on their
     // own lines (a model, a folder, a grant) are not in it: say so.
     let (label, spoken) = if details.identity.is_some() {
@@ -45,14 +45,37 @@ pub(super) fn controls(
         .label(label)
         .accessibility_label(spoken)
         .on_click(move |_, window, cx| {
-            scroll.copy(true, window, cx);
+            copy.copy(true, window, cx);
         });
     let button = texture_button::adopt("permission-copy-all", button, Tone::Ghost, radius::SM, cx);
+    // The exact spelling, in place of the drawn review, on request.
+    let exact = scroll.source(details).needs_exact().then(|| {
+        let shown = scroll.exact();
+        let (label, spoken) = if shown {
+            (
+                "Drawn",
+                "Showing the exact spelling. Show the review as drawn",
+            )
+        } else {
+            ("Exact", "Show the exact spelling of the review")
+        };
+        let toggle = scroll.clone();
+        let button = Button::new("permission-exact")
+            .xsmall()
+            .label(label)
+            .accessibility_label(spoken)
+            .on_click(move |_, window, _| {
+                toggle.toggle_exact();
+                window.refresh();
+            });
+        texture_button::adopt("permission-exact", button, Tone::Ghost, radius::SM, cx)
+    });
     Some(
         h_flex()
             .flex_none()
             .gap(space::XS)
             .children(toggle)
+            .children(exact)
             .child(button)
             .into_any_element(),
     )
@@ -75,9 +98,14 @@ pub(super) fn notes(
         .map(|notes| notes.marked_count)
         .chain(details.value_lines().map(|line| line.marked_count))
         .sum();
+    let uncomposed: usize = source
+        .note_sections()
+        .map(|notes| notes.uncomposed)
+        .chain(details.value_lines().map(|line| line.uncomposed))
+        .sum();
     let rtl = source.note_sections().any(|notes| notes.right_to_left);
     let limited = scroll.selection.borrow().copy_limited;
-    (large || escaped || limited || marked > 0 || rtl).then(|| {
+    (large || escaped || limited || marked > 0 || uncomposed > 0 || rtl).then(|| {
         v_flex()
             .when(large, |note| {
                 let count = crate::thread_index::count;
@@ -107,6 +135,13 @@ pub(super) fn notes(
                 note.child(review_note(
                     "permission-review-confusables",
                     crate::permission::value::note(marked, &kinds(source, details)),
+                    cx,
+                ))
+            })
+            .when(uncomposed > 0, |note| {
+                note.child(review_note(
+                    "permission-review-uncomposed",
+                    crate::permission::value::uncomposed_note(uncomposed),
                     cx,
                 ))
             })

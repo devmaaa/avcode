@@ -31,6 +31,20 @@ impl Section {
         Self::spelled(text, start, notes, &spell)
     }
 
+    /// The exact spelling of `text` (`permission::exact`), with its notes.
+    fn exact(text: SharedString, start: usize) -> Self {
+        let notes = Rc::new(rows::Notes::new(&text));
+        let plan = Rc::new(rows::Text::exact(&text));
+        let label = super::exact::spelling(&text).into();
+        Self {
+            text,
+            label,
+            start,
+            plan,
+            notes,
+        }
+    }
+
     /// `spell` holds the look-alikes spelled out across the whole review.
     fn spelled(text: SharedString, start: usize, notes: rows::Notes, spell: &rows::Spell) -> Self {
         let plan = Rc::new(rows::Text::spelling(&text, spell));
@@ -70,6 +84,23 @@ impl Source {
             .zip(input_notes)
             .map(|(text, notes)| Section::spelled(text, start, notes, &spell));
         Self { target, input }
+    }
+
+    /// The review in its exact spelling: the same bytes, every code point
+    /// outside printable ASCII as its marker.
+    pub(crate) fn exact(details: &ReviewDetails) -> Self {
+        let target = Section::exact(details.target.clone().into(), 0);
+        let start = target.text.len() + 1;
+        let input = (!details.input.is_empty())
+            .then(|| Section::exact(details.input.join("\n").into(), start));
+        Self { target, input }
+    }
+
+    /// Whether the drawn review can hide something the exact spelling shows.
+    pub(crate) fn needs_exact(&self) -> bool {
+        std::iter::once(&self.target)
+            .chain(self.input.as_ref())
+            .any(|section| super::exact::spelling(&section.text) != section.text.as_ref())
     }
 
     pub(crate) fn len(&self) -> usize {

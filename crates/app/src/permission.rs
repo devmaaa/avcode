@@ -182,6 +182,7 @@ mod distinct_tests;
 pub(crate) mod drawn;
 #[cfg(test)]
 mod drawn_tests;
+pub(crate) mod exact;
 pub(crate) mod full_input;
 mod grant;
 mod review;

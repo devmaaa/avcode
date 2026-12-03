@@ -28,7 +28,7 @@ impl Row<'_> {
         let word = outcome_label(outcome);
         if request.questions.len() == 1 {
             let detail = answers(
-                outcome,
+                (self.index, outcome),
                 request.questions.first().map(|first| first.key.as_str()),
                 cx,
             );
@@ -60,7 +60,7 @@ impl Row<'_> {
                         note::titled_with(
                             note::Kind::new("icons/circle-check.svg", StateKind::Neutral),
                             visible_controls(&question.text).into_owned(),
-                            answers(outcome, Some(&question.key), cx),
+                            answers((self.index, outcome), Some(&question.key), cx),
                             cx,
                         )
                     }))
@@ -71,12 +71,22 @@ impl Row<'_> {
 
 /// The answer's values, each its own exact value: a selected label is the
 /// answer verbatim, in the same spelling as the options.
-fn answers(outcome: &QuestionOutcome, key: Option<&str>, cx: &App) -> Option<AnyElement> {
+fn answers(
+    (row, outcome): (usize, &QuestionOutcome),
+    key: Option<&str>,
+    cx: &App,
+) -> Option<AnyElement> {
     // Every marked code point is spelled out on this row: it has no note.
-    let values = ValueLine::answers(answer_values(outcome, key)?);
+    let values = answer_values(outcome, key)?;
+    let no_glyph = crate::composer::glyph_coverage::undrawable(values.iter().copied(), cx);
+    let values = ValueLine::answers(values, &no_glyph);
     Some(
         note::detail(cx)
-            .child(reviewed_value::list(&values, cx))
+            .child(reviewed_value::list(
+                &format!("answer-{row}-{}", key.unwrap_or_default()),
+                &values,
+                cx,
+            ))
             .into_any_element(),
     )
 }

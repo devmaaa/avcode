@@ -51,6 +51,9 @@ struct Cut {
     face: Option<Face>,
     font: Option<Rc<ReviewFont>>,
     plan: Option<Rc<rows::Text>>,
+    /// The section's own plan the cut was made from: a new one (the exact
+    /// spelling turned on or off) re-plans.
+    base: Option<Rc<rows::Text>>,
     widths: Vec<(usize, Rc<Vec<rows::Row>>)>,
 }
 
@@ -80,8 +83,13 @@ impl Cut {
             self.font = ReviewFont::new(face, window, cx).map(Rc::new);
         }
         let font = self.font.as_ref()?.clone();
-        if face_changed || self.plan.is_none() || self.text != section.text {
+        let new_plan = !self
+            .base
+            .as_ref()
+            .is_some_and(|base| Rc::ptr_eq(base, &section.plan));
+        if face_changed || self.plan.is_none() || self.text != section.text || new_plan {
             self.text = section.text.clone();
+            self.base = Some(section.plan.clone());
             self.plan = Some(
                 section
                     .plan

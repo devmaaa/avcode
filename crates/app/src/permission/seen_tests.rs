@@ -127,11 +127,24 @@ fn value(source: &str) -> Seen {
         .collect()
 }
 
+/// Narrowed in the ninth pass: two values that differ only in how a letter
+/// is decomposed (the same Unicode NFC) may look alike when shown apart;
+/// the exact spelling tells them apart. Anything else must look different.
 fn distinct(sources: &[String], seen: impl Fn(&str) -> Seen) {
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
     let mut drawn: HashMap<Seen, &str> = HashMap::new();
     for source in sources {
         if let Some(other) = drawn.insert(seen(source), source) {
-            panic!("{other:?} and {source:?} look the same");
+            assert_eq!(
+                nfc.normalize(other),
+                nfc.normalize(source),
+                "{other:?} and {source:?} look the same"
+            );
+            assert_ne!(
+                super::exact::spelling(other),
+                super::exact::spelling(source),
+                "{other:?} and {source:?} have the same exact spelling"
+            );
         }
     }
 }
@@ -139,10 +152,26 @@ fn distinct(sources: &[String], seen: impl Fn(&str) -> Seen) {
 #[test]
 fn different_reviews_never_look_the_same() {
     let sources: Vec<_> = generated().into_iter().filter(|s| !s.is_empty()).collect();
-    distinct(&sources, row_review);
+    distinct(&sources, |source| {
+        let (rows, note) = super::drawn::review(source);
+        let mut seen = row_review(source);
+        seen.extend(rows);
+        seen.push((note, false, false));
+        seen
+    });
 }
 
 #[test]
 fn different_values_never_look_the_same() {
-    distinct(&generated(), value);
+    distinct(&generated(), |source| {
+        let line = ValueLine::of(source);
+        let mut seen = value(source);
+        // The note under the value: its count, kinds and decomposed letters.
+        seen.push((
+            format!("{} {:?} {}", line.marked_count, line.kinds, line.uncomposed),
+            false,
+            false,
+        ));
+        seen
+    });
 }

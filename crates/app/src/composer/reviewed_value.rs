@@ -8,7 +8,11 @@ use std::ops::Range;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::*;
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
+
 use crate::permission::value::ValueLine;
+use crate::surface::texture_button::{self, Tone};
 use crate::theme::scale::{radius, space};
 use crate::theme::tokens::Palette;
 
@@ -42,21 +46,85 @@ pub(crate) fn text(line: &ValueLine, cx: &App) -> impl IntoElement {
 }
 
 /// Several exact values, each its own bordered element, so that no
-/// separator a value could itself contain joins them.
-pub(crate) fn list(lines: &[ValueLine], cx: &App) -> Div {
+/// separator a value could itself contain joins them. `key` names the row,
+/// so each value keeps its own exact-spelling state.
+pub(crate) fn list(key: &str, lines: &[ValueLine], cx: &App) -> Div {
     let palette = Palette::of(cx);
     component::h_flex()
         .flex_wrap()
         .gap(space::XS)
-        .children(lines.iter().map(|line| {
+        .children(lines.iter().enumerate().map(|(index, line)| {
             div()
                 .min_w_0()
                 .px(space::XS)
                 .rounded(radius::SM)
                 .border_1()
                 .border_color(palette.surface.edge)
-                .child(text(line, cx))
+                .child(Exact::new(format!("{key}-{index}"), line.clone()))
         }))
+}
+
+/// A reviewed value with a small control that shows its exact spelling in
+/// place (`permission::exact`), by pointer and by keyboard. The control is
+/// only there when the drawn form can hide something; it adds no line, and
+/// its state is this value's own and is said in words, not colour.
+#[derive(IntoElement)]
+pub(crate) struct Exact {
+    key: SharedString,
+    line: ValueLine,
+}
+
+impl Exact {
+    /// `key` is unique on the window: the control's element id is
+    /// `{key}-exact`.
+    pub(crate) fn new(key: impl Into<SharedString>, line: ValueLine) -> Self {
+        Self {
+            key: key.into(),
+            line,
+        }
+    }
+}
+
+impl RenderOnce for Exact {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(exact) = self.line.exact_line() else {
+            return text(&self.line, cx).into_any_element();
+        };
+        let open = window.use_keyed_state(
+            SharedString::from(format!("{}-exact-state", self.key)),
+            cx,
+            |_, _| false,
+        );
+        let shown = *open.read(cx);
+        let (line, label, spoken) = if shown {
+            (
+                exact,
+                "Drawn",
+                "Showing the exact spelling. Show the value as drawn",
+            )
+        } else {
+            (self.line, "Exact", "Show the exact spelling")
+        };
+        let id = SharedString::from(format!("{}-exact", self.key));
+        let button = Button::new(id.clone())
+            .xsmall()
+            .label(label)
+            .accessibility_label(spoken)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                open.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                });
+            });
+        let button = texture_button::adopt(id, button, Tone::Ghost, radius::SM, cx);
+        component::h_flex()
+            .min_w_0()
+            .gap(space::XS)
+            .child(div().min_w_0().child(text(&line, cx)))
+            .child(button)
+            .into_any_element()
+    }
 }
 
 /// Ordered, non-overlapping spans with whether each is marked and whether

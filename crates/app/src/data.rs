@@ -14,7 +14,7 @@ mod preference_writer;
 pub(crate) use preference_writer::Event as PreferenceEvent;
 #[cfg(feature = "snapshots")]
 pub(crate) use preference_writer::STALL as PREFERENCES_STALL;
-use preference_writer::{Events, PreferenceWriter};
+use preference_writer::{Events, Intended, PreferenceWriter};
 
 use crate::answer::Answer;
 
@@ -81,6 +81,9 @@ fn folder(development: bool) -> &'static str {
 #[derive(Default)]
 pub(crate) struct PreferenceFile {
     pub(crate) value: Preferences,
+    /// The value as the file was opened: what a critical field is compared
+    /// with until this session writes it.
+    opened: Preferences,
     /// Writes the file off the window's thread; none when the file must
     /// be kept as found (unreadable, or from a newer version) or no
     /// writer could start.
@@ -109,6 +112,7 @@ impl PreferenceFile {
         match text {
             Ok(text) => match Preferences::decode(&text) {
                 Some(value) => Self {
+                    opened: value.clone(),
                     value,
                     ..Self::writing(path)
                 },
@@ -157,22 +161,38 @@ impl PreferenceFile {
     }
 
     /// Hands over a change to a field that decides what runs: the field is
-    /// pending until a write covers it, and a quit waits for it. With
-    /// nothing being saved it stays unsaved.
+    /// pending while its value is not the one on disk, and a quit waits for
+    /// it. With nothing being saved it stays unsaved unless it is back to
+    /// the value in the file.
     pub(crate) fn save_critical(&mut self, field: Critical) {
         match &self.writer {
-            Some(writer) => writer.save_critical(self.value.encode(), &[field.key()]),
+            Some(writer) => writer.save_critical(self.value.encode(), vec![self.intended(&field)]),
+            None if field.value_in(&self.value) == field.value_in(&self.opened) => {
+                self.unsaved_without_writer.remove(&field);
+            }
             None => {
                 self.unsaved_without_writer.insert(field);
             }
         }
     }
 
+    fn intended(&self, field: &Critical) -> Intended {
+        Intended {
+            key: field.key(),
+            value: field.value_in(&self.value),
+            opened: field.value_in(&self.opened),
+        }
+    }
+
     /// Retry: writes the current value again for every field still pending.
     pub(crate) fn retry_critical(&mut self) {
-        let fields: Vec<String> = self.unsaved_critical().iter().map(Critical::key).collect();
+        let fields: Vec<Intended> = self
+            .unsaved_critical()
+            .iter()
+            .map(|field| self.intended(field))
+            .collect();
         if let (Some(writer), false) = (&self.writer, fields.is_empty()) {
-            writer.save_critical(self.value.encode(), &fields);
+            writer.save_critical(self.value.encode(), fields);
         }
     }
 
@@ -199,8 +219,8 @@ impl PreferenceFile {
                 .is_some_and(|writer| writer.error().is_some())
     }
 
-    /// Quit without saving: nothing not yet written is written. A value
-    /// already on disk stays.
+    /// Quit without waiting: a write not yet started is dropped; one the
+    /// disk is already doing may still land. A value on disk stays.
     pub(crate) fn discard(&mut self) {
         if let Some(writer) = &self.writer {
             writer.cancel();

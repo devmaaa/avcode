@@ -65,9 +65,10 @@ impl Glyphs {
         size: Pixels,
         scale: f32,
     ) -> Self {
-        let last_resort = ["LastResort", ".LastResort"]
+        // The font the platform falls back to when nothing covers a
+        // character: a cluster shaped into it is a box, not a glyph.
+        let last_resort = crate::composer::glyph_coverage::last_resort(system.0.as_ref(), primary)
             .into_iter()
-            .filter_map(|name| system.0.font_id(&font(name)).ok())
             .collect();
         Self {
             system: system.0.clone(),

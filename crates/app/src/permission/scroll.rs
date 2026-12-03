@@ -72,6 +72,10 @@ pub(crate) struct OpenReview {
     pub(crate) selection: Rc<RefCell<Selection>>,
     focus: Rc<OnceCell<FocusHandle>>,
     source: Rc<OnceCell<Rc<Source>>>,
+    /// The review in its exact spelling (`permission::exact`), shown on
+    /// request; the same bytes as `source`.
+    exact: Rc<Cell<bool>>,
+    exact_source: Rc<OnceCell<Rc<Source>>>,
     reading: Rc<Cell<Reading>>,
     layout: Rc<RefCell<Option<Layout>>>,
     rows: Rc<Cell<usize>>,
@@ -144,9 +148,26 @@ impl OpenReview {
     }
 
     pub(crate) fn source(&self, details: &ReviewDetails) -> Rc<Source> {
-        self.source
+        let drawn = self
+            .source
             .get_or_init(|| Rc::new(Source::new(details)))
-            .clone()
+            .clone();
+        if self.exact.get() {
+            return self
+                .exact_source
+                .get_or_init(|| Rc::new(Source::exact(details)))
+                .clone();
+        }
+        drawn
+    }
+
+    /// Whether the review shows its exact spelling.
+    pub(crate) fn exact(&self) -> bool {
+        self.exact.get()
+    }
+
+    pub(crate) fn toggle_exact(&self) {
+        self.exact.set(!self.exact.get());
     }
 
     pub(crate) fn focus(&self, cx: &App) -> FocusHandle {
